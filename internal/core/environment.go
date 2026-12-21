@@ -1,0 +1,339 @@
+package core
+
+import "time"
+
+// ---- identities -------------------------------------------------------------
+
+type IdentityKind string
+
+const (
+	IdentityUser     IdentityKind = "user"
+	IdentityAgent    IdentityKind = "agent"
+	IdentityPipeline IdentityKind = "pipeline"
+	IdentityRunner   IdentityKind = "runner"
+	IdentitySystem   IdentityKind = "system"
+)
+
+type Identity struct {
+	Kind  IdentityKind `json:"kind"`
+	ID    string       `json:"id"` // lowercased e-mail for users, agent name, repository or host
+	Name  string       `json:"name,omitempty"`
+	Admin bool         `json:"admin,omitempty"`
+	// Responsible is the person behind an agent; that person can manage its environments.
+	Responsible string `json:"responsible,omitempty"`
+}
+
+func (i Identity) String() string { return string(i.Kind) + ":" + i.ID }
+
+// Same compares who it is, ignoring display name and role.
+func (i Identity) Same(o Identity) bool { return i.Kind == o.Kind && i.ID == o.ID }
+
+var SystemIdentity = Identity{Kind: IdentitySystem, ID: "bento", Admin: true}
+
+type Role string
+
+const (
+	RoleOwner  Role = "owner"
+	RoleMember Role = "member"
+	RoleReader Role = "reader"
+)
+
+// ---- lifecycle --------------------------------------------------------------
+
+type State string
+
+const (
+	StateRequested    State = "requested"
+	StateResolving    State = "resolving"
+	StateProvisioning State = "provisioning"
+	StateMigrating    State = "migrating"
+	StateStarting     State = "starting"
+	StateReady        State = "ready"
+	StateDegraded     State = "degraded"
+	StateStopped      State = "stopped"
+	StateFailed       State = "failed"
+	StateDestroying   State = "destroying"
+	StateDestroyed    State = "destroyed"
+)
+
+// Settled reports whether the reconciler has nothing in progress.
+func (s State) Settled() bool {
+	switch s {
+	case StateReady, StateDegraded, StateStopped, StateFailed, StateDestroyed:
+		return true
+	}
+	return false
+}
+
+// Goal is what the reconciler drives an environment towards.
+type Goal string
+
+const (
+	GoalRunning   Goal = "running"
+	GoalStopped   Goal = "stopped"
+	GoalDestroyed Goal = "destroyed"
+)
+
+type Step string
+
+const (
+	StepResolve   Step = "resolve"
+	StepPlace     Step = "place"
+	StepProvision Step = "provision"
+	StepRender    Step = "render"
+	StepMigrate   Step = "migrate"
+	StepBootstrap Step = "bootstrap"
+	StepStart     Step = "start"
+	StepSeed      Step = "seed"
+	StepExpose    Step = "expose"
+	StepReport    Step = "report"
+	StepTeardown  Step = "teardown"
+)
+
+// ---- intent layers ----------------------------------------------------------
+
+type JoinedBy string
+
+const (
+	JoinedByTag        JoinedBy = "tag"
+	JoinedByComment    JoinedBy = "comment"
+	JoinedBySuggestion JoinedBy = "suggestion"
+	JoinedByCLI        JoinedBy = "cli"
+)
+
+type PRState string
+
+const (
+	PROpen      PRState = "open"
+	PRCompleted PRState = "completed"
+	PRAbandoned PRState = "abandoned"
+)
+
+type PRKey struct {
+	Repo   RepoName `json:"repo"`
+	Number int      `json:"number"`
+}
+
+// Member is one pull request that belongs to an environment (layer 2).
+type Member struct {
+	PRKey
+	Title       string   `json:"title"`
+	Branch      string   `json:"branch"`
+	Head        Commit   `json:"head"`
+	Author      Identity `json:"author"`
+	URL         string   `json:"url,omitempty"`
+	JoinedBy    JoinedBy `json:"joined_by"`
+	State       PRState  `json:"state"`
+	MergeCommit Commit   `json:"merge_commit,omitempty"` // completed: held until main has an image containing it
+}
+
+// Override points one component at a branch or commit (layer 3).
+type Override struct {
+	Ref    string `json:"ref,omitempty"`    // branch to follow
+	Commit Commit `json:"commit,omitempty"` // resolved head, or the pinned commit
+	Pinned bool   `json:"pinned,omitempty"`
+	Source string `json:"source"` // "pr:api#412", "user:anna", "agent:review-bot"
+}
+
+// Policy is never partially set in a stored environment; defaults are applied on create.
+type Policy struct {
+	AutoUpdate       bool     `json:"auto_update"`
+	IdleStopAfter    Duration `json:"idle_stop_after"`
+	OnSchemaConflict string   `json:"on_schema_conflict"` // "ask" or "reset"
+	SeedSet          string   `json:"seed"`               // default "none"
+}
+
+// Layers is everything an environment's revisions are composed from. It is the
+// only part intents write. Composition is a pure function of Layers, the
+// baseline and the descriptors at the pinned commits.
+type Layers struct {
+	Members      map[string]Member   `json:"members"`      // key "repo#number"
+	Overrides    map[string]Override `json:"overrides"`    // key component; wins over members
+	Dependencies map[string]Mode     `json:"dependencies"` // only entries that differ from shared; includes shared services
+	Policy       Policy              `json:"policy"`
+	Baseline     Baseline            `json:"baseline"`
+}
+
+func (k PRKey) String() string { return string(k.Repo) + "#" + itoa(k.Number) }
+
+// Baseline pins every catalog component. A merged component moves on its own;
+// a refresh replaces the whole map.
+type Baseline struct {
+	Ref      string            `json:"ref"`
+	PinnedAt time.Time         `json:"pinned_at"`
+	Commits  map[string]Commit `json:"commits"` // key component
+}
+
+// ---- revisions --------------------------------------------------------------
+
+type Cause struct {
+	Actor  string `json:"actor"`
+	Intent string `json:"intent"`
+}
+
+// Pin is one component of a revision.
+type Pin struct {
+	Commit   Commit `json:"commit"`
+	Ref      string `json:"ref"`
+	Source   string `json:"source"` // "baseline" or the override's source
+	Override bool   `json:"override"`
+	Pinned   bool   `json:"pinned,omitempty"`
+}
+
+// Revision is immutable once stored.
+type Revision struct {
+	Env          EnvID                 `json:"env"`
+	Number       int                   `json:"revision"`
+	Cause        Cause                 `json:"cause"`
+	CreatedAt    time.Time             `json:"created_at"`
+	Baseline     Baseline              `json:"baseline"`
+	Components   map[string]Pin        `json:"components"`
+	Descriptors  map[string]Descriptor `json:"descriptors"` // as read at the pinned commits
+	Dependencies map[string]Mode       `json:"dependencies"`
+	Policy       Policy                `json:"policy"`
+	RollbackOf   int                   `json:"rollback_of,omitempty"`
+}
+
+// ---- environment ------------------------------------------------------------
+
+// Problem is why an environment is not where its newest revision wants it.
+type Problem struct {
+	Step      Step      `json:"step,omitempty"`
+	Reason    Reason    `json:"reason"`
+	Message   string    `json:"message"`
+	Component string    `json:"component,omitempty"`
+	Revision  int       `json:"revision,omitempty"`
+	Missing   []string  `json:"missing,omitempty"`
+	Since     time.Time `json:"since"`
+	Attempts  int       `json:"attempts,omitempty"`
+}
+
+// Applied is what the reconciler knows to be true about data and containers.
+// Each field is written right after the step that made it true.
+type Applied struct {
+	Revision     int               `json:"revision"`                // last revision that reached ready
+	StartedRev   int               `json:"started_revision"`        // last revision whose containers were applied
+	Provisioned  map[string]string `json:"provisioned,omitempty"`   // dependency -> fingerprint of mode+databases
+	Migrations   []FileHash        `json:"migrations,omitempty"`    // applied by the migrate job
+	MigratorPin  Commit            `json:"migrator_pin,omitempty"`  // fallback comparison without folders
+	JobDigests   map[string]Digest `json:"job_digests,omitempty"`   // component -> digest it last succeeded with since the last reset
+	DataEpoch    int               `json:"data_epoch"`              // increments on every reset
+	HookNotified bool              `json:"hook_notified,omitempty"` // shared services know about it
+}
+
+type FileHash struct {
+	Path string `json:"path"`
+	Hash string `json:"hash"`
+}
+
+// Environment is the aggregate root. Only the control service writes it,
+// always through Store.UpdateEnvironment, which is a compare-and-swap.
+type Environment struct {
+	ID        EnvID      `json:"id"`
+	Name      string     `json:"name"`
+	Version   int64      `json:"version"` // optimistic lock, bumped by the store
+	Owners    []Identity `json:"owners"`  // first is the quota owner
+	Goal      Goal       `json:"goal"`
+	State     State      `json:"state"`
+	Layers    Layers     `json:"layers"`
+	Revision  int        `json:"revision"` // newest
+	Applied   Applied    `json:"applied"`
+	Problem   *Problem   `json:"problem,omitempty"`
+	Conflict  string     `json:"conflict,omitempty"` // two PRs of one repository; set by intake
+	Behind    []string   `json:"behind,omitempty"`   // components behind main, and "baseline" when a refresh was skipped
+	Host      HostID     `json:"host,omitempty"`     // placement; empty when none
+	Reserved  int64      `json:"reserved_bytes"`     // held on Host
+	Limits    int64      `json:"limit_bytes"`        // sum of hard limits on Host
+	QueuedAt  *time.Time `json:"queued_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	// ExpiresAt is the lifetime set through the API; nil means pull requests alone keep it alive.
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	OrphanedAt  *time.Time `json:"orphaned_at,omitempty"` // last reason to exist ended; grace period runs
+	WarnedAt    *time.Time `json:"warned_at,omitempty"`
+	StoppedAt   *time.Time `json:"stopped_at,omitempty"`
+	DestroyedAt *time.Time `json:"destroyed_at,omitempty"`
+	LastUsed    time.Time  `json:"last_used"`
+	// RedeployNonce changes when a caller asks for containers to be recreated on the same revision.
+	Redeploy map[string]int `json:"redeploy,omitempty"` // component, or "*" for all
+	// ResetWanted is a data epoch to reach: a reset runs while Applied.DataEpoch < ResetWanted.
+	ResetWanted int `json:"reset_wanted,omitempty"`
+}
+
+func (e *Environment) RoleOf(id Identity) Role {
+	if id.Admin {
+		return RoleOwner
+	}
+	for _, o := range e.Owners {
+		if o.Same(id) || (o.Kind == IdentityAgent && o.Responsible != "" && id.Kind == IdentityUser && o.Responsible == id.ID) {
+			return RoleOwner
+		}
+	}
+	for _, m := range e.Layers.Members {
+		if m.Author.Same(id) {
+			return RoleMember
+		}
+	}
+	return RoleReader
+}
+
+func itoa(n int) string {
+	if n < 0 {
+		return "-" + itoa(-n)
+	}
+	if n < 10 {
+		return string(rune('0' + n))
+	}
+	return itoa(n/10) + string(rune('0'+n%10))
+}
+
+// ---- records ----------------------------------------------------------------
+
+// Event is one record behind the timeline, the event stream and the audit view.
+type Event struct {
+	Seq      int64     `json:"seq"`
+	At       time.Time `json:"at"`
+	Env      EnvID     `json:"env,omitempty"`
+	EnvName  string    `json:"env_name,omitempty"`
+	Type     string    `json:"type"` // "state", "revision", "job", "action", "sweep", "admin"
+	Actor    string    `json:"actor"`
+	State    State     `json:"state,omitempty"`
+	Step     Step      `json:"step,omitempty"`
+	Reason   Reason    `json:"reason,omitempty"`
+	Revision int       `json:"revision,omitempty"`
+	Message  string    `json:"message"`
+}
+
+type JobRun struct {
+	ID         string     `json:"id"`
+	Env        EnvID      `json:"env"`
+	Component  string     `json:"component"`
+	Stage      Stage      `json:"stage"`
+	Revision   int        `json:"revision"`
+	Commit     Commit     `json:"commit"`
+	Digest     Digest     `json:"digest"`
+	Actor      string     `json:"actor"`
+	State      string     `json:"state"` // "running", "succeeded", "failed", "timeout"
+	ExitCode   *int       `json:"exit_code,omitempty"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	LogRef     string     `json:"log_ref,omitempty"`    // instance ID for the logs operation
+	ReportRef  string     `json:"report_ref,omitempty"` // blob key
+}
+
+// LogInstance is one container start.
+type LogInstance struct {
+	ID        string     `json:"id"` // container ID, 12 chars
+	Env       EnvID      `json:"env"`
+	Component string     `json:"component"`
+	Revision  int        `json:"revision"`
+	Host      HostID     `json:"host"`
+	StartedAt time.Time  `json:"started_at"`
+	EndedAt   *time.Time `json:"ended_at,omitempty"`
+}
+
+type LogLine struct {
+	At     time.Time `json:"at"`
+	Stream string    `json:"stream"` // "stdout" or "stderr"
+	Text   string    `json:"text"`
+}

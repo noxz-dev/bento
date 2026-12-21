@@ -1,0 +1,9 @@
+/bin/
+/web/node_modules/
+/internal/web/dist/*
+!/internal/web/dist/.gitkeep
+/.dev/
+/.audit/
+*.db
+*.db-*
+.DS_Store

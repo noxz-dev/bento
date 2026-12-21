@@ -1,0 +1,400 @@
+// Package config is the one config file of an installation. Four groups are
+// required; everything else has a working default.
+package config
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"bento/internal/core"
+)
+
+type Config struct {
+	BaseDomain  string      `yaml:"base_domain"`
+	Certificate Certificate `yaml:"certificate"`
+	Git         Git         `yaml:"git"`
+	Registry    Registry    `yaml:"registry"`
+
+	// ControlHost is the dashboard and API hostname. Default bento.<base_domain>.
+	// The design wants it outside the environments' cookie domain; cookies are host-only either way.
+	ControlHost    string            `yaml:"control_host,omitempty"`
+	Listen         string            `yaml:"listen,omitempty"`        // default :443
+	DataDir        string            `yaml:"data_dir,omitempty"`      // default /var/lib/bento
+	Catalog        string            `yaml:"catalog,omitempty"`       // default catalog.yaml beside this file
+	KeyFile        string            `yaml:"key_file,omitempty"`      // default secret.key beside this file
+	Prefix         string            `yaml:"prefix,omitempty"`        // default env
+	InsecureTLS    bool              `yaml:"insecure_http,omitempty"` // plain HTTP; development only
+	Blob           Blob              `yaml:"blob,omitempty"`
+	Auth           Auth              `yaml:"auth,omitempty"`
+	Limits         Limits            `yaml:"limits,omitempty"`
+	Capacity       Capacity          `yaml:"capacity,omitempty"`
+	Quotas         Quotas            `yaml:"quotas,omitempty"`
+	Intake         Intake            `yaml:"intake,omitempty"`
+	Baseline       BaselineCheck     `yaml:"baseline,omitempty"`
+	Lifetime       Lifetime          `yaml:"lifetime,omitempty"`
+	Alerts         Alerts            `yaml:"alerts,omitempty"`
+	Shared         SharedServers     `yaml:"shared_servers,omitempty"`
+	Egress         []AdminEgress     `yaml:"egress,omitempty"`
+	Nginx          string            `yaml:"nginx_image,omitempty"`     // image for nginx: components, without tag check; default <registry>/nginx:stable
+	Identities     map[string]string `yaml:"identities,omitempty"`      // Git host account -> e-mail
+	SandboxRuntime string            `yaml:"sandbox_runtime,omitempty"` // e.g. runsc
+}
+
+type Certificate struct {
+	Cert string `yaml:"cert"`
+	Key  string `yaml:"key"`
+}
+
+type Git struct {
+	Kind              string `yaml:"kind"` // azuredevops
+	URL               string `yaml:"url"`  // collection/project
+	TokenFile         string `yaml:"token_file,omitempty"`
+	TokenEnv          string `yaml:"token_env,omitempty"`
+	TokenExpires      string `yaml:"token_expires,omitempty"` // 2027-01-31
+	APIVersion        string `yaml:"api_version,omitempty"`   // default 7.0
+	WebhookSecretFile string `yaml:"webhook_secret_file,omitempty"`
+}
+
+type Registry struct {
+	URL       string `yaml:"url"` // registry.internal/platform
+	User      string `yaml:"user,omitempty"`
+	TokenFile string `yaml:"token_file,omitempty"`
+	TokenEnv  string `yaml:"token_env,omitempty"`
+	Insecure  bool   `yaml:"insecure,omitempty"` // plain HTTP registry
+}
+
+type Blob struct {
+	Dir           string `yaml:"dir,omitempty"` // default <data_dir>/blobs, used when bucket is empty
+	Endpoint      string `yaml:"endpoint,omitempty"`
+	Bucket        string `yaml:"bucket,omitempty"`
+	Prefix        string `yaml:"prefix,omitempty"`
+	Region        string `yaml:"region,omitempty"`
+	AccessKey     string `yaml:"access_key,omitempty"`
+	SecretKeyFile string `yaml:"secret_key_file,omitempty"`
+	SecretKeyEnv  string `yaml:"secret_key_env,omitempty"`
+	Insecure      bool   `yaml:"insecure,omitempty"`
+}
+
+type Auth struct {
+	// Kind: "admin-link" (default), "oidc", or "shared" (the catalog's shared service named in Service).
+	Kind             string   `yaml:"kind,omitempty"`
+	Issuer           string   `yaml:"issuer,omitempty"`
+	ClientID         string   `yaml:"client_id,omitempty"`
+	ClientSecretFile string   `yaml:"client_secret_file,omitempty"`
+	Service          string   `yaml:"service,omitempty"`
+	AdminRole        string   `yaml:"admin_role,omitempty"` // role/group claim value; default bento-admin
+	Admins           []string `yaml:"admins,omitempty"`     // e-mail addresses
+}
+
+type LimitEntry struct {
+	Reserve Bytes   `yaml:"reserve,omitempty"`
+	Memory  Bytes   `yaml:"memory,omitempty"`
+	CPUs    float64 `yaml:"cpus,omitempty"`
+	PIDs    int     `yaml:"pids,omitempty"`
+}
+
+type Limits struct {
+	Defaults   LimitEntry            `yaml:"defaults,omitempty"`
+	Components map[string]LimitEntry `yaml:"components,omitempty"`
+	Gate       LimitEntry            `yaml:"gate,omitempty"`
+}
+
+type Capacity struct {
+	SystemReserve Bytes   `yaml:"system_reserve,omitempty"`
+	SharedServers Bytes   `yaml:"shared_servers,omitempty"`
+	Max           string  `yaml:"max_environments,omitempty"` // auto or a number
+	Overcommit    float64 `yaml:"overcommit,omitempty"`
+}
+
+type Quota struct {
+	Environments     int           `yaml:"environments,omitempty"`
+	Lifetime         core.Duration `yaml:"lifetime,omitempty"`
+	MaxLifetime      core.Duration `yaml:"max_lifetime,omitempty"`
+	IdleStop         core.Duration `yaml:"idle_stop,omitempty"`
+	ChangesPerMinute int           `yaml:"changes_per_minute,omitempty"`
+}
+
+type Quotas struct {
+	People Quota `yaml:"people,omitempty"`
+	Agents Quota `yaml:"agents,omitempty"`
+}
+
+type Intake struct {
+	PollEvery     core.Duration `yaml:"poll_every,omitempty"`
+	CommentsEvery core.Duration `yaml:"comments_every,omitempty"`
+	ImageEvery    core.Duration `yaml:"image_every,omitempty"`
+	ImageTimeout  core.Duration `yaml:"image_timeout,omitempty"`
+	Suggest       *bool         `yaml:"suggest_joins,omitempty"`
+}
+
+type BaselineCheck struct {
+	Verify  *bool  `yaml:"verify,omitempty"`   // default true
+	At      string `yaml:"at,omitempty"`       // local time, default 02:00; refresh follows at success
+	TestJob string `yaml:"test_job,omitempty"` // on-demand component
+}
+
+type Lifetime struct {
+	Grace          core.Duration `yaml:"grace,omitempty"`
+	StoppedDestroy core.Duration `yaml:"stopped_destroy,omitempty"`
+	History        core.Duration `yaml:"history,omitempty"`
+}
+
+type Alerts struct {
+	Webhook     string   `yaml:"webhook,omitempty"`
+	WebhookFile string   `yaml:"webhook_file,omitempty"`
+	SMTP        string   `yaml:"smtp,omitempty"` // host:port
+	From        string   `yaml:"from,omitempty"`
+	Operators   []string `yaml:"operators,omitempty"`
+	Heartbeat   string   `yaml:"heartbeat_url,omitempty"`
+}
+
+// SharedServers says how managed servers are reached.
+type SharedServers struct {
+	Bind    string                 `yaml:"bind,omitempty"`    // host address the platform project publishes on; default 127.0.0.1 on macOS, 172.17.0.1 on Linux
+	Address string                 `yaml:"address,omitempty"` // address gates use; default host.docker.internal
+	Ports   map[string]map[int]int `yaml:"ports,omitempty"`   // dependency -> container port -> host port, to avoid clashes
+}
+
+type AdminEgress struct {
+	Component string `yaml:"component"`
+	Host      string `yaml:"host"`
+	Port      int    `yaml:"port,omitempty"`
+	Private   bool   `yaml:"private,omitempty"`
+}
+
+// Bytes reads "512m", "1g" or a plain number.
+type Bytes int64
+
+var bytesRE = regexp.MustCompile(`^(\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?$`)
+
+func ParseBytes(s string) (Bytes, error) {
+	m := bytesRE.FindStringSubmatch(strings.ToLower(strings.TrimSpace(s)))
+	if m == nil {
+		return 0, fmt.Errorf("size %q: want a number with k, m, g or t", s)
+	}
+	f, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return 0, err
+	}
+	shift := map[string]uint{"": 0, "k": 10, "m": 20, "g": 30, "t": 40}[m[2]]
+	return Bytes(f * float64(int64(1)<<shift)), nil
+}
+
+func (b *Bytes) UnmarshalYAML(n *yaml.Node) error {
+	v, err := ParseBytes(n.Value)
+	if err != nil {
+		return err
+	}
+	*b = v
+	return nil
+}
+
+func (b Bytes) MarshalYAML() (any, error) {
+	for _, u := range []struct {
+		s string
+		n int64
+	}{{"g", 1 << 30}, {"m", 1 << 20}, {"k", 1 << 10}} {
+		if b != 0 && int64(b)%u.n == 0 {
+			return strconv.FormatInt(int64(b)/u.n, 10) + u.s, nil
+		}
+	}
+	return int64(b), nil
+}
+
+const DefaultPath = "/etc/bento/bento.yaml"
+
+// Load reads, defaults and validates the file. Relative paths are relative to it.
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w (run bento init to create one)", err)
+	}
+	var c Config
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("config %s: %w", path, err)
+	}
+	c.ApplyDefaults(filepath.Dir(path))
+	if err := c.Validate(); err != nil {
+		return nil, fmt.Errorf("config %s: %w", path, err)
+	}
+	return &c, nil
+}
+
+func def[T comparable](p *T, v T) {
+	var zero T
+	if *p == zero {
+		*p = v
+	}
+}
+
+func (c *Config) ApplyDefaults(dir string) {
+	def(&c.ControlHost, "bento."+c.BaseDomain)
+	def(&c.Listen, ":443")
+	def(&c.DataDir, "/var/lib/bento")
+	def(&c.Catalog, "catalog.yaml")
+	def(&c.KeyFile, "secret.key")
+	def(&c.Prefix, core.DefaultEnvPrefix)
+	def(&c.Git.APIVersion, "7.0")
+	for _, p := range []*string{&c.DataDir, &c.Catalog, &c.KeyFile, &c.Certificate.Cert, &c.Certificate.Key,
+		&c.Git.TokenFile, &c.Git.WebhookSecretFile, &c.Registry.TokenFile, &c.Blob.Dir, &c.Blob.SecretKeyFile,
+		&c.Auth.ClientSecretFile, &c.Alerts.WebhookFile} {
+		if *p != "" && !filepath.IsAbs(*p) {
+			*p = filepath.Join(dir, *p)
+		}
+	}
+	def(&c.Blob.Dir, filepath.Join(c.DataDir, "blobs"))
+	def(&c.Auth.Kind, "admin-link")
+	def(&c.Auth.AdminRole, "bento-admin")
+	def(&c.Limits.Defaults.Reserve, 256<<20)
+	def(&c.Limits.Defaults.Memory, 512<<20)
+	def(&c.Limits.Defaults.CPUs, 1)
+	def(&c.Limits.Defaults.PIDs, 512)
+	def(&c.Limits.Gate.Reserve, 32<<20)
+	def(&c.Limits.Gate.Memory, 64<<20)
+	def(&c.Limits.Gate.CPUs, 1)
+	def(&c.Limits.Gate.PIDs, 256)
+	def(&c.Capacity.SystemReserve, 2<<30)
+	def(&c.Capacity.SharedServers, 4<<30)
+	def(&c.Capacity.Max, "auto")
+	def(&c.Capacity.Overcommit, 1.5)
+	h := func(n int) core.Duration { return core.Duration(time.Duration(n) * time.Hour) }
+	p, a := &c.Quotas.People, &c.Quotas.Agents
+	def(&p.Environments, 3)
+	def(&p.Lifetime, h(72))
+	def(&p.MaxLifetime, h(14*24))
+	def(&p.IdleStop, h(4))
+	def(&p.ChangesPerMinute, 30)
+	def(&a.Environments, 2)
+	def(&a.Lifetime, h(8))
+	def(&a.MaxLifetime, h(24))
+	def(&a.IdleStop, h(1))
+	def(&a.ChangesPerMinute, 10)
+	s := func(n int) core.Duration { return core.Duration(time.Duration(n) * time.Second) }
+	def(&c.Intake.PollEvery, s(60))
+	def(&c.Intake.CommentsEvery, s(180))
+	def(&c.Intake.ImageEvery, s(30))
+	def(&c.Intake.ImageTimeout, s(1800))
+	yes := true
+	if c.Intake.Suggest == nil {
+		c.Intake.Suggest = &yes
+	}
+	if c.Baseline.Verify == nil {
+		c.Baseline.Verify = &yes
+	}
+	def(&c.Baseline.At, "02:00")
+	def(&c.Lifetime.Grace, s(1800))
+	def(&c.Lifetime.StoppedDestroy, h(14*24))
+	def(&c.Lifetime.History, h(30*24))
+	def(&c.Shared.Address, "host.docker.internal")
+	def(&c.Nginx, c.Registry.URL+"/nginx:stable")
+}
+
+func (c *Config) Validate() error {
+	var missing []string
+	need := func(ok bool, name string) {
+		if !ok {
+			missing = append(missing, name)
+		}
+	}
+	need(c.BaseDomain != "", "base_domain")
+	need(c.InsecureTLS || (c.Certificate.Cert != "" && c.Certificate.Key != ""), "certificate.cert and certificate.key")
+	need(c.Git.URL != "", "git.url")
+	need(c.Git.TokenFile != "" || c.Git.TokenEnv != "", "git.token_file")
+	need(c.Registry.URL != "", "registry.url")
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required settings: %s", strings.Join(missing, ", "))
+	}
+	if c.Git.Kind != "azuredevops" {
+		return fmt.Errorf("git.kind %q is not supported; use azuredevops", c.Git.Kind)
+	}
+	if !regexp.MustCompile(`^[a-z][a-z0-9]{0,9}$`).MatchString(c.Prefix) {
+		return fmt.Errorf("prefix %q must be 1-10 lowercase letters and digits", c.Prefix)
+	}
+	if c.Capacity.Max != "auto" {
+		if n, err := strconv.Atoi(c.Capacity.Max); err != nil || n < 1 {
+			return fmt.Errorf("capacity.max_environments must be auto or a positive number")
+		}
+	}
+	switch c.Auth.Kind {
+	case "admin-link":
+	case "oidc":
+		if c.Auth.Issuer == "" || c.Auth.ClientID == "" {
+			return fmt.Errorf("auth.kind oidc needs issuer and client_id")
+		}
+	case "shared":
+		if c.Auth.Service == "" {
+			return fmt.Errorf("auth.kind shared needs service")
+		}
+	default:
+		return fmt.Errorf("auth.kind %q: use admin-link, oidc or shared", c.Auth.Kind)
+	}
+	return nil
+}
+
+func (c *Config) Naming() core.Naming { return core.Naming{Prefix: c.Prefix} }
+
+// Limit is the effective limit of a component.
+func (c *Config) Limit(component string) core.Limit {
+	d := c.Limits.Defaults
+	e := c.Limits.Components[component]
+	if component == core.GateService {
+		d = c.Limits.Gate
+	}
+	if e.Memory != 0 {
+		d.Memory = e.Memory
+		if e.Reserve == 0 && d.Reserve > e.Memory {
+			d.Reserve = e.Memory
+		}
+	}
+	if e.Reserve != 0 {
+		d.Reserve = e.Reserve
+	}
+	if e.CPUs != 0 {
+		d.CPUs = e.CPUs
+	}
+	return core.Limit{Reserve: int64(d.Reserve), Memory: int64(d.Memory), CPUs: d.CPUs}
+}
+
+func (c *Config) PIDs(component string) int {
+	if n := c.Limits.Components[component].PIDs; n != 0 {
+		return n
+	}
+	if component == core.GateService {
+		return c.Limits.Gate.PIDs
+	}
+	return c.Limits.Defaults.PIDs
+}
+
+func (c *Config) Quota(k core.IdentityKind) Quota {
+	if k == core.IdentityAgent {
+		return c.Quotas.Agents
+	}
+	return c.Quotas.People
+}
+
+// Secret reads a credential from a file or an environment variable.
+func Secret(file, env string) (string, error) {
+	if env != "" {
+		if v := os.Getenv(env); v != "" {
+			return v, nil
+		}
+	}
+	if file == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}

@@ -1,0 +1,203 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"time"
+)
+
+// ---- Git host ---------------------------------------------------------------
+
+type PullRequest struct {
+	PRKey
+	Title        string
+	SourceBranch string // without refs/heads/
+	TargetBranch string
+	Head         Commit
+	Draft        bool
+	State        PRState
+	MergeCommit  Commit // completed only
+	Author       GitUser
+	URL          string
+	CreatedAt    time.Time
+}
+
+type GitUser struct {
+	ID    string // unique name on the host, maybe a domain account
+	Email string
+	Name  string
+}
+
+type PRComment struct {
+	ID        string // stable, unique per pull request
+	ThreadID  string
+	ParentID  string // the first comment of the thread, "" for that comment itself
+	Author    GitUser
+	Text      string
+	CreatedAt time.Time
+}
+
+type StatusState string
+
+const (
+	StatusPending   StatusState = "pending"
+	StatusSucceeded StatusState = "succeeded"
+	StatusFailed    StatusState = "failed"
+)
+
+type PRReport struct {
+	State   StatusState
+	Summary string // one line for the status
+	URL     string
+	Comment string // full Markdown body of the one updatable comment; the adapter adds nothing
+}
+
+type Comparison struct {
+	Contains bool // head contains base
+	Behind   int  // commits in base that head lacks
+}
+
+// Provider is the Git host. An error always means "unknown", never "empty".
+// Unreachable or rejected tokens return ReasonGitUnavailable; a rejected token
+// also matches errors.Is(err, ErrTokenRejected).
+type Provider interface {
+	ListPullRequests(ctx context.Context, repo RepoName) ([]PullRequest, error)
+	GetPullRequest(ctx context.Context, key PRKey) (PullRequest, error)
+	ParseWebhook(r *http.Request) (RepoName, error)
+	ResolveRef(ctx context.Context, repo RepoName, branch string) (Commit, error) // ReasonRefNotFound
+	DefaultBranch(ctx context.Context, repo RepoName) (string, error)
+	// ReadFiles returns the files under dir (recursive) or the single file path. A
+	// missing path is an empty map, not an error.
+	ReadFiles(ctx context.Context, repo RepoName, at Commit, path string) (map[string][]byte, error)
+	// ListHashes lists files under dir with content hashes, without downloading them.
+	ListHashes(ctx context.Context, repo RepoName, at Commit, dir string) ([]FileHash, error)
+	Compare(ctx context.Context, repo RepoName, base, head Commit) (Comparison, error)
+	ListComments(ctx context.Context, key PRKey) ([]PRComment, error)
+	Reply(ctx context.Context, key PRKey, threadID, text string) error // threadID "" starts a thread
+	Report(ctx context.Context, key PRKey, commit Commit, r PRReport) error
+}
+
+var ErrTokenRejected = errors.New("token rejected")
+
+// ---- registry ---------------------------------------------------------------
+
+// Registry answers which images exist. found is false only when the registry
+// positively says the tag does not exist.
+type Registry interface {
+	Resolve(ctx context.Context, image, tag string) (d Digest, found bool, err error)
+}
+
+// ---- drivers ----------------------------------------------------------------
+
+// Tenant is one environment's share of one server.
+type Tenant struct {
+	Env       EnvID
+	Databases []string // declared names, sorted
+	Password  string
+}
+
+type Tenancy struct { // what List finds
+	Env       EnvID
+	Resource  string // engine name, e.g. env_k3f9q2_app
+	SizeBytes int64
+}
+
+// Driver manages tenants on one server, shared or dedicated. All calls are
+// idempotent and converge after a crash halfway.
+type Driver interface {
+	Create(ctx context.Context, t Tenant) error // also sets the password if it differs
+	Check(ctx context.Context) error            // server reachable with admin login
+	Reset(ctx context.Context, t Tenant) error  // drop and recreate, empty
+	Remove(ctx context.Context, env EnvID) error
+	// Rotate sets a new password and closes the tenant's open connections.
+	Rotate(ctx context.Context, t Tenant) error
+	List(ctx context.Context) ([]Tenancy, error)
+	// Outputs are the template values below the dependency's name, for example
+	// "url", "app.url", "app.name", "user", "password". host is the fixed name
+	// inside the environment.
+	Outputs(host string, t Tenant) map[string]Value
+	Close() error
+}
+
+// ServerTarget is how the control process reaches a server. Dial goes through a
+// runner stream for dedicated servers, and is a plain dialer for shared ones.
+type ServerTarget struct {
+	Addr      func(port int) string
+	Dial      func(ctx context.Context, network, addr string) (net.Conn, error)
+	AdminUser string
+	AdminPass string
+	CA        []byte
+	TLS       bool
+}
+
+type DriverFactory interface {
+	Open(ctx context.Context, dep Dependency, target ServerTarget) (Driver, error)
+}
+
+// ---- blobs ------------------------------------------------------------------
+
+type BlobInfo struct {
+	Key     string
+	Size    int64
+	ModTime time.Time
+}
+
+var ErrBlobNotFound = errors.New("blob not found")
+
+type BlobStore interface {
+	Put(ctx context.Context, key string, r io.Reader, size int64) error
+	Get(ctx context.Context, key string) (io.ReadCloser, error) // ErrBlobNotFound
+	List(ctx context.Context, prefix string) ([]BlobInfo, error)
+	Delete(ctx context.Context, key string) error
+}
+
+// ---- secrets ----------------------------------------------------------------
+
+type SecretInfo struct {
+	Name      string    `json:"name"`
+	Grants    []string  `json:"grants"` // components
+	UpdatedAt time.Time `json:"updated_at"`
+	UpdatedBy string    `json:"updated_by"`
+}
+
+type SecretSource interface {
+	// Generated returns the environment's credential of that name, creating it once.
+	Generated(ctx context.Context, env EnvID, name string) (string, error)
+	RotateGenerated(ctx context.Context, env EnvID) error // next Generated call returns new values
+	DeleteGenerated(ctx context.Context, env EnvID) error
+	// Named returns a secret for a component; ReasonSecretMissing if absent or not granted.
+	Named(ctx context.Context, name, component string) (string, error)
+	// NamedVersion changes whenever the value changes; "" if absent. Never the value.
+	NamedVersion(ctx context.Context, name string) (string, error)
+	SetNamed(ctx context.Context, name, value string, grants []string, actor string) error
+	ListNamed(ctx context.Context) ([]SecretInfo, error)
+	DeleteNamed(ctx context.Context, name string) error
+}
+
+// ---- authentication ---------------------------------------------------------
+
+// Authenticator decides who a browser or API request comes from.
+type Authenticator interface {
+	// Authenticate returns ok=false when the request carries no valid session.
+	Authenticate(r *http.Request) (id Identity, ok bool, err error)
+	// Challenge sends a browser to sign in and back to returnTo afterwards.
+	Challenge(w http.ResponseWriter, r *http.Request, returnTo string)
+	// Routes serves callbacks and sign-out below /auth/ on the control hostname.
+	Routes() http.Handler
+}
+
+// Notifier delivers alerts and owner messages.
+type Notifier interface {
+	Notify(ctx context.Context, n Notification) error
+}
+
+type Notification struct {
+	Audience string // "operators" or an environment name
+	To       []string
+	Subject  string
+	Body     string
+	Resolved bool
+}
