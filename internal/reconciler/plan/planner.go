@@ -1,0 +1,392 @@
+package plan
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"bento/internal/config"
+	"bento/internal/core"
+	"bento/internal/render"
+)
+
+// Renderer is render.Render.
+type Renderer func(render.Input) (render.Output, error)
+
+// Resolver answers from the Git host and the registry, or from their caches.
+type Resolver interface {
+	Images(ctx context.Context, rev core.Revision) (digests map[string]core.Digest, waiting []string, err error)
+	// CheckSchema returns the migrations of the revision, or
+	// override_behind_baseline or data_reset_required.
+	CheckSchema(ctx context.Context, e core.Environment, rev core.Revision) ([]core.FileHash, error)
+}
+
+// Outputs computes the template values of a tenant without talking to its server.
+type Outputs interface {
+	Outputs(ctx context.Context, dep core.Dependency, mode core.Mode, t core.Tenant) (map[string]core.Value, error)
+}
+
+// Settings is the part of the store that holds small records.
+type Settings interface {
+	KV(ctx context.Context, key string) ([]byte, bool, error)
+}
+
+// EgressKey holds the calls an admin allowed through the API, as a JSON list of
+// config.AdminEgress.
+const EgressKey = "egress"
+
+// ContainersKey holds the Containers record of an environment.
+func ContainersKey(id core.EnvID) string { return "containers/" + string(id) }
+
+// Containers records what the last apply started, so that a plan can name what differs.
+type Containers struct {
+	Services  map[string]string `json:"services"`  // fingerprints
+	Hostnames map[string]string `json:"hostnames"` // as told to the shared services
+}
+
+// Obstacle is why a plan cannot be carried out, with the step that found it.
+type Obstacle struct {
+	Step core.Step
+	Err  error
+}
+
+func (s *Obstacle) Error() string { return s.Err.Error() }
+func (s *Obstacle) Unwrap() error { return s.Err }
+
+func blocked(step core.Step, err error) error { return &Obstacle{step, err} }
+
+type Planner struct {
+	Config    func() *config.Config
+	Central   func() core.Catalog
+	Resolver  Resolver
+	Render    Renderer
+	GateImage string // full reference on the runners
+	Outputs   Outputs
+	Secrets   core.SecretSource
+	Settings  Settings
+}
+
+func (p *Planner) credentials() Credentials { return Credentials{p.Secrets} }
+
+// Plan computes the work that brings e to its goal at revision rev. The result
+// is usable together with a *Obstacle: it shows the work up to the obstacle.
+func (p *Planner) Plan(ctx context.Context, e core.Environment, rev core.Revision, move bool) (Plan, error) {
+	out := Plan{Revision: rev}
+	f := &facts{Plan: &out, env: e, move: move}
+	cat := p.Central()
+	switch e.Goal {
+	case core.GoalStopped:
+		if e.State != core.StateStopped {
+			build(f, core.GoalStopped)
+		}
+		return out, nil
+	case core.GoalDestroyed:
+		out.Tenants = doomed(rev, cat, e.Applied.Provisioned)
+		out.Hooks = e.Applied.HookNotified && len(Hooks(rev, cat)) > 0
+		build(f, core.GoalDestroyed)
+		return out, nil
+	}
+	if Settled(e, rev.Number) && !move {
+		return out, nil
+	}
+	err := p.gather(ctx, f, cat)
+	build(f, core.GoalRunning)
+	return out, err
+}
+
+// doomed is every tenant that may exist, in whichever mode it was created.
+func doomed(rev core.Revision, cat core.Catalog, provisioned map[string]string) []Tenant {
+	out := Tenants(rev, cat, provisioned)
+	for name := range provisioned {
+		name = strings.TrimSuffix(name, Abandoned)
+		dep, ok := cat.Dependencies[name]
+		if ok && !slices.ContainsFunc(out, func(t Tenant) bool { return t.Name == name }) {
+			out = append(out, Tenant{Name: name, Dependency: dep, Mode: core.ModeShared})
+		}
+	}
+	slices.SortFunc(out, func(a, b Tenant) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
+
+func (p *Planner) gather(ctx context.Context, f *facts, cat core.Catalog) error {
+	rev := f.Revision
+	f.ResetData = ResetPending(f.env)
+
+	digests, waiting, err := p.Resolver.Images(ctx, rev)
+	if err != nil {
+		return blocked(core.StepResolve, err)
+	}
+	f.Waiting = waiting
+	f.Digests = map[string]core.Digest{}
+	for name := range rev.Components {
+		f.Digests[name] = pending
+	}
+	maps.Copy(f.Digests, digests)
+
+	if err := p.checkSchema(ctx, f); err != nil {
+		return blocked(core.StepResolve, err)
+	}
+
+	f.Tenants = Tenants(rev, cat, f.env.Applied.Provisioned)
+	record, err := p.containers(ctx, f.env)
+	if err != nil {
+		return blocked(core.StepResolve, err)
+	}
+	hostnames := Hostnames(rev, f.env.Name, p.Config().BaseDomain)
+	f.Hooks = len(Hooks(rev, cat)) > 0 && (!f.env.Applied.HookNotified || !maps.Equal(record.Hostnames, hostnames))
+
+	rendered, err := p.compose(ctx, f.env, rev, f.Digests, f.Tenants, sketch{p.Secrets})
+	if err != nil {
+		return blocked(core.StepRender, err)
+	}
+	f.Reserve, f.Limit, f.Notes = rendered.Reserve, rendered.Limit, rendered.Notes
+	if f.Fingerprints, err = fingerprints(rendered, rev); err != nil {
+		return blocked(core.StepRender, err)
+	}
+	if f.env.Applied.StartedRev != 0 && !f.ResetData {
+		f.recorded = record.Services
+		if f.recorded == nil {
+			f.recorded = map[string]string{}
+		}
+	}
+	f.compare()
+	return nil
+}
+
+// pending stands for the digest of an image that is not in the registry yet.
+const pending core.Digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+func (p *Planner) checkSchema(ctx context.Context, f *facts) error {
+	e := f.env
+	check := func() (err error) {
+		if f.ResetData {
+			e.Applied.Migrations, e.Applied.MigratorPin = nil, ""
+		}
+		f.Migrations, err = p.Resolver.CheckSchema(ctx, e, f.Revision)
+		return err
+	}
+	err := check()
+	if core.IsReason(err, core.ReasonDataResetRequired) && f.Revision.Policy.OnSchemaConflict == "reset" && !f.ResetData {
+		f.ResetData, f.AutoReset = true, true
+		return check()
+	}
+	return err
+}
+
+func (p *Planner) containers(ctx context.Context, e core.Environment) (Containers, error) {
+	var c Containers
+	raw, ok, err := p.Settings.KV(ctx, ContainersKey(e.ID))
+	if err != nil || !ok || len(raw) == 0 {
+		return c, err
+	}
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return c, core.Wrap(core.ReasonInternal, err, "read the container record of %s", e.Name)
+	}
+	return c, nil
+}
+
+// compare fills Recreates and Force.
+func (f *facts) compare() {
+	forced := map[string]bool{}
+	for _, name := range Dependents(f.Revision, itemNames(migrateWork(f))) {
+		forced[name] = true
+	}
+	for name, n := range f.env.Redeploy {
+		forced[name] = forced[name] || n > 0
+	}
+	all := forced["*"] || f.newData()
+	for _, name := range slices.Sorted(maps.Keys(f.Fingerprints)) {
+		_, dedicated := f.dedicated(name)
+		force := (forced[name] || all) && !dedicated
+		if force {
+			f.Force = append(f.Force, name)
+		}
+		if force || f.starting() || f.recorded[name] != f.Fingerprints[name] {
+			f.Recreates = append(f.Recreates, name)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(f.recorded)) {
+		if _, ok := f.Fingerprints[name]; !ok {
+			f.removed = append(f.removed, name)
+		}
+	}
+}
+
+func (f *facts) dedicated(name string) (Tenant, bool) {
+	for _, t := range f.Tenants {
+		if t.Name == name && t.Mode == core.ModeDedicated {
+			return t, true
+		}
+	}
+	return Tenant{}, false
+}
+
+func itemNames(actions []core.PlanAction) []string { return Item{Actions: actions}.Components() }
+
+// Dependents lists the services that use a database one of the jobs migrates.
+// They restart after the migration.
+func Dependents(rev core.Revision, jobs []string) []string {
+	touched := map[string]bool{}
+	for _, job := range jobs {
+		for dep, need := range rev.Descriptors[job].Needs.Dependencies {
+			for _, db := range need.Databases {
+				touched[dep+"/"+db] = true
+			}
+		}
+	}
+	var out []string
+	for _, name := range Services(rev) {
+		for dep, need := range rev.Descriptors[name].Needs.Dependencies {
+			if slices.ContainsFunc(need.Databases, func(db string) bool { return touched[dep+"/"+db] }) {
+				out = append(out, name)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// Rendered produces the project with its real values.
+func (p *Planner) Rendered(ctx context.Context, e core.Environment, rev core.Revision, digests map[string]core.Digest) (render.Output, error) {
+	return p.compose(ctx, e, rev, digests, Tenants(rev, p.Central(), e.Applied.Provisioned), p.credentials().source())
+}
+
+// secrets is where rendering takes confidential values from.
+type secrets interface {
+	tenant(ctx context.Context, env core.EnvID, dependency string) (string, error)
+	admin(ctx context.Context, env core.EnvID, dependency string) (string, error)
+	login(ctx context.Context, e core.Environment) (*core.Login, error)
+	named(ctx context.Context, name, component string) (string, error)
+}
+
+type real struct{ Credentials }
+
+func (c Credentials) source() secrets { return real{c} }
+
+func (r real) tenant(ctx context.Context, env core.EnvID, dep string) (string, error) {
+	return r.Tenant(ctx, env, dep)
+}
+func (r real) admin(ctx context.Context, env core.EnvID, dep string) (string, error) {
+	return r.Admin(ctx, env, dep)
+}
+func (r real) login(ctx context.Context, e core.Environment) (*core.Login, error) {
+	return r.Login(ctx, e)
+}
+func (r real) named(ctx context.Context, name, component string) (string, error) {
+	return r.Secrets.Named(ctx, name, component)
+}
+
+// sketch replaces every secret by a constant, so a plan neither creates nor
+// holds one. A named secret keeps its version, so a new value shows as a difference.
+type sketch struct{ source core.SecretSource }
+
+func (sketch) tenant(context.Context, core.EnvID, string) (string, error) { return "generated", nil }
+func (sketch) admin(context.Context, core.EnvID, string) (string, error)  { return "generated", nil }
+func (sketch) login(context.Context, core.Environment) (*core.Login, error) {
+	return &core.Login{Username: LoginName, Password: "generated"}, nil
+}
+func (s sketch) named(ctx context.Context, name, component string) (string, error) {
+	if _, err := s.source.Named(ctx, name, component); err != nil {
+		return "", err
+	}
+	return s.source.NamedVersion(ctx, name)
+}
+
+func (p *Planner) compose(ctx context.Context, e core.Environment, rev core.Revision, digests map[string]core.Digest, tenants []Tenant, from secrets) (render.Output, error) {
+	cfg, cat := p.Config(), p.Central()
+	in := render.Input{
+		Config: cfg, Env: e, Revision: rev, Catalog: cat, Digests: digests, GateImage: p.GateImage,
+		DriverOutputs: map[string]map[string]core.Value{}, DependencyAdmin: map[string]string{},
+		Secrets: func(name, component string) (string, error) { return from.named(ctx, name, component) },
+	}
+	var err error
+	for _, t := range tenants {
+		password, err := from.tenant(ctx, e.ID, t.Name)
+		if err != nil {
+			return render.Output{}, err
+		}
+		tenant := core.Tenant{Env: e.ID, Databases: t.Databases, Password: password}
+		if in.DriverOutputs[t.Name], err = p.Outputs.Outputs(ctx, t.Dependency, t.Mode, tenant); err != nil {
+			return render.Output{}, err
+		}
+		if t.Mode == core.ModeDedicated {
+			if in.DependencyAdmin[t.Name], err = from.admin(ctx, e.ID, t.Name); err != nil {
+				return render.Output{}, err
+			}
+		}
+	}
+	if !SharedLogin(cfg, cat) {
+		if in.AdminLogin, err = from.login(ctx, e); err != nil {
+			return render.Output{}, err
+		}
+	}
+	if in.ExtraEgress, err = p.egress(ctx); err != nil {
+		return render.Output{}, err
+	}
+	return p.Render(in)
+}
+
+func (p *Planner) egress(ctx context.Context) ([]config.AdminEgress, error) {
+	added, err := AllowedEgress(ctx, p.Settings)
+	return append(slices.Clone(p.Config().Egress), added...), err
+}
+
+// AllowedEgress reads the calls that were allowed through the API.
+func AllowedEgress(ctx context.Context, s Settings) ([]config.AdminEgress, error) {
+	raw, ok, err := s.KV(ctx, EgressKey)
+	if err != nil || !ok || len(raw) == 0 {
+		return nil, err
+	}
+	var out []config.AdminEgress
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, core.Wrap(core.ReasonInternal, err, "read the allowed outbound calls")
+	}
+	return out, nil
+}
+
+// fingerprints hashes what Compose compares: a service's definition and its values.
+func fingerprints(out render.Output, rev core.Revision) (map[string]string, error) {
+	var file struct {
+		Services map[string]map[string]any `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(out.Project.Compose, &file); err != nil {
+		return nil, core.Wrap(core.ReasonCatalogInvalid, err, "read the rendered project")
+	}
+	prints := map[string]string{}
+	for name, service := range file.Services {
+		if rev.Descriptors[name].Kind == core.KindJob {
+			continue
+		}
+		raw, err := yaml.Marshal(service)
+		if err != nil {
+			return nil, core.Wrap(core.ReasonCatalogInvalid, err, "read the rendered service %s", name)
+		}
+		h := sha256.New()
+		h.Write(raw)
+		h.Write([]byte(out.ValueHash[name]))
+		prints[name] = hex.EncodeToString(h.Sum(nil)[:16])
+	}
+	return prints, nil
+}
+
+// Problems turns the error of Plan into what a dry run shows.
+func Problems(err error) []core.Problem {
+	if err == nil {
+		return nil
+	}
+	p := core.Problem{Reason: core.ReasonOf(err), Message: err.Error()}
+	if s, ok := errors.AsType[*Obstacle](err); ok {
+		p.Step = s.Step
+	}
+	if e, ok := errors.AsType[*core.Error](err); ok {
+		p.Message, p.Component, p.Missing = e.Message, e.Component, e.Missing
+	}
+	return []core.Problem{p}
+}

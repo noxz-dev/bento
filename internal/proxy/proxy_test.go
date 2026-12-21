@@ -1,0 +1,593 @@
+package proxy_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"bento/internal/api/apitest"
+	"bento/internal/auth"
+	"bento/internal/auth/authtest"
+	"bento/internal/config"
+	"bento/internal/core"
+	"bento/internal/proxy"
+)
+
+// memory is the part of the store the proxy reads.
+type memory struct {
+	mu     sync.Mutex
+	envs   map[core.EnvID]core.Environment
+	revs   map[string]core.Revision
+	events chan core.Event
+	reads  int
+}
+
+func (m *memory) set(e core.Environment, revs ...core.Revision) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e.Version = m.envs[e.ID].Version + 1
+	m.envs[e.ID] = e
+	for _, r := range revs {
+		m.revs[fmt.Sprint(r.Env, r.Number)] = r
+	}
+}
+
+func (m *memory) Environments(context.Context, bool) (out []core.Environment, _ error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.envs {
+		if e.State != core.StateDestroyed {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (m *memory) Environment(_ context.Context, id core.EnvID) (core.Environment, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.envs[id]; ok {
+		return e, nil
+	}
+	return core.Environment{}, core.Errorf(core.ReasonNotFound, "no")
+}
+
+func (m *memory) EnvironmentByName(_ context.Context, name string) (core.Environment, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reads++
+	for _, e := range m.envs {
+		if e.Name == name && e.State != core.StateDestroyed {
+			return e, nil
+		}
+	}
+	return core.Environment{}, core.Errorf(core.ReasonNotFound, "no")
+}
+
+func (m *memory) Revision(_ context.Context, id core.EnvID, n int) (core.Revision, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r, ok := m.revs[fmt.Sprint(id, n)]; ok {
+		return r, nil
+	}
+	return core.Revision{}, core.Errorf(core.ReasonNotFound, "no revision")
+}
+
+func (m *memory) UpdateEnvironment(ctx context.Context, id core.EnvID, fn func(*core.Environment) (*core.Revision, []core.Event, error)) (core.Environment, error) {
+	e, err := m.Environment(ctx, id)
+	if err != nil {
+		return e, err
+	}
+	if _, _, err := fn(&e); err == core.ErrNoChange {
+		return m.Environment(ctx, id)
+	} else if err != nil {
+		return e, err
+	}
+	m.set(e)
+	return m.Environment(ctx, id)
+}
+
+func (m *memory) Subscribe(context.Context) <-chan core.Event { return m.events }
+
+// host is a connected runner whose streams end at a local server.
+type host struct {
+	core.Runner
+	addr func(env core.EnvID, service string, port int) (string, bool)
+}
+
+func (h host) OpenStream(ctx context.Context, env core.EnvID, service string, port int) (net.Conn, error) {
+	addr, ok := h.addr(env, service, port)
+	if !ok {
+		return nil, core.Errorf(core.ReasonApplyFailed, "the gate cannot reach %s:%d", service, port)
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+}
+
+type pool map[core.HostID]core.Runner
+
+func (p pool) Runner(id core.HostID) (core.Runner, bool) { r, ok := p[id]; return r, ok }
+func (p pool) Observed(core.HostID, core.EnvID) (core.ProjectState, bool) {
+	return core.ProjectState{}, false
+}
+
+type fixture struct {
+	t        *testing.T
+	store    *memory
+	pool     pool
+	proxy    *proxy.Proxy
+	front    *httptest.Server
+	backend  http.HandlerFunc
+	started  []core.Identity
+	startErr error
+	registry *prometheus.Registry
+	streams  []string
+}
+
+var users = map[string]core.Identity{
+	"anna": {Kind: core.IdentityUser, ID: "anna"}, "bot": {Kind: core.IdentityAgent, ID: "bot"}, "ci": {Kind: core.IdentityPipeline, ID: "api"},
+}
+
+func environment() (core.Environment, core.Revision) {
+	return core.Environment{ID: "k3f9q2", Name: "shop", Goal: core.GoalRunning, State: core.StateReady, Host: "host.a", Revision: 2, Applied: core.Applied{Revision: 1, StartedRev: 1}},
+		core.Revision{Env: "k3f9q2", Number: 1, Descriptors: map[string]core.Descriptor{
+			"gate_way": {Expose: &core.Expose{Name: "app", Port: 8080, Auth: core.AuthSelf}},
+			"admin":    {Expose: &core.Expose{Name: "admin", Port: 3000, PublicPaths: []string{"/hook", "/hooks/*"}}},
+			"auth":     {Scope: core.ScopeShared, Expose: &core.Expose{Name: "auth"}},
+			"api":      {},
+		}}
+}
+
+func setup(t *testing.T, change ...func(*proxy.Deps)) *fixture {
+	f := &fixture{t: t, store: &memory{envs: map[core.EnvID]core.Environment{}, revs: map[string]core.Revision{}, events: make(chan core.Event)}, registry: prometheus.NewRegistry()}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { f.backend(w, r) }))
+	t.Cleanup(backend.Close)
+	f.backend = func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "backend "+r.RequestURI) }
+	f.pool = pool{"host.a": host{addr: func(env core.EnvID, service string, port int) (string, bool) {
+		f.streams = append(f.streams, fmt.Sprint(env, " ", service, " ", port))
+		return backend.Listener.Addr().String(), true
+	}}}
+	cfg := &config.Config{BaseDomain: "envs.example.test", ControlHost: "bento.envs.example.test", InsecureTLS: true}
+	d := proxy.Deps{Config: cfg, Store: f.store, Pool: f.pool, Auth: &apitest.Auth{Users: users}, Metrics: f.registry,
+		Control: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "control "+r.URL.Path) }),
+		Start: func(_ context.Context, actor core.Identity, env string) (core.ChangeResult, error) {
+			f.started = append(f.started, actor)
+			return core.ChangeResult{}, f.startErr
+		}}
+	for _, c := range change {
+		c(&d)
+	}
+	f.proxy = proxy.New(d)
+	f.front = httptest.NewServer(f.proxy)
+	t.Cleanup(f.front.Close)
+	f.store.set(environment())
+	return f
+}
+
+// get sends a request to a hostname; headers are name, value pairs.
+func (f *fixture) do(method, rawURL, body string, headers ...string) (*http.Response, string) {
+	f.t.Helper()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	req := httptest.NewRequest(method, rawURL, strings.NewReader(body))
+	req.RequestURI = ""
+	req.Host = u.Host
+	req.URL.Host = f.front.Listener.Addr().String()
+	for i := 0; i < len(headers); i += 2 {
+		req.Header.Add(headers[i], headers[i+1])
+	}
+	res, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(res.Body)
+	return res, string(raw)
+}
+
+const (
+	app   = "http://app-shop.envs.example.test"
+	admin = "http://admin-shop.envs.example.test"
+	html  = "text/html,application/xhtml+xml"
+)
+
+func TestDispatch(t *testing.T) {
+	f := setup(t)
+	for _, c := range []struct {
+		url, body string
+		status    int
+	}{
+		{"http://bento.envs.example.test/api/v1/me", "control /api/v1/me", 200},
+		{"http://BENTO.envs.example.test.:8080/", "control /", 200},
+		{app + "/a?b=c", "backend /a?b=c", 200},
+		{"http://APP-SHOP.envs.example.test/a%2Fb/", "backend /a%2Fb/", 200},
+		{"http://10.0.0.1/healthz", "control /healthz", 200},
+		{"http://10.0.0.1/api/v1/me", "does not know", 421},
+		{"http://nope-shop.envs.example.test/", "no such address", 404},
+		{"http://auth-shop.envs.example.test/", "no such address", 404},
+		{"http://app-other.envs.example.test/", "no environment", 404},
+		{"http://x.app-shop.envs.example.test/", "does not know", 421},
+	} {
+		res, body := f.do("GET", c.url, "")
+		if res.StatusCode != c.status || !strings.Contains(body, c.body) {
+			t.Errorf("%s: %d %q", c.url, res.StatusCode, body)
+		}
+	}
+	if f.streams[0] != "k3f9q2 gate_way 8080" {
+		t.Errorf("streams %v", f.streams)
+	}
+}
+
+func TestEdgeAuthentication(t *testing.T) {
+	f := setup(t)
+	for _, c := range []struct {
+		name, method, url string
+		headers           []string
+		want              int
+	}{
+		{"self authenticates", "GET", app + "/", nil, 200},
+		{"program without token", "GET", admin + "/", nil, 401},
+		{"browser", "GET", admin + "/x?y=1", []string{"Accept", html}, 302},
+		{"browser posts", "POST", admin + "/x", []string{"Accept", html}, 401},
+		{"script in a page", "GET", admin + "/x", []string{"Accept", "text/html", "Sec-Fetch-Mode", "cors"}, 401},
+		{"person", "GET", admin + "/", []string{"Authorization", "Bearer anna"}, 200},
+		{"agent", "GET", admin + "/", []string{"Authorization", "Bearer bot"}, 200},
+		{"pipeline", "GET", admin + "/", []string{"Authorization", "Bearer ci"}, 403},
+		{"public path", "POST", admin + "/hook?x=1", nil, 200},
+		{"below a wildcard", "POST", admin + "/hooks/git/push", nil, 200},
+		{"below an exact path", "GET", admin + "/hook/x", nil, 401},
+		{"longer name", "GET", admin + "/hookx", nil, 401},
+		{"traversal", "GET", admin + "/hooks/../admin", nil, 401},
+		{"encoded traversal", "GET", admin + "/hooks/%2e%2e/admin", nil, 401},
+		{"encoded slash", "GET", admin + "/hooks/..%2fadmin", nil, 401},
+		{"double encoding", "GET", admin + "/hooks/%252e%252e/admin", nil, 401},
+		{"backslash", "GET", admin + "/hooks/..%5cadmin", nil, 401},
+		{"path parameter", "GET", admin + "/hooks/..;/admin", nil, 401},
+		{"double slash", "GET", admin + "//hook", nil, 401},
+		{"inner double slash", "GET", admin + "/hooks//admin", nil, 401},
+		{"encoded letter", "GET", admin + "/%68ook", nil, 401},
+	} {
+		if res, body := f.do(c.method, c.url, "", c.headers...); res.StatusCode != c.want {
+			t.Errorf("%s: %d, want %d: %.100s", c.name, res.StatusCode, c.want, body)
+		}
+	}
+	res, _ := f.do("GET", admin+"/x?y=1", "", "Accept", html)
+	if got := res.Header.Get("Location"); got != "/challenge?return_to="+admin+"/x?y=1" {
+		t.Errorf("challenge returns to %q", got)
+	}
+}
+
+func TestCredentialsStayOutsideTheEnvironment(t *testing.T) {
+	cfg := &config.Config{BaseDomain: "envs.example.test", ControlHost: "bento.envs.example.test", InsecureTLS: true}
+	cfg.ApplyDefaults(t.TempDir())
+	tokens := authtest.NewStore()
+	service, err := auth.New(auth.Options{Config: cfg, Store: tokens})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const token = auth.TokenPrefix + "agent-token"
+	_ = tokens.SaveToken(t.Context(), core.Token{ID: "1", Hash: auth.HashToken(token), Purpose: "agent", Identity: users["bot"]})
+	f := setup(t, func(d *proxy.Deps) { d.Auth, d.Config = service, cfg })
+
+	var seen http.Header
+	var seenHost string
+	f.backend = func(w http.ResponseWriter, r *http.Request) {
+		seen, seenHost = r.Header.Clone(), r.Host
+		w.Header().Add("Set-Cookie", "bento_session=stolen; Path=/")
+		w.Header().Add("Set-Cookie", "sid=1; Domain=envs.example.test; HttpOnly")
+	}
+	for _, target := range []string{admin + "/", app + "/", admin + "/hook"} {
+		seen = nil
+		res, _ := f.do("GET", target, "", "Authorization", "Bearer "+token, "Cookie", "bento_session=secret; mine=1; __Host-bento_session=x",
+			"X-Bento-Environment", "other", "X-Forwarded-For", "6.6.6.6", "X-Forwarded-Host", "evil.test", "X-Real-Ip", "6.6.6.6")
+		if seen == nil {
+			t.Fatalf("%s: %d", target, res.StatusCode)
+		}
+		u, _ := url.Parse(target)
+		for name, want := range map[string]string{"Authorization": "", "Cookie": "mine=1", "X-Bento-Environment": "", "X-Forwarded-For": "127.0.0.1",
+			"X-Forwarded-Host": u.Host, "X-Forwarded-Proto": "http", "X-Real-Ip": "127.0.0.1"} {
+			if got := strings.Join(seen.Values(name), "|"); got != want {
+				t.Errorf("%s: %s = %q, want %q", target, name, got, want)
+			}
+		}
+		if seenHost != u.Host {
+			t.Errorf("host %q", seenHost)
+		}
+		if got := res.Header.Values("Set-Cookie"); len(got) != 1 || got[0] != "sid=1; HttpOnly" {
+			t.Errorf("%s sets cookies %q", target, got)
+		}
+	}
+	f.do("GET", app+"/", "", "Authorization", "Bearer eyJhbGciOi")
+	if seen.Get("Authorization") != "Bearer eyJhbGciOi" {
+		t.Errorf("the service's own token was changed: %q", seen.Get("Authorization"))
+	}
+
+	// The whole browser sign-in on an environment hostname passes through the proxy.
+	res, _ := f.do("GET", admin+"/x", "", "Accept", html)
+	if to := res.Header.Get("Location"); !strings.HasPrefix(to, "http://bento.envs.example.test/auth/env?") {
+		t.Errorf("challenge leads to %q", to)
+	}
+	if res, body := f.do("GET", admin+auth.EnvPath+"auth?code=x", ""); res.StatusCode != http.StatusBadRequest || strings.Contains(body, "backend") {
+		t.Errorf("%s reached the environment: %d", auth.EnvPath, res.StatusCode)
+	}
+}
+
+func TestPagesOfEnvironmentsThatCannotAnswer(t *testing.T) {
+	f := setup(t)
+	base, rev := environment()
+	problem := &core.Problem{Step: core.StepMigrate, Reason: core.ReasonJobExitNonzero, Message: "migrator exited with code 1", Component: "migrator"}
+	queued := time.Now()
+	for _, c := range []struct {
+		name   string
+		change func(*core.Environment)
+		url    string
+		status int
+		has    []string
+		hasNot []string
+	}{
+		{"stopped", func(e *core.Environment) { e.Goal, e.State, e.Host = core.GoalStopped, core.StateStopped, "" }, app + "/orders?a=1", 503,
+			[]string{"shop is stopped", `action="/.bento/start"`, `value="/orders?a=1"`, "bento start shop"}, []string{"http-equiv"}},
+		{"starting", func(e *core.Environment) { e.State, e.Applied.StartedRev, e.Revision = core.StateMigrating, 0, 1 }, app + "/", 503, []string{"shop is starting", `http-equiv="refresh"`}, []string{"<form"}},
+		{"queued", func(e *core.Environment) {
+			e.State, e.Applied.StartedRev, e.Revision, e.QueuedAt, e.Host = core.StateResolving, 0, 1, &queued, ""
+		}, app + "/", 503, []string{"waiting for memory"}, nil},
+		{"failed, signed in", func(e *core.Environment) {
+			e.State, e.Problem, e.Applied.StartedRev, e.Revision = core.StateFailed, problem, 0, 1
+		}, admin + "/", 503, []string{"migrator exited with code 1", "Read the job log"}, nil},
+		{"failed, anyone", func(e *core.Environment) {
+			e.State, e.Problem, e.Applied.StartedRev, e.Revision = core.StateFailed, problem, 0, 1
+		}, app + "/", 503, []string{"shop did not start"}, []string{"migrator"}},
+		{"destroying", func(e *core.Environment) { e.Goal, e.State = core.GoalDestroyed, core.StateDestroying }, app + "/", 410, []string{"is being removed"}, []string{"<form"}},
+		{"host gone", func(e *core.Environment) { e.Host = "host.b" }, app + "/", 503, []string{"cannot be reached"}, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env := base
+			c.change(&env)
+			f.store.set(env, rev)
+			res, body := f.do("GET", c.url, "", "Accept", html, "Authorization", "Bearer anna")
+			if res.StatusCode != c.status {
+				t.Errorf("status %d, want %d", res.StatusCode, c.status)
+			}
+			for _, s := range c.has {
+				if !strings.Contains(body, s) {
+					t.Errorf("page lacks %q:\n%s", s, body)
+				}
+			}
+			for _, s := range c.hasNot {
+				if strings.Contains(body, s) {
+					t.Errorf("page shows %q", s)
+				}
+			}
+			res, body = f.do("GET", c.url, "", "Accept", "application/json", "Authorization", "Bearer anna")
+			var e struct {
+				Error struct{ Reason, Message string }
+			}
+			if err := json.Unmarshal([]byte(body), &e); err != nil || e.Error.Reason == "" || res.StatusCode != c.status {
+				t.Errorf("a program receives %d %q", res.StatusCode, body)
+			}
+		})
+	}
+
+	t.Run("component is silent", func(t *testing.T) {
+		f.store.set(base, rev)
+		f.do("GET", app+"/", "") // without events, a failed request is what notices the new host
+		f.pool["host.a"] = host{addr: func(core.EnvID, string, int) (string, bool) { return "", false }}
+		if res, body := f.do("GET", app+"/", "", "Accept", html); res.StatusCode != 502 || !strings.Contains(body, "gate_way") || !strings.Contains(body, "/environments/shop/logs?component=gate_way") {
+			t.Errorf("%d %s", res.StatusCode, body)
+		}
+	})
+}
+
+func TestStartButton(t *testing.T) {
+	f := setup(t)
+	env, rev := environment()
+	env.Goal, env.State = core.GoalStopped, core.StateStopped
+	f.store.set(env, rev)
+	const form = "application/x-www-form-urlencoded"
+	post := func(headers ...string) *http.Response {
+		res, _ := f.do("POST", app+"/.bento/start", "to=%2Forders", append(headers, "Content-Type", form, "Accept", html)...)
+		return res
+	}
+
+	if res := post("Cookie", "session=anna", "Origin", "http://app-evil.envs.example.test"); res.StatusCode != 403 {
+		t.Errorf("another environment's page: %d", res.StatusCode)
+	}
+	if res := post("Cookie", "session=anna", "Sec-Fetch-Site", "same-site"); res.StatusCode != 403 {
+		t.Errorf("a sibling site: %d", res.StatusCode)
+	}
+	if res := post("Origin", app); res.StatusCode != 302 || res.Header.Get("Location") != "/challenge?return_to="+app+"/orders" {
+		t.Errorf("signed out: %d %s", res.StatusCode, res.Header.Get("Location"))
+	}
+	if len(f.started) != 0 {
+		t.Fatalf("started by %v", f.started)
+	}
+	if res := post("Cookie", "session=anna", "Origin", app); res.StatusCode != 303 || res.Header.Get("Location") != "/orders" {
+		t.Errorf("signed in: %d %s", res.StatusCode, res.Header.Get("Location"))
+	}
+	if len(f.started) != 1 || f.started[0].ID != "anna" {
+		t.Errorf("started by %v", f.started)
+	}
+	res, _ := f.do("POST", app+"/.bento/start", "to=%2F%2Fevil.test", "Content-Type", form, "Cookie", "session=anna", "Origin", app)
+	if res.Header.Get("Location") != "/" {
+		t.Errorf("redirect to %q", res.Header.Get("Location"))
+	}
+	f.startErr = core.Errorf(core.ReasonForbidden, "only owners and members may start it")
+	if res := post("Cookie", "session=anna", "Origin", app); res.StatusCode != 403 {
+		t.Errorf("refused start: %d", res.StatusCode)
+	}
+}
+
+func TestWebSocketAndStreaming(t *testing.T) {
+	f := setup(t)
+	release := make(chan struct{})
+	f.backend = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stream" {
+			_, _ = io.WriteString(w, "first\n")
+			_ = http.NewResponseController(w).Flush()
+			<-release
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		kind, msg, err := c.Read(r.Context())
+		if err == nil {
+			_ = c.Write(r.Context(), kind, append([]byte("echo "), msg...))
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, n, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, n, f.front.Listener.Addr().String())
+	}}}
+	c, _, err := websocket.Dial(ctx, "ws://app-shop.envs.example.test/ws", &websocket.DialOptions{HTTPClient: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if err := c.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if _, msg, err := c.Read(ctx); err != nil || string(msg) != "echo hello" {
+		t.Fatalf("%q %v", msg, err)
+	}
+
+	res, err := client.Get(app + "/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if line, err := bufio.NewReader(res.Body).ReadString('\n'); err != nil || line != "first\n" {
+		t.Fatalf("%q %v", line, err)
+	}
+	close(release)
+}
+
+func TestRoutesFollowTheStore(t *testing.T) {
+	f := setup(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error)
+	go func() { done <- f.proxy.Run(ctx) }()
+	send := func(ev core.Event) { // the second send is received after the first was handled
+		f.store.events <- ev
+		f.store.events <- core.Event{}
+	}
+	f.do("GET", app+"/", "")
+	env, rev := environment()
+	rev.Number, rev.Descriptors = 2, map[string]core.Descriptor{"web": {Expose: &core.Expose{Name: "app", Port: 80, Auth: core.AuthSelf}}}
+	env.Applied.StartedRev = 2
+	f.store.set(env, rev)
+	send(core.Event{Env: env.ID})
+	f.do("GET", app+"/", "")
+	if last := f.streams[len(f.streams)-1]; last != "k3f9q2 web 80" {
+		t.Errorf("stream %q", last)
+	}
+
+	// The name moves to a new environment before the old one's last event is read.
+	old := env
+	old.State = core.StateDestroyed
+	f.store.set(old)
+	env2, rev2 := environment()
+	env2.ID, rev2.Env = "zzzzz1", "zzzzz1"
+	f.store.set(env2, rev2)
+	send(core.Event{Env: env2.ID})
+	send(core.Event{Env: old.ID, State: core.StateDestroyed, EnvName: "shop"})
+	f.do("GET", app+"/", "")
+	if last := f.streams[len(f.streams)-1]; last != "zzzzz1 gate_way 8080" {
+		t.Errorf("stream %q", last)
+	}
+	f.store.mu.Lock()
+	f.store.reads = 0
+	f.store.mu.Unlock()
+	for range 5 {
+		f.do("GET", app+"/", "")
+	}
+	if f.store.reads != 0 {
+		t.Errorf("%d reads of the store for a known route", f.store.reads)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}
+
+func TestRequestsAreCounted(t *testing.T) {
+	f := setup(t)
+	f.do("GET", app+"/", "")
+	f.do("GET", app+"/", "")
+	f.do("GET", admin+"/", "") // refused at the edge, never reached the environment
+	want := "# HELP bento_proxy_requests_total Requests to environments, by environment and status class.\n# TYPE bento_proxy_requests_total counter\nbento_proxy_requests_total{class=\"2xx\",env=\"shop\"} 2\n"
+	if err := testutil.GatherAndCompare(f.registry, strings.NewReader(want)); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestLastUsed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &memory{envs: map[core.EnvID]core.Environment{}, revs: map[string]core.Revision{}, events: make(chan core.Event)}
+		env, rev := environment()
+		store.set(env, rev)
+		runner := host{addr: func(core.EnvID, string, int) (string, bool) { return "", false }}
+		p := proxy.New(proxy.Deps{Config: &config.Config{BaseDomain: "envs.example.test", ControlHost: "bento.envs.example.test"}, Store: store,
+			Pool: pool{"host.a": runner}, Auth: &apitest.Auth{Users: users}})
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() { _ = p.Run(ctx) }()
+		start := time.Now()
+		request := func(target string) {
+			req := httptest.NewRequest("GET", target, nil)
+			p.ServeHTTP(httptest.NewRecorder(), req)
+		}
+		lastUsed := func() time.Duration {
+			e, _ := store.Environment(ctx, env.ID)
+			if e.LastUsed.IsZero() {
+				return -1
+			}
+			return e.LastUsed.Sub(start)
+		}
+		request(admin + "/") // refused at the edge
+		time.Sleep(90 * time.Second)
+		if lastUsed() != -1 {
+			t.Error("a refused request counts as use")
+		}
+		for range 100 {
+			request(app + "/")
+		}
+		version := func() int64 { e, _ := store.Environment(ctx, env.ID); return e.Version }
+		before := version()
+		time.Sleep(time.Minute)
+		if got := lastUsed(); got != 90*time.Second {
+			t.Errorf("last used after %s", got)
+		}
+		if writes := version() - before; writes != 1 {
+			t.Errorf("%d writes for one minute", writes)
+		}
+		time.Sleep(time.Hour)
+		if got := lastUsed(); got != 90*time.Second {
+			t.Errorf("an idle environment was used after %s", got)
+		}
+		request(app + "/")
+		cancel()
+		synctest.Wait()
+		if got := lastUsed(); got < time.Hour {
+			t.Errorf("the last use is lost at shutdown: %s", got)
+		}
+	})
+}

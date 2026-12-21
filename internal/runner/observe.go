@@ -1,0 +1,571 @@
+package runner
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"bento/internal/config"
+	"bento/internal/core"
+	"bento/internal/gate"
+)
+
+const (
+	refreshEvery     = 30 * time.Second
+	refreshAtMost    = time.Second
+	probeTick        = time.Second
+	probeStarting    = 2 * time.Second
+	probeHealthy     = 10 * time.Second
+	probeTimeout     = 5 * time.Second
+	unhealthyAfter   = 3 // failed probes in a row, once a service was healthy
+	defaultStartTime = time.Minute
+	gateDialTimeout  = 10 * time.Second
+)
+
+const (
+	starting  = "starting"
+	healthy   = "healthy"
+	unhealthy = "unhealthy"
+)
+
+// observer holds what is known about the containers on this host.
+type observer struct {
+	changed chan struct{} // the state report has something new
+	poke    chan struct{} // look at the containers again
+	ready   chan struct{} // closed when the first report is complete
+	once    sync.Once
+
+	refreshing sync.Mutex
+
+	mu         sync.Mutex
+	containers []container
+	gates      map[core.EnvID]string // address of the gate on this host
+	health     map[string]*probed    // by container ID
+	memory     map[string]int64      // by container ID, 12 characters
+	last       []byte                // report without memory numbers, to notice a change
+	host       core.HostInfo
+	hostAt     time.Time
+	dockerRoot string
+}
+
+type probed struct {
+	started time.Time // State.StartedAt it belongs to
+	status  string
+	fails   int
+	next    time.Time
+}
+
+func newObserver() *observer {
+	return &observer{
+		changed: make(chan struct{}, 1), poke: make(chan struct{}, 1), ready: make(chan struct{}),
+		gates: map[core.EnvID]string{}, health: map[string]*probed{}, memory: map[string]int64{},
+	}
+}
+
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// watchEvents turns docker's events into a look at the containers. Events are
+// only a hint: a missed one is made up for by the next regular look.
+func (r *runner) watchEvents(ctx context.Context) {
+	for ctx.Err() == nil {
+		err := r.docker.Run(ctx, Command{Args: []string{
+			"events", "--filter", "type=container", "--filter", "label=" + labelPrefix + "=" + r.opts.Prefix, "--format", "{{.Action}}",
+		}, Stdout: lineFunc(func(action string) {
+			if !strings.HasPrefix(action, "exec_") {
+				signal(r.observer.poke)
+			}
+		})})
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Warn("docker events ended", "error", err)
+		signal(r.observer.poke)
+		select {
+		case <-time.After(5 * time.Second):
+		case <-ctx.Done():
+		}
+	}
+}
+
+// lineFunc calls itself for each complete line written to it.
+func lineFunc(f func(line string)) io.Writer { return &lineWriter{f: f} }
+
+type lineWriter struct {
+	f   func(string)
+	buf []byte
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	for {
+		i := bytes.IndexByte(w.buf, '\n')
+		if i < 0 {
+			return len(p), nil
+		}
+		w.f(strings.TrimSpace(string(w.buf[:i])))
+		w.buf = w.buf[i+1:]
+	}
+}
+
+// observe looks at the containers on each hint and at regular times.
+func (r *runner) observe(ctx context.Context) {
+	for {
+		if err := r.refresh(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("containers could not be listed", "error", err)
+		} else {
+			r.opts.Alive()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(refreshAtMost):
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.observer.poke:
+		case <-time.After(refreshEvery):
+		}
+	}
+}
+
+// refresh reads the containers of this installation and brings the log
+// readers and the report in line with them.
+func (r *runner) refresh(ctx context.Context) error {
+	o := r.observer
+	o.refreshing.Lock()
+	defer o.refreshing.Unlock()
+	open := r.capture.Open()
+	list, err := containers(ctx, r.docker, labelPrefix+"="+r.opts.Prefix)
+	if err != nil {
+		return err
+	}
+	list = slices.DeleteFunc(list, func(c container) bool { return c.label(labelPrecheck) != "" })
+	present := map[string]bool{}
+	gates := map[core.EnvID]string{}
+	for _, c := range list {
+		present[c.short()] = true
+		if !c.State.StartedAt.IsZero() {
+			if _, err := r.capture.Track(r.ctx, c, r.revisionOf(c)); err != nil {
+				slog.Error("a log cannot be stored", "instance", c.short(), "error", err)
+			}
+		}
+		if addr := c.published(gate.IngressPort); addr != "" && c.State.Running && c.label(labelService) == core.GateService {
+			gates[core.EnvID(c.label(labelEnv))] = addr
+		}
+	}
+	for _, id := range open {
+		if !present[id] {
+			r.capture.End(id, time.Time{})
+		}
+	}
+	o.mu.Lock()
+	o.containers, o.gates = list, gates
+	for id := range o.health {
+		if !slices.ContainsFunc(list, func(c container) bool { return c.ID == id }) {
+			delete(o.health, id)
+		}
+	}
+	o.mu.Unlock()
+	r.notice()
+	return nil
+}
+
+// notice signals a report when anything but memory use differs from the last one.
+func (r *runner) notice() {
+	projects := r.states()
+	for _, p := range projects {
+		for i := range p.Containers {
+			p.Containers[i].MemoryBytes = 0
+		}
+	}
+	raw, _ := json.Marshal(projects)
+	o := r.observer
+	o.mu.Lock()
+	differs := !bytes.Equal(raw, o.last)
+	o.last = raw
+	o.mu.Unlock()
+	if differs {
+		signal(o.changed)
+	}
+}
+
+// Projects reads the current state instead of answering from memory.
+func (r *runner) Projects(ctx context.Context) ([]core.ProjectState, error) {
+	if err := r.refresh(ctx); err != nil {
+		return nil, core.Wrap(core.ReasonApplyFailed, err, "read the containers")
+	}
+	return r.states(), nil
+}
+
+// report waits for the first complete look, so that a restarted runner does
+// not report healthy services as starting.
+func (r *runner) report(ctx context.Context) (core.StateReport, error) {
+	select {
+	case <-r.observer.ready:
+	case <-ctx.Done():
+		return core.StateReport{}, ctx.Err()
+	}
+	return core.StateReport{Host: r.opts.HostID, Projects: r.states()}, nil
+}
+
+// states lists every project of this installation: those with a container and
+// those that only have a directory left.
+func (r *runner) states() []core.ProjectState {
+	byName := map[string]*core.ProjectState{}
+	for _, rec := range r.projects.all() {
+		byName[rec.Name] = &core.ProjectState{Name: rec.Name, Env: rec.Env, Revision: rec.Revision, Containers: []core.ContainerState{}}
+	}
+	o := r.observer
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, c := range o.containers {
+		name := c.label(labelProject)
+		p := byName[name]
+		if p == nil {
+			p = &core.ProjectState{Name: name, Env: core.EnvID(c.label(labelEnv))}
+			byName[name] = p
+		}
+		p.Containers = append(p.Containers, core.ContainerState{
+			Service: c.label(labelService), Instance: c.short(), State: c.State.Status, Health: o.healthOf(c),
+			ExitCode: c.State.ExitCode, Restarts: c.RestartCount, MemoryBytes: o.memory[c.short()],
+			Commit: core.Commit(c.label(labelCommit)), StartedAt: c.State.StartedAt,
+		})
+	}
+	out := make([]core.ProjectState, 0, len(byName))
+	for _, p := range byName {
+		slices.SortFunc(p.Containers, func(a, b core.ContainerState) int {
+			return cmp.Or(strings.Compare(a.Service, b.Service), strings.Compare(a.Instance, b.Instance))
+		})
+		out = append(out, *p)
+	}
+	slices.SortFunc(out, func(a, b core.ProjectState) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
+
+// healthOf needs o.mu.
+func (o *observer) healthOf(c container) string {
+	switch {
+	case c.State.Status == "created":
+		return starting
+	case !c.State.Running || c.State.Restarting:
+		return unhealthy
+	}
+	if p := o.health[c.ID]; p != nil && p.started.Equal(c.State.StartedAt) {
+		return p.status
+	}
+	return starting
+}
+
+// probe checks each running container's health through its gate.
+func (r *runner) probe(ctx context.Context) {
+	o := r.observer
+	t := time.NewTicker(probeTick)
+	defer t.Stop()
+	for {
+		r.probeDue(ctx, time.Now())
+		if ctx.Err() == nil {
+			o.once.Do(func() { close(o.ready) })
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func (r *runner) probeDue(ctx context.Context, now time.Time) {
+	o := r.observer
+	type due struct {
+		c     container
+		p     *probed
+		entry *core.Health
+	}
+	var list []due
+	o.mu.Lock()
+	for _, c := range o.containers {
+		if !c.State.Running || c.State.Restarting {
+			continue
+		}
+		p := o.health[c.ID]
+		if p == nil || !p.started.Equal(c.State.StartedAt) {
+			p = &probed{started: c.State.StartedAt, status: starting}
+			o.health[c.ID] = p
+		}
+		if now.Before(p.next) {
+			continue
+		}
+		rec, _ := r.projects.get(c.label(labelProject))
+		var h *core.Health
+		if c.label(labelRun) == "" {
+			h = rec.Services[c.label(labelService)].Health
+		}
+		list = append(list, due{c, p, h})
+	}
+	o.mu.Unlock()
+	var g errgroup.Group
+	g.SetLimit(32)
+	for _, d := range list {
+		g.Go(func() error {
+			ok := r.probeOne(ctx, d.c, d.entry)
+			if ctx.Err() != nil {
+				return nil
+			}
+			start := defaultStartTime
+			if d.entry != nil {
+				start = cmp.Or(d.entry.Timeout.D(), defaultStartTime)
+			}
+			o.mu.Lock()
+			d.p.update(ok, time.Now(), start)
+			o.mu.Unlock()
+			return nil
+		})
+	}
+	g.Wait()
+	if len(list) > 0 {
+		r.notice()
+	}
+}
+
+func (p *probed) update(ok bool, now time.Time, start time.Duration) {
+	p.next = now.Add(probeStarting)
+	switch {
+	case ok:
+		p.status, p.fails = healthy, 0
+		p.next = now.Add(probeHealthy)
+	case p.status == healthy:
+		if p.fails++; p.fails >= unhealthyAfter {
+			p.status = unhealthy
+		}
+	case p.status == starting && now.Sub(p.started) > start:
+		p.status = unhealthy
+	}
+}
+
+// probeOne reports whether a running container is healthy. Without a health
+// entry, running is healthy unless the image brings a check of its own.
+func (r *runner) probeOne(ctx context.Context, c container, h *core.Health) bool {
+	image := c.State.Health == nil || c.State.Health.Status == healthy || c.State.Health.Status == "none"
+	if h == nil {
+		return image
+	}
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	service := c.label(labelService)
+	var conn net.Conn
+	var err error
+	env := core.EnvID(c.label(labelEnv))
+	if env != "" {
+		conn, err = r.throughGate(ctx, env, service, h.Port)
+	} else if addr := c.published(h.Port); addr != "" { // the platform project has no gate
+		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	} else {
+		return image
+	}
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	if h.HTTP == "" {
+		return true
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(service, strconv.Itoa(h.Port))+h.HTTP, nil)
+	if err != nil {
+		return false
+	}
+	req.Close = true
+	req.Header.Set("User-Agent", "bento-health")
+	if req.Write(conn) != nil {
+		return false
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode < 400
+}
+
+// OpenStream connects to a service inside an environment through its gate.
+func (r *runner) OpenStream(ctx context.Context, env core.EnvID, service string, port int) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, gateDialTimeout)
+	defer cancel()
+	conn, err := r.throughGate(ctx, env, service, port)
+	if core.IsReason(err, core.ReasonGateDown) {
+		// The gate may have been replaced a moment ago.
+		if rerr := r.refresh(ctx); rerr == nil {
+			conn, err = r.throughGate(ctx, env, service, port)
+		}
+	}
+	return conn, err
+}
+
+func (r *runner) throughGate(ctx context.Context, env core.EnvID, service string, port int) (net.Conn, error) {
+	o := r.observer
+	o.mu.Lock()
+	addr := o.gates[env]
+	o.mu.Unlock()
+	if addr == "" {
+		return nil, core.Errorf(core.ReasonGateDown, "environment %s has no running gate on this host", env)
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, core.Wrap(core.ReasonGateDown, err, "the gate does not answer")
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	err = gate.Connect(conn, service, port)
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		return conn, nil
+	}
+	conn.Close()
+	if refusal, ok := asRefusal(err); ok {
+		e := core.Errorf(core.ReasonServiceUnhealthy, "%s does not accept connections: %s", service, refusal)
+		e.Component = service
+		return nil, e
+	}
+	return nil, core.Wrap(core.ReasonGateDown, err, "the gate does not answer")
+}
+
+// Logs answers from this host's disk.
+func (r *runner) Logs(_ context.Context, q core.LogQuery) (core.LogPage, error) {
+	return r.capture.page(q)
+}
+
+// usage reads memory use, which docker can only sample.
+func (r *runner) usage(ctx context.Context) {
+	for {
+		o := r.observer
+		args := []string{"stats", "--no-stream", "--format", "{{.ID}}\t{{.MemUsage}}"}
+		o.mu.Lock()
+		for _, c := range o.containers {
+			if c.State.Running {
+				args = append(args, c.ID)
+			}
+		}
+		o.mu.Unlock()
+		if len(args) > 4 {
+			out, err := output(ctx, r.docker, args...)
+			if err == nil {
+				memory := map[string]int64{}
+				for line := range strings.Lines(out) {
+					id, use, _ := strings.Cut(strings.TrimSpace(line), "\t")
+					used, _, _ := strings.Cut(use, "/")
+					if n, err := config.ParseBytes(used); err == nil {
+						memory[shortID(id)] = int64(n)
+					}
+				}
+				o.mu.Lock()
+				o.memory = memory
+				o.mu.Unlock()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(refreshEvery):
+		}
+	}
+}
+
+// info describes the host for a heartbeat. What docker says is kept for a
+// while, so a slow daemon does not make the host look lost.
+func (r *runner) info(ctx context.Context) core.HostInfo {
+	o := r.observer
+	o.mu.Lock()
+	info, at, root := o.host, o.hostAt, o.dockerRoot
+	var used int64
+	for _, n := range o.memory {
+		used += n
+	}
+	o.mu.Unlock()
+	if time.Since(at) > 5*time.Minute {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		out, err := output(ctx, r.docker, "info", "--format", "{{.ServerVersion}}\t{{.MemTotal}}\t{{.DockerRootDir}}")
+		if f := strings.Split(out, "\t"); err == nil && len(f) == 3 {
+			info.DockerVersion, root = f[0], f[2]
+			info.MemoryTotal, _ = strconv.ParseInt(f[1], 10, 64)
+			o.mu.Lock()
+			o.host, o.hostAt, o.dockerRoot = info, time.Now(), root
+			o.mu.Unlock()
+		} else if err != nil {
+			slog.Warn("docker does not describe itself", "error", err)
+		}
+	}
+	info.ID, info.Version, info.Platform, info.StartedAt = r.opts.HostID, r.opts.Version, r.opts.Platform, r.started
+	info.MemoryUsed = used
+	if n, ok := memoryInUse(); ok {
+		info.MemoryUsed = n
+	}
+	var disk syscall.Statfs_t
+	if syscall.Statfs(root, &disk) != nil { // docker may run in a virtual machine
+		if syscall.Statfs(r.opts.DataDir, &disk) != nil {
+			return info
+		}
+	}
+	info.DiskTotal = int64(disk.Blocks) * int64(disk.Bsize)
+	info.DiskFree = int64(disk.Bavail) * int64(disk.Bsize)
+	return info
+}
+
+// memoryInUse is the whole host's use, which includes what is not a container.
+func memoryInUse() (int64, bool) {
+	if runtime.GOOS != "linux" {
+		return 0, false
+	}
+	raw, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, false
+	}
+	values := map[string]int64{}
+	for line := range strings.Lines(string(raw)) {
+		if f := strings.Fields(line); len(f) >= 2 {
+			n, _ := strconv.ParseInt(f[1], 10, 64)
+			values[strings.TrimSuffix(f[0], ":")] = n << 10
+		}
+	}
+	return values["MemTotal"] - values["MemAvailable"], values["MemTotal"] > 0
+}
+
+// housekeeping deletes old results, logs and images.
+func (r *runner) housekeeping(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Minute):
+		}
+		r.jobs.prune(time.Now())
+		r.capture.prune(r.opts.LogKeep, r.opts.LogCap)
+		if err := r.images.prune(ctx, r.projects.images()); err != nil && ctx.Err() == nil {
+			slog.Warn("images not pruned", "error", err)
+		}
+	}
+}

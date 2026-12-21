@@ -1,0 +1,81 @@
+x-defaults: &defaults
+  restart: unless-stopped
+  environment: &env
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+
+services:
+  db:
+    image: postgres:16
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: "${DB_PASSWORD}", POSTGRES_DB: shop, POSTGRES_INITDB_ARGS: "--locale=C" }
+    volumes: [pgdata:/var/lib/postgresql/data, ./init.sql:/docker-entrypoint-initdb.d/init.sql]
+    ports: ["5432:5432"]
+    deploy: { resources: { limits: { memory: 2g } } }
+  mongo:
+    image: mongo:7.0
+    environment: { MONGO_INITDB_ROOT_USERNAME: root, MONGO_INITDB_ROOT_PASSWORD: mongo-pw-in-clear }
+  mq:
+    image: rabbitmq:4.1-management
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.3
+    environment: { CLICKHOUSE_DB: analytics, CLICKHOUSE_USER: ch, CLICKHOUSE_PASSWORD: ch-pw-in-clear }
+
+  api:
+    <<: *defaults
+    image: registry.internal/platform/api:${TAG:-latest}
+    command: node server.js --max-old-space-size=512 "$$HOME"
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://app:${DB_PASSWORD}@db:5432/shop
+      ASYNC_URL: postgresql+asyncpg://app:${DB_PASSWORD}@db:5432/shop?ssl=disable
+      MONGO_URL: mongodb://root:mongo-pw-in-clear@mongo:27017/orders?authSource=admin
+      AMQP_URL: amqp://guest:guest@mq:5672/
+      WORKER_URL: http://Worker_Two:9000/jobs
+      PEERS: worker_two:9000,mq:5672
+      SERVICE_NAME: api
+      OWN_PORT: 8080
+      STRIPE_API_KEY: sk_live_in_clear
+      SMTP_URL: smtp://user:smtp-pw-in-clear@smtp.example.com:587
+      DOCS_URL: https://docs.example.com/start
+      REGION: ${AWS_REGION}
+      HTTPS_PROXY: http://proxy.corp:3128
+      PUBLIC_URL: http://localhost:8080
+      SHELL_ONLY:
+    depends_on: { migrator: { condition: service_completed_successfully }, db: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "curl", "-f", "http://localhost:8080/healthz"], start_period: 90s, interval: 10s, retries: 3 }
+    mem_limit: 768m
+    cpus: 0.5
+    expose: ["8080"]
+  Worker_Two:
+    <<: *defaults
+    build: ./worker
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_USER=app
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_NAME=shop
+      - CLICKHOUSE_URL=http://clickhouse:8123
+      - AUTH_HOST=auth
+    volumes: ["./data:/data", "cache:/cache"]
+    tmpfs: /var/run
+    privileged: true
+    cap_add: [SETUID, SYS_ADMIN]
+    labels: { traefik.enable: "true" }
+    env_file: .env
+  auth:
+    image: registry.internal/platform/auth
+    ports: ["9090:80"]
+    healthcheck: { test: "pg_isready -p secretish" }
+  redis:
+    image: redis:7
+    command: redis-server --requirepass redis-pw
+  migrator:
+    image: registry.internal/platform/migrator
+    restart: "no"
+    environment: { JDBC: "jdbc:postgresql://db:5432/shop" }
+    depends_on: [db, clickhouse]
+  nginx:
+    image: nginx:1.27
+    ports: ["8080:8080"]
+    volumes: ["./deploy/site.conf:/etc/nginx/conf.d/default.conf:ro"]
+volumes: { pgdata: {}, cache: {} }

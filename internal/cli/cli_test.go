@@ -1,0 +1,344 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"bento/internal/api"
+	"bento/internal/api/apitest"
+	"bento/internal/api/wire"
+	"bento/internal/auth"
+	"bento/internal/auth/authtest"
+	"bento/internal/config"
+	"bento/internal/core"
+)
+
+type fixture struct {
+	t        *testing.T
+	app      *App
+	ops      *apitest.Ops
+	out, err *bytes.Buffer
+	env      map[string]string
+	commands []string                                  // what Exec ran
+	exec     func(line string) (out string, err error) // answers Exec
+}
+
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	f := &fixture{t: t, ops: apitest.New(), out: &bytes.Buffer{}, err: &bytes.Buffer{}}
+	srv := httptest.NewServer(api.New(api.Deps{Ops: f.ops, Auth: &apitest.Auth{Users: map[string]core.Identity{
+		"person": {Kind: core.IdentityUser, ID: "ada@example.com", Admin: true}}}}))
+	t.Cleanup(srv.Close)
+	f.env = map[string]string{"BENTO_SERVER": srv.URL, "BENTO_TOKEN": "person"}
+	f.exec = func(string) (string, error) { return "", nil }
+	f.app = &App{In: strings.NewReader(""), Out: f.out, Err: f.err, Dir: t.TempDir(), ConfigDir: t.TempDir(), Root: t.TempDir(), GOOS: "linux",
+		Getenv: func(k string) string { return f.env[k] },
+		Exec: func(_ context.Context, _, name string, args ...string) (string, error) {
+			line := strings.Join(append([]string{name}, args...), " ")
+			f.commands = append(f.commands, line)
+			return f.exec(line)
+		},
+		OpenBrowser: func(context.Context, string) error { return errors.New("no browser") },
+		Lookup:      func(context.Context, string) ([]string, error) { return []string{"10.0.0.5"}, nil },
+	}
+	return f
+}
+
+func (f *fixture) run(want int, args ...string) string {
+	f.t.Helper()
+	f.out.Reset()
+	f.err.Reset()
+	if got := f.app.Run(f.t.Context(), args); got != want {
+		f.t.Fatalf("bento %s: exit %d, want %d\n%s%s", strings.Join(args, " "), got, want, f.out, f.err)
+	}
+	return f.out.String()
+}
+
+func contains(t *testing.T, text string, parts ...string) {
+	t.Helper()
+	for _, p := range parts {
+		if !strings.Contains(text, p) {
+			t.Errorf("%q is missing in:\n%s", p, text)
+		}
+	}
+}
+
+const (
+	pushedCommit = "1111111111111111111111111111111111111111"
+	localCommit  = "2222222222222222222222222222222222222222"
+)
+
+func (f *fixture) git(answers map[string]string) {
+	all := map[string]string{
+		"git rev-parse --show-toplevel": f.app.Dir, "git remote get-url origin": "https://git.example/Platform/_git/Api",
+		"git symbolic-ref --short -q HEAD": "feature/login", "git rev-parse HEAD": pushedCommit,
+		"git ls-remote --exit-code origin refs/heads/feature/login": pushedCommit + "\trefs/heads/feature/login",
+	}
+	for k, v := range answers {
+		all[k] = v
+	}
+	f.exec = func(line string) (string, error) {
+		out := all[line]
+		if out == "FAIL" {
+			return "", errors.New("exit status 2")
+		}
+		return out, nil
+	}
+	f.ops.Set("Catalog", core.CatalogView{Components: map[string]core.Descriptor{"api": {Component: "api", Repository: "api"}, "web": {Component: "web", Repository: "web"}}})
+}
+
+func TestUpPlansCreatesAndWaitsForThePushedCommit(t *testing.T) {
+	f := setup(t)
+	f.git(map[string]string{"git rev-parse HEAD": localCommit, "git status --porcelain": " M a.go\n M b.go",
+		"git rev-list --count " + pushedCommit + "..HEAD": "3"})
+	f.ops.Set("Create", core.ChangeResult{Name: "login", Plan: core.Plan{Actions: []core.PlanAction{{Step: core.StepStart, Description: "start api"}}}})
+	f.ops.Set("Wait", core.WaitResult{Done: true, Status: core.Status{Name: "login", State: core.StateReady, URLs: map[string]string{"web": "https://web-login.example"}}})
+
+	out := f.run(0, "up", "--with", "web=feature/form")
+	contains(t, out, "start api", "login is ready", "https://web-login.example")
+	contains(t, f.err.String(), "2 files have uncommitted changes", "3 commits are not pushed")
+
+	calls := f.ops.Calls("Create")
+	if len(calls) != 2 {
+		t.Fatalf("%d creates, want a plan and a change", len(calls))
+	}
+	plan, change := calls[0].Args[0].(core.CreateRequest), calls[1].Args[0].(core.CreateRequest)
+	if !plan.DryRun || change.DryRun {
+		t.Errorf("dry runs: %v then %v", plan.DryRun, change.DryRun)
+	}
+	if change.Repositories["api"] != "feature/login" || change.Repositories["web"] != "feature/form" {
+		t.Errorf("repositories %v", change.Repositories)
+	}
+	if got := f.ops.Calls("Wait")[0].Args[1].(core.WaitRequest).Commits["api"]; got != pushedCommit {
+		t.Errorf("waited for %s, want the commit on origin", got)
+	}
+}
+
+func TestUpWithoutPushOrComponent(t *testing.T) {
+	f := setup(t)
+	f.git(map[string]string{"git ls-remote --exit-code origin refs/heads/feature/login": "FAIL"})
+	f.run(1, "up")
+	contains(t, f.err.String(), "git push -u origin feature/login")
+
+	f.git(map[string]string{"git remote get-url origin": "git@git.example:Platform/other.git"})
+	f.run(1, "up")
+	contains(t, f.err.String(), `"other" builds no component`)
+	if n := len(f.ops.Calls("Create")); n != 0 {
+		t.Errorf("%d creates", n)
+	}
+}
+
+func TestDryRunChangesNothing(t *testing.T) {
+	f := setup(t)
+	f.git(nil)
+	f.run(0, "up", "--dry-run", "--json")
+	f.run(0, "rm", "a", "--dry-run")
+	f.run(0, "reset-data", "a", "--dry-run")
+	for _, c := range f.ops.Calls("Create") {
+		if !c.Args[0].(core.CreateRequest).DryRun {
+			t.Error("up --dry-run created an environment")
+		}
+	}
+	for _, m := range []string{"Destroy", "ResetData"} {
+		for _, c := range f.ops.Calls(m) {
+			if r := c.Args[1].(core.ConfirmRequest); !r.DryRun || r.Confirm {
+				t.Errorf("%s got %+v", m, r)
+			}
+		}
+	}
+}
+
+func TestDestructiveCommandsNeedAnAnswer(t *testing.T) {
+	f := setup(t)
+	confirmed := func() (n int) {
+		for _, c := range f.ops.Calls("Destroy") {
+			if c.Args[1].(core.ConfirmRequest).Confirm {
+				n++
+			}
+		}
+		return n
+	}
+	f.run(1, "rm", "login")
+	contains(t, f.err.String(), "--yes")
+
+	f.app.Interactive, f.app.In = true, strings.NewReader("n\n")
+	f.run(1, "rm", "login")
+	if confirmed() != 0 {
+		t.Fatal("removed without a yes")
+	}
+	f.app.In = strings.NewReader("y\n")
+	f.run(0, "rm", "login")
+	f.app.Interactive = false
+	f.run(0, "rm", "login", "--yes")
+	if confirmed() != 2 {
+		t.Errorf("%d confirmed removals, want 2", confirmed())
+	}
+}
+
+func TestExitCodes(t *testing.T) {
+	f := setup(t)
+	f.run(2, "nonsense")
+	f.run(2, "describe")
+	f.run(2, "ls", "--nonsense")
+	f.run(0, "ls", "--help")
+	contains(t, f.out.String(), "--mine")
+
+	f.ops.Set("Wait", core.WaitResult{Status: core.Status{Name: "a", State: core.StateStarting}})
+	f.run(3, "wait", "a", "--timeout", "50ms")
+	f.ops.Set("Wait", core.WaitResult{Done: true, Status: core.Status{Name: "a", State: core.StateFailed, Reason: core.ReasonHealthTimeout}})
+	f.run(1, "wait", "a")
+
+	f.env["BENTO_TOKEN"] = "wrong"
+	f.run(1, "ls")
+	contains(t, f.err.String(), core.ReasonUnauthorized.Info().Hint)
+}
+
+func TestJSONOutput(t *testing.T) {
+	f := setup(t)
+	f.ops.Set("List", []core.Summary{{Name: "login"}})
+	var list []core.Summary
+	if err := json.Unmarshal([]byte(f.run(0, "ls", "--json")), &list); err != nil || len(list) != 1 || list[0].Name != "login" {
+		t.Errorf("%v, %v", list, err)
+	}
+	f.ops.Set("Describe", core.Errorf(core.ReasonNotFound, "no environment x"))
+	var body wire.ErrorBody
+	if err := json.Unmarshal([]byte(f.run(1, "describe", "x", "--json")), &body); err != nil || body.Error.Reason != core.ReasonNotFound {
+		t.Errorf("%+v, %v", body, err)
+	}
+}
+
+func TestOutputCannotControlTheTerminal(t *testing.T) {
+	f := setup(t)
+	f.ops.Set("List", []core.Summary{{Name: "a", Branches: map[string]string{"api": "x\x1b]0;owned\x07\u009b31m\ny"}}})
+	if out := f.run(0, "ls"); strings.ContainsAny(out, "\x1b\x07\u009b") || strings.Count(out, "\n") != 2 {
+		t.Errorf("%q", out)
+	}
+}
+
+func TestSecretValueComesFromStandardInput(t *testing.T) {
+	f := setup(t)
+	f.run(2, "secret", "set", "LICENSE", "value")
+	f.app.In = strings.NewReader("s3cret\n")
+	out := f.run(0, "secret", "set", "LICENSE", "--grant", "api, web")
+	req := f.ops.Calls("SetSecret")[0].Args[1].(core.SecretRequest)
+	if req.Value != "s3cret" || strings.Join(req.Grants, ",") != "api,web" {
+		t.Errorf("%+v", req.Grants)
+	}
+	if strings.Contains(out+f.err.String(), "s3cret") {
+		t.Error("the value was printed")
+	}
+}
+
+// press opens a page and submits its form, whose fields repeat the page's query.
+func press(t *testing.T, browser *http.Client, page string) {
+	t.Helper()
+	u, err := url.Parse(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, open := range []func() (*http.Response, error){
+		func() (*http.Response, error) { return browser.Get(page) },
+		func() (*http.Response, error) { return browser.PostForm("http://"+u.Host+u.Path, u.Query()) },
+	} {
+		res, err := open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+		// The dashboard does not exist here, so the last page may be missing.
+		if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: %s", u.Path, res.Status)
+		}
+	}
+}
+
+// The browser here is an HTTP client that already has a session.
+func TestLoginThroughTheBrowser(t *testing.T) {
+	f := setup(t)
+	f.env = map[string]string{}
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	cfg := &config.Config{BaseDomain: "envs.test", ControlHost: "127.0.0.1", DataDir: t.TempDir(), InsecureTLS: true,
+		Listen: strings.TrimPrefix(srv.URL, "http://")}
+	cfg.Auth.Kind = "admin-link"
+	service, err := auth.New(auth.Options{Config: cfg, Store: authtest.NewStore()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux.Handle("/auth/", service.Routes())
+	mux.Handle("/", api.New(api.Deps{Ops: f.ops, Auth: service}))
+	link, err := auth.CreateAdminLink(cfg, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar}
+	press(t, browser, link)
+	f.app.OpenBrowser = func(_ context.Context, target string) error { press(t, browser, target); return nil }
+
+	f.run(0, "login", srv.URL)
+	info, err := os.Stat(filepath.Join(f.app.ConfigDir, "credentials.json"))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("credentials: %v, %v", info, err)
+	}
+	f.run(0, "ls")
+	f.run(0, "logout")
+	f.run(1, "ls")
+}
+
+func TestExpiredLoginNamesTheFix(t *testing.T) {
+	f := setup(t)
+	server := f.env["BENTO_SERVER"]
+	f.env = map[string]string{}
+	past := auth.LoginResponse{Token: "person", ExpiresAt: time.Now().Add(-time.Minute)}
+	if err := f.app.saveCredentials(credentials{Current: server, Servers: map[string]auth.LoginResponse{server: past}}); err != nil {
+		t.Fatal(err)
+	}
+	f.run(1, "ls")
+	contains(t, f.err.String(), "expired", "bento login")
+}
+
+func TestRepositoryNames(t *testing.T) {
+	for remote, want := range map[string]core.RepoName{
+		"https://git.example/Platform/_git/api":      "api",
+		"https://user@git.example/P/_git/My%20Repo/": "My Repo",
+		"ssh://git@git.example:22/P/_git/api":        "api",
+		"git@git.example:P/api.git":                  "api",
+	} {
+		if got := repoName(remote); got != want {
+			t.Errorf("%s: %q", remote, got)
+		}
+	}
+}
+
+// go test gives the command an empty standard input, so the server ends at once.
+func TestMCPRunsAsAnAgentOfThePerson(t *testing.T) {
+	f := setup(t)
+	expires := time.Now().Add(time.Hour)
+	f.ops.Set("CreateToken", core.TokenResponse{Token: "agent", Info: core.TokenInfo{ID: "t1", ExpiresAt: &expires}})
+	f.run(0, "mcp")
+	created := f.ops.Calls("CreateToken")
+	if len(created) != 1 {
+		t.Fatalf("%d tokens", len(created))
+	}
+	req := created[0].Args[0].(core.TokenRequest)
+	if req.Kind != core.IdentityAgent || req.ID != "mcp-ada@example.com" || time.Duration(req.TTL) != time.Hour {
+		t.Errorf("%+v", req)
+	}
+	if gone := f.ops.Calls("DeleteToken"); len(gone) != 1 || gone[0].Args[0] != "t1" {
+		t.Errorf("the token stays valid: %v", gone)
+	}
+}

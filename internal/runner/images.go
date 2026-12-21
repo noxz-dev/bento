@@ -1,0 +1,299 @@
+package runner
+
+import (
+	"archive/tar"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"bento/internal/config"
+	"bento/internal/core"
+)
+
+const (
+	gateRepository = "bento-gate"
+	labelGateHash  = "bento.sha256"
+	pullTimeout    = 15 * time.Minute
+)
+
+// images pulls what projects need, builds the gate's image and deletes what
+// no project uses any more.
+type images struct {
+	docker     Docker
+	registry   config.Registry
+	token      func() (string, error)
+	version    string
+	gateBinary string
+
+	// use is held for reading from before a pull until its containers exist, so
+	// that pruning does not see the image as unused in between.
+	use sync.RWMutex
+
+	gateMu sync.Mutex
+	gateID string
+}
+
+func repository(image string) string {
+	name, _, _ := strings.Cut(image, "@")
+	if i := strings.LastIndexByte(name, ':'); i > strings.LastIndexByte(name, '/') {
+		name = name[:i]
+	}
+	return name
+}
+
+// ensure makes the images of the services present. The caller releases them
+// once its containers exist.
+func (m *images) ensure(ctx context.Context, file composeFile, services []string) (release func(), err error) {
+	m.use.RLock()
+	defer func() {
+		if err != nil {
+			m.use.RUnlock()
+		}
+	}()
+	need := map[string]bool{}
+	for _, s := range services {
+		need[file.services[s].image] = true
+	}
+	var g errgroup.Group
+	g.SetLimit(3)
+	for image := range need {
+		g.Go(func() error {
+			if repository(image) == gateRepository {
+				return m.gate(ctx, image)
+			}
+			if _, err := output(ctx, m.docker, "image", "inspect", "--format", "{{.Id}}", image); err == nil {
+				return nil
+			} else if !missing(err) {
+				return core.Wrap(core.ReasonApplyFailed, err, "look for image %s", image)
+			}
+			return m.pull(ctx, image)
+		})
+	}
+	return m.use.RUnlock, g.Wait()
+}
+
+func (m *images) ours(image string) bool {
+	return m.registry.URL != "" && strings.HasPrefix(image, strings.TrimSuffix(m.registry.URL, "/")+"/")
+}
+
+func (m *images) pull(ctx context.Context, image string) error {
+	ctx, cancel := context.WithTimeout(ctx, pullTimeout)
+	defer cancel()
+	cmd := Command{Args: []string{"pull", "--quiet", image}, Stdout: io.Discard}
+	if m.ours(image) {
+		dir, err := m.login()
+		if err != nil {
+			return core.Wrap(core.ReasonRegistryUnavailable, err, "read the registry login")
+		}
+		if dir != "" {
+			defer os.RemoveAll(dir)
+			cmd.Env = []string{"DOCKER_CONFIG=" + dir, "DOCKER_CONTEXT="}
+			// The user's docker context lives in the configuration that this one replaces.
+			if os.Getenv("DOCKER_HOST") == "" {
+				if host, err := output(ctx, m.docker, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"); err == nil && host != "" {
+					cmd.Env = append(cmd.Env, "DOCKER_HOST="+host)
+				}
+			}
+		}
+	}
+	start := time.Now()
+	if err := m.docker.Run(ctx, cmd); err != nil {
+		reason := core.ReasonRegistryUnavailable
+		if missing(err) || strings.Contains(err.Error(), "manifest unknown") {
+			reason = core.ReasonApplyFailed
+		}
+		return core.Wrap(reason, err, "pull %s", image)
+	}
+	slog.Info("image pulled", "image", image, "took", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+// login writes the read-only registry login into a docker configuration of
+// its own, so it never reaches the one of the user the runner runs as.
+func (m *images) login() (dir string, err error) {
+	token, err := m.token()
+	if err != nil || token == "" {
+		return "", err
+	}
+	host, _, _ := strings.Cut(m.registry.URL, "/")
+	raw, err := json.Marshal(map[string]any{"auths": map[string]any{
+		host: map[string]string{"auth": base64.StdEncoding.EncodeToString([]byte(m.registry.User + ":" + token))},
+	}})
+	if err != nil {
+		return "", err
+	}
+	if dir, err = os.MkdirTemp("", "bento-registry-*"); err != nil { // mode 0700
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), raw, 0o600); err != nil {
+		os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
+// gate makes ref point to an image of this runner's own binary. ref names the
+// control process's version, which may be one minor ahead of the runner's.
+func (m *images) gate(ctx context.Context, ref string) error {
+	m.gateMu.Lock()
+	defer m.gateMu.Unlock()
+	if m.gateID == "" {
+		id, err := m.buildGate(ctx)
+		if err != nil {
+			return core.Wrap(core.ReasonApplyFailed, err, "build the gate image")
+		}
+		m.gateID = id
+	}
+	have, err := output(ctx, m.docker, "image", "inspect", "--format", "{{.Id}}", ref)
+	if err == nil && have == m.gateID {
+		return nil
+	}
+	if _, err := output(ctx, m.docker, "tag", m.gateID, ref); err != nil {
+		m.gateID = "" // someone removed it; the next call builds it again
+		return core.Wrap(core.ReasonApplyFailed, err, "tag the gate image")
+	}
+	return nil
+}
+
+var caBundles = []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"}
+
+func (m *images) buildGate(ctx context.Context) (id string, err error) {
+	path := m.gateBinary
+	if path == "" {
+		if runtime.GOOS != "linux" {
+			return "", errors.New("the gate runs on linux and this runner does not; set GateBinary to a linux build of bento")
+		}
+		if path, err = os.Executable(); err != nil {
+			return "", err
+		}
+	}
+	binary, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer binary.Close()
+	h := sha256.New()
+	size, err := io.Copy(h, binary)
+	if err != nil {
+		return "", err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	tag := gateRepository + ":" + strings.NewReplacer("+", "_", "/", "_").Replace(m.version)
+	have, err := output(ctx, m.docker, "image", "inspect", "--format", `{{.Id}} {{index .Config.Labels "`+labelGateHash+`"}}`, tag)
+	if f := strings.Fields(have); err == nil && len(f) == 2 && f[1] == sum {
+		return f[0], nil
+	}
+	arch, err := output(ctx, m.docker, "version", "--format", "{{.Server.Arch}}")
+	if err != nil {
+		return "", err
+	}
+	if _, err := binary.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	// docker import needs no builder and no base image.
+	r, w := io.Pipe()
+	defer r.Close()
+	go func() { w.CloseWithError(gateFiles(w, binary, size)) }()
+	err = m.docker.Run(ctx, Command{Args: []string{
+		"import", "--platform", "linux/" + arch,
+		"--change", `ENTRYPOINT ["/bento", "gate"]`, "--change", "USER 65532:65532",
+		"--change", "LABEL " + labelGateHash + "=" + sum, "-", tag,
+	}, Stdin: r, Stdout: io.Discard})
+	if err != nil {
+		return "", err
+	}
+	slog.Info("gate image built", "image", tag)
+	return output(ctx, m.docker, "image", "inspect", "--format", "{{.Id}}", tag)
+}
+
+func gateFiles(w io.Writer, binary io.Reader, size int64) error {
+	t := tar.NewWriter(w)
+	if err := t.WriteHeader(&tar.Header{Name: "bento", Mode: 0o755, Size: size, Typeflag: tar.TypeReg}); err != nil {
+		return err
+	}
+	if _, err := io.Copy(t, binary); err != nil {
+		return err
+	}
+	// Shared services may be reached over TLS, and an empty image knows no authority.
+	for _, path := range caBundles {
+		if raw, err := os.ReadFile(path); err == nil {
+			if err := t.WriteHeader(&tar.Header{Name: "etc/ssl/certs/ca-certificates.crt", Mode: 0o644, Size: int64(len(raw)), Typeflag: tar.TypeReg}); err != nil {
+				return err
+			}
+			if _, err := t.Write(raw); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	return t.Close()
+}
+
+// prune deletes images of the configured registry that no container and no
+// stored project refers to. Others on the machine are none of bento's business.
+func (m *images) prune(ctx context.Context, wanted map[string]bool) error {
+	if m.registry.URL == "" || !m.use.TryLock() {
+		return nil // a pull is running; the next round prunes
+	}
+	defer m.use.Unlock()
+	raw, err := output(ctx, m.docker, "image", "ls", "--no-trunc", "--digests", "--format", "{{.Repository}}\t{{.Tag}}\t{{.Digest}}\t{{.ID}}")
+	if err != nil {
+		return err
+	}
+	ids, err := output(ctx, m.docker, "ps", "--all", "--quiet", "--no-trunc")
+	if err != nil {
+		return err
+	}
+	list, err := inspect(ctx, m.docker, strings.Fields(ids)...)
+	if err != nil {
+		return err
+	}
+	used := map[string]bool{}
+	for _, c := range list {
+		used[c.Image] = true
+	}
+	refs := map[string][]string{} // image ID -> references of the registry
+	for line := range strings.Lines(raw) {
+		f := strings.Split(strings.TrimSpace(line), "\t")
+		if len(f) != 4 || !m.ours(f[0]) {
+			continue
+		}
+		repo, tag, digest, id := f[0], f[1], f[2], f[3]
+		ref := repo + "@" + digest
+		if tag != "<none>" {
+			ref = repo + ":" + tag
+		} else if digest == "<none>" {
+			continue
+		}
+		if wanted[ref] || wanted[repo+"@"+digest] {
+			used[id] = true
+		}
+		refs[id] = append(refs[id], ref)
+	}
+	maps.DeleteFunc(refs, func(id string, _ []string) bool { return used[id] })
+	for id, names := range refs {
+		slices.Sort(names)
+		if _, err := output(ctx, m.docker, append([]string{"image", "rm"}, slices.Compact(names)...)...); err != nil {
+			slog.Warn("image not removed", "image", id, "error", err)
+			continue
+		}
+		slog.Info("unused image removed", "image", fmt.Sprint(names))
+	}
+	return nil
+}

@@ -1,0 +1,363 @@
+package cli
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"bento/internal/config"
+	"bento/internal/core"
+	"bento/internal/runner"
+)
+
+// docker answers the questions of runner.Check for a new server with Docker 28.
+type docker struct{ version, pools string }
+
+func (d docker) Run(_ context.Context, c runner.Command) error {
+	line, out := strings.Join(c.Args, " "), ""
+	switch {
+	case strings.HasPrefix(line, "version"):
+		out = d.version
+	case strings.Contains(line, "DefaultAddressPools"):
+		out = d.pools
+	case strings.HasPrefix(line, "ps"):
+		out = "a\nb\nc"
+	}
+	if c.Stdout != nil {
+		_, _ = io.WriteString(c.Stdout, out)
+	}
+	return nil
+}
+
+const largePools = `[{"Base":"10.201.0.0/16","Size":24}]`
+
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// server writes the files of an installation below Root.
+func (f *fixture) server(change func(*config.Config)) *config.Config {
+	f.t.Helper()
+	etc := f.app.path("/etc/bento")
+	cfg := &config.Config{BaseDomain: "envs.test", DataDir: f.app.path("/var/lib/bento"),
+		Certificate: config.Certificate{Cert: etc + "/tls.crt", Key: etc + "/tls.key"},
+		Git:         config.Git{Kind: "azuredevops", URL: "https://git.test/Platform", TokenFile: etc + "/git-token"},
+		Registry:    config.Registry{URL: "registry.test/platform", TokenFile: etc + "/registry-token"}}
+	if change != nil {
+		change(cfg)
+	}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	write(f.t, etc+"/bento.yaml", string(raw))
+	write(f.t, etc+"/catalog.yaml", "components: {}\n")
+	for _, name := range []string{"git-token", "registry-token"} {
+		write(f.t, etc+"/"+name, "token\n")
+	}
+	f.certificate(cfg.Certificate, time.Now().Add(90*24*time.Hour), "*.envs.test")
+	f.app.Docker = docker{"28.1.0", largePools}
+	return cfg
+}
+
+func (f *fixture) certificate(at config.Certificate, end time.Time, names ...string) {
+	f.t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test"}, NotBefore: time.Now().Add(-365 * 24 * time.Hour), NotAfter: end, DNSNames: names}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	write(f.t, at.Cert, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})))
+	write(f.t, at.Key, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})))
+}
+
+func (f *fixture) ran(prefix string) bool {
+	return slices.ContainsFunc(f.commands, func(c string) bool { return strings.HasPrefix(c, prefix) })
+}
+
+func TestInstall(t *testing.T) {
+	f := setup(t)
+	f.server(nil)
+	out := f.run(0, "install", "--yes", "--binary", "/usr/local/bin/bento")
+	contains(t, out+f.err.String(), "https://bento.envs.test/auth/admin?token=")
+
+	control := read(t, f.app.path("/etc/systemd/system/bento.service"))
+	contains(t, control, "Type=notify", "WatchdogSec=", "User=bento\n", "NoNewPrivileges=yes", "ExecStart=/usr/local/bin/bento serve --config ")
+	if strings.Contains(control, "SupplementaryGroups") {
+		t.Error("the control service has extra groups")
+	}
+	contains(t, read(t, f.app.path("/etc/systemd/system/bento-runner.service")), "Type=notify", "WatchdogSec=", "User=bento-runner\n", "SupplementaryGroups=docker")
+	for _, c := range f.commands {
+		if strings.HasPrefix(c, "usermod") && strings.Contains(c, "docker") && !strings.HasSuffix(c, " bento-runner") {
+			t.Errorf("%q", c)
+		}
+		if strings.Contains(c, "restart docker") {
+			t.Errorf("Docker was restarted: %q", c)
+		}
+	}
+
+	rc, err := LoadRunnerConfig(f.app.path(DefaultRunnerConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc.Server != "https://bento.envs.test" || !rc.Platform || rc.Host == "" {
+		t.Errorf("%+v", rc)
+	}
+	token := read(t, f.app.path(rc.TokenFile))
+	for _, path := range []string{f.app.path(rc.TokenFile), f.app.path("/etc/bento/secret.key")} {
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+			t.Errorf("%s: %v, %v", path, info, err)
+		}
+	}
+
+	key := read(t, f.app.path("/etc/bento/secret.key"))
+	f.run(0, "install", "--yes") // again, as after an update
+	if read(t, f.app.path(rc.TokenFile)) != token || read(t, f.app.path("/etc/bento/secret.key")) != key {
+		t.Error("a second install replaced the runner's token or the key")
+	}
+}
+
+func TestInstallRefusesAControlUserWithDocker(t *testing.T) {
+	f := setup(t)
+	f.server(nil)
+	f.exec = func(line string) (string, error) {
+		if line == "id -nG bento" {
+			return "bento docker", nil
+		}
+		return "", nil
+	}
+	f.run(1, "install", "--yes")
+	contains(t, f.err.String(), "gpasswd -d bento docker")
+	if f.ran("systemctl") {
+		t.Error("the units were started")
+	}
+}
+
+func TestInstallNeverReplacesTheKeyOfADatabase(t *testing.T) {
+	f := setup(t)
+	cfg := f.server(nil)
+	write(t, cfg.DataDir+"/bento.db", "data")
+	f.run(1, "install", "--yes")
+	if _, err := os.Stat(f.app.path("/etc/bento/secret.key")); err == nil {
+		t.Error("a new key was created next to an old database")
+	}
+}
+
+func TestInstallChangesDockerOnlyAfterItsOwnConfirmation(t *testing.T) {
+	const old = `{"log-driver":"local"}`
+	f := setup(t)
+	f.server(nil)
+	f.app.Docker = docker{"28.1.0", "null"}
+	daemon := f.app.path(daemonFile)
+	write(t, daemon, old)
+
+	untouched := func(when string) {
+		t.Helper()
+		if read(t, daemon) != old || len(f.commands) != 0 {
+			t.Errorf("%s: daemon.json %s, commands %v", when, read(t, daemon), f.commands)
+		}
+	}
+	contains(t, f.run(0, "install", "--dry-run"), "default-address-pools", "3 containers", "Nothing was changed")
+	untouched("dry run")
+	f.run(1, "install", "--yes")
+	contains(t, f.err.String(), "--change-docker")
+	untouched("--yes alone")
+	f.app.Interactive, f.app.In = true, strings.NewReader("n\n")
+	f.run(1, "install", "--yes")
+	untouched("answered no")
+
+	f.app.In = strings.NewReader("y\ny\n")
+	f.run(0, "install")
+	var got map[string]any
+	if err := json.Unmarshal([]byte(read(t, daemon)), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["log-driver"] != "local" || got["default-address-pools"] == nil || got["bip"] != "172.17.0.1/16" || got["userns-remap"] != nil {
+		t.Errorf("%v", got)
+	}
+	if read(t, daemon+".before-bento") != old || !f.ran("systemctl restart docker") {
+		t.Error("no backup, or Docker was not restarted")
+	}
+}
+
+func TestInstallNeedsRootAndLinux(t *testing.T) {
+	f := setup(t)
+	f.server(nil)
+	f.app.Euid = 501
+	f.run(1, "install", "--yes")
+	contains(t, f.err.String(), "sudo")
+	f.app.GOOS = "darwin"
+	f.run(1, "install", "--yes")
+	if len(f.commands) != 0 {
+		t.Errorf("%v", f.commands)
+	}
+}
+
+func TestDoctorNamesAFixForEachFailure(t *testing.T) {
+	f := setup(t)
+	reject := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
+	defer reject.Close()
+	cfg := f.server(func(c *config.Config) {
+		c.Git.URL = reject.URL + "/Platform"
+		c.Registry.URL, c.Registry.Insecure = strings.TrimPrefix(reject.URL, "http://")+"/platform", true
+		c.ControlHost, c.Listen = "127.0.0.1", "127.0.0.1:1"
+	})
+	f.certificate(cfg.Certificate, time.Now().Add(-time.Hour), "*.envs.test", "127.0.0.1")
+	f.app.Docker = docker{"27.0.0", "null"}
+	f.app.Lookup = func(context.Context, string) ([]string, error) { return nil, os.ErrNotExist }
+
+	var checks []check
+	if err := json.Unmarshal([]byte(f.run(1, "doctor", "--json")), &checks); err != nil {
+		t.Fatal(err)
+	}
+	results := map[string]check{}
+	for _, k := range checks {
+		results[k.Name] = k
+		if (k.Result == checkOK) != (k.Fix == "") {
+			t.Errorf("%s is %s with the fix %q", k.Name, k.Result, k.Fix)
+		}
+	}
+	for _, name := range []string{"docker-version", "dns-dashboard", "dns-environments", "certificate", "git-host", "registry", "control-service"} {
+		if results[name].Result != checkFail {
+			t.Errorf("%s: %+v", name, results[name])
+		}
+	}
+	contains(t, results["git-host"].Message, "rejects the token")
+	contains(t, results["registry"].Message, "rejects the login")
+	contains(t, results["dns-environments"].Fix, "*.envs.test")
+}
+
+func TestDoctorPassesOnAHealthyServer(t *testing.T) {
+	f := setup(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/Platform/_apis/git/repositories", func(w http.ResponseWriter, r *http.Request) {
+		if _, token, _ := r.BasicAuth(); token != "token" {
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc("/v2/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="`+srv.URL+`/token",service="registry"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		if _, token, _ := r.BasicAuth(); token != "token" || r.FormValue("service") != "registry" {
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	})
+	mux.HandleFunc("/readyz", func(http.ResponseWriter, *http.Request) {})
+	f.server(func(c *config.Config) {
+		c.InsecureTLS, c.Listen, c.ControlHost = true, strings.TrimPrefix(srv.URL, "http://"), "127.0.0.1"
+		c.Git.URL = srv.URL + "/Platform"
+		c.Registry.URL, c.Registry.User, c.Registry.Insecure = strings.TrimPrefix(srv.URL, "http://")+"/platform", "bento", true
+	})
+	contains(t, f.run(0, "doctor"), "accepts the token", "accepts the login", "is ready")
+}
+
+func TestDoctorOnAPersonsMachine(t *testing.T) {
+	f := setup(t)
+	f.env = map[string]string{}
+	contains(t, f.run(1, "doctor"), "bento login")
+}
+
+func TestLint(t *testing.T) {
+	f := setup(t)
+	f.env = map[string]string{}
+	f.exec = func(string) (string, error) { return "https://git.test/P/_git/api", nil }
+	f.run(1, "lint")
+	contains(t, f.err.String(), "bento init")
+
+	file := filepath.Join(f.app.Dir, ".bento", "api.yaml")
+	write(t, file, "component: api\nkind: service\nimage: registry.test/platform/api\nneeds:\n  services: [missing]\nhealth: {http: /healthz, port: 8080}\n")
+	write(t, filepath.Join(f.app.Dir, "catalog.yaml"), "components: {}\n")
+	contains(t, f.run(1, "lint", "--catalog", filepath.Join(f.app.Dir, "catalog.yaml")), "api: ", "missing")
+}
+
+func TestInitWritesAServerThatLoads(t *testing.T) {
+	f := setup(t)
+	f.exec = func(string) (string, error) { return "", os.ErrNotExist } // no Git repository
+	write(t, filepath.Join(f.app.Dir, "compose.yml"), "services:\n  api:\n    image: registry.test/platform/api:main\n    ports: ['8080:8080']\n    mem_limit: 512m\n")
+	args := []string{"init", "--compose", "compose.yml", "--base-domain", "envs.test", "--git-url", "https://git.test/Platform", "--registry", "registry.test/platform"}
+	f.run(0, args...)
+	path := f.app.path("/etc/bento/bento.yaml")
+	cfg, err := config.Load(path)
+	if err != nil || cfg.BaseDomain != "envs.test" {
+		t.Fatalf("%v", err)
+	}
+	contains(t, read(t, f.app.path("/etc/bento/catalog.yaml")), "api")
+	before := read(t, path)
+	f.run(1, args...)
+	if read(t, path) != before {
+		t.Error("init overwrote the config")
+	}
+	f.run(2, "init", "--compose", "compose.yml", "--dir", t.TempDir())
+}
+
+func TestInitWritesTheFolderOfARepository(t *testing.T) {
+	f := setup(t)
+	f.git(nil)
+	f.run(0, "init")
+	contains(t, read(t, filepath.Join(f.app.Dir, ".bento", "api.yaml")), "api")
+	if _, err := os.Stat(filepath.Join(f.app.Dir, ".bento", "web.yaml")); err == nil {
+		t.Error("another repository's component was written")
+	}
+}
+
+func TestRunnerJoinWritesTheConfigItsUnitReads(t *testing.T) {
+	f := setup(t)
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"token":"bento_host_x"}`)
+	}))
+	defer control.Close()
+	f.app.In = strings.NewReader("bento_join\n")
+	f.run(0, "runner", "join", control.URL, "--insecure-http", "--host", "second", "--registry", "registry.test/platform")
+	rc, err := LoadRunnerConfig(f.app.path(DefaultRunnerConfig))
+	if err != nil || rc.Host != core.HostID("second") || rc.Server != control.URL {
+		t.Fatalf("%+v, %v", rc, err)
+	}
+	if info, err := os.Stat(f.app.path(rc.TokenFile)); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("token file: %v, %v", info, err)
+	}
+}

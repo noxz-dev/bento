@@ -1,0 +1,121 @@
+import { api, type ChangeResult, type Status, type Summary } from './api.ts'
+import { bytes } from './format.ts'
+import { me } from './session.ts'
+import { notify, notifyError, openDialog } from './ui.ts'
+import { canOwn, httpUrl, type EnvAction } from './access.ts'
+import ExtendDialog from './components/ExtendDialog.vue'
+import OwnersDialog from './components/OwnersDialog.vue'
+import PlanDialog from './components/PlanDialog.vue'
+
+/** A change that is shown before it is made. */
+export interface Change {
+  title: string
+  intro?: string
+  verb: string
+  danger?: boolean
+  preview: () => Promise<ChangeResult>
+  apply: () => Promise<ChangeResult>
+  /** What the caller loses, beyond what the plan says. */
+  lost?: () => Promise<string[]>
+  done: string
+  after?: () => void
+}
+
+export function propose(change: Change) { openDialog(PlanDialog, { change }) }
+
+async function direct(work: Promise<unknown>, done: string, after?: () => void) {
+  try {
+    await work
+    notify(done)
+    after?.()
+  } catch (e) {
+    notifyError(e)
+  }
+}
+
+export async function lostWith(name: string): Promise<string[]> {
+  let env: Status
+  try {
+    env = await api.environment(name)
+  } catch {
+    return [] // the plan still says what is lost
+  }
+  const data = Object.entries(env.data_bytes).map(([d, n]) => `${d} data, ${bytes(n)}`)
+  return data
+}
+
+/** Starts an action. Plans are shown first wherever the API offers one. */
+export function act(
+  action: EnvAction, env: Summary, opts: { component?: string; revision?: number; after?: () => void } = {},
+): void {
+  const { name } = env
+  const { component, revision, after } = opts
+  switch (action) {
+    case 'start':
+      void direct(api.start(name), `Starting ${name}.`, after)
+      return
+    case 'stop':
+      void direct(api.stop(name), `Stopping ${name}. Its data stays.`, after)
+      return
+    case 'redeploy':
+      return propose({
+        title: component ? `Redeploy ${component} in ${name}?` : `Redeploy ${name}?`,
+        intro: component
+          ? 'Its container is recreated on the current revision. It is briefly unavailable. The data stays.'
+          : 'Every container is recreated on the current revision. The environment is briefly unavailable. The data stays.',
+        verb: component ? `Redeploy ${component}` : 'Redeploy all',
+        preview: () => api.redeploy(name, { component, dry_run: true }),
+        apply: () => api.redeploy(name, { component }),
+        done: `Redeploying ${component ?? name}.`, after,
+      })
+    case 'refresh':
+      return propose({
+        title: `Refresh the baseline of ${name}?`,
+        intro: 'Components without an override move to the newest set of main images that passed together.',
+        verb: 'Refresh baseline',
+        preview: () => api.refresh(name, true),
+        apply: () => api.refresh(name),
+        done: `Refreshing the baseline of ${name}.`, after,
+      })
+    case 'rollback':
+      return propose({
+        title: `Roll ${name} back to revision ${revision}?`,
+        intro: `A new revision is made with the commits and settings of revision ${revision}. The history stays.`,
+        verb: `Roll back to ${revision}`,
+        preview: () => api.rollback(name, revision!, true),
+        apply: () => api.rollback(name, revision!),
+        done: `Rolling ${name} back to revision ${revision}.`, after,
+      })
+    case 'reset-data':
+      return propose({
+        title: `Reset the data of ${name}?`,
+        intro: 'Databases and the message broker’s vhost are dropped and created again. Then migrate, bootstrap and seed run.',
+        verb: 'Reset data', danger: true,
+        preview: () => api.resetData(name, { dry_run: true }),
+        apply: () => api.resetData(name, { confirm: true }),
+        lost: () => lostWith(name),
+        done: `Resetting the data of ${name}.`, after,
+      })
+    case 'destroy':
+      return propose({
+        title: `Destroy ${name}?`,
+        intro: 'This cannot be undone. Logs and history stay readable until their retention ends.',
+        verb: `Destroy ${name}`, danger: true,
+        preview: () => api.destroy(name, { dry_run: true }),
+        apply: () => api.destroy(name, { confirm: true }),
+        lost: async () => [
+          ...(await lostWith(name)),
+          ...Object.values(env.urls).filter(httpUrl).map((u) => `The address ${new URL(u).host}`),
+        ],
+        done: `Destroying ${name}.`, after,
+      })
+    case 'extend':
+      return openDialog(ExtendDialog, { env, after })
+    case 'owners':
+      return openDialog(OwnersDialog, { env, after })
+    default:
+      throw new Error(`${action} has its own place in the environment view`)
+  }
+}
+
+export const isMine = (env: Summary) => canOwn(env.owner, me.value.identity)

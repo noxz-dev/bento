@@ -1,0 +1,346 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"maps"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"bento/internal/core"
+)
+
+func (c *call) catalog() error {
+	if _, err := c.parse(0, 0); err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	cat, err := cl.Catalog(c.ctx, nobody)
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(cat)
+		return nil
+	}
+	var rows [][]string
+	for _, name := range slices.Sorted(maps.Keys(cat.Components)) {
+		d := cat.Components[name]
+		kind := string(d.Kind)
+		if d.Stage != "" {
+			kind += " (" + string(d.Stage) + ")"
+		}
+		if d.Scope == core.ScopeShared {
+			kind = "shared service"
+		}
+		l := cat.Limits[name]
+		rows = append(rows, []string{name, kind, orDash(string(d.Repository)), orDash(strings.Join(slices.Sorted(maps.Keys(d.Needs.Dependencies)), ", ")), size(l.Reserve) + " / " + size(l.Memory)})
+	}
+	c.table([]string{"COMPONENT", "KIND", "REPOSITORY", "NEEDS", "MEMORY (RESERVED / LIMIT)"}, rows)
+	c.say("")
+	rows = nil
+	for _, name := range slices.Sorted(maps.Keys(cat.Dependencies)) {
+		d := cat.Dependencies[name]
+		var modes []string
+		for _, m := range d.Modes {
+			modes = append(modes, string(m))
+		}
+		rows = append(rows, []string{name, string(d.Engine), d.Image, strings.Join(modes, ", ")})
+	}
+	c.table([]string{"DEPENDENCY", "ENGINE", "IMAGE", "MODES"}, rows)
+	return nil
+}
+
+func (c *call) hostList() error {
+	if _, err := c.parse(0, 0); err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	view, err := cl.Capacity(c.ctx, nobody)
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(view)
+		return nil
+	}
+	var rows [][]string
+	for _, h := range view.Hosts {
+		state := "connected"
+		if !h.Connected {
+			state = "last seen " + since(h.LastHeartbeat)
+		}
+		if h.Draining {
+			state += ", draining"
+		}
+		rows = append(rows, []string{string(h.ID), state, size(h.Reserved) + " of " + size(h.Capacity), size(h.MemoryUsed) + " of " + size(h.MemoryTotal), size(h.DiskFree), strconv.Itoa(len(h.Environments)), h.Version})
+	}
+	c.table([]string{"HOST", "STATE", "RESERVED", "USED", "DISK FREE", "ENVIRONMENTS", "VERSION"}, rows)
+	if len(view.Queue) > 0 {
+		c.say("")
+		for i, e := range view.Queue {
+			c.say("%d. %s waits for memory", i+1, e.Name)
+		}
+	}
+	return nil
+}
+
+// done prints what an admin command did.
+func (c *call) done(err error, format string, a ...any) error {
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(map[string]bool{"ok": true})
+		return nil
+	}
+	c.say(format, a...)
+	return nil
+}
+
+func (c *call) hostDrain() error {
+	undo := c.flags.Bool("undo", false, "place environments on it again")
+	args, err := c.parse(1, 1)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	err = cl.DrainHost(c.ctx, nobody, core.HostID(args[0]), !*undo)
+	if *undo {
+		return c.done(err, "%s takes environments again.", args[0])
+	}
+	return c.done(err, "%s takes no new environments. bento host ls shows what still runs there.", args[0])
+}
+
+func (c *call) hostRemove() error {
+	c.confirmFlag()
+	args, err := c.parse(1, 1)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	if err := c.confirm("Forget the host " + args[0] + "? Its environments move to other hosts."); err != nil {
+		return err
+	}
+	return c.done(cl.RemoveHost(c.ctx, nobody, core.HostID(args[0])), "%s is removed.", args[0])
+}
+
+func (c *call) tokenList() error {
+	if _, err := c.parse(0, 0); err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	tokens, err := cl.Tokens(c.ctx, nobody)
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(tokens)
+		return nil
+	}
+	var rows [][]string
+	for _, t := range tokens {
+		rows = append(rows, []string{t.ID, t.Purpose, t.Identity.String(), orDash(t.Identity.Responsible), since(t.CreatedAt), until(t.ExpiresAt)})
+	}
+	c.table([]string{"ID", "PURPOSE", "IDENTITY", "RESPONSIBLE", "CREATED", "EXPIRES"}, rows)
+	return nil
+}
+
+func (c *call) tokenCreate() error {
+	ttl := c.flags.Duration("ttl", 0, "how long it is valid; the server decides when left out")
+	responsible := c.flags.String("responsible", "", "`person` behind an agent; you when left out")
+	args, err := c.parse(2, 2)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	res, err := cl.CreateToken(c.ctx, nobody, core.TokenRequest{Kind: core.IdentityKind(args[0]), ID: args[1], Responsible: *responsible, TTL: core.Duration(*ttl)})
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(res)
+		return nil
+	}
+	fmt.Fprintf(c.Err, "Token for %s, valid %s. It is shown only now.\n", clean(res.Info.Identity.String()), validity(res.Info.ExpiresAt))
+	c.say("%s", res.Token)
+	return nil
+}
+
+func validity(t *time.Time) string {
+	if t == nil {
+		return "until it is revoked"
+	}
+	return "for " + span(time.Until(*t))
+}
+
+func (c *call) tokenRemove() error {
+	args, err := c.parse(1, 1)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	return c.done(cl.DeleteToken(c.ctx, nobody, args[0]), "Token %s is revoked.", args[0])
+}
+
+func (c *call) secretList() error {
+	if _, err := c.parse(0, 0); err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	secrets, err := cl.Secrets(c.ctx, nobody)
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(secrets)
+		return nil
+	}
+	var rows [][]string
+	for _, s := range secrets {
+		rows = append(rows, []string{s.Name, orDash(strings.Join(s.Grants, ", ")), since(s.UpdatedAt), s.UpdatedBy})
+	}
+	c.table([]string{"NAME", "COMPONENTS", "CHANGED", "BY"}, rows)
+	return nil
+}
+
+func (c *call) secretSet() error {
+	grants := c.flags.String("grant", "", "`components` that may use it, separated by commas")
+	args, err := c.parse(1, 1)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	value, err := c.readSecret("Value of " + args[0] + ":")
+	if err != nil {
+		return err
+	}
+	if value == "" {
+		return core.Errorf(core.ReasonInvalidRequest, "the value is empty")
+	}
+	req := core.SecretRequest{Value: value, Grants: []string{}}
+	for g := range strings.SplitSeq(*grants, ",") {
+		if g = strings.TrimSpace(g); g != "" {
+			req.Grants = append(req.Grants, g)
+		}
+	}
+	return c.done(cl.SetSecret(c.ctx, nobody, args[0], req), "%s is set. Components that may use it: %s.", args[0], orDash(strings.Join(req.Grants, ", ")))
+}
+
+// readSecret never takes a value from the command line, where every process on
+// the machine and the shell history could read it.
+func (c *call) readSecret(prompt string) (string, error) {
+	if !c.Interactive {
+		raw, err := io.ReadAll(io.LimitReader(c.In, 1<<20))
+		return strings.TrimRight(string(raw), "\r\n"), err
+	}
+	if echo(false) == nil {
+		defer func() { _ = echo(true); fmt.Fprintln(c.Err) }()
+	}
+	return c.ask(prompt)
+}
+
+func (c *call) secretRemove() error {
+	c.confirmFlag()
+	args, err := c.parse(1, 1)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	if err := c.confirm("Delete the secret " + args[0] + "? Components that need it stop deploying."); err != nil {
+		return err
+	}
+	return c.done(cl.DeleteSecret(c.ctx, nobody, args[0]), "%s is deleted.", args[0])
+}
+
+func (c *call) egressList() error {
+	if _, err := c.parse(0, 0); err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	calls, err := cl.RefusedEgress(c.ctx, nobody)
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(calls)
+		return nil
+	}
+	if len(calls) == 0 {
+		c.say("No outbound call was refused.")
+		return nil
+	}
+	var rows [][]string
+	for _, r := range calls {
+		rows = append(rows, []string{r.Env, net.JoinHostPort(r.Host, strconv.Itoa(r.Port)), strconv.Itoa(r.Count), since(r.Last)})
+	}
+	c.table([]string{"ENVIRONMENT", "HOST", "CALLS", "LAST"}, rows)
+	return nil
+}
+
+func (c *call) egressAllow() error  { return c.egress(false) }
+func (c *call) egressRevoke() error { return c.egress(true) }
+
+func (c *call) egress(remove bool) error {
+	private := new(bool)
+	if !remove {
+		private = c.flags.Bool("private", false, "the host may have a private address")
+	}
+	args, err := c.parse(2, 2)
+	if err != nil {
+		return err
+	}
+	req := core.EgressRequest{Component: args[0], Host: args[1], Private: *private, Remove: remove}
+	if host, port, err := net.SplitHostPort(args[1]); err == nil {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return c.wrong("%q is not a port", port)
+		}
+		req.Host, req.Port = host, n
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	verb := "may call"
+	if remove {
+		verb = "may no longer call"
+	}
+	return c.done(cl.AllowEgress(c.ctx, nobody, req), "%s %s %s.", args[0], verb, args[1])
+}

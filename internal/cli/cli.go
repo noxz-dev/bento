@@ -1,0 +1,399 @@
+// Package cli is the command line of Bento: the client for people and pipelines,
+// and the commands that set up a server.
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"syscall"
+
+	"bento/internal/api/wire"
+	"bento/internal/core"
+	"bento/internal/runner"
+)
+
+// Version is set by the linker.
+var Version = "dev"
+
+// The bodies of the three service commands are set by package main, so that this
+// package does not depend on the whole program. They receive the arguments after
+// the command's name.
+var (
+	Serve  = missing("serve")
+	Runner = missing("runner")
+	Gate   = missing("gate")
+)
+
+func missing(name string) func(context.Context, []string) error {
+	return func(context.Context, []string) error {
+		return core.Errorf(core.ReasonInternal, "this build of bento has no %s command", name)
+	}
+}
+
+// Main runs one command and returns the exit code: 0 when it did what was asked,
+// 1 when it failed, 2 for a wrong command line, 3 when a wait ran out of time.
+func Main(args []string) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	dir, err := os.Getwd()
+	if err != nil {
+		dir = "."
+	}
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		configDir = dir
+	}
+	app := &App{
+		In: os.Stdin, Out: os.Stdout, Err: os.Stderr, Dir: dir, ConfigDir: filepath.Join(configDir, "bento"), Root: "/",
+		Getenv: os.Getenv, GOOS: runtime.GOOS, Interactive: isTerminal(os.Stdin), Terminal: isTerminal(os.Stdout),
+		Exec: runCommand, OpenBrowser: openBrowser, Euid: os.Geteuid(), Docker: runner.CLI{}, Lookup: net.DefaultResolver.LookupHost,
+	}
+	return app.Run(ctx, args)
+}
+
+// App is everything a command touches outside the API, so tests can replace it.
+type App struct {
+	In          io.Reader
+	Out, Err    io.Writer
+	Dir         string // working directory
+	ConfigDir   string // the person's settings
+	Root        string // where /etc and /var are, for install and doctor
+	Getenv      func(string) string
+	GOOS        string
+	Euid        int
+	Interactive bool // someone can answer questions
+	Terminal    bool // output is read by a person
+	Exec        func(ctx context.Context, dir, name string, args ...string) (string, error)
+	OpenBrowser func(ctx context.Context, url string) error
+	Docker      runner.Docker
+	Lookup      func(ctx context.Context, host string) ([]string, error)
+}
+
+// path places an absolute path of the server below Root.
+func (a *App) path(p string) string { return filepath.Join(a.Root, p) }
+
+// echo switches whether the terminal shows what is typed.
+func echo(on bool) error {
+	mode := "-echo"
+	if on {
+		mode = "echo"
+	}
+	cmd := exec.Command("stty", mode)
+	cmd.Stdin = os.Stdin
+	return cmd.Run()
+}
+
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	null, err := os.Stat(os.DevNull) // a character device too
+	return err != nil || !os.SameFile(info, null)
+}
+
+// runCommand returns the trimmed output of a command. Its error output becomes the error.
+func runCommand(ctx context.Context, dir, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if e, ok := errors.AsType[*exec.ExitError](err); ok && len(e.Stderr) > 0 {
+		return "", fmt.Errorf("%s: %s", name, strings.TrimSpace(string(e.Stderr)))
+	}
+	return strings.TrimSpace(string(out)), err
+}
+
+type command struct {
+	name    string // one or two words
+	args    string
+	summary string
+	run     func(c *call) error
+}
+
+func commands() []command {
+	return []command{
+		{"up", "[environment]", "Create or join an environment from this checkout", (*call).up},
+		{"ls", "", "List environments", (*call).ls},
+		{"logs", "<environment> <component>", "Print a component's log", (*call).logs},
+		{"rm", "<environment>", "Remove an environment and its data", (*call).rm},
+		{"describe", "<environment>", "Show state, components, addresses and the test login", (*call).describe},
+		{"wait", "<environment>", "Wait until an environment is ready or has failed", (*call).wait},
+		{"redeploy", "<environment> [component]", "Recreate one component or all", (*call).redeploy},
+		{"refresh", "<environment>", "Move the baseline to the newest verified main", (*call).refresh},
+		{"rollback", "<environment> <revision>", "Return to an earlier revision", (*call).rollback},
+		{"stop", "<environment>", "Stop the containers and keep the data", (*call).stop},
+		{"start", "<environment>", "Start a stopped environment", (*call).start},
+		{"reset-data", "<environment>", "Drop and rebuild the databases", (*call).resetData},
+		{"extend", "<environment> <duration>", "Move the expiry, for example by 24h", (*call).extend},
+		{"job run", "<environment> <job>", "Run a job, such as the end-to-end tests", (*call).jobRun},
+		{"job ls", "<environment>", "List job runs", (*call).jobList},
+		{"catalog", "", "List components and dependencies", (*call).catalog},
+
+		{"host ls", "", "List hosts with their memory", (*call).hostList},
+		{"host drain", "<host>", "Stop placing environments on a host", (*call).hostDrain},
+		{"host rm", "<host>", "Forget a host", (*call).hostRemove},
+		{"token ls", "", "List tokens", (*call).tokenList},
+		{"token create", "<agent|pipeline|runner> <name>", "Create a token and print it once", (*call).tokenCreate},
+		{"token rm", "<id>", "Revoke a token", (*call).tokenRemove},
+		{"secret ls", "", "List secret names and who may use them", (*call).secretList},
+		{"secret set", "<name>", "Set a secret; the value is read from standard input", (*call).secretSet},
+		{"secret rm", "<name>", "Delete a secret", (*call).secretRemove},
+		{"egress ls", "", "List outbound calls that were refused", (*call).egressList},
+		{"egress allow", "<component|*> <host[:port]>", "Allow a component to call a host", (*call).egressAllow},
+		{"egress revoke", "<component|*> <host[:port]>", "Take that back", (*call).egressRevoke},
+
+		{"login", "[server]", "Sign in through the browser", (*call).login},
+		{"logout", "", "Forget the login on this machine", (*call).logout},
+		{"mcp", "", "Offer the Bento tools to a coding agent over standard input and output", (*call).mcp},
+		{"lint", "[directory]", "Check the .bento folder of a repository", (*call).lint},
+		{"init", "", "Draft the config and catalog, or the .bento folder inside a repository", (*call).init},
+		{"doctor", "", "Check the installation and name the fix for each problem", (*call).doctor},
+		{"install", "", "Create the systemd units on this server", (*call).install},
+		{"admin-link", "", "Print a new one-time sign-in link for the admin", (*call).adminLink},
+		{"runner join", "<server>", "Register this machine as a host", (*call).runnerJoin},
+		{"version", "", "Print the version", (*call).version},
+	}
+}
+
+type call struct {
+	*App
+	ctx    context.Context
+	cmd    command
+	args   []string
+	flags  *flag.FlagSet
+	json   bool
+	yes    bool
+	server string
+}
+
+var errUsage = errors.New("wrong command line")
+
+// exitError ends the command with a code when everything is printed already.
+type exitError int
+
+func (e exitError) Error() string { return fmt.Sprintf("exit %d", int(e)) }
+
+func (a *App) Run(ctx context.Context, args []string) int {
+	if len(args) == 0 || slices.Contains([]string{"help", "-h", "--help"}, args[0]) {
+		a.usage()
+		return 0
+	}
+	switch args[0] {
+	case "serve", "runner", "gate":
+		if len(args) > 1 && args[1] == "join" {
+			break
+		}
+		body := map[string]func(context.Context, []string) error{"serve": Serve, "runner": Runner, "gate": Gate}[args[0]]
+		return a.finish(ctx, body(ctx, args[1:]), false)
+	}
+	cmd, rest, ok := find(args)
+	if !ok {
+		fmt.Fprintf(a.Err, "bento: unknown command %q. Run bento help.\n", strings.Join(args[:min(2, len(args))], " "))
+		return 2
+	}
+	c := &call{App: a, ctx: ctx, cmd: cmd, args: rest, flags: flag.NewFlagSet(cmd.name, flag.ContinueOnError)}
+	c.flags.SetOutput(io.Discard)
+	c.flags.BoolVar(&c.json, "json", false, "print JSON")
+	c.flags.StringVar(&c.server, "server", "", "address of the Bento server")
+	return a.finish(ctx, cmd.run(c), c.json)
+}
+
+func find(args []string) (command, []string, bool) {
+	for words := min(2, len(args)); words > 0; words-- {
+		name := strings.Join(args[:words], " ")
+		for _, c := range commands() {
+			if c.name == name {
+				return c, args[words:], true
+			}
+		}
+	}
+	if len(args) == 1 || strings.HasPrefix(args[1], "-") { // "bento host" is "bento host ls"
+		for _, c := range commands() {
+			if c.name == args[0]+" ls" {
+				return c, args[1:], true
+			}
+		}
+	}
+	return command{}, nil, false
+}
+
+func (a *App) finish(ctx context.Context, err error, asJSON bool) int {
+	if err == nil {
+		return 0
+	}
+	if code, ok := errors.AsType[exitError](err); ok {
+		return int(code)
+	}
+	if errors.Is(err, errUsage) {
+		return 2
+	}
+	if ctx.Err() != nil {
+		fmt.Fprintln(a.Err, "bento: interrupted")
+		return 130
+	}
+	e, known := errors.AsType[*core.Error](err)
+	if asJSON {
+		body := wire.Of(err)
+		if !known {
+			body.Message = err.Error()
+		}
+		a.printJSON(wire.ErrorBody{Error: body})
+		return 1
+	}
+	if !known {
+		fmt.Fprintln(a.Err, "bento:", clean(err.Error()))
+		return 1
+	}
+	msg := e.Message
+	if e.Component != "" && !strings.Contains(msg, e.Component) {
+		msg = e.Component + ": " + msg
+	}
+	if e.Cause != nil {
+		msg += ": " + e.Cause.Error()
+	}
+	fmt.Fprintf(a.Err, "bento: %s\n", clean(msg))
+	for _, m := range e.Missing {
+		fmt.Fprintf(a.Err, "  %s\n", clean(m))
+	}
+	if e.Reason != core.ReasonInternal {
+		fmt.Fprintln(a.Err, e.Reason.Info().Hint)
+	}
+	return 1
+}
+
+func (a *App) usage() {
+	fmt.Fprint(a.Out, "Bento runs feature environments.\n\nUsage: bento <command> [flags]\n\n")
+	rows := [][]string{}
+	for _, c := range commands() {
+		rows = append(rows, []string{"  " + strings.TrimSpace(c.name+" "+c.args), c.summary})
+	}
+	a.table(nil, rows)
+	fmt.Fprint(a.Out, "\nServer roles: bento serve, bento runner, bento gate.\nEvery command takes --json, --server and --help.\nBENTO_SERVER and BENTO_TOKEN replace the login, for pipelines and agents.\n")
+}
+
+// parse reads flags and arguments in any order and checks how many there are.
+func (c *call) parse(least, most int) ([]string, error) {
+	var out []string
+	rest := c.args
+	for {
+		if err := c.flags.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				c.help(c.Out)
+				return nil, exitError(0)
+			}
+			return nil, c.wrong("%s", err)
+		}
+		rest = c.flags.Args()
+		if len(rest) == 0 {
+			break
+		}
+		if n := len(c.args) - len(rest); n > 0 && c.args[n-1] == "--" {
+			out = append(out, rest...)
+			break
+		}
+		out, rest = append(out, rest[0]), rest[1:]
+	}
+	switch {
+	case len(out) < least:
+		return nil, c.wrong("an argument is missing")
+	case len(out) > most:
+		return nil, c.wrong("unexpected argument %q", out[most])
+	}
+	return out, nil
+}
+
+func (c *call) wrong(format string, a ...any) error {
+	fmt.Fprintf(c.Err, "bento %s: %s\n\n", c.cmd.name, fmt.Sprintf(format, a...))
+	c.help(c.Err)
+	return errUsage
+}
+
+func (c *call) help(w io.Writer) {
+	fmt.Fprintf(w, "%s.\n\nUsage: bento %s [flags]\n\n", c.cmd.summary, strings.TrimSpace(c.cmd.name+" "+c.cmd.args))
+	c.flags.VisitAll(func(f *flag.Flag) {
+		value, usage := flag.UnquoteUsage(f)
+		line := "  --" + f.Name
+		if value != "" {
+			line += " " + value
+		}
+		if f.DefValue != "" && f.DefValue != "false" && f.DefValue != "0" && f.DefValue != "0s" {
+			usage += " (default " + f.DefValue + ")"
+		}
+		fmt.Fprintf(w, "%-26s %s\n", line, usage)
+	})
+}
+
+// confirmFlag adds --yes; confirm asks unless it was given.
+func (c *call) confirmFlag() { c.flags.BoolVar(&c.yes, "yes", false, "do not ask") }
+
+func (c *call) confirm(question string) error {
+	if c.yes {
+		return nil
+	}
+	if !c.Interactive || c.json {
+		return core.Errorf(core.ReasonConfirmNeeded, "%s Add --yes to do it without a question", question)
+	}
+	answer, err := c.ask(question + " [y/N]")
+	if err != nil {
+		return err
+	}
+	if a := strings.ToLower(answer); a != "y" && a != "yes" {
+		fmt.Fprintln(c.Err, "Nothing was changed.")
+		return exitError(1)
+	}
+	return nil
+}
+
+// ask prints a question and reads one line. It reads byte by byte, because later
+// questions and values come from the same input.
+func (a *App) ask(question string) (string, error) {
+	fmt.Fprint(a.Err, question+" ")
+	var line []byte
+	buf := make([]byte, 1)
+	for {
+		n, err := a.In.Read(buf)
+		if n == 1 {
+			if buf[0] == '\n' {
+				break
+			}
+			line = append(line, buf[0])
+		}
+		if errors.Is(err, io.EOF) && len(line) > 0 {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("read the answer: %w", err)
+		}
+	}
+	return strings.TrimSpace(string(line)), nil
+}
+
+func (a *App) printJSON(v any) {
+	enc := json.NewEncoder(a.Out)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
+
+func (c *call) version() error {
+	if _, err := c.parse(0, 0); err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(map[string]string{"version": Version})
+		return nil
+	}
+	fmt.Fprintln(c.Out, "bento", Version)
+	return nil
+}

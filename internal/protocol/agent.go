@@ -1,0 +1,197 @@
+package protocol
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"sync"
+	"time"
+
+	"bento/internal/core"
+)
+
+const (
+	heartbeatEvery = 10 * time.Second
+	stateEvery     = 30 * time.Second
+	stateAtMost    = time.Second
+	backoffMin     = time.Second
+	backoffMax     = 30 * time.Second
+	reportTimeout  = 20 * time.Second
+)
+
+// Agent is the runner end: it keeps both connections up, reports to control
+// and answers its calls with Runner. A simulated runner uses it as well.
+type Agent struct {
+	Session string // unique per process
+	Dial    func(ctx context.Context, kind string) (net.Conn, error)
+	Runner  core.Runner
+	Info    func(ctx context.Context) core.HostInfo
+	// State is the current report. An error means it is not known yet and skips the report.
+	State func(ctx context.Context) (core.StateReport, error)
+	// Changed signals that State has something new.
+	Changed <-chan struct{}
+	// OnLink is called when a connection is up (err nil) and when it, or an attempt, failed.
+	OnLink func(kind string, err error)
+
+	mu   sync.Mutex
+	data *Session
+}
+
+// Run connects and reconnects until ctx ends.
+func (a *Agent) Run(ctx context.Context) error {
+	var wg sync.WaitGroup
+	wg.Go(func() { a.keep(ctx, KindControl, a.control) })
+	wg.Go(func() { a.keep(ctx, KindData, a.dataLink) })
+	wg.Wait()
+	return ctx.Err()
+}
+
+// ErrNoData is returned by SendLogs while there is no data connection.
+var ErrNoData = errors.New("no data connection to control")
+
+// SendLogs archives lines at the control process. from is the number of lines
+// of this instance sent before.
+func (a *Agent) SendLogs(ctx context.Context, inst core.LogInstance, from int64, lines []core.LogLine) error {
+	a.mu.Lock()
+	s := a.data
+	a.mu.Unlock()
+	if s == nil {
+		return ErrNoData
+	}
+	return s.Call(ctx, MethodLogChunk, LogChunk{From: from, Instance: inst, Lines: lines}, nil)
+}
+
+func (a *Agent) keep(ctx context.Context, kind string, run func(context.Context, *Session) error) {
+	wait := backoffMin
+	for ctx.Err() == nil {
+		started := time.Now()
+		err := a.once(ctx, kind, run)
+		if ctx.Err() != nil {
+			return
+		}
+		a.report(kind, err)
+		if time.Since(started) > backoffMax {
+			wait = backoffMin
+		}
+		slog.Warn("connection to control ended", "kind", kind, "error", err, "retry_in", wait)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+		}
+		wait = min(wait*2, backoffMax)
+	}
+}
+
+func (a *Agent) report(kind string, err error) {
+	if a.OnLink != nil {
+		a.OnLink(kind, err)
+	}
+}
+
+func (a *Agent) once(ctx context.Context, kind string, run func(context.Context, *Session) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	dialCtx, dialCancel := context.WithTimeout(ctx, reportTimeout)
+	conn, err := a.Dial(dialCtx, kind)
+	dialCancel()
+	if err != nil {
+		return err
+	}
+	s := Server(conn)
+	defer s.Close()
+	stop := context.AfterFunc(ctx, s.Close)
+	defer stop()
+	var w Welcome
+	if err := a.call(ctx, s, MethodHello, Hello{a.Info(ctx), a.Session}, &w); err != nil {
+		return err
+	}
+	a.report(kind, nil)
+	return run(ctx, s)
+}
+
+func (a *Agent) call(ctx context.Context, s *Session, method string, in, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, reportTimeout)
+	defer cancel()
+	return s.Call(ctx, method, in, out)
+}
+
+func (a *Agent) control(ctx context.Context, s *Session) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel(nil)
+	wg.Go(func() { cancel(a.heartbeats(ctx, s)) })
+	wg.Go(func() { cancel(a.states(ctx, s)) })
+	err := s.Serve(ctx, map[string]Handler{
+		MethodApply:  Unary(a.Runner.Apply),
+		MethodRunJob: Unary(a.Runner.RunJob),
+		MethodStop: Unary(func(ctx context.Context, p ProjectName) (struct{}, error) {
+			return struct{}{}, a.Runner.Stop(ctx, p.Project)
+		}),
+		MethodRemove: Unary(func(ctx context.Context, p ProjectName) (struct{}, error) {
+			return struct{}{}, a.Runner.Remove(ctx, p.Project)
+		}),
+		MethodProjects: Unary(func(ctx context.Context, _ struct{}) ([]core.ProjectState, error) {
+			return a.Runner.Projects(ctx)
+		}),
+	})
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return err
+}
+
+func (a *Agent) dataLink(ctx context.Context, s *Session) error {
+	a.mu.Lock()
+	a.data = s
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.data = nil
+		a.mu.Unlock()
+	}()
+	return s.Serve(ctx, map[string]Handler{
+		MethodLogs: Unary(a.Runner.Logs),
+		MethodOpenStream: Pipe(func(ctx context.Context, o OpenStream) (net.Conn, error) {
+			return a.Runner.OpenStream(ctx, o.Env, o.Service, o.Port)
+		}),
+	})
+}
+
+func (a *Agent) heartbeats(ctx context.Context, s *Session) error {
+	t := time.NewTicker(heartbeatEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+			if err := a.call(ctx, s, MethodHeartbeat, a.Info(ctx), nil); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (a *Agent) states(ctx context.Context, s *Session) error {
+	for {
+		if report, err := a.State(ctx); err != nil {
+			slog.Warn("state is not known", "error", err)
+		} else if err := a.call(ctx, s, MethodState, report, nil); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(stateAtMost):
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-a.Changed:
+		case <-time.After(stateEvery - stateAtMost):
+		}
+	}
+}

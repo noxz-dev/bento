@@ -1,0 +1,242 @@
+// Package auth decides who a request comes from. Service implements
+// core.Authenticator for the control hostname and for environment hostnames.
+//
+// A person signs in on the control hostname only: with a one-time admin link,
+// with OpenID Connect, or through the platform's shared authentication service.
+// The browser then holds an opaque session token in a host-only cookie. An
+// environment's hostname gets a session of its own through a one-time code, so
+// no cookie is ever valid on two hostnames.
+package auth
+
+import (
+	"crypto/rand"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"bento/internal/config"
+	"bento/internal/core"
+)
+
+const (
+	sessionTTL      = 12 * time.Hour
+	adminSessionTTL = 30 * 24 * time.Hour // the only way to renew it is a command on the server
+	envSessionTTL   = 8 * time.Hour
+	codeTTL         = time.Minute
+	loginTTL        = 24 * time.Hour
+	signInTTL       = 10 * time.Minute
+)
+
+// EnvPath is reserved on every environment hostname. Requests below it are
+// answered by Bento and never reach the environment.
+const EnvPath = "/.bento/"
+
+type Options struct {
+	Config *config.Config
+	Store  TokenStore
+	// Central is needed for auth.kind shared.
+	Central func() core.Catalog
+	// SharedURL says where the control process reaches a shared service. Default:
+	// its url, else the address managed servers publish on and the service's port.
+	SharedURL func(name string, d core.Descriptor) string
+	Rand      io.Reader    // default crypto/rand
+	HTTP      *http.Client // for the identity provider and the shared service
+	Log       *slog.Logger
+}
+
+// method is one way to sign in on the control hostname.
+type method interface {
+	begin(w http.ResponseWriter, r *http.Request, returnTo string)
+	register(mux *http.ServeMux)
+}
+
+type Service struct {
+	Sites
+	Tokens  *Tokens
+	cfg     *config.Config
+	rand    io.Reader
+	log     *slog.Logger
+	method  method
+	shared  *shared // nil unless auth.kind is shared
+	handler http.Handler
+}
+
+func New(o Options) (*Service, error) {
+	if o.Rand == nil {
+		o.Rand = rand.Reader
+	}
+	if o.HTTP == nil {
+		o.HTTP = &http.Client{Timeout: 10 * time.Second}
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	s := &Service{Sites: SitesOf(o.Config), Tokens: NewTokens(o.Store, o.Rand), cfg: o.Config, rand: o.Rand, log: o.Log}
+	switch o.Config.Auth.Kind {
+	case "oidc":
+		secret, err := config.Secret(o.Config.Auth.ClientSecretFile, "")
+		if err != nil {
+			return nil, core.Wrap(core.ReasonInternal, err, "read auth.client_secret_file")
+		}
+		s.method = &oidcMethod{Service: s, secret: secret, http: o.HTTP}
+	case "shared":
+		s.shared = newShared(s, o)
+		s.method = s.shared
+	default:
+		s.method = &adminLink{Service: s}
+	}
+	s.handler = s.routes()
+	return s, nil
+}
+
+// Authenticate accepts a Bento token, or the session cookie of the hostname the
+// request was sent to. With a shared authentication service it also accepts
+// whatever that service accepts.
+func (s *Service) Authenticate(r *http.Request) (core.Identity, bool, error) {
+	ctx := r.Context()
+	if token, ok := BearerToken(r); ok && strings.HasPrefix(token, TokenPrefix) {
+		return s.Tokens.Bearer(ctx, token)
+	}
+	if secret := s.cookie(r, cookieSession); secret != "" {
+		purpose, bind := s.sessionScope(Hostname(r))
+		tok, ok, err := s.Tokens.find(ctx, secret, []string{purpose}, bind...)
+		if err != nil || ok {
+			return tok.Identity, ok, err
+		}
+	}
+	if s.shared != nil {
+		return s.shared.authorize(r, "")
+	}
+	return core.Identity{}, false, nil
+}
+
+func (s *Service) sessionScope(host string) (purpose string, bind []string) {
+	if s.IsControl(host) {
+		return PurposeSession, nil
+	}
+	return purposeEnvSession, []string{host}
+}
+
+// Challenge starts the sign-in for a browser. returnTo is where it ends; an
+// address outside the installation is replaced by the start page.
+func (s *Service) Challenge(w http.ResponseWriter, r *http.Request, returnTo string) {
+	if _, _, ok := s.Environment(Hostname(r)); ok {
+		s.challengeEnv(w, r, returnTo)
+		return
+	}
+	s.method.begin(w, r, s.safeReturn(r, returnTo))
+}
+
+func (s *Service) safeReturn(r *http.Request, raw string) string {
+	u, ok := s.ReturnTo(r, raw)
+	if !ok {
+		return s.URL(r, s.Control, "/")
+	}
+	return u.String()
+}
+
+func (s *Service) Routes() http.Handler { return s.handler }
+
+func (s *Service) routes() http.Handler {
+	control := http.NewServeMux()
+	control.HandleFunc("GET /auth/login", s.signIn)
+	control.HandleFunc("POST /auth/logout", s.signOut)
+	control.HandleFunc("GET /auth/signed-out", func(w http.ResponseWriter, r *http.Request) {
+		WritePage(w, http.StatusOK, Page{Title: "Signed out", Lead: "Your Bento session has ended on this browser.", Links: []Link{{"Sign in again", "/auth/login"}}})
+	})
+	control.HandleFunc("GET /auth/env", s.issueEnvCode)
+	control.HandleFunc("GET /auth/cli", s.confirmLogin)
+	control.HandleFunc("POST /auth/cli", s.issueLoginCode)
+	control.HandleFunc("POST /auth/token", s.redeemLoginCode)
+	s.method.register(control)
+	env := http.NewServeMux()
+	env.HandleFunc("GET "+EnvPath+"auth", s.redeemEnvCode)
+
+	return sameOrigin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		host := Hostname(r)
+		if _, _, ok := s.Environment(host); ok {
+			env.ServeHTTP(w, r)
+			return
+		}
+		control.ServeHTTP(w, r)
+	}))
+}
+
+// sameOrigin refuses form posts from other hostnames. Environments are siblings
+// of the control hostname, so SameSite cookies alone do not stop them.
+func sameOrigin(next http.Handler) http.Handler {
+	p := http.NewCrossOriginProtection()
+	p.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		WritePage(w, http.StatusForbidden, Page{Title: "Request refused", Lead: "This form was sent from another site. Open the page again and retry."})
+	}))
+	return p.Handler(next)
+}
+
+func (s *Service) signIn(w http.ResponseWriter, r *http.Request) {
+	returnTo := s.safeReturn(r, r.URL.Query().Get("next"))
+	if _, ok, err := s.session(r); err == nil && ok {
+		http.Redirect(w, r, returnTo, http.StatusFound)
+		return
+	}
+	s.method.begin(w, r, returnTo)
+}
+
+// session is the browser session of the control hostname, never a bearer token.
+func (s *Service) session(r *http.Request) (core.Token, bool, error) {
+	secret := s.cookie(r, cookieSession)
+	if secret == "" {
+		return core.Token{}, false, nil
+	}
+	return s.Tokens.find(r.Context(), secret, []string{PurposeSession})
+}
+
+// openSession ends a successful sign-in on the control hostname.
+func (s *Service) openSession(w http.ResponseWriter, r *http.Request, id core.Identity, ttl time.Duration, returnTo string) {
+	secret, _, err := s.Tokens.issue(r.Context(), id, PurposeSession, ttl, false)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.setCookie(w, cookieSession, secret, ttl)
+	http.Redirect(w, r, s.safeReturn(r, returnTo), http.StatusSeeOther)
+}
+
+// signOut ends this session and the sessions it led to on environment hostnames.
+func (s *Service) signOut(w http.ResponseWriter, r *http.Request) {
+	s.clearCookie(w, cookieSession)
+	tok, ok, err := s.session(r)
+	if err == nil && ok {
+		err = s.Tokens.deleteWhere(r.Context(), func(t core.Token) bool {
+			return t.ID == tok.ID || t.Purpose == purposeEnvSession && t.Identity.Same(tok.Identity)
+		})
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	http.Redirect(w, r, "/auth/signed-out", http.StatusSeeOther)
+}
+
+// user builds the identity of a signed-in person.
+func (s *Service) user(email, name string, roles []string) core.Identity {
+	email = strings.ToLower(strings.TrimSpace(email))
+	admin := slices.Contains(roles, s.cfg.Auth.AdminRole) ||
+		slices.ContainsFunc(s.cfg.Auth.Admins, func(a string) bool { return strings.EqualFold(strings.TrimSpace(a), email) })
+	return core.Identity{Kind: core.IdentityUser, ID: email, Name: name, Admin: admin}
+}
+
+func (s *Service) fail(w http.ResponseWriter, r *http.Request, err error) {
+	s.log.WarnContext(r.Context(), "sign-in failed", "path", r.URL.Path, "error", err)
+	reason := core.ReasonOf(err)
+	page := Page{Title: "Sign-in failed", Lead: "Bento could not finish the sign-in.", Links: []Link{{"Try again", "/auth/login"}}}
+	if e, ok := errors.AsType[*core.Error](err); ok {
+		page.Lead = e.Message
+		page.Text = reason.Info().Hint
+	}
+	WritePage(w, reason.Info().HTTP, page)
+}

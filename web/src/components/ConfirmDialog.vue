@@ -1,0 +1,30 @@
+<script setup lang="ts">
+import { closeDialog, notify, useTask } from '../ui.ts'
+import AppDialog from './AppDialog.vue'
+import ErrorNotice from './ErrorNotice.vue'
+
+/** For changes the API offers no plan for. */
+const { work, done, after } = defineProps<{
+  title: string; text: string; verb: string; danger?: boolean
+  work: () => Promise<unknown>; done: string; after?: () => void
+}>()
+const task = useTask()
+async function go() {
+  await task.run(work)
+  if (task.error.value) return
+  closeDialog()
+  notify(done)
+  after?.()
+}
+</script>
+
+<template>
+  <AppDialog :title="title">
+    <p>{{ text }}</p>
+    <ErrorNotice v-if="task.error.value" :error="task.error.value" />
+    <template #footer>
+      <button type="button" class="btn" @click="closeDialog">Cancel</button>
+      <button type="button" class="btn" :class="danger ? 'danger' : 'primary'" :disabled="task.busy.value" @click="go">{{ verb }}</button>
+    </template>
+  </AppDialog>
+</template>

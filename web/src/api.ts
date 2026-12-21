@@ -1,0 +1,481 @@
+// The HTTP API as the dashboard sees it. Types mirror internal/core (ops.go,
+// environment.go, catalog.go, ports.go); docs/ARCHITECTURE.md lists the paths.
+// Go encodes an empty slice or map as null, so every answer is completed here
+// and the rest of the app never checks for it.
+
+export type Kind = 'service' | 'job'
+export type Stage = 'migrate' | 'bootstrap' | 'seed' | 'on-demand'
+export type Mode = 'shared' | 'dedicated'
+export type Role = 'owner' | 'member' | 'reader'
+export type State =
+  | 'requested' | 'resolving' | 'provisioning' | 'migrating' | 'starting' | 'ready'
+  | 'degraded' | 'stopped' | 'failed' | 'destroying' | 'destroyed'
+export type Step =
+  | 'resolve' | 'place' | 'provision' | 'render' | 'migrate' | 'bootstrap'
+  | 'start' | 'seed' | 'expose' | 'report' | 'teardown'
+export type NextAction =
+  | 'redeploy' | 'reset-data' | 'push-fix' | 'update-branch' | 'wait' | 'read-logs'
+  | 'destroy-other' | 'fix-request' | 'fix-tag' | 'ask-admin' | 'sign-in' | 'confirm'
+export type ComponentState =
+  | 'pending' | 'waiting_image' | 'starting' | 'healthy' | 'unhealthy' | 'restarting'
+  | 'exited' | 'succeeded' | 'failed' | 'stopped'
+/** Go duration text, such as "72h0m0s". */
+export type Duration = string
+/** RFC 3339. */
+export type Time = string
+
+export interface Identity {
+  kind: 'user' | 'agent' | 'pipeline' | 'runner' | 'system'
+  id: string
+  name?: string
+  admin?: boolean
+  responsible?: string
+}
+
+export interface Quota {
+  environments?: number
+  lifetime?: Duration
+  max_lifetime?: Duration
+  idle_stop?: Duration
+}
+export interface Me { identity: Identity; quota: Quota; environments: number }
+
+export interface Problem {
+  step?: Step
+  reason: string
+  message: string
+  component?: string
+  revision?: number
+  missing?: string[]
+  since: Time
+  attempts?: number
+}
+
+export interface Summary {
+  id: string
+  name: string
+  state: State
+  owner: Identity
+  role: Role
+  host?: string
+  reserved_bytes: number
+  revision: number
+  branches: Record<string, string>
+  urls: Record<string, string>
+  problem?: Problem
+  behind: string[]
+  created_at: Time
+  expires_at?: Time
+  last_used: Time
+}
+
+export interface ComponentStatus {
+  state: ComponentState
+  kind: Kind
+  commit: string
+  ref?: string
+  source: string
+  override: boolean
+  pinned?: boolean
+  behind?: number
+  descriptor_origin?: 'branch' | 'main' | 'central'
+  exit_code?: number
+  restarts?: number
+  memory_bytes?: number
+  reserve_bytes?: number
+  limit_bytes?: number
+  instance?: string
+}
+
+export interface Member {
+  repo: string
+  number: number
+  title: string
+  branch: string
+  head: string
+  author: Identity
+  url?: string
+  joined_by: 'tag' | 'comment' | 'suggestion' | 'cli'
+  state: 'open' | 'completed' | 'abandoned'
+  merge_commit?: string
+}
+
+export interface Policy {
+  auto_update: boolean
+  idle_stop_after: Duration
+  on_schema_conflict: 'ask' | 'reset'
+  seed: string
+}
+export interface Baseline { ref: string; pinned_at: Time; commits: Record<string, string> }
+export interface Login { username?: string; password?: string; token?: string; expires_at?: Time }
+
+export interface Status extends Summary {
+  step?: Step
+  reason?: string
+  message?: string
+  hint?: string
+  next_actions: NextAction[]
+  components: Record<string, ComponentStatus>
+  dependencies: Record<string, Mode>
+  applied_revision: number
+  queue_position?: number
+  waiting_for: string[]
+  members: Member[]
+  owners: Identity[]
+  policy: Policy
+  baseline: Baseline
+  logs?: string
+  previous_logs?: string
+  login?: Login
+  data_bytes: Record<string, number>
+}
+
+export interface Override { ref?: string; commit?: string; pinned?: boolean }
+export interface PolicyPatch {
+  auto_update?: boolean
+  idle_stop_after?: Duration
+  on_schema_conflict?: 'ask' | 'reset'
+  seed?: string
+}
+export interface CreateRequest {
+  name?: string
+  overrides: Record<string, Override>
+  repositories?: Record<string, string>
+  dependencies?: Record<string, Mode>
+  policy?: PolicyPatch
+  lifetime?: Duration
+  dry_run?: boolean
+}
+export interface UpdateRequest {
+  set?: Record<string, Override>
+  repositories?: Record<string, string>
+  remove?: string[]
+  dependencies?: Record<string, Mode>
+  policy?: PolicyPatch
+  confirm?: boolean
+  dry_run?: boolean
+}
+export interface RedeployRequest {
+  component?: string
+  refresh_baseline?: boolean
+  skip_job_wait?: boolean
+  dry_run?: boolean
+}
+
+export interface PlanAction { step: Step; component?: string; description: string; destructive?: boolean }
+export interface Plan {
+  actions: PlanAction[]
+  recreates: string[]
+  destructive: boolean
+  data_effect?: string
+  memory_bytes: number
+  notes: string[]
+  problems: Problem[]
+}
+export interface ChangeResult {
+  name: string
+  id?: string
+  revision?: number
+  changed: boolean
+  dry_run?: boolean
+  plan: Plan
+}
+
+export interface Pin { commit: string; ref: string; source: string; override: boolean; pinned?: boolean }
+export interface Revision {
+  env: string
+  revision: number
+  cause: { actor: string; intent: string }
+  created_at: Time
+  baseline: Baseline
+  components: Record<string, Pin>
+  dependencies: Record<string, Mode>
+  policy: Policy
+  rollback_of?: number
+}
+
+export interface BentoEvent {
+  seq: number
+  at: Time
+  env?: string
+  env_name?: string
+  type: 'state' | 'revision' | 'job' | 'action' | 'sweep' | 'admin'
+  actor: string
+  state?: State
+  step?: Step
+  reason?: string
+  revision?: number
+  message: string
+}
+export interface AuditFilter { env?: string; actor?: string; type?: string; before?: number; limit?: number }
+
+export interface LogInstance {
+  id: string
+  env: string
+  component: string
+  revision: number
+  host: string
+  started_at: Time
+  ended_at?: Time
+}
+export interface LogLine { at: Time; stream: 'stdout' | 'stderr'; text: string }
+export interface LogPage { instance: LogInstance; lines: LogLine[]; truncated: boolean }
+export interface LogsQuery { component: string; instance?: string; since?: Time; until?: Time; tail?: number }
+
+export interface JobRun {
+  id: string
+  env: string
+  component: string
+  stage: Stage
+  revision: number
+  commit: string
+  digest: string
+  actor: string
+  state: 'running' | 'succeeded' | 'failed' | 'timeout'
+  exit_code?: number
+  started_at: Time
+  finished_at?: Time
+  log_ref?: string
+  report_ref?: string
+}
+export interface RunJobRequest { component: string; commit?: string; params?: Record<string, string> }
+
+export interface Descriptor {
+  component: string
+  kind: Kind
+  repository: string
+  image?: string
+  nginx?: string
+  needs: { dependencies?: Record<string, { databases?: string[] }>; services?: string[]; shared?: string[] }
+  health?: { http?: string; port: number; timeout?: Duration }
+  expose?: { name: string; port: number; auth: 'edge' | 'self'; public_paths?: string[] }
+  egress?: { host: string; port?: number; tcp?: boolean }[]
+  scope?: 'environment' | 'shared'
+  writable_root?: boolean
+  capabilities?: string[]
+  stage?: Stage
+  timeout?: Duration
+  origin?: 'branch' | 'main' | 'central'
+}
+export interface Dependency {
+  name: string
+  engine: 'postgres' | 'mongodb' | 'clickhouse' | 'rabbitmq'
+  image: string
+  modes: Mode[]
+  ports: number[]
+  server?: { host: string; tls?: boolean }
+  memory?: string
+}
+export interface Limit { reserve_bytes: number; memory_bytes: number; cpus: number }
+export interface CatalogView {
+  components: Record<string, Descriptor>
+  dependencies: Record<string, Dependency>
+  limits: Record<string, Limit>
+  base_domain: string
+}
+
+export interface HostView {
+  id: string
+  version: string
+  docker_version: string
+  memory_total: number
+  memory_used: number
+  disk_total: number
+  disk_free: number
+  platform: boolean
+  started_at: Time
+  draining: boolean
+  connected: boolean
+  last_heartbeat: Time
+  joined_at: Time
+  capacity_bytes: number
+  reserved_bytes: number
+  limit_bytes: number
+  environments: string[]
+}
+export interface ComponentUse extends Limit { containers: number; used_max_bytes: number; used_avg_bytes: number }
+export interface SharedHealth { ok: boolean; message?: string; at: Time }
+export interface CapacityView {
+  hosts: HostView[]
+  queue: Summary[]
+  components: Record<string, ComponentUse>
+  shared: Record<string, SharedHealth>
+  max_environments: number
+  last_snapshot?: Time
+}
+
+export interface SecretInfo { name: string; grants: string[]; updated_at: Time; updated_by: string }
+export interface Token {
+  id: string
+  identity: Identity
+  purpose: string
+  one_time?: boolean
+  created_at: Time
+  expires_at?: Time
+}
+export interface TokenRequest {
+  kind: 'agent' | 'pipeline' | 'runner'
+  id: string
+  responsible?: string
+  ttl?: Duration
+}
+export interface EgressRequest { component: string; host: string; port?: number; private?: boolean; remove?: boolean }
+export interface RefusedCall { env: string; host: string; port: number; count: number; last: Time }
+export interface SweepReport { at: Time; orphans: string[]; removed: string[]; report_only: boolean; halted: boolean }
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly reason: string,
+    message: string,
+    readonly hint = '',
+    readonly missing: string[] = [],
+  ) {
+    super(message)
+  }
+}
+
+let onSignedOut = () => {}
+/** Called whenever the server says there is no valid session. */
+export function whenSignedOut(fn: () => void) { onSignedOut = fn }
+
+const base = '/api/v1'
+const enc = encodeURIComponent
+const envPath = (env: string, rest = '') => `/environments/${enc(env)}${rest}`
+
+export function query(params: object): string {
+  const q = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== '' && v !== false) q.set(k, String(v))
+  }
+  const s = q.toString()
+  return s && '?' + s
+}
+
+export async function send(method: string, path: string, body?: unknown, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers)
+  if (method !== 'GET') headers.set('X-Bento-CSRF', '1')
+  if (body !== undefined) headers.set('Content-Type', 'application/json')
+  let res: Response
+  try {
+    res = await fetch(base + path, {
+      ...init, method, headers, credentials: 'same-origin',
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+  } catch (e) {
+    if (init.signal?.aborted) throw e
+    throw new ApiError(0, 'unreachable', 'The Bento server does not answer.', 'Check your connection, then try again.')
+  }
+  if (res.ok) return res
+  if (res.status === 401) onSignedOut()
+  const err = await res.json().then((b) => b?.error, () => undefined)
+  throw new ApiError(
+    res.status,
+    err?.reason ?? 'internal',
+    err?.message ?? `The server answered with status ${res.status}.`,
+    err?.hint ?? 'Try again. If it fails again, ask an admin to read the control service log.',
+    err?.missing ?? [],
+  )
+}
+
+async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await send(method, path, body)
+  const text = await res.text()
+  return (text ? JSON.parse(text) : undefined) as T
+}
+const get = <T>(path: string) => call<T>('GET', path)
+
+const list = <T>(v: T[] | null | undefined): T[] => v ?? []
+const map = <T>(v: Record<string, T> | null | undefined): Record<string, T> => v ?? {}
+
+/** Go sorts the keys of a map. The address people want most is the one of the application itself. */
+export const mainFirst = (urls: Record<string, string>) => Object.fromEntries(
+  Object.entries(urls).sort(([a], [b]) => Number(/^(app|www|web)$/.test(b)) - Number(/^(app|www|web)$/.test(a)) || a.localeCompare(b)))
+const summary = <T extends Summary>(s: T): T => ({ ...s, branches: map(s.branches), urls: mainFirst(map(s.urls)), behind: list(s.behind) })
+const status = (s: Status): Status => ({
+  ...summary(s),
+  next_actions: list(s.next_actions),
+  components: map(s.components),
+  dependencies: map(s.dependencies),
+  waiting_for: list(s.waiting_for),
+  members: list(s.members),
+  owners: list(s.owners),
+  data_bytes: map(s.data_bytes),
+})
+const change = (c: ChangeResult): ChangeResult => ({
+  ...c,
+  plan: {
+    ...c.plan,
+    actions: list(c.plan?.actions),
+    recreates: list(c.plan?.recreates),
+    notes: list(c.plan?.notes),
+    problems: list(c.plan?.problems),
+    destructive: c.plan?.destructive ?? false,
+    memory_bytes: c.plan?.memory_bytes ?? 0,
+  },
+})
+const revision = (r: Revision): Revision => ({ ...r, components: map(r.components), dependencies: map(r.dependencies) })
+const capacity = (c: CapacityView): CapacityView => ({
+  ...c,
+  hosts: list(c.hosts).map((h) => ({ ...h, environments: list(h.environments) })),
+  queue: list(c.queue).map(summary),
+  components: map(c.components),
+  shared: map(c.shared),
+})
+const dependency = (d: Dependency): Dependency => ({ ...d, modes: list(d.modes), ports: list(d.ports) })
+const catalog = (c: CatalogView): CatalogView => ({
+  ...c,
+  components: Object.fromEntries(Object.entries(map(c.components)).map(([n, d]) => [n, { ...d, needs: d.needs ?? {} }])),
+  dependencies: Object.fromEntries(Object.entries(map(c.dependencies)).map(([n, d]) => [n, dependency(d)])),
+  limits: map(c.limits),
+})
+
+const post = (env: string, action: string, body?: object) =>
+  call<ChangeResult>('POST', envPath(env, '/' + action), body ?? {}).then(change)
+
+export const api = {
+  me: () => get<Me>('/me'),
+
+  environments: () => get<Summary[] | null>('/environments').then((l) => list(l).map(summary)),
+  environment: (env: string) => get<Status>(envPath(env)).then(status),
+  create: (req: CreateRequest) => call<ChangeResult>('POST', '/environments', req).then(change),
+  update: (env: string, req: UpdateRequest) => call<ChangeResult>('PATCH', envPath(env), req).then(change),
+  destroy: (env: string, req: { confirm?: boolean; dry_run?: boolean }) =>
+    call<ChangeResult>('DELETE', envPath(env) + query(req)).then(change),
+  redeploy: (env: string, req: RedeployRequest) => post(env, 'redeploy', req),
+  refresh: (env: string, dry_run = false) => post(env, 'refresh', { dry_run }),
+  rollback: (env: string, revision: number, dry_run = false) => post(env, 'rollback', { revision, dry_run }),
+  stop: (env: string) => post(env, 'stop'),
+  start: (env: string) => post(env, 'start'),
+  resetData: (env: string, req: { confirm?: boolean; dry_run?: boolean }) => post(env, 'reset-data', req),
+  extend: (env: string, by: Duration) => post(env, 'extend', { by }),
+  setOwners: (env: string, owners: Identity[]) => post(env, 'owners', { owners }),
+  join: (env: string, repo: string, number: number) => post(env, 'join', { repo, number }),
+
+  revisions: (env: string) => get<Revision[] | null>(envPath(env, '/revisions')).then((l) => list(l).map(revision)),
+  audit: (f: AuditFilter) => get<BentoEvent[] | null>('/audit' + query(f)).then(list),
+  logs: (env: string, q: LogsQuery) =>
+    get<LogPage>(envPath(env, '/logs') + query(q)).then((p) => ({ ...p, lines: list(p.lines) })),
+  logInstances: (env: string, component: string) =>
+    get<LogInstance[] | null>(envPath(env, '/logs/instances') + query({ component })).then(list),
+  jobs: (env: string) => get<JobRun[] | null>(envPath(env, '/jobs')).then(list),
+  runJob: (env: string, req: RunJobRequest) => call<JobRun>('POST', envPath(env, '/jobs'), req),
+  reportUrl: (env: string, id: string) => base + envPath(env, `/jobs/${enc(id)}/report`),
+  report: (env: string, id: string) => send('GET', envPath(env, `/jobs/${enc(id)}/report`)).then((r) => r.text()),
+
+  catalog: () => get<CatalogView>('/catalog').then(catalog),
+  capacity: () => get<CapacityView>('/capacity').then(capacity),
+  drainHost: (host: string, drain: boolean) => call<void>('POST', `/hosts/${enc(host)}/drain`, { drain }),
+  removeHost: (host: string) => call<void>('DELETE', `/hosts/${enc(host)}`),
+
+  secrets: () => get<SecretInfo[] | null>('/secrets').then((l) => list(l).map((s) => ({ ...s, grants: list(s.grants) }))),
+  setSecret: (name: string, value: string, grants: string[]) => call<void>('PUT', `/secrets/${enc(name)}`, { value, grants }),
+  deleteSecret: (name: string) => call<void>('DELETE', `/secrets/${enc(name)}`),
+  tokens: () => get<Token[] | null>('/tokens').then(list),
+  createToken: (req: TokenRequest) => call<{ token: string; info: Token }>('POST', '/tokens', req),
+  deleteToken: (id: string) => call<void>('DELETE', `/tokens/${enc(id)}`),
+  refusedCalls: () => get<RefusedCall[] | null>('/egress').then(list),
+  allowEgress: (req: EgressRequest) => call<void>('POST', '/egress', req),
+  confirmSweep: () => call<SweepReport>('POST', '/sweep/confirm', {}).then((r) => ({ ...r, orphans: list(r.orphans), removed: list(r.removed) })),
+  verifyBaseline: () => call<void>('POST', '/baseline/verify', {}),
+}

@@ -1,0 +1,552 @@
+package reconciler_test
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"bento/internal/core"
+	"bento/internal/reconciler/reconcilertest"
+)
+
+const gib = int64(1) << 30
+
+// bubble runs a test with a world that has one host.
+func bubble(t *testing.T, test func(t *testing.T, w *reconcilertest.World)) {
+	t.Helper()
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		w := reconcilertest.New(t)
+		w.AddHost("h1", 16*gib)
+		test(t, w)
+	})
+}
+
+func ready(t *testing.T, w *reconcilertest.World, name string, change ...func(*core.Environment)) core.EnvID {
+	t.Helper()
+	id := w.Create(name, change...)
+	w.Await(id, 5*time.Minute, core.StateReady)
+	w.Log()
+	w.Steps()
+	return id
+}
+
+func wantLog(t *testing.T, w *reconcilertest.World, want ...string) {
+	t.Helper()
+	if got := w.Log(); !slices.Equal(got, want) {
+		t.Errorf("done:\n  %s\nwant:\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+	}
+}
+
+func TestCreateRunsEveryStageInOrder(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := w.Create("shop")
+		e := w.Await(id, 5*time.Minute, core.StateReady)
+		wantLog(t, w,
+			"create", "create", // postgres and rabbitmq
+			"apply gate",
+			"job migrator", "job bootstrap",
+			"apply api web worker",
+			"job seed")
+		if got := w.Hosts["h1"].Running(id); len(got) != 4 || got["api"] != w.Git.Head("api", "main") {
+			t.Errorf("running %v", got)
+		}
+		if e.Applied.Revision != 1 || e.Applied.StartedRev != 1 || len(e.Applied.Migrations) != 1 || e.Reserved == 0 || e.Problem != nil {
+			t.Errorf("stored %+v", e)
+		}
+	})
+}
+
+func TestUpdateRecreatesOnlyWhatChanged(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		before := w.Hosts["h1"].Instances(id)
+
+		c := w.Push("web", "feature", nil)
+		w.Change(id, reconcilertest.Override("web", c))
+		w.Await(id, 5*time.Minute, core.StateReady)
+		wantLog(t, w, "apply web")
+		after := w.Hosts["h1"].Instances(id)
+		for _, name := range []string{"api", "worker", core.GateService} {
+			if before[name] != after[name] {
+				t.Errorf("%s was recreated", name)
+			}
+		}
+		if w.Hosts["h1"].Running(id)["web"] != c {
+			t.Error("web does not run the new commit")
+		}
+
+		// A migrator restarts the services on its databases, and only those.
+		c = w.Push("migrator", "feature", map[string]string{"db/002.sql": "alter"})
+		w.Change(id, reconcilertest.Override("migrator", c))
+		e := w.Await(id, 5*time.Minute, core.StateReady)
+		wantLog(t, w, "apply", "job migrator", "apply api")
+		if len(e.Applied.Migrations) != 2 {
+			t.Errorf("migrations %v", e.Applied.Migrations)
+		}
+
+		// Bootstrap and seed wait for the next data reset.
+		c = w.Push("jobs", "feature", nil)
+		w.Change(id, reconcilertest.Override("seed", c))
+		w.Await(id, 5*time.Minute, core.StateReady)
+		wantLog(t, w, "apply")
+	})
+}
+
+func TestFailedMigratorKeepsOldServices(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		before := w.Hosts["h1"].Instances(id)
+		c := w.Push("migrator", "feature", map[string]string{"db/002.sql": "broken"})
+		w.Break("migrator", c, true)
+		w.Change(id, func(e *core.Environment) {
+			reconcilertest.Override("migrator", c)(e)
+			reconcilertest.Override("api", w.Push("api", "feature", nil))(e)
+		})
+		e := w.Await(id, 5*time.Minute, core.StateFailed)
+		if p := e.Problem; p.Reason != core.ReasonJobExitNonzero || p.Step != core.StepMigrate || p.Component != "migrator" || p.Revision != 2 {
+			t.Errorf("problem %+v", p)
+		}
+		if after := w.Hosts["h1"].Instances(id); after["api"] != before["api"] {
+			t.Error("api was replaced although the migration failed")
+		}
+		time.Sleep(time.Hour)
+		if e := w.Env(id); e.Problem.Attempts != 1 || e.State != core.StateFailed {
+			t.Errorf("a failed job was retried: %+v", e.Problem)
+		}
+
+		// A fixed migration goes on from there.
+		c = w.Push("migrator", "feature", map[string]string{"db/002.sql": "fixed"})
+		w.Change(id, reconcilertest.Override("migrator", c))
+		if e := w.Await(id, 5*time.Minute, core.StateReady); e.Problem != nil {
+			t.Errorf("problem %+v", e.Problem)
+		}
+	})
+}
+
+func TestUnhealthyServiceFailsAfterFiveAttempts(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		w.Break("api", w.Git.Head("api", "main"), true)
+		id := w.Create("shop")
+		e := w.Await(id, time.Hour, core.StateFailed)
+		if p := e.Problem; p.Reason != core.ReasonHealthTimeout || p.Component != "api" || p.Attempts != 5 || p.Step != core.StepStart {
+			t.Errorf("problem %+v", p)
+		}
+		if got := w.Hosts["h1"].Running(id); got["web"] == "" {
+			t.Error("the other services have to stay for inspection")
+		}
+		w.Change(id, reconcilertest.Override("api", w.Push("api", "fix", nil)))
+		w.Await(id, 5*time.Minute, core.StateReady)
+	})
+}
+
+func TestResetData(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		old, _ := w.Servers.Server("postgres").Tenant(id)
+		w.Change(id, func(e *core.Environment) { e.ResetWanted = e.Applied.DataEpoch + 1 })
+		e := w.Await(id, 5*time.Minute, core.StateReady)
+		// web and the gate know no credentials, so they are only started again.
+		wantLog(t, w, "stop", "reset", "reset", "apply", "job migrator", "job bootstrap", "apply api worker", "job seed")
+		now, _ := w.Servers.Server("postgres").Tenant(id)
+		if now.Password == old.Password || now.Stores[0].Incarnation != 2 {
+			t.Errorf("tenant %+v was %+v", now, old)
+		}
+		if e.Applied.DataEpoch != 1 {
+			t.Errorf("epoch %d", e.Applied.DataEpoch)
+		}
+	})
+}
+
+func TestSchemaConflict(t *testing.T) {
+	newMigration := func(w *reconcilertest.World, id core.EnvID) {
+		w.Change(id, reconcilertest.Override("migrator", w.Push("migrator", "feature", map[string]string{"db/002.sql": "alter"})))
+		w.Await(id, 5*time.Minute, core.StateReady)
+		w.Log()
+		w.Steps()
+	}
+	back := func(e *core.Environment) { e.Layers.Overrides = nil }
+
+	t.Run("ask", func(t *testing.T) {
+		bubble(t, func(t *testing.T, w *reconcilertest.World) {
+			w.Start()
+			id := ready(t, w, "shop")
+			newMigration(w, id)
+			w.Change(id, back)
+			e := w.Await(id, 5*time.Minute, core.StateReady)
+			if p := e.Problem; p == nil || p.Reason != core.ReasonDataResetRequired || p.Revision != 3 || !slices.Equal(p.Missing, []string{"db/002.sql"}) {
+				t.Fatalf("problem %+v", p)
+			}
+			wantLog(t, w)
+			if e.Applied.Revision != 2 {
+				t.Errorf("applied revision %d", e.Applied.Revision)
+			}
+
+			// The last good revision also comes back after a stop.
+			w.Change(id, func(e *core.Environment) { e.Goal = core.GoalStopped })
+			w.Await(id, 5*time.Minute, core.StateStopped)
+			w.Change(id, func(e *core.Environment) { e.Goal = core.GoalRunning })
+			e = w.Await(id, 5*time.Minute, core.StateReady)
+			if e.Problem == nil || e.Problem.Reason != core.ReasonDataResetRequired || e.Applied.StartedRev != 2 {
+				t.Errorf("after the start: %+v, %+v", e.Problem, e.Applied)
+			}
+
+			w.Change(id, func(e *core.Environment) { e.ResetWanted = e.Applied.DataEpoch + 1 })
+			if e = w.Await(id, 5*time.Minute, core.StateReady); e.Problem != nil || e.Applied.Revision != 3 || len(e.Applied.Migrations) != 1 {
+				t.Errorf("after the reset: %+v, %+v", e.Problem, e.Applied)
+			}
+		})
+	})
+	t.Run("reset", func(t *testing.T) {
+		bubble(t, func(t *testing.T, w *reconcilertest.World) {
+			w.Start()
+			id := ready(t, w, "shop", func(e *core.Environment) { e.Layers.Policy.OnSchemaConflict = "reset" })
+			newMigration(w, id)
+			w.Change(id, back)
+			e := w.Await(id, 5*time.Minute, core.StateReady)
+			if e.Problem != nil || e.Applied.DataEpoch != 1 || e.Applied.Revision != 3 {
+				t.Errorf("stored %+v, problem %+v", e.Applied, e.Problem)
+			}
+			if !slices.Contains(w.Log(), "reset") {
+				t.Error("the data was not reset")
+			}
+		})
+	})
+	t.Run("behind baseline", func(t *testing.T) {
+		bubble(t, func(t *testing.T, w *reconcilertest.World) {
+			w.Start()
+			branch := w.Push("migrator", "feature", nil)
+			w.Push("migrator", "main", map[string]string{"db/002.sql": "alter"})
+			id := w.Create("shop", reconcilertest.Override("migrator", branch))
+			e := w.Await(id, 5*time.Minute, core.StateFailed)
+			if p := e.Problem; p.Reason != core.ReasonOverrideBehindBaseline || p.Step != core.StepResolve {
+				t.Errorf("problem %+v", p)
+			}
+			wantLog(t, w)
+		})
+	})
+}
+
+func TestStopAndStart(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		w.Change(id, func(e *core.Environment) { e.Goal = core.GoalStopped })
+		e := w.Await(id, time.Minute, core.StateStopped)
+		if e.Reserved != 0 || len(w.Hosts["h1"].Running(id)) != 0 || e.StoppedAt == nil {
+			t.Errorf("stored %+v", e)
+		}
+		if _, ok := w.Servers.Server("postgres").Tenant(id); !ok {
+			t.Error("the data is gone")
+		}
+		w.Log()
+		w.Change(id, func(e *core.Environment) { e.Goal = core.GoalRunning })
+		e = w.Await(id, time.Minute, core.StateReady)
+		wantLog(t, w, "apply")
+		if e.Reserved == 0 || e.StoppedAt != nil {
+			t.Errorf("stored %+v", e)
+		}
+	})
+}
+
+func TestImageWait(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		m := w.Start()
+		id := ready(t, w, "shop")
+		late := w.Git.Commit("api", "feature", nil)
+		w.Change(id, reconcilertest.Override("api", late))
+		w.Await(id, time.Minute, core.StateResolving)
+		time.Sleep(10 * time.Minute)
+		if a := m.Activity(id); len(a.WaitingFor) != 1 || !strings.Contains(a.WaitingFor[0], string(late)) {
+			t.Errorf("activity %+v", a)
+		}
+		if got := w.Hosts["h1"].Running(id)["api"]; got == "" || got == late {
+			t.Errorf("api runs %q", got)
+		}
+		w.Build("api", late)
+		w.Await(id, time.Minute, core.StateReady)
+
+		never := w.Git.Commit("api", "feature", nil)
+		w.Change(id, reconcilertest.Override("api", never))
+		began := time.Now()
+		e := w.Await(id, time.Hour, core.StateFailed)
+		if p := e.Problem; p.Reason != core.ReasonImageTimeout || p.Component != "api" || p.Step != core.StepResolve {
+			t.Errorf("problem %+v", p)
+		}
+		if d := time.Since(began); d < 30*time.Minute || d > 31*time.Minute {
+			t.Errorf("gave up after %s", d)
+		}
+
+		// A newer revision ends the wait for the older one.
+		w.Change(id, reconcilertest.Override("api", w.Git.Commit("api", "feature", nil)))
+		w.Await(id, time.Minute, core.StateResolving)
+		w.Change(id, reconcilertest.Override("api", w.Push("api", "feature", nil)))
+		w.Await(id, time.Minute, core.StateReady)
+	})
+}
+
+func TestFailedBuildEndsTheWait(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		m := w.Start()
+		c := w.Git.Commit("api", "feature", nil)
+		id := w.Create("shop", reconcilertest.Override("api", c))
+		w.Await(id, time.Minute, core.StateResolving)
+		if err := w.Store.SaveBuildResult(t.Context(), "api", c, false); err != nil {
+			t.Fatal(err)
+		}
+		m.Notify(id)
+		if e := w.Await(id, time.Second, core.StateFailed); e.Problem.Reason != core.ReasonImageBuildFailed {
+			t.Errorf("problem %+v", e.Problem)
+		}
+	})
+}
+
+func TestCoalescing(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		w.JobTakes("migrator", time.Minute)
+		w.Change(id, reconcilertest.Override("migrator", w.Push("migrator", "feature", map[string]string{"db/002.sql": "a"})))
+		w.Await(id, time.Minute, core.StateMigrating)
+		var newest core.Commit
+		for range 5 {
+			newest = w.Push("web", "feature", nil)
+			w.Change(id, reconcilertest.Override("web", newest))
+		}
+		e := w.Await(id, 5*time.Minute, core.StateReady)
+		if e.Applied.Revision != 7 {
+			t.Errorf("applied revision %d", e.Applied.Revision)
+		}
+		if got := w.Hosts["h1"].Running(id)["web"]; got != newest {
+			t.Errorf("web runs %s", got)
+		}
+		wantLog(t, w, "apply", "job migrator", "apply api web")
+	})
+}
+
+func TestUpdateWaitsForOnDemandJob(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		m := w.Start()
+		id := ready(t, w, "shop")
+		w.JobTakes("e2e", 10*time.Minute)
+		j, err := m.RunJob(t.Context(), id, core.RunJobRequest{Component: "e2e", Params: map[string]string{"GREP": "login"}}, "user:anna@test")
+		if err != nil || j.State != "running" || j.Revision != 1 {
+			t.Fatalf("run %+v, %v", j, err)
+		}
+		w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))
+		time.Sleep(9 * time.Minute)
+		wantLog(t, w, "job e2e")
+		time.Sleep(2 * time.Minute)
+		w.Await(id, time.Minute, core.StateReady)
+		wantLog(t, w, "apply web")
+		j, err = w.Store.JobRun(t.Context(), j.ID)
+		if err != nil || j.State != "succeeded" || j.ReportRef == "" || *j.ExitCode != 0 {
+			t.Fatalf("run %+v, %v", j, err)
+		}
+		r, err := w.Blobs.Get(t.Context(), j.ReportRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		b := make([]byte, 20)
+		if n, _ := r.Read(b); string(b[:n]) != "param=login" {
+			t.Errorf("report %q", b)
+		}
+
+		// With the flag, the update goes first.
+		if _, err = m.RunJob(t.Context(), id, core.RunJobRequest{Component: "e2e"}, "user:anna@test"); err != nil {
+			t.Fatal(err)
+		}
+		w.Log()
+		m.SkipJobWait(id)
+		w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))
+		w.Await(id, time.Minute, core.StateReady)
+		wantLog(t, w, "job e2e", "apply web")
+	})
+}
+
+func TestOnDemandJobSurvivesRestart(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		m := w.Start()
+		id := ready(t, w, "shop")
+		w.JobTakes("e2e", 5*time.Minute)
+		j, err := m.RunJob(t.Context(), id, core.RunJobRequest{Component: "e2e"}, "user:anna@test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		w.Stop()
+		w.Start()
+		w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))
+		time.Sleep(2 * time.Minute)
+		wantLog(t, w, "job e2e") // once, and the update waits
+		w.Await(id, 5*time.Minute, core.StateReady)
+		if j, err = w.Store.JobRun(t.Context(), j.ID); err != nil || j.State != "succeeded" {
+			t.Errorf("run %+v, %v", j, err)
+		}
+	})
+}
+
+func TestDegradedAndBack(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		api := w.Git.Head("api", "main")
+		w.Break("api", api, true)
+		if e := w.Await(id, 10*time.Second, core.StateDegraded); e.Problem.Reason != core.ReasonServiceUnhealthy || e.Problem.Component != "api" {
+			t.Errorf("problem %+v", e.Problem)
+		}
+		w.Break("api", api, false)
+		if e := w.Await(id, 10*time.Second, core.StateReady); e.Problem != nil {
+			t.Errorf("problem %+v", e.Problem)
+		}
+
+		w.Servers.Server("postgres").SetDown(true)
+		w.Await(id, 2*time.Minute, core.StateDegraded)
+		w.Servers.Server("postgres").SetDown(false)
+		w.Await(id, 2*time.Minute, core.StateReady)
+
+		// Removed by hand: started again.
+		w.Log()
+		w.Hosts["h1"].Kill(id, "worker")
+		time.Sleep(time.Minute)
+		w.Await(id, time.Minute, core.StateReady)
+		if got := w.Hosts["h1"].Running(id); got["worker"] == "" {
+			t.Errorf("running %v", got)
+		}
+		wantLog(t, w, "apply worker")
+	})
+}
+
+func TestSharedServerDownDuringCreate(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		w.Servers.Server("postgres").SetDown(true)
+		id := w.Create("shop")
+		time.Sleep(20 * time.Second)
+		if e := w.Env(id); e.Problem == nil || e.Problem.Reason != core.ReasonSharedServerDown || e.State != core.StateProvisioning {
+			t.Errorf("state %s, problem %+v", e.State, e.Problem)
+		}
+		w.Servers.Server("postgres").SetDown(false)
+		w.Await(id, 5*time.Minute, core.StateReady)
+	})
+}
+
+func TestDedicatedMode(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		w.Change(id, func(e *core.Environment) {
+			e.Layers.Dependencies = map[string]core.Mode{"postgres": core.ModeDedicated}
+		})
+		e := w.Await(id, 5*time.Minute, core.StateReady)
+		wantLog(t, w, "apply gate postgres", "reset", "job migrator", "job bootstrap", "apply api gate web worker", "job seed", "drop")
+		if _, ok := w.Servers.Server("postgres").Tenant(id); ok {
+			t.Error("the data on the shared server is still there")
+		}
+		if _, ok := w.Servers.Server(string(id) + "/postgres").Tenant(id); !ok {
+			t.Error("the dedicated server has no tenant")
+		}
+		if len(e.Redeploy) != 0 {
+			t.Errorf("open requests %v", e.Redeploy)
+		}
+
+		w.Change(id, func(e *core.Environment) { e.ResetWanted = e.Applied.DataEpoch + 1 })
+		w.Await(id, 5*time.Minute, core.StateReady)
+		wantLog(t, w, "stop", "reset", "apply", "reset", "job migrator", "job bootstrap", "apply api worker", "job seed")
+
+		w.Change(id, func(e *core.Environment) { e.Layers.Dependencies = nil })
+		w.Await(id, 5*time.Minute, core.StateReady)
+		if _, ok := w.Servers.Server("postgres").Tenant(id); !ok {
+			t.Error("the shared server has no tenant")
+		}
+	})
+}
+
+func TestRedeployOneComponent(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		w.Change(id, func(e *core.Environment) { e.Redeploy = map[string]int{"api": 1} })
+		w.Await(id, time.Minute, core.StateReady)
+		wantLog(t, w, "apply api")
+		w.Change(id, func(e *core.Environment) { e.Redeploy = map[string]int{"*": 1} })
+		e := w.Await(id, time.Minute, core.StateReady)
+		wantLog(t, w, "apply api gate web worker")
+		if len(e.Redeploy) != 0 {
+			t.Errorf("open requests %v", e.Redeploy)
+		}
+	})
+}
+
+func TestTeardown(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		w.Change(id, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
+		e := w.Await(id, time.Minute, core.StateDestroyed)
+		wantLog(t, w, "remove", "drop", "drop")
+		if e.Host != "" || e.Reserved != 0 || e.DestroyedAt == nil {
+			t.Errorf("stored %+v", e)
+		}
+		nothingLeft(t, w, id)
+	})
+}
+
+func nothingLeft(t *testing.T, w *reconcilertest.World, id core.EnvID) {
+	t.Helper()
+	for name, h := range w.Hosts {
+		if got := h.Instances(id); len(got) != 0 {
+			t.Errorf("%s still has %v", name, got)
+		}
+	}
+	for _, name := range w.Servers.Servers() {
+		if tenant, ok := w.Servers.Server(name).Tenant(id); ok {
+			t.Errorf("%s still has %+v", name, tenant)
+		}
+	}
+	for _, scope := range []core.EnvID{id, id + ".fixed"} {
+		if left, err := w.Store.ListSecrets(t.Context(), "env/"+string(scope)); err != nil || len(left) != 0 {
+			t.Errorf("secrets left: %v, %v", left, err)
+		}
+	}
+}
+
+func TestDestroyInterruptsAJob(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		w.JobTakes("migrator", 8*time.Minute)
+		id := w.Create("shop")
+		w.Await(id, time.Minute, core.StateMigrating)
+		time.Sleep(time.Minute)
+		w.Change(id, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
+		w.Await(id, time.Minute, core.StateDestroyed)
+		nothingLeft(t, w, id)
+	})
+}
+
+func TestTeardownWithoutRunnerAndServer(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		w.Hosts["h1"].SetConnected(false)
+		w.Servers.Server("rabbitmq").SetDown(true)
+		w.Change(id, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
+		time.Sleep(time.Hour)
+		if e := w.Env(id); e.State != core.StateDestroying || e.Problem == nil {
+			t.Errorf("state %s, problem %+v", e.State, e.Problem)
+		}
+		w.Servers.Server("rabbitmq").SetDown(false)
+		w.Await(id, 10*time.Minute, core.StateDestroyed)
+		w.Hosts["h1"].SetConnected(true)
+		time.Sleep(time.Minute)
+		nothingLeft(t, w, id)
+	})
+}

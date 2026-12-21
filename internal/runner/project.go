@@ -1,0 +1,378 @@
+package runner
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+
+	"gopkg.in/yaml.v3"
+
+	"bento/internal/core"
+)
+
+var projectRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,100}$`)
+
+// record is what the runner remembers about a project beside its Compose file.
+type record struct {
+	Name     string                       `json:"name"`
+	Env      core.EnvID                   `json:"env"`
+	EnvName  string                       `json:"env_name"`
+	Revision int                          `json:"revision"` // of the last apply
+	Services map[string]core.ProjectEntry `json:"services"`
+	// Sensitive names the variables whose values are redacted, never the values.
+	Sensitive map[string][]string `json:"sensitive"`
+}
+
+// composeFile is a parsed Compose project, as far as the runner cares.
+type composeFile struct {
+	raw      []byte
+	services map[string]composeService
+}
+
+type composeService struct {
+	image  string
+	job    bool
+	labels map[string]string
+	vars   []string // host-side variables it refers to
+}
+
+// variableRE also matches $$, which Compose turns into a plain $.
+var variableRE = regexp.MustCompile(`\$\$|\$\{(BENTO_[A-Za-z0-9_]+)`)
+
+func parseCompose(raw []byte) (composeFile, error) {
+	invalid := func(err error) (composeFile, error) {
+		return composeFile{}, core.Wrap(core.ReasonApplyFailed, err, "the compose file is not readable")
+	}
+	var doc struct {
+		Services map[string]yaml.Node `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return invalid(err)
+	}
+	f := composeFile{raw: raw, services: map[string]composeService{}}
+	for name, node := range doc.Services {
+		var s struct {
+			Image    string            `yaml:"image"`
+			Profiles []string          `yaml:"profiles"`
+			Labels   map[string]string `yaml:"labels"`
+		}
+		if err := node.Decode(&s); err != nil {
+			return invalid(fmt.Errorf("service %s: %w", name, err))
+		}
+		text, err := yaml.Marshal(&node)
+		if err != nil {
+			return invalid(err)
+		}
+		cs := composeService{image: s.Image, job: len(s.Profiles) > 0, labels: s.Labels}
+		for _, m := range variableRE.FindAllStringSubmatch(string(text), -1) {
+			if m[1] != "" && !slices.Contains(cs.vars, m[1]) {
+				cs.vars = append(cs.vars, m[1])
+			}
+		}
+		f.services[name] = cs
+	}
+	return f, nil
+}
+
+// running are the services that `up` starts: every one that is not a job.
+func (f composeFile) running() []string {
+	var out []string
+	for name, s := range f.services {
+		if !s.job {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// check refuses what the runner could not manage after it was started.
+func (f composeFile) check(prefix string, services []string, values core.Values) error {
+	env := map[string]bool{}
+	for service, vars := range values {
+		for name := range vars {
+			env[core.ComposeVar(service, name)] = true
+		}
+	}
+	for _, name := range services {
+		s, ok := f.services[name]
+		if !ok {
+			return core.Errorf(core.ReasonInvalidRequest, "the project has no service %q", name)
+		}
+		fail := func(format string, a ...any) error {
+			e := core.Errorf(core.ReasonApplyFailed, format, a...)
+			e.Component = name
+			return e
+		}
+		if s.labels[labelPrefix] != prefix {
+			return fail("service %s has label %s=%q, this host manages %q", name, labelPrefix, s.labels[labelPrefix], prefix)
+		}
+		for _, v := range s.vars {
+			if !env[v] {
+				return fail("no value was delivered for %s", v)
+			}
+		}
+	}
+	return nil
+}
+
+// environ is what the compose process gets, sorted so that runs are comparable.
+func environ(values core.Values) []string {
+	var out []string
+	for service, vars := range values {
+		for name, v := range vars {
+			out = append(out, core.ComposeVar(service, name)+"="+v.V)
+		}
+	}
+	slices.Sort(out)
+	return append(out, "COMPOSE_DISABLE_ENV_FILE=1")
+}
+
+// projects keeps the records and directories of all projects on the host.
+type projects struct {
+	dir     string
+	runtime string // sandbox runtime for every container but the gate
+
+	mu      sync.Mutex
+	records map[string]record
+}
+
+func (p *projects) open() error {
+	p.records = map[string]record{}
+	if err := os.MkdirAll(p.dir, 0o700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(p.dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		raw, err := os.ReadFile(filepath.Join(p.dir, e.Name(), "project.json"))
+		var r record
+		if err == nil {
+			err = json.Unmarshal(raw, &r)
+		}
+		if err != nil {
+			slog.Warn("a project directory has no readable record", "project", e.Name(), "error", err)
+			continue
+		}
+		p.records[r.Name] = r
+	}
+	return nil
+}
+
+func (p *projects) get(name string) (record, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r, ok := p.records[name]
+	return r, ok
+}
+
+func (p *projects) all() []record {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.SortedFunc(maps.Values(p.records), func(a, b record) int { return strings.Compare(a.Name, b.Name) })
+}
+
+func (p *projects) path(name string, file string) string { return filepath.Join(p.dir, name, file) }
+
+// save stores the project before anything is started from it. An apply raises
+// the revision; a job of a later revision does not, because the services it
+// belongs to are not running yet.
+//
+// only names the services that are about to change; empty means all. The others
+// keep their entries, which describe the containers that still run.
+func (p *projects) save(project core.Project, file composeFile, fileName string, values core.Values, only []string, applied bool) (record, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	old, known := p.records[project.Name]
+	if known && project.Revision < old.Revision {
+		return old, core.Errorf(core.ReasonConflict, "revision %d of %s is older than revision %d on this host", project.Revision, project.Name, old.Revision)
+	}
+	r := record{
+		Name: project.Name, Env: project.Env, EnvName: project.EnvName, Revision: project.Revision,
+		Services: map[string]core.ProjectEntry{}, Sensitive: map[string][]string{},
+	}
+	if !applied {
+		r.Revision = old.Revision
+	}
+	if len(only) > 0 {
+		maps.Copy(r.Services, old.Services)
+	}
+	for _, s := range project.Services {
+		if _, have := r.Services[s.Service]; !have || slices.Contains(only, s.Service) {
+			r.Services[s.Service] = s
+		}
+	}
+	// Names are only added: a container from before may still hold a value under an older name.
+	maps.Copy(r.Sensitive, old.Sensitive)
+	for service, vars := range values {
+		names := slices.Clone(r.Sensitive[service])
+		for name, v := range vars {
+			if v.Sensitive && !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+		slices.Sort(names)
+		r.Sensitive[service] = names
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return r, err
+	}
+	if err := os.MkdirAll(filepath.Join(p.dir, r.Name), 0o700); err != nil {
+		return r, err
+	}
+	if err := writeFile(p.path(r.Name, fileName), file.raw); err != nil {
+		return r, err
+	}
+	if p.runtime != "" {
+		if err := writeFile(p.path(r.Name, runtimeName(fileName)), p.runtimeOverride(file)); err != nil {
+			return r, err
+		}
+	}
+	if err := writeFile(p.path(r.Name, "project.json"), raw); err != nil {
+		return r, err
+	}
+	p.records[r.Name] = r
+	return r, nil
+}
+
+func runtimeName(file string) string { return strings.TrimSuffix(file, ".yaml") + ".runtime.yaml" }
+
+func (p *projects) runtimeOverride(file composeFile) []byte {
+	services := map[string]map[string]string{}
+	for name := range file.services {
+		if name != core.GateService {
+			services[name] = map[string]string{"runtime": p.runtime}
+		}
+	}
+	raw, _ := yaml.Marshal(map[string]any{"services": services})
+	return raw
+}
+
+// compose builds a docker compose command for a stored file.
+func (p *projects) compose(name, file string, args ...string) []string {
+	base := []string{"compose", "--project-name", name, "--progress", "plain", "--file", p.path(name, file)}
+	if p.runtime != "" {
+		base = append(base, "--file", p.path(name, runtimeName(file)))
+	}
+	return append(base, args...)
+}
+
+func (p *projects) remove(name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := os.RemoveAll(filepath.Join(p.dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	delete(p.records, name)
+	return nil
+}
+
+// images lists what the stored Compose files refer to.
+func (p *projects) images() map[string]bool {
+	out := map[string]bool{}
+	files, _ := filepath.Glob(filepath.Join(p.dir, "*", "*.yaml"))
+	for _, path := range files {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if f, err := parseCompose(raw); err == nil {
+			for _, s := range f.services {
+				out[s.image] = true
+			}
+		}
+	}
+	return out
+}
+
+// Redactor replaces known secret values in text, in each form they show up in.
+type Redactor interface{ Redact(string) string }
+
+// secrets knows the sensitive values of each project. They stay for the life
+// of the process, because a container may still print a value that was rotated.
+type secrets struct {
+	build func(values []string) Redactor
+
+	mu       sync.Mutex
+	projects map[string]*projectSecrets
+}
+
+type projectSecrets struct {
+	values   map[string]bool
+	redactor Redactor
+}
+
+func (s *secrets) add(project string, values ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.projects[project]
+	if p == nil {
+		p = &projectSecrets{values: map[string]bool{}}
+		s.projects[project] = p
+	}
+	before := len(p.values)
+	for _, v := range values {
+		if v != "" {
+			p.values[v] = true
+		}
+	}
+	if len(p.values) > before {
+		p.redactor = s.build(slices.Sorted(maps.Keys(p.values)))
+	}
+}
+
+func (s *secrets) addValues(project string, values core.Values) {
+	var list []string
+	for _, vars := range values {
+		for _, v := range vars {
+			if v.Sensitive {
+				list = append(list, v.V)
+			}
+		}
+	}
+	s.add(project, list...)
+}
+
+func (s *secrets) redact(project, text string) string {
+	s.mu.Lock()
+	var r Redactor
+	if p := s.projects[project]; p != nil {
+		r = p.redactor
+	}
+	s.mu.Unlock()
+	if r == nil {
+		return text
+	}
+	return r.Redact(text)
+}
+
+// notSecret are variables that every container has or that bento sets itself.
+var notSecret = regexp.MustCompile(`(?i)^(PATH|HOME|HOSTNAME|TERM|LANG|LC_.*|.*_PROXY|BENTO_GATE_CONFIG|BENTO_NGINX_CONF)$`)
+
+// recover rebuilds a project's values from its containers after a restart.
+// Without a record it is not known which are sensitive, so all are.
+func (s *secrets) recover(r record, known bool, list []container) {
+	for _, c := range list {
+		names := r.Sensitive[c.label(labelService)]
+		var values []string
+		for _, kv := range c.Config.Env {
+			name, value, _ := strings.Cut(kv, "=")
+			if slices.Contains(names, name) || (!known && !notSecret.MatchString(name)) {
+				values = append(values, value)
+			}
+		}
+		s.add(c.label(labelProject), values...)
+	}
+}

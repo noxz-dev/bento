@@ -1,0 +1,160 @@
+// Package intake turns pull request titles and comments into environment
+// membership. It polls the Git host; webhooks only make it poll sooner.
+//
+// Every pass recomputes what should be true from titles, comments and the
+// store, and applies the difference. A repository that could not be read keeps
+// its members as they are.
+package intake
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"maps"
+	"strings"
+	"sync"
+	"time"
+
+	"bento/internal/config"
+	"bento/internal/core"
+)
+
+// Control receives the intents. control.Service implements it.
+type Control interface {
+	// SyncMembers makes the environment's pull request layer equal to members. It
+	// creates the environment when name is unknown and members is not empty; the
+	// first member's author becomes the owner. Idempotent: equal members change
+	// nothing.
+	//
+	// A member takes over the overrides of its repository's components that
+	// follow the same branch and are not pinned: they are removed in the same
+	// change, so that the branch's end is the pull request's end.
+	SyncMembers(ctx context.Context, name string, members []core.Member, cause core.Cause) (core.Environment, error)
+	SetConflict(ctx context.Context, id core.EnvID, message string) error // "" clears
+	// MoveMerged moves the baseline of the pull request's components to commit and removes the member.
+	MoveMerged(ctx context.Context, id core.EnvID, key core.PRKey, commit core.Commit) error
+	// FollowBranches reports new heads of the branches API overrides follow. The key of heads is the component.
+	FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Commit) error
+	Redeploy(ctx context.Context, id core.EnvID, components []string, actor core.Identity) error
+	Status(ctx context.Context, id core.EnvID) (core.Status, error)
+}
+
+// Resolver is the part of resolver.Resolver the intake uses.
+type Resolver interface {
+	TrackMain(ctx context.Context, repo core.RepoName) error
+	MainWith(ctx context.Context, repo core.RepoName, merge core.Commit) (at core.Commit, ok bool, err error)
+}
+
+type Deps struct {
+	Provider core.Provider
+	Store    core.Store
+	Resolver Resolver
+	Control  Control
+	Config   *config.Config
+	Central  func() core.Catalog
+	// Identity matches an account on the Git host to a sign-in.
+	Identity func(core.GitUser) (core.Identity, bool)
+}
+
+// Health is the state of the polling, for alerts.
+type Health struct {
+	LastPoll      time.Time                `json:"last_poll"` // last pass that read every repository
+	TokenRejected bool                     `json:"token_rejected"`
+	Failing       map[core.RepoName]string `json:"failing,omitempty"`
+}
+
+type Intake struct {
+	Deps
+	passMu sync.Mutex // one pass at a time
+
+	mu     sync.Mutex
+	poked  map[core.RepoName]bool
+	health Health
+	wake   chan struct{}
+}
+
+func New(d Deps) *Intake {
+	return &Intake{Deps: d, poked: map[core.RepoName]bool{}, wake: make(chan struct{}, 1), health: Health{Failing: map[core.RepoName]string{}}}
+}
+
+// Poke asks for a poll of one repository now. It never blocks, and unknown
+// names do nothing.
+func (in *Intake) Poke(repo core.RepoName) {
+	known := core.RepoName("")
+	for name := range in.Central().Repositories() {
+		if strings.EqualFold(string(name), string(repo)) {
+			known = name
+		}
+	}
+	if known == "" {
+		return
+	}
+	in.mu.Lock()
+	in.poked[known] = true
+	in.mu.Unlock()
+	select {
+	case in.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (in *Intake) Health() Health {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	h := in.health
+	h.Failing = maps.Clone(h.Failing)
+	return h
+}
+
+// pokeDelay lets the webhooks of one push arrive together, and bounds how
+// often a flood of webhooks can make the intake poll.
+const pokeDelay = time.Second
+
+// Run polls until ctx ends.
+func (in *Intake) Run(ctx context.Context) error {
+	pollEvery, commentsEvery := in.Config.Intake.PollEvery.D(), in.Config.Intake.CommentsEvery.D()
+	tick := time.NewTicker(pollEvery)
+	defer tick.Stop()
+	in.log(in.pass(ctx, scope{comments: true}))
+	comments := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+			sc := scope{comments: time.Since(comments) >= commentsEvery}
+			if sc.comments {
+				comments = time.Now()
+			}
+			in.log(in.pass(ctx, sc))
+		case <-in.wake:
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(pokeDelay):
+			}
+			in.mu.Lock()
+			repos := in.poked
+			in.poked = map[core.RepoName]bool{}
+			in.mu.Unlock()
+			in.log(in.pass(ctx, scope{repos: repos, comments: true}))
+		}
+	}
+}
+
+func (in *Intake) log(err error) {
+	if err != nil && !errors.Is(err, context.Canceled) {
+		slog.Warn("intake poll incomplete; what could not be read is unchanged", "error", err)
+	}
+}
+
+// PollOnce reads every repository and every comment once and applies the
+// result. The error lists what could not be read or applied; everything else
+// was still done.
+func (in *Intake) PollOnce(ctx context.Context) error { return in.pass(ctx, scope{comments: true}) }
+
+// scope limits a pass. A repository outside it counts as not read.
+type scope struct {
+	repos    map[core.RepoName]bool // nil: all
+	comments bool                   // read comments again, not only for new pull requests
+}

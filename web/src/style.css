@@ -1,0 +1,269 @@
+@import '@fontsource-variable/atkinson-hyperlegible-next/wght.css';
+@import '@fontsource-variable/atkinson-hyperlegible-mono/wght.css';
+
+/* Primitives. Celadon-tinted neutrals, one indigo, three status hues. */
+:root {
+  --stone-0: oklch(0.995 0.002 190);
+  --stone-50: oklch(0.967 0.005 190);
+  --stone-100: oklch(0.94 0.007 190);
+  --stone-200: oklch(0.895 0.009 195);
+  --stone-300: oklch(0.83 0.012 200);
+  --stone-400: oklch(0.67 0.016 205);
+  --stone-500: oklch(0.53 0.019 210);
+  --stone-600: oklch(0.44 0.02 215);
+  --stone-700: oklch(0.38 0.02 220);
+  --stone-750: oklch(0.325 0.018 222);
+  --stone-800: oklch(0.28 0.016 224);
+  --stone-850: oklch(0.24 0.015 226);
+  --stone-900: oklch(0.205 0.014 228);
+  --stone-950: oklch(0.175 0.013 230);
+  --indigo-100: oklch(0.93 0.03 268);
+  --indigo-200: oklch(0.86 0.06 268);
+  --indigo-300: oklch(0.79 0.095 268);
+  --indigo-500: oklch(0.5 0.15 268);
+  --indigo-600: oklch(0.43 0.145 268);
+  --indigo-900: oklch(0.31 0.07 268);
+  --green-100: oklch(0.94 0.04 158);
+  --green-300: oklch(0.8 0.13 158);
+  --green-600: oklch(0.47 0.11 158);
+  --green-900: oklch(0.3 0.045 158);
+  --amber-100: oklch(0.945 0.055 85);
+  --amber-300: oklch(0.83 0.125 80);
+  --amber-600: oklch(0.49 0.105 68);
+  --amber-900: oklch(0.32 0.05 75);
+  --red-100: oklch(0.945 0.03 25);
+  --red-300: oklch(0.77 0.125 25);
+  --red-600: oklch(0.51 0.18 27);
+  --red-700: oklch(0.45 0.165 27);
+  --red-900: oklch(0.31 0.065 25);
+}
+
+/* Roles. Components use only these. */
+:root {
+  color-scheme: light dark;
+  --color-bg-page: light-dark(var(--stone-100), var(--stone-950));
+  --color-bg-surface: light-dark(var(--stone-0), var(--stone-850));
+  --color-bg-surface-hover: light-dark(var(--stone-50), var(--stone-800));
+  --color-bg-raised: light-dark(var(--stone-0), var(--stone-800));
+  --color-bg-sunken: light-dark(var(--stone-50), var(--stone-900));
+  --color-bg-control: light-dark(var(--stone-0), var(--stone-800));
+  --color-bg-control-hover: light-dark(var(--stone-100), var(--stone-750));
+  --color-bg-wall: light-dark(var(--stone-300), var(--stone-700));
+  --color-bg-scrim: light-dark(oklch(0.25 0.02 225 / 0.45), oklch(0.08 0.01 230 / 0.65));
+  --color-text-primary: light-dark(var(--stone-850), var(--stone-100));
+  --color-text-secondary: light-dark(var(--stone-600), var(--stone-300));
+  --color-text-tertiary: light-dark(var(--stone-500), var(--stone-400));
+  --color-text-on-solid: light-dark(var(--stone-0), var(--stone-950));
+  --color-separator: light-dark(var(--stone-200), var(--stone-750));
+  --color-border: light-dark(var(--stone-300), var(--stone-700));
+  --color-border-strong: light-dark(var(--stone-400), var(--stone-500));
+  --color-focus: light-dark(var(--indigo-500), var(--indigo-300));
+  --color-accent-solid: light-dark(var(--indigo-500), var(--indigo-300));
+  --color-accent-solid-hover: light-dark(var(--indigo-600), var(--indigo-200));
+  --color-accent-text: light-dark(var(--indigo-500), var(--indigo-300));
+  --color-accent-bg: light-dark(var(--indigo-100), var(--indigo-900));
+  --color-ok-text: light-dark(var(--green-600), var(--green-300));
+  --color-ok-bg: light-dark(var(--green-100), var(--green-900));
+  --color-warn-text: light-dark(var(--amber-600), var(--amber-300));
+  --color-warn-bg: light-dark(var(--amber-100), var(--amber-900));
+  --color-bad-text: light-dark(var(--red-600), var(--red-300));
+  --color-bad-bg: light-dark(var(--red-100), var(--red-900));
+  --color-bad-solid: light-dark(var(--red-600), var(--red-300));
+  --color-bad-solid-hover: light-dark(var(--red-700), oklch(0.83 0.1 25));
+  /* A compartment holding something of its own, against one holding the baseline. */
+  --color-cell-own: light-dark(var(--stone-700), var(--stone-200));
+  --color-cell-base: light-dark(var(--stone-200), var(--stone-750));
+
+  --font-text: 'Atkinson Hyperlegible Next Variable', system-ui, sans-serif;
+  --font-code: 'Atkinson Hyperlegible Mono Variable', ui-monospace, monospace;
+  --text-title: 1.375rem;
+  --text-heading: 1rem;
+  --text-body: 0.875rem;
+  --text-small: 0.8125rem;
+  --text-tiny: 0.75rem;
+
+  --radius-box: 10px;
+  --radius-cell: 7px; /* box minus its 3px wall */
+  --radius-control: 6px;
+  --shadow-raised: 0 0 0 1px light-dark(oklch(0.2 0.02 225 / 0.1), oklch(1 0 0 / 0.1)), 0 4px 10px oklch(0.15 0.02 225 / 0.1), 0 16px 32px oklch(0.15 0.02 225 / 0.14);
+  --control: 2rem;
+  --margin: clamp(0.75rem, 2.2vw, 2rem);
+}
+:root[data-theme='light'] { color-scheme: light; }
+:root[data-theme='dark'] { color-scheme: dark; }
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; }
+body {
+  margin: 0;
+  min-height: 100dvh;
+  background: var(--color-bg-page);
+  color: var(--color-text-primary);
+  font: 400 var(--text-body) / 1.45 var(--font-text);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-underline-position: from-font;
+}
+h1, h2, h3, p, ul, ol, dl, dd, figure { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+h1 { font-size: var(--text-title); font-weight: 650; line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+h2 { font-size: var(--text-heading); font-weight: 650; line-height: 1.3; }
+h3 { font-size: var(--text-body); font-weight: 650; line-height: 1.35; }
+p { text-wrap: pretty; }
+code, pre, .code { font-family: var(--font-code); font-size: 0.95em; }
+a { color: var(--color-accent-text); text-decoration-thickness: from-font; text-underline-offset: 0.15em; }
+@media (hover: hover) { a:not(.btn, .plain):hover { color: var(--color-accent-solid-hover); } }
+.plain { color: inherit; text-decoration: none; }
+:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; border-radius: 3px; }
+svg { flex: none; }
+[hidden] { display: none !important; }
+
+.sr-only {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+}
+.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.secondary { color: var(--color-text-secondary); }
+.tertiary { color: var(--color-text-tertiary); }
+.small { font-size: var(--text-small); }
+.strong { font-weight: 650; }
+.nowrap { white-space: nowrap; }
+.wrap-any { overflow-wrap: anywhere; }
+.clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.bad { color: var(--color-bad-text); }
+.warn { color: var(--color-warn-text); }
+.ok { color: var(--color-ok-text); }
+
+/* Flow helpers: the only two layouts used inside a compartment. */
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.stack { display: grid; gap: 0.75rem; align-content: start; }
+.tight { gap: 0.25rem; }
+.push { margin-inline-start: auto; }
+
+/* ---- controls ---- */
+.btn {
+  position: relative;
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem;
+  min-height: var(--control); padding: 0.25rem 0.7rem;
+  border: 1px solid var(--color-border); border-radius: var(--radius-control);
+  background: var(--color-bg-control); color: var(--color-text-primary);
+  font: 550 var(--text-body) / 1.2 var(--font-text);
+  text-decoration: none; white-space: nowrap; cursor: pointer;
+  transition-property: background-color, border-color, scale; transition-duration: 120ms;
+}
+.btn.primary { background: var(--color-accent-solid); border-color: transparent; color: var(--color-text-on-solid); }
+.btn.danger { background: var(--color-bad-solid); border-color: transparent; color: var(--color-text-on-solid); }
+.btn.quiet { background: transparent; border-color: transparent; }
+/* Without a frame, the interactive colour is what says that it can be pressed. */
+.btn.quiet:not(.icon, .user, :disabled) { color: var(--color-accent-text); }
+.btn.icon { width: var(--control); padding: 0; }
+.btn:active:not([aria-disabled='true'], :disabled) { scale: 0.96; }
+@media (hover: hover) {
+  .btn:hover { background: var(--color-bg-control-hover); }
+  .btn.primary:hover { background: var(--color-accent-solid-hover); }
+  .btn.danger:hover { background: var(--color-bad-solid-hover); }
+}
+.btn:disabled, .btn[aria-disabled='true'] {
+  background: transparent; border-color: var(--color-separator);
+  color: var(--color-text-tertiary); cursor: not-allowed;
+}
+
+.input {
+  min-height: var(--control); width: 100%; padding: 0.3rem 0.55rem;
+  border: 1px solid var(--color-border-strong); border-radius: var(--radius-control);
+  background: var(--color-bg-control); color: inherit;
+  font: 400 var(--text-body) / 1.3 var(--font-text);
+}
+.input::placeholder { color: var(--color-text-tertiary); opacity: 1; }
+.input[aria-invalid='true'] { border-color: var(--color-bad-text); }
+textarea.input { resize: vertical; }
+.field { display: grid; gap: 0.25rem; align-content: start; min-width: 0; }
+.field > label, .label { font-size: var(--text-small); font-weight: 600; }
+.hint { font-size: var(--text-small); color: var(--color-text-secondary); text-wrap: pretty; }
+.error { font-size: var(--text-small); color: var(--color-bad-text); }
+.check { display: inline-flex; align-items: baseline; gap: 0.45rem; min-height: 1.5rem; cursor: pointer; }
+.check input { accent-color: var(--color-accent-solid); translate: 0 0.1em; }
+details > summary { cursor: pointer; font-weight: 600; min-height: 1.5rem; }
+
+/* A choice among a few, shown side by side. */
+.segments { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px; border-radius: 8px; background: var(--color-bg-wall); }
+.segments button, .segments a {
+  display: inline-flex; align-items: center; gap: 0.35rem; min-height: 1.75rem; padding: 0.15rem 0.65rem;
+  border: 0; border-radius: 6px; background: transparent; color: var(--color-text-primary);
+  font: 500 var(--text-body) / 1.2 var(--font-text); text-decoration: none; cursor: pointer; white-space: nowrap;
+}
+.segments [aria-pressed='true'], .segments [aria-current='page'] { background: var(--color-bg-surface); font-weight: 650; }
+
+/* ---- the box ----
+   Panels are compartments of one box: they share walls instead of floating as cards. */
+.box { display: grid; gap: 3px; padding: 3px; border-radius: var(--radius-box); background: var(--color-bg-wall); }
+.cell { min-width: 0; padding: 0.85rem 1rem; border-radius: var(--radius-cell); background: var(--color-bg-surface); }
+.cell.flush { padding: 0; overflow: clip; }
+.cell-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.75rem; min-height: 2rem; margin-bottom: 0.5rem; }
+.flush > .cell-head { margin: 0; padding: 0.65rem 1rem 0.4rem; }
+
+.table { width: 100%; border-collapse: collapse; }
+.table th {
+  padding: 0.45rem 0.6rem; text-align: start; vertical-align: bottom;
+  font-size: var(--text-small); font-weight: 500; color: var(--color-text-secondary); white-space: nowrap;
+}
+.table td { padding: 0.5rem 0.6rem; vertical-align: top; border-top: 1px solid var(--color-separator); }
+.table :is(th, td):first-child { padding-inline-start: 1rem; }
+.table :is(th, td):last-child { padding-inline-end: 1rem; }
+.table .end { text-align: end; }
+.table td.buttons { padding-block: 0.25rem; vertical-align: middle; }
+.table th button {
+  display: inline-flex; align-items: center; gap: 0.2rem; min-height: 1.5rem; margin: -0.15rem 0; padding: 0;
+  border: 0; background: none; color: inherit; font: inherit; cursor: pointer;
+}
+.table th[aria-sort] { color: var(--color-text-primary); font-weight: 650; }
+.scroll-x { overflow-x: auto; overscroll-behavior-x: contain; }
+
+/* A table too wide for its place turns each row into a labelled block. */
+.adapt { container-type: inline-size; }
+@container (max-width: 44rem) {
+  .table.folds, .folds tbody { display: block; }
+  .folds thead { display: none; }
+  .folds tr { display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--fold, 8rem), 1fr)); gap: 0.5rem 1rem; padding: 0.75rem 1rem; border-top: 1px solid var(--color-separator); }
+  .folds td, .folds td:first-child, .folds td:last-child { display: block; padding: 0; border: 0; min-width: 0; text-align: start; }
+  .folds td.end { text-align: start; }
+  .folds tr { position: relative; }
+  .folds td.buttons:last-child { position: absolute; top: 0.4rem; inset-inline-end: 0.5rem; }
+  .folds td[data-label]::before { content: attr(data-label); display: block; font-size: var(--text-tiny); color: var(--color-text-secondary); }
+  .folds td.whole { grid-column: 1 / -1; }
+  .folds td:empty, .folds td.idle { display: none; }
+}
+
+.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.35rem 1rem; }
+.facts dt { color: var(--color-text-secondary); }
+.facts dd { overflow-wrap: anywhere; }
+
+.tag {
+  display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.05rem 0.4rem; border-radius: 4px;
+  background: var(--color-bg-control-hover); font-size: var(--text-tiny); font-weight: 550; white-space: nowrap;
+}
+.tag.warn { background: var(--color-warn-bg); }
+.tag.bad { background: var(--color-bad-bg); }
+.tag.ok { background: var(--color-ok-bg); }
+
+.notice { display: flex; gap: 0.6rem; padding: 0.65rem 0.8rem; border-radius: var(--radius-control); background: var(--color-bg-sunken); }
+.notice.warn { background: var(--color-warn-bg); color: var(--color-text-primary); }
+.notice.bad { background: var(--color-bad-bg); color: var(--color-text-primary); }
+.notice.ok { background: var(--color-ok-bg); color: var(--color-text-primary); }
+.notice > svg { margin-top: 0.15rem; }
+.notice.warn > svg { color: var(--color-warn-text); }
+.notice.bad > svg { color: var(--color-bad-text); }
+.notice.ok > svg { color: var(--color-ok-text); }
+
+.page { display: grid; gap: 1rem; padding: 1.25rem var(--margin) 3rem; grid-template-columns: minmax(0, 1fr); }
+.page-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; min-height: var(--control); }
+
+/* Touch: full-size targets, and no zoom when an input takes focus. */
+@media (pointer: coarse), (max-width: 40rem) {
+  :root { --control: 2.75rem; }
+  .input { font-size: 1rem; }
+  .segments button, .segments a { min-height: 2.5rem; }
+  .check, details > summary { min-height: 2.5rem; align-items: center; }
+  .check input { width: 1.15rem; height: 1.15rem; translate: none; }
+}
+.no-transitions, .no-transitions *, .no-transitions *::before, .no-transitions *::after { transition: none !important; }
