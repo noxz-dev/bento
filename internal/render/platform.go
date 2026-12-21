@@ -17,10 +17,10 @@ import (
 // database servers and the shared services.
 //
 // admin holds the admin password of each managed server by dependency name. The
-// config of a shared service may use {{ secret.NAME }}, which is looked up as
-// "secret.NAME". A shared service without a digest is left out: the servers
+// config of a shared service may use {{ secret.NAME }}, which comes from
+// secrets. A shared service without a digest is left out: the servers
 // have to start before a first baseline exists.
-func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Digest, admin map[string]string) (core.Project, core.Values, error) {
+func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Digest, admin map[string]string, secrets func(name, component string) (string, error)) (core.Project, core.Values, error) {
 	fail := func(err error) (core.Project, core.Values, error) { return core.Project{}, nil, err }
 	if errs := catalog.Validate(cat.Components, cat, cfg.Registry.URL, cfg.BaseDomain); len(errs) > 0 {
 		return fail(errs[0])
@@ -77,12 +77,10 @@ func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Dige
 		}
 		values, err := fill(name, d, func(key string) (core.Value, error) {
 			root, rest, _ := strings.Cut(key, ".")
-			if v, ok := admin[key]; ok && root == "secret" {
-				return core.Value{V: v, Sensitive: true}, nil
-			}
 			switch {
 			case root == "secret":
-				return core.Value{}, core.Errorf(core.ReasonSecretMissing, "secret %s is not set or not granted to %s", rest, name)
+				v, err := secrets(rest, name)
+				return core.Value{V: v, Sensitive: true}, err
 			case key == "env.base_domain":
 				return core.Value{V: cfg.BaseDomain}, nil
 			case root == "shared" && cat.Components[strings.TrimSuffix(rest, ".url")].Shared != nil:

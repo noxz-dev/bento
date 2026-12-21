@@ -7,7 +7,7 @@ package gate
 const ConfigEnv = "BENTO_GATE_CONFIG"
 
 const (
-	IngressPort = 9000 // published on a loopback port of the host
+	IngressPort = 19000 // published on a loopback port of the host
 	ProxyPort   = 3128
 )
 

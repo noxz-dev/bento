@@ -526,7 +526,7 @@ func platform(t *testing.T) (core.Project, core.Values) {
 	})
 	in.Config.Shared.Bind = "127.0.0.1"
 	in.Config.Shared.Ports = map[string]map[int]int{"postgres": {5432: 15432}}
-	p, v, err := render.Platform(in.Config, in.Catalog, in.Digests, map[string]string{"postgres": "pgadminsecret", "rabbitmq": "mqadminsecret", "secret.auth-key": "authkeysecret"})
+	p, v, err := render.Platform(in.Config, in.Catalog, in.Digests, map[string]string{"postgres": "pgadminsecret", "rabbitmq": "mqadminsecret"}, platformSecrets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -561,18 +561,20 @@ func TestPlatform(t *testing.T) {
 
 func TestPlatformRefuses(t *testing.T) {
 	in := input(t)
-	admin := map[string]string{"postgres": "a", "rabbitmq": "b", "secret.auth-key": "c"}
+	admin := map[string]string{"postgres": "a", "rabbitmq": "b"}
 	in.Config.Shared.Ports = map[string]map[int]int{"auth": {8090: 5432}}
-	if _, _, err := render.Platform(in.Config, in.Catalog, in.Digests, admin); !core.IsReason(err, core.ReasonCatalogInvalid) || !strings.Contains(err.Error(), "shared_servers.ports.auth") {
+	if _, _, err := render.Platform(in.Config, in.Catalog, in.Digests, admin, platformSecrets); !core.IsReason(err, core.ReasonCatalogInvalid) || !strings.Contains(err.Error(), "shared_servers.ports.auth") {
 		t.Errorf("port clash: %v", err)
 	}
 	in.Config.Shared.Ports = nil
-	delete(admin, "secret.auth-key")
-	if _, _, err := render.Platform(in.Config, in.Catalog, in.Digests, admin); !core.IsReason(err, core.ReasonSecretMissing) {
+	none := func(name, _ string) (string, error) {
+		return "", core.Errorf(core.ReasonSecretMissing, "no secret %s", name)
+	}
+	if _, _, err := render.Platform(in.Config, in.Catalog, in.Digests, admin, none); !core.IsReason(err, core.ReasonSecretMissing) {
 		t.Errorf("missing secret: %v", err)
 	}
 	// Before the first baseline there is no image of the shared service, but the servers must run.
-	p, _, err := render.Platform(in.Config, in.Catalog, nil, admin)
+	p, _, err := render.Platform(in.Config, in.Catalog, nil, admin, platformSecrets)
 	if err != nil || len(p.Services) != 2 {
 		t.Errorf("without digests: %d services, %v", len(p.Services), err)
 	}
@@ -658,4 +660,11 @@ func TestDockerAcceptsTheFile(t *testing.T) {
 			}
 		})
 	}
+}
+
+func platformSecrets(name, _ string) (string, error) {
+	if name == "auth-key" {
+		return "authkeysecret", nil
+	}
+	return "", core.Errorf(core.ReasonSecretMissing, "no secret %s", name)
 }

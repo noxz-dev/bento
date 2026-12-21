@@ -423,7 +423,10 @@ func TestRecordsKeepEveryField(t *testing.T) {
 	pr, host, job, inst := filled[core.PRRecord](), filled[core.Host](), filled[core.JobRun](), filled[core.LogInstance]()
 	token, base := filled[core.Token](), filled[core.Baseline]()
 	must(t, s.CreateEnvironment(ctx, env, rev, ev))
-	must(t, s.SavePRRecord(ctx, pr))
+	{
+		_, err := s.UpdatePRRecord(ctx, pr.PRKey, func(r *core.PRRecord) { *r = pr })
+		must(t, err)
+	}
 	must(t, s.SaveHost(ctx, host))
 	must(t, s.SaveJobRun(ctx, job))
 	must(t, s.SaveLogInstance(ctx, inst))

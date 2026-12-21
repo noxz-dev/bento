@@ -1065,7 +1065,8 @@ func TestDestroyedStaysDestroyed(t *testing.T) {
 			rec, err := w.st.PRRecord(w.ctx, core.PRKey{Repo: "web", Number: commented})
 			w.check(err)
 			rec.Dismissed, rec.StoreJoin, rec.JoinedBy = false, w.env("x").ID, core.JoinedBySuggestion
-			w.check(w.st.SavePRRecord(w.ctx, rec))
+			_, err := w.st.UpdatePRRecord(w.ctx, rec.PRKey, func(r *core.PRRecord) { *r = rec })
+			w.check(err)
 			w.poll()
 			w.want("x: jobs#3 web#2")
 		})

@@ -45,13 +45,13 @@ func (s *Store) Environment(ctx context.Context, id core.EnvID) (core.Environmen
 }
 
 func (s *Store) EnvironmentByName(ctx context.Context, name string) (core.Environment, error) {
-	return doc[core.Environment](ctx, s.reader, "environment "+name, `SELECT doc FROM environments WHERE name = ? AND live = 1`, name)
+	return doc[core.Environment](ctx, s.reader, "environment "+name, `SELECT doc FROM environments WHERE name = ? AND destroyed_at IS NULL ORDER BY live DESC, created_at DESC LIMIT 1`, name)
 }
 
 // Environments returns them in order of creation.
 func (s *Store) Environments(ctx context.Context, includeDestroyed bool) ([]core.Environment, error) {
 	return docs[core.Environment](ctx, s.reader, "list environments",
-		`SELECT doc FROM environments WHERE live = 1 OR ? ORDER BY created_at, id`, includeDestroyed)
+		`SELECT doc FROM environments WHERE destroyed_at IS NULL OR ? ORDER BY created_at, id`, includeDestroyed)
 }
 
 // UpdateEnvironment holds the only writer while fn runs, so what fn reads from
@@ -157,11 +157,14 @@ func (w *writeTx) addEvents(e core.Environment, newRevision bool, now time.Time,
 	return nil
 }
 
-func live(e core.Environment) bool { return e.State != core.StateDestroyed }
+// live says that e holds its name. A teardown gives the name free at once.
+func live(e core.Environment) bool {
+	return e.Goal != core.GoalDestroyed && e.State != core.StateDestroyed
+}
 
 func destroyedAt(e core.Environment) any {
 	switch {
-	case live(e):
+	case e.State != core.StateDestroyed:
 		return nil
 	case e.DestroyedAt != nil:
 		return stamp(*e.DestroyedAt)

@@ -74,7 +74,7 @@ type Output struct {
     Gate gate.Config
 }
 func Render(in Input) (Output, error)
-func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Digest, admin map[string]string) (core.Project, core.Values, error)
+func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Digest, admin map[string]string, secrets func(name, component string) (string, error)) (core.Project, core.Values, error)
 
 // store, secret, blob
 func store.Open(path string) (*store.Store, error)
@@ -87,7 +87,7 @@ type blob.Snapshotter struct{ Store core.Store; Blobs core.BlobStore; Dir string
 func blob.Restore(ctx context.Context, b core.BlobStore, dbPath string) (restored bool, at time.Time, err error)  // err when the bucket cannot be read
 
 // driver
-func driver.NewFactory() core.DriverFactory
+func driver.NewFactory(n core.Naming) core.DriverFactory
 
 // pool, runner, gate
 func pool.New(st core.Store, ev core.RunnerEvents, version string, tokens func(ctx context.Context, token string) (core.Identity, error)) *pool.Pool
@@ -143,7 +143,7 @@ type Control interface {
 - Networks: `inside` (`internal: true`, driver option `com.docker.network.bridge.gateway_mode_ipv4: isolated`) for everything, `outside` (plain bridge) for the gate only.
 - Every environment variable of every service is written as `NAME: ${BENTO_<service>__NAME}` using `core.ComposeVar`; its value is in `Output.Values`. Static, non-sensitive values go the same way, so there is one path.
 - Labels on every container: `bento.prefix`, `bento.env` (ID), `bento.name`, `bento.component`, `bento.commit`. No revision label, because it would recreate every container on each revision.
-- Hardening on every container, jobs included: `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `read_only: true`, tmpfs `/tmp` plus each writable path (`mode=1777`), `mem_limit`, `mem_reservation`, `cpus`, `pids_limit`, json-file logging with `max-size: 10m, max-file: 3`, `oom_score_adj: 500`, `restart: unless-stopped` for services, `init: true`. No `ports` except the gate's `127.0.0.1::9000`. Permitted capabilities: CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER, NET_BIND_SERVICE, KILL.
+- Hardening on every container, jobs included: `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `read_only: true`, tmpfs `/tmp` plus each writable path (`mode=1777`), `mem_limit`, `mem_reservation`, `cpus`, `pids_limit`, json-file logging with `max-size: 10m, max-file: 3`, `oom_score_adj: 500`, `restart: unless-stopped` for services, `init: true`. No `ports` except the gate's `127.0.0.1::19000`. Permitted capabilities: CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER, NET_BIND_SERVICE, KILL.
 - Images are always `image@digest`. The registry prefix must match `registry.url`. Exceptions: the gate image, and dependency images in dedicated mode.
 - Job containers get a named volume at `/bento/report`; the runner copies it out after the run and deletes it.
 - `nginx: <path>` components run `config.Nginx` with the config content in `BENTO_NGINX_CONF`. The command copies `/etc/nginx` to a tmpfs, writes the config there and execs nginx. A file without an `http {` block is wrapped in one. `Precheck` runs `nginx -t` the same way; `ReloadAfter` lists the services it needs. The image listens on 8080 unless the config says otherwise.
@@ -170,7 +170,7 @@ type Shared struct { Name string; Port int; Upstream string }                // 
 type Allow struct { Host string; Port int; Private bool }
 ```
 
-- Ingress listens on 9000. A stream starts with one line `CONNECT <service> <port>\n`, the gate answers `OK\n` or `ERR <message>\n`, then bytes are copied both ways with half-close.
+- Ingress listens on 19000. A stream starts with one line `CONNECT <service> <port>\n`, the gate answers `OK\n` or `ERR <message>\n`, then bytes are copied both ways with half-close.
 - The HTTP proxy listens on 3128: `CONNECT` and absolute-form requests. A refused call is logged to stdout as one JSON line `{"bento":"refused","host":"...","port":443}`; the runner's log capture makes them visible and the control service counts them.
 - Two TCP forwards may not share a port in one environment; the renderer reports `catalog_invalid`. Shared HTTP services may share a port.
 - Outbound names are resolved by the gate; it dials the address it checked, so a second lookup cannot change it. Loopback, link-local, private, CGNAT and unique-local addresses are refused unless allowed.

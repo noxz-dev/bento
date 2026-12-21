@@ -18,7 +18,7 @@ import (
 func (s *Store) PruneHistory(ctx context.Context, before time.Time) error {
 	cutoff := stamp(before)
 	return s.write(ctx, "prune history", func(w *writeTx) error {
-		const gone = `SELECT id FROM environments WHERE live = 0 AND destroyed_at < ?`
+		const gone = `SELECT id FROM environments WHERE destroyed_at < ?`
 		for _, q := range []string{
 			`DELETE FROM job_runs WHERE env IN (` + gone + `)`,
 			`DELETE FROM log_instances WHERE env IN (` + gone + `)`,

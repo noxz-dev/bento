@@ -74,20 +74,14 @@ func (in *Intake) saveRecord(ctx context.Context, pl *pull) error {
 	if len(pl.edits) == 0 {
 		return nil
 	}
-	rec, err := in.Store.PRRecord(ctx, pl.PRKey)
-	if err != nil {
-		return err
-	}
-	rec.PRKey = pl.PRKey
-	before := rec
-	for _, fn := range pl.edits {
-		fn(&rec)
-	}
+	edits := pl.edits
 	pl.edits = nil
-	if rec == before {
-		return nil
-	}
-	return in.Store.SavePRRecord(ctx, rec)
+	_, err := in.Store.UpdatePRRecord(ctx, pl.PRKey, func(rec *core.PRRecord) {
+		for _, fn := range edits {
+			fn(rec)
+		}
+	})
+	return err
 }
 
 // oneTimeLimit is the age after which redeploy and status are ignored, so a

@@ -12,11 +12,14 @@ type Store interface {
 	// ReasonConflict when a live environment already has the name.
 	CreateEnvironment(ctx context.Context, e Environment, first Revision, ev Event) error
 	Environment(ctx context.Context, id EnvID) (Environment, error)
-	EnvironmentByName(ctx context.Context, name string) (Environment, error) // live ones only (not destroyed)
+	// EnvironmentByName finds the one that holds the name, else one whose teardown
+	// still runs (Goal destroyed). A new one may take the name of the latter.
+	EnvironmentByName(ctx context.Context, name string) (Environment, error)
 	Environments(ctx context.Context, includeDestroyed bool) ([]Environment, error)
 	// UpdateEnvironment reads, calls fn, and writes fn's changes with a new
 	// revision (if fn returns one; its Number is assigned) and events in one
-	// transaction. fn may run again on a conflict, so it must be pure. Returning
+	// transaction. fn may run again on a conflict, so it must be pure. It may
+	// read the store but not write to it: it holds the only writer. Returning
 	// ErrNoChange writes nothing and returns the current value with a nil error.
 	UpdateEnvironment(ctx context.Context, id EnvID, fn func(e *Environment) (*Revision, []Event, error)) (Environment, error)
 
@@ -33,7 +36,9 @@ type Store interface {
 
 	// Dismissals: open pull requests that no longer count after a destroy or expiry.
 	PRRecord(ctx context.Context, key PRKey) (PRRecord, error) // zero record when unknown
-	SavePRRecord(ctx context.Context, r PRRecord) error
+	// UpdatePRRecord applies fn to the current record in one transaction, because
+	// intake and the operations both write it. fn must not use the store.
+	UpdatePRRecord(ctx context.Context, key PRKey, fn func(*PRRecord)) (PRRecord, error)
 	PRRecords(ctx context.Context) ([]PRRecord, error)
 	// ClaimCommand records a one-time comment command. first is false if already seen.
 	ClaimCommand(ctx context.Context, key PRKey, commentID string) (first bool, err error)
@@ -66,7 +71,7 @@ type Store interface {
 	SaveToken(ctx context.Context, t Token) error
 	TokenByHash(ctx context.Context, hash string) (Token, error)
 	Tokens(ctx context.Context) ([]Token, error)
-	DeleteToken(ctx context.Context, id string) error
+	DeleteToken(ctx context.Context, id string) error // ReasonNotFound when gone; one-time tokens are redeemed by deleting
 
 	// Encrypted secret rows, used only by the secret package.
 	PutSecret(ctx context.Context, scope, name string, ciphertext []byte, meta []byte) error
@@ -113,7 +118,6 @@ type PRRecord struct {
 	LastReport    string   `json:"last_report,omitempty"`   // hash of the last report posted
 	LastCommentAt string   `json:"last_comment,omitempty"`  // newest comment ID already read
 	Left          bool     `json:"left,omitempty"`          // last command was leave
-	QuotaNotice   string   `json:"quota_notice,omitempty"`  // hash of the last quota comment
 }
 
 type Token struct {

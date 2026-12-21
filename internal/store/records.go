@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"bento/internal/core"
@@ -20,15 +21,33 @@ func (s *Store) PRRecord(ctx context.Context, key core.PRKey) (core.PRRecord, er
 	return r, err
 }
 
-func (s *Store) SavePRRecord(ctx context.Context, r core.PRRecord) error {
-	raw, err := encode(r)
-	if err != nil {
-		return wrap("save pull request", err)
-	}
-	_, err = s.exec(ctx, "save pull request",
-		`INSERT INTO pr_records (repo, number, doc) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET doc = excluded.doc`,
-		r.Repo, r.Number, raw)
-	return err
+func (s *Store) UpdatePRRecord(ctx context.Context, key core.PRKey, fn func(*core.PRRecord)) (core.PRRecord, error) {
+	rec := core.PRRecord{PRKey: key}
+	err := s.write(ctx, "save pull request", func(w *writeTx) error {
+		var raw []byte
+		switch err := w.QueryRowContext(ctx, `SELECT doc FROM pr_records WHERE repo = ? AND number = ?`, key.Repo, key.Number).Scan(&raw); {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return err
+		default:
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				return err
+			}
+		}
+		before := rec
+		fn(&rec)
+		rec.PRKey = key
+		if rec == before {
+			return nil
+		}
+		saved, err := encode(rec)
+		if err != nil {
+			return err
+		}
+		_, err = w.exec(`INSERT INTO pr_records (repo, number, doc) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET doc = excluded.doc`, key.Repo, key.Number, saved)
+		return err
+	})
+	return rec, err
 }
 
 func (s *Store) PRRecords(ctx context.Context) ([]core.PRRecord, error) {

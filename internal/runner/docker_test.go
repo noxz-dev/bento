@@ -285,7 +285,7 @@ func (p *project) add(prefix, name string, fields m, env map[string]core.Value) 
 func (p *project) gate(prefix string, cfg gate.Config) {
 	raw, _ := json.Marshal(cfg)
 	p.add(prefix, core.GateService, m{
-		"image": "bento-gate:test-" + prefix, "networks": []string{"inside", "outside"}, "ports": []string{"127.0.0.1::9000"},
+		"image": "bento-gate:test-" + prefix, "networks": []string{"inside", "outside"}, "ports": []string{"127.0.0.1::19000"},
 		"extra_hosts": []string{"host.docker.internal:host-gateway"},
 	}, map[string]core.Value{gate.ConfigEnv: {V: string(raw)}})
 }
@@ -362,7 +362,7 @@ func TestSandbox(t *testing.T) {
 		fmt.Sscan(ip[3], &last)
 		return strings.Join(ip[:3], ".") + "." + fmt.Sprint(last/16*16+1)
 	}()
-	daemonPort := strings.TrimPrefix(mustDocker(t, "port", b.container("gate"), "9000/tcp"), "127.0.0.1:")
+	daemonPort := strings.TrimPrefix(mustDocker(t, "port", b.container("gate"), "19000/tcp"), "127.0.0.1:")
 
 	reach := func(container, ip string, port any) bool {
 		_, err := docker("exec", container, "nc", "-z", "-w", "2", ip, fmt.Sprint(port))
@@ -402,7 +402,7 @@ func TestSandbox(t *testing.T) {
 		{"the internet", "1.1.1.1", 443},
 		{"the metadata address", "169.254.169.254", 80},
 		{"another environment", address(b.container("web"), b.Name+"_inside"), 3000},
-		{"another environment's gate from outside", address(b.container("gate"), b.Name+"_outside"), 9000},
+		{"another environment's gate from outside", address(b.container("gate"), b.Name+"_outside"), 19000},
 	} {
 		if reach(a.container("box"), target.ip, target.port) {
 			t.Errorf("a service reached %s at %s:%v", target.name, target.ip, target.port)
