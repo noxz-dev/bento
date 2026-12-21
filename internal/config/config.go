@@ -25,23 +25,26 @@ type Config struct {
 
 	// ControlHost is the dashboard and API hostname. Default bento.<base_domain>.
 	// The design wants it outside the environments' cookie domain; cookies are host-only either way.
-	ControlHost    string            `yaml:"control_host,omitempty"`
-	Listen         string            `yaml:"listen,omitempty"`        // default :443
-	DataDir        string            `yaml:"data_dir,omitempty"`      // default /var/lib/bento
-	Catalog        string            `yaml:"catalog,omitempty"`       // default catalog.yaml beside this file
-	KeyFile        string            `yaml:"key_file,omitempty"`      // default secret.key beside this file
-	Prefix         string            `yaml:"prefix,omitempty"`        // default env
-	InsecureTLS    bool              `yaml:"insecure_http,omitempty"` // plain HTTP; development only
-	Blob           Blob              `yaml:"blob,omitempty"`
-	Auth           Auth              `yaml:"auth,omitempty"`
-	Limits         Limits            `yaml:"limits,omitempty"`
-	Capacity       Capacity          `yaml:"capacity,omitempty"`
-	Quotas         Quotas            `yaml:"quotas,omitempty"`
-	Intake         Intake            `yaml:"intake,omitempty"`
-	Baseline       BaselineCheck     `yaml:"baseline,omitempty"`
-	Lifetime       Lifetime          `yaml:"lifetime,omitempty"`
-	Alerts         Alerts            `yaml:"alerts,omitempty"`
-	Shared         SharedServers     `yaml:"shared_servers,omitempty"`
+	ControlHost string        `yaml:"control_host,omitempty"`
+	Listen      string        `yaml:"listen,omitempty"`        // default :443
+	DataDir     string        `yaml:"data_dir,omitempty"`      // default /var/lib/bento
+	Catalog     string        `yaml:"catalog,omitempty"`       // default catalog.yaml beside this file
+	KeyFile     string        `yaml:"key_file,omitempty"`      // default secret.key beside this file
+	Prefix      string        `yaml:"prefix,omitempty"`        // default env
+	InsecureTLS bool          `yaml:"insecure_http,omitempty"` // plain HTTP; development only
+	Blob        Blob          `yaml:"blob,omitempty"`
+	Auth        Auth          `yaml:"auth,omitempty"`
+	Limits      Limits        `yaml:"limits,omitempty"`
+	Capacity    Capacity      `yaml:"capacity,omitempty"`
+	Quotas      Quotas        `yaml:"quotas,omitempty"`
+	Intake      Intake        `yaml:"intake,omitempty"`
+	Baseline    BaselineCheck `yaml:"baseline,omitempty"`
+	Lifetime    Lifetime      `yaml:"lifetime,omitempty"`
+	Alerts      Alerts        `yaml:"alerts,omitempty"`
+	Shared      SharedServers `yaml:"shared_servers,omitempty"`
+	// NetworkPool is the address range the runners take project networks from, one
+	// /26 each. Docker's own pools hold about 30 networks and need a restart to grow.
+	NetworkPool    string            `yaml:"network_pool,omitempty"` // default 10.231.0.0/16
 	Egress         []AdminEgress     `yaml:"egress,omitempty"`
 	Nginx          string            `yaml:"nginx_image,omitempty"`     // image for nginx: components, without tag check; default <registry>/nginx:stable
 	Identities     map[string]string `yaml:"identities,omitempty"`      // Git host account -> e-mail
@@ -244,6 +247,7 @@ func (c *Config) ApplyDefaults(dir string) {
 	def(&c.Catalog, "catalog.yaml")
 	def(&c.KeyFile, "secret.key")
 	def(&c.Prefix, core.DefaultEnvPrefix)
+	def(&c.NetworkPool, "10.231.0.0/16")
 	def(&c.Git.APIVersion, "7.0")
 	for _, p := range []*string{&c.DataDir, &c.Catalog, &c.KeyFile, &c.Certificate.Cert, &c.Certificate.Key,
 		&c.Git.TokenFile, &c.Git.WebhookSecretFile, &c.Registry.TokenFile, &c.Blob.Dir, &c.Blob.SecretKeyFile,

@@ -152,6 +152,8 @@ type Control interface {
 - Dedicated dependencies are services in the project named after the dependency, with a named volume. Dedicated shared services are ordinary services under their fixed name.
 - Environment size is the sum of service reservations and the gate, plus the largest job. Dedicated servers count with their memory.
 
+- Networks get explicit subnets. The runner keeps one free /26 of `config.NetworkPool` per project network and passes it in a second Compose file, so neither Docker's default pools nor a daemon restart is needed.
+
 ## Gate
 
 `gate.Config` is JSON in the environment variable `BENTO_GATE_CONFIG`. It is not secret.
@@ -227,5 +229,6 @@ Order of a run with goal `running`: resolve, place, provision, render, start gat
 ## Deviations from the design
 
 - Bento's managed shared servers speak plain TCP. External servers support TLS with a CA file. A second runner on another machine needs external servers with TLS, or a private network, until managed TLS exists.
+- The runner assigns project subnets itself, so the installer does not have to enlarge Docker's address pools.
 - Health checks run from the runner through the gate, so images need no HTTP client.
 - Config values and secrets travel with the apply message instead of a separate message.
