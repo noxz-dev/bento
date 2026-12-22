@@ -329,6 +329,12 @@ func TestHints(t *testing.T) {
 			t.Errorf("bento local %v: exit %d\n%s", args, code, out)
 		}
 	}
+	served := newDesk(t, quiet)
+	served.have(Spec{Name: "one"})
+	served.startDaemon()
+	if out, code := served.run("logs", "nosuch", "--name", "one"); code != 1 || strings.Contains(out, "with bento ls") || !strings.Contains(out, "with bento local ls") {
+		t.Errorf("an error of an ordinary command: exit %d\n%s", code, out)
+	}
 	m := newMachine(k.app)
 	st := core.Status{Reason: core.ReasonHealthTimeout, Hint: core.ReasonHealthTimeout.Info().Hint}
 	if m.advise(&st); strings.Contains(st.Hint, "push") || !strings.Contains(st.Hint, "bento local up") {

@@ -92,7 +92,11 @@ func (c *call) describe() error {
 		if k.ExitCode != nil && *k.ExitCode != 0 {
 			state += fmt.Sprintf(" (exit %d)", *k.ExitCode)
 		}
-		rows = append(rows, []string{name, state, k.Commit.Short(), orDash(k.Ref), k.Source, size(k.Memory) + " of " + size(k.Limit)})
+		memory := "-" // nothing runs, or nobody measured it yet
+		if k.Memory > 0 {
+			memory = size(k.Memory) + " of " + size(k.Limit)
+		}
+		rows = append(rows, []string{name, state, k.Commit.Short(), orDash(k.Ref), k.Source, memory})
 	}
 	c.table([]string{"COMPONENT", "STATE", "COMMIT", "REF", "SOURCE", "MEMORY"}, rows)
 	return nil

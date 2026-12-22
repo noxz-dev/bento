@@ -74,7 +74,7 @@ func (m *machine) command(ctx context.Context, args []string) error {
 	case "secret set", "secret allow", "secret ls", "secret", "secret rm":
 		return m.secretCommand(ctx, strings.TrimPrefix(strings.TrimPrefix(name, "secret"), " "), rest)
 	case "ls":
-		return app.With(m.operations(), program).Command(ctx, append([]string{"ls"}, rest...)...)
+		return app.With(m.operations(), program, m.explain).Command(ctx, append([]string{"ls"}, rest...)...)
 	case "logs", "describe", "status", "wait", "redeploy", "reset-data", "stop", "start", "events", "job run", "job ls", "job", "job report":
 		return m.ordinary(ctx, name, rest)
 	}
@@ -107,7 +107,7 @@ func (m *machine) ordinary(ctx context.Context, name string, args []string) erro
 	if line == "" {
 		line = name
 	}
-	return m.app.With(m.operations(), program).Command(ctx, append(strings.Fields(line), rest...)...)
+	return m.app.With(m.operations(), program, m.explain).Command(ctx, append(strings.Fields(line), rest...)...)
 }
 
 // takeName removes --name from a command line.
@@ -285,7 +285,7 @@ func (m *machine) upCommand(ctx context.Context, args []string) error {
 	if *f.json {
 		line = append(line, "--json")
 	}
-	if err := m.app.With(m.operations(), program).Command(ctx, line...); err != nil {
+	if err := m.app.With(m.operations(), program, m.explain).Command(ctx, line...); err != nil {
 		return err
 	}
 	return m.tidy(ctx, s.Name)

@@ -542,7 +542,7 @@ func TestLocalModeUsesTheOrdinaryCommands(t *testing.T) {
 	here.Set("Logs", core.LogPage{Lines: []core.LogLine{{Text: "hello"}}})
 	here.Set("Wait", core.WaitResult{Done: true, Status: core.Status{Name: "shop", State: core.StateFailed, Reason: core.ReasonHealthTimeout}})
 	Local = func(ctx context.Context, a *App, args []string) error {
-		return a.With(here, "bento local").Command(ctx, args...)
+		return a.With(here, "bento local", nil).Command(ctx, args...)
 	}
 	f.env = map[string]string{} // no server, no login
 	contains(t, f.run(0, "local", "logs", "shop", "api"), "hello")

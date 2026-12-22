@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -45,7 +46,8 @@ func (h *Host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.control(w, r)
 		return
 	}
-	_, rest, ok := strings.Cut(r.URL.Path, apiPrefix)
+	_, rest, ok := strings.Cut(r.URL.Path+"/", apiPrefix)
+	rest = strings.TrimSuffix(rest, "/")
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -65,6 +67,14 @@ func (h *Host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case r.URL.Query().Get("api-version") == "":
 		writeJSON(w, http.StatusBadRequest, restError{TypeKey: "VssVersionNotSpecifiedException", Message: "No api-version was supplied."})
+		return
+	}
+	if rest == "" {
+		var all []object
+		for _, name := range slices.Sorted(maps.Keys(h.repos)) {
+			all = append(all, object{"id": name, "name": name})
+		}
+		writeJSON(w, http.StatusOK, listOf(all))
 		return
 	}
 	name, tail, _ := strings.Cut(rest, "/")

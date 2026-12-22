@@ -92,16 +92,17 @@ type App struct {
 	Docker      runner.Docker
 	Lookup      func(ctx context.Context, host string) ([]string, error)
 
-	ops     core.Operations // replaces the login, see With
-	program string          // how messages call the command that comes next
+	ops     core.Operations   // replaces the login, see With
+	program string            // how messages call the command that comes next
+	advice  func(error) error // gives errors the next step of another mode; may be nil
 }
 
 // With returns an App whose commands work on ops instead of the server the
 // person is signed in to. program is how people call these commands, such as
 // "bento local".
-func (a *App) With(ops core.Operations, program string) *App {
+func (a *App) With(ops core.Operations, program string, advice func(error) error) *App {
 	b := *a
-	b.ops, b.program = ops, program
+	b.ops, b.program, b.advice = ops, program, advice
 	return &b
 }
 
@@ -327,6 +328,9 @@ func (a *App) finish(ctx context.Context, err error, asJSON bool) int {
 	if ctx.Err() != nil {
 		fmt.Fprintln(a.Err, "bento: interrupted")
 		return 130
+	}
+	if a.advice != nil {
+		err = a.advice(err)
 	}
 	e, known := errors.AsType[*core.Error](err)
 	better, advised := errors.AsType[wire.Advice](err)
