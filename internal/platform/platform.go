@@ -71,8 +71,9 @@ type Platform struct {
 	pass chan struct{} // capacity 1: one pass at a time
 	wake chan struct{} // capacity 1
 
-	applied string // fingerprint of the last apply; guarded by pass
-	failing bool   // the last checks failed; guarded by pass
+	applied string          // fingerprint of the last apply; guarded by pass
+	failing bool            // the last checks failed; guarded by pass
+	runs    map[string]bool // what the last apply started; guarded by pass
 
 	mu     sync.Mutex
 	health map[string]core.SharedHealth
@@ -203,7 +204,10 @@ func (p *Platform) apply(ctx context.Context) (changed bool, err error) {
 	if err != nil {
 		return false, errors.Join(partly, err)
 	}
-	p.applied = print
+	p.applied, p.runs = print, map[string]bool{}
+	for _, s := range project.Services {
+		p.runs[s.Service] = true
+	}
 	if known && whole && len(res.Recreated) == 0 {
 		return false, partly // the runner found nothing to repair, so there is nothing to wait for
 	}

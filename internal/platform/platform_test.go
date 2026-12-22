@@ -2,6 +2,7 @@ package platform_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -254,6 +255,35 @@ func TestRestartedControlChangesNothing(t *testing.T) {
 		f.once(t)
 		if after := f.host.Instances(""); after["postgres"] != before["postgres"] || after["rabbitmq"] != before["rabbitmq"] {
 			t.Errorf("containers %v, before %v", after, before)
+		}
+	})
+}
+
+// On a new installation the servers start before main has an image of the sign-in service.
+func TestDoesNotWaitForAServiceWithoutAnImage(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		extra, err := catalog.ParseCentral([]byte(auth))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Cat.Components["login"] = extra.Components["login"]
+		f.setKey(t, "a-long-enough-key")
+		f.probed = map[string]error{"login": errors.New("connection refused")}
+		began := time.Now()
+		if err := f.p.Once(t.Context()); err == nil {
+			t.Error("the missing service is not reported")
+		}
+		if took := time.Since(began); took > time.Minute {
+			t.Errorf("waited %s for a service that was not started", took)
+		}
+		if h := f.p.Health(); !h["postgres"].OK || h["login"].OK {
+			t.Errorf("health %+v", h)
+		}
+		f.Push("login", "main", nil)
+		delete(f.probed, "login")
+		f.once(t)
+		if h := f.p.Health(); !h["login"].OK {
+			t.Errorf("health %+v", h)
 		}
 	})
 }

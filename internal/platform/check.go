@@ -97,13 +97,14 @@ func (p *Platform) check(ctx context.Context, started bool) error {
 		var again []target
 		for i, t := range pending {
 			results[t.name] = errs[i]
-			if errs[i] != nil && t.managed {
+			if errs[i] != nil && t.managed && p.runs[t.name] { // one without an image waits for the next pass
 				again = append(again, t)
 			}
 		}
 		if !started || len(again) == 0 || time.Now().After(deadline) {
 			break
 		}
+		p.answered(targets, results)
 		pending = again
 		select {
 		case <-ctx.Done():
@@ -126,6 +127,23 @@ func (p *Platform) check(ctx context.Context, started bool) error {
 	p.health = health
 	p.mu.Unlock()
 	return errors.Join(errs...)
+}
+
+// answered publishes the servers that answer while others still start. A failure
+// is news only once the wait is over.
+func (p *Platform) answered(targets []target, results map[string]error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	health := maps.Clone(p.health)
+	if health == nil {
+		health = map[string]core.SharedHealth{}
+	}
+	for _, t := range targets {
+		if err, checked := results[t.name]; checked && err == nil {
+			health[t.name] = core.SharedHealth{OK: true, At: time.Now()}
+		}
+	}
+	p.health = health
 }
 
 var probeClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
