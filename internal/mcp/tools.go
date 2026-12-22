@@ -222,9 +222,9 @@ func (s *server) startEnvironment(ctx context.Context, actor core.Identity, in s
 	if in.Name != "" {
 		st, err := s.ops.Describe(ctx, actor, in.Name)
 		switch {
-		case err == nil:
+		case err == nil && st.State != core.StateDestroying && st.State != core.StateDestroyed:
 			current = &st
-		case !core.IsReason(err, core.ReasonNotFound):
+		case err != nil && !core.IsReason(err, core.ReasonNotFound):
 			return nil, err
 		}
 	}

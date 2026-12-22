@@ -58,6 +58,7 @@ const (
 var retries = map[core.Reason]retry{
 	core.ReasonJobExitNonzero:         retryNever,
 	core.ReasonJobTimeout:             retryNever,
+	core.ReasonHealthTimeout:          retryNever, // Docker restarts the container by itself; waiting again only holds a slot
 	core.ReasonCatalogInvalid:         retryNever,
 	core.ReasonSandboxViolation:       retryNever,
 	core.ReasonImageBuildFailed:       retryNever,
@@ -85,7 +86,7 @@ var defaultReasons = map[plan.Key]core.Reason{
 func (f *failure) problem() core.Problem {
 	p := core.Problem{Step: f.step, Reason: core.ReasonOf(f.err), Message: f.err.Error(), Since: time.Now()}
 	if e, ok := errors.AsType[*core.Error](f.err); ok {
-		p.Message, p.Component, p.Missing = e.Message, e.Component, e.Missing
+		p.Message, p.Component, p.Missing = plan.Message(e), e.Component, e.Missing
 	}
 	if d, ok := defaultReasons[f.key]; ok && p.Reason == core.ReasonInternal {
 		p.Reason = d

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +27,9 @@ type Host struct {
 	projects  map[string]*project
 	jobs      map[string]*job
 	instances int
+	remote    bool          // somebody else carries calls and reports
+	lost      bool          // gone for good
+	startup   time.Duration // 0: the default
 }
 
 type project struct {
@@ -43,6 +47,8 @@ type container struct {
 	started  time.Time
 	stopped  bool
 	probed   bool
+	crashing bool
+	restarts int
 }
 
 type job struct {
@@ -59,11 +65,13 @@ const (
 // The containers keep running.
 func (h *Host) SetConnected(up bool) {
 	h.mu.Lock()
-	changed := h.connected != up
-	h.connected = up
+	changed := h.connected != up && !h.lost
+	if changed {
+		h.connected = up
+	}
 	h.mu.Unlock()
 	m := h.w.current()
-	if !changed || m == nil {
+	if !changed || m == nil || h.remote {
 		return
 	}
 	if up {
@@ -147,12 +155,18 @@ func (h *Host) report() core.StateReport {
 }
 
 func (h *Host) state(p *project, c *container) core.ContainerState {
-	s := core.ContainerState{Service: c.service, Instance: c.instance, State: "running", Commit: c.commit, StartedAt: c.started, MemoryBytes: 100 << 20}
+	s := core.ContainerState{Service: c.service, Instance: c.instance, State: "running", Commit: c.commit, StartedAt: c.started, MemoryBytes: 100 << 20, Restarts: c.restarts}
+	wait := startup
+	if h.startup > 0 {
+		wait = h.startup
+	}
 	switch {
 	case c.stopped:
 		s.State = "exited"
+	case c.crashing:
+		s.State, s.ExitCode = "restarting", 1
 	case !c.probed:
-	case time.Since(c.started) < startup:
+	case time.Since(c.started) < wait:
 		s.Health = "starting"
 	case h.w.isBroken(c.service, c.commit) || !h.loggedIn(p, c.values):
 		s.Health = "unhealthy"
@@ -185,6 +199,10 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 	if err := h.available(ctx); err != nil {
 		return res, err
 	}
+	seen := Call{Op: "apply", Env: req.Project.Env, Host: h.Info.ID, Name: req.Project.Name, Apply: &req}
+	if h.w.before(&seen) {
+		return res, done()
+	}
 	var file struct {
 		Services map[string]map[string]any `yaml:"services"`
 	}
@@ -199,7 +217,9 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 	}
 	if req.Project.Revision < p.revision {
 		h.mu.Unlock()
-		return res, core.Errorf(core.ReasonConflict, "revision %d is older than %d", req.Project.Revision, p.revision)
+		seen.Err = core.Errorf(core.ReasonConflict, "revision %d is older than %d", req.Project.Revision, p.revision)
+		h.w.after(seen)
+		return res, seen.Err
 	}
 	p.revision = req.Project.Revision
 	wanted := map[string]core.ProjectEntry{}
@@ -227,6 +247,7 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 		if old != nil && old.hash == hash && !slices.Contains(req.Recreate, name) {
 			if old.stopped {
 				old.stopped, old.started = false, time.Now()
+				seen.Recreated = append(seen.Recreated, name)
 			}
 			continue
 		}
@@ -239,6 +260,8 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 	}
 	h.mu.Unlock()
 	h.w.note("apply", req.Project.Env, res.Recreated...)
+	seen.Recreated = append(seen.Recreated, res.Recreated...)
+	h.w.after(seen)
 	return res, done()
 }
 
@@ -255,7 +278,7 @@ func (h *Host) Stop(ctx context.Context, name string) error {
 func (h *Host) Remove(ctx context.Context, name string) error {
 	return h.mutate(ctx, "remove", name, func() {
 		if p := h.projects[name]; p != nil {
-			h.w.Servers.Delete(string(p.env) + "/postgres")
+			h.w.forgetServer(string(p.env) + "/postgres")
 			delete(h.projects, name)
 		}
 	})
@@ -274,9 +297,16 @@ func (h *Host) mutate(ctx context.Context, op, name string, change func()) error
 	if p := h.projects[name]; p != nil {
 		env = p.env
 	}
+	h.mu.Unlock()
+	seen := Call{Op: op, Env: env, Host: h.Info.ID, Name: name}
+	if h.w.before(&seen) {
+		return done()
+	}
+	h.mu.Lock()
 	change()
 	h.mu.Unlock()
 	h.w.note(op, env)
+	h.w.after(seen)
 	return done()
 }
 
@@ -290,14 +320,25 @@ func (h *Host) RunJob(ctx context.Context, req core.JobRequest) (core.JobResult,
 	}
 	h.mu.Lock()
 	j := h.jobs[req.RunID]
-	if j == nil {
-		j = &job{done: make(chan struct{})}
-		h.jobs[req.RunID] = j
-		p := h.projects[req.Project.Name]
-		h.w.note("job", req.Project.Env, req.Component)
-		h.w.life.Go(func() { h.runJob(j, p, req) })
-	}
 	h.mu.Unlock()
+	if j == nil {
+		seen := Call{Op: "job", Env: req.Project.Env, Host: h.Info.ID, Name: req.Project.Name, Job: &req}
+		skip := h.w.before(&seen)
+		h.mu.Lock()
+		if j = h.jobs[req.RunID]; j == nil {
+			j = &job{done: make(chan struct{})}
+			h.jobs[req.RunID] = j
+			p := h.projects[req.Project.Name]
+			h.w.note("job", req.Project.Env, req.Component)
+			if skip {
+				j.res = core.JobResult{StartedAt: time.Now(), FinishedAt: time.Now(), Instance: "job-" + req.RunID}
+				close(j.done)
+			} else {
+				h.w.life.Go(func() { h.runJob(j, p, req) })
+			}
+		}
+		h.mu.Unlock()
+	}
 	select {
 	case <-j.done:
 		return j.res, done()
@@ -323,17 +364,131 @@ func (h *Host) runJob(j *job, p *project, req core.JobRequest) {
 		}
 	}
 	h.mu.Lock()
-	reachable := p != nil && p.containers[core.GateService] != nil && h.loggedIn(p, req.Values[req.Component])
+	reachable := !h.lost && p != nil && p.containers[core.GateService] != nil && h.loggedIn(p, req.Values[req.Component])
 	h.mu.Unlock()
 	switch {
 	case d > req.Timeout.D():
 		j.res.TimedOut, j.res.ExitCode = true, 137
-	case h.w.isBroken(req.Component, commit) || !reachable:
+	case h.w.isBroken(req.Component, commit) || !reachable || h.w.jobFails(req.Component):
 		j.res.ExitCode = 1
 	default:
 		j.res.Report, j.res.ReportName = []byte("param="+req.Values[req.Component]["BENTO_PARAM_GREP"].V), "junit.xml"
+		h.leaveMark(p, req, commit)
+	}
+	h.w.after(Call{Op: "job", Env: req.Project.Env, Host: h.Info.ID, Name: req.Project.Name, Job: &req, Result: j.res})
+}
+
+// leaveMark notes what a data job did to a database, so that a test can ask
+// the data and need not believe the control process.
+func (h *Host) leaveMark(p *project, req core.JobRequest, commit core.Commit) {
+	stage := h.w.Cat.Components[req.Component].Stage
+	if stage != core.StageMigrate && stage != core.StageBootstrap {
+		return
+	}
+	left := map[string]string{MarkBootstrapped: string(commit)}
+	if stage == core.StageMigrate {
+		left = map[string]string{MarkMigrated: string(commit)}
+		for path, hash := range h.w.migrations(req.Component, commit) {
+			left[MarkMigration+path+"@"+hash] = string(commit)
+		}
+	}
+	for name, v := range req.Values[req.Component] {
+		dep, ok := strings.CutSuffix(name, "_DB_URL")
+		u, err := url.Parse(v.V)
+		if !ok || err != nil {
+			continue
+		}
+		h.mu.Lock()
+		server := h.w.serverOf(p.env, strings.ToLower(dep), p)
+		h.mu.Unlock()
+		key, ok := h.w.database(p.env, server, strings.TrimPrefix(u.Path, "/"))
+		if !ok {
+			continue
+		}
+		h.w.mu.Lock()
+		if h.w.marks[key] == nil {
+			h.w.marks[key] = map[string]string{}
+		}
+		maps.Copy(h.w.marks[key], left)
+		h.w.mu.Unlock()
 	}
 }
+
+// Marks that data jobs leave on the database of an environment.
+const (
+	MarkMigration    = "migration:" // followed by path@hash of one applied file
+	MarkMigrated     = "migrated"   // commit of the last migrator that ran
+	MarkBootstrapped = "bootstrapped"
+)
+
+// database names one incarnation of a database. A database that was dropped
+// and created again is another one, and so has no marks.
+func (w *World) database(env core.EnvID, server, resource string) (string, bool) {
+	t, ok := w.Servers.Server(server).Tenant(env)
+	if !ok {
+		return "", false
+	}
+	for _, st := range t.Stores {
+		if st.Resource == resource {
+			return fmt.Sprintf("%s|%s|%d", server, resource, st.Incarnation), true
+		}
+	}
+	return "", false
+}
+
+// Marks returns what the data jobs left in the databases that an environment
+// has now, on the shared servers and on its own.
+func (w *World) Marks(env core.EnvID) map[string]string {
+	out := map[string]string{}
+	for _, server := range w.Servers.Servers() {
+		t, ok := w.Servers.Server(server).Tenant(env)
+		if !ok {
+			continue
+		}
+		for _, st := range t.Stores {
+			w.mu.Lock()
+			maps.Copy(out, w.marks[fmt.Sprintf("%s|%s|%d", server, st.Resource, st.Incarnation)])
+			w.mu.Unlock()
+		}
+	}
+	return out
+}
+
+// forgetServer deletes a server with its data and the marks on it.
+func (w *World) forgetServer(server string) {
+	w.Servers.Delete(server)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for key := range w.marks {
+		if strings.HasPrefix(key, server+"|") {
+			delete(w.marks, key)
+		}
+	}
+}
+
+func (w *World) serverOf(env core.EnvID, dep string, p *project) string {
+	if p.containers[dep] != nil {
+		return string(env) + "/" + dep
+	}
+	return dep
+}
+
+func (w *World) migrations(component string, at core.Commit) map[string]string {
+	if w.Migrations != nil {
+		return w.Migrations(component, at)
+	}
+	out := map[string]string{}
+	d := w.Cat.Components[component]
+	for _, dir := range d.Migrations {
+		hashes, _ := w.Git.ListHashes(Outside(), d.Repository, at, dir)
+		for _, f := range hashes {
+			out[f.Path] = f.Hash
+		}
+	}
+	return out
+}
+
+func sortedKeys[V any](m map[string]V) []string { return slices.Sorted(maps.Keys(m)) }
 
 func (h *Host) Logs(ctx context.Context, q core.LogQuery) (core.LogPage, error) {
 	if err := h.available(ctx); err != nil {
@@ -354,8 +509,17 @@ func (h *Host) OpenStream(ctx context.Context, env core.EnvID, service string, _
 		return nil, err
 	}
 	a, b := net.Pipe()
-	b.Close()
-	return stream{a, env, service}, nil
+	if !h.remote {
+		b.Close()
+		return stream{a, env, service}, nil
+	}
+	// Over the runner protocol only bytes arrive, so the stream says itself where it leads.
+	h.w.life.Go(func() {
+		b.SetWriteDeadline(time.Now().Add(time.Minute))
+		b.Write([]byte(env))
+		b.Close()
+	})
+	return a, nil
 }
 
 // beat reports like a runner: a heartbeat every ten seconds, and the state

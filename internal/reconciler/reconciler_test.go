@@ -3,11 +3,14 @@ package reconciler_test
 import (
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/reconciler"
+	"bento/internal/reconciler/plan"
 	"bento/internal/reconciler/reconcilertest"
 )
 
@@ -129,13 +132,13 @@ func TestFailedMigratorKeepsOldServices(t *testing.T) {
 	})
 }
 
-func TestUnhealthyServiceFailsAfterFiveAttempts(t *testing.T) {
+func TestUnhealthyServiceFailsAtItsTimeout(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
 		w.Start()
 		w.Break("api", w.Git.Head("api", "main"), true)
 		id := w.Create("shop")
-		e := w.Await(id, time.Hour, core.StateFailed)
-		if p := e.Problem; p.Reason != core.ReasonHealthTimeout || p.Component != "api" || p.Attempts != 5 || p.Step != core.StepStart {
+		e := w.Await(id, 2*time.Minute, core.StateFailed)
+		if p := e.Problem; p.Reason != core.ReasonHealthTimeout || p.Component != "api" || p.Attempts != 1 || p.Step != core.StepStart {
 			t.Errorf("problem %+v", p)
 		}
 		if got := w.Hosts["h1"].Running(id); got["web"] == "" {
@@ -548,5 +551,112 @@ func TestTeardownWithoutRunnerAndServer(t *testing.T) {
 		w.Hosts["h1"].SetConnected(true)
 		time.Sleep(time.Minute)
 		nothingLeft(t, w, id)
+	})
+}
+
+func TestSharedServiceDown(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Cat.Components["accounts"] = core.Descriptor{Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Shared: &core.SharedSpec{URL: "https://accounts.test"}}
+		api := w.Cat.Components["api"]
+		api.Needs.Shared = []string{"accounts"}
+		w.Cat.Components["api"] = api
+		w.Start()
+		id := ready(t, w, "shop")
+		w.SetDown("accounts", true)
+		if e := w.Await(id, 5*time.Minute, core.StateDegraded); e.Problem.Reason != core.ReasonSharedServerDown || e.Problem.Component != "accounts" {
+			t.Errorf("problem %+v", e.Problem)
+		}
+		w.SetDown("accounts", false)
+		if e := w.Await(id, 5*time.Minute, core.StateReady); e.Problem != nil {
+			t.Errorf("problem %+v", e.Problem)
+		}
+	})
+}
+
+func TestRedeployOfAJobRunsItAgain(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		w.Change(id, func(e *core.Environment) { e.Redeploy = map[string]int{"seed": 1} })
+		e := w.Await(id, 5*time.Minute, core.StateReady)
+		wantLog(t, w, "apply", "job seed")
+		if len(e.Redeploy) != 0 {
+			t.Errorf("still asked for: %v", e.Redeploy)
+		}
+	})
+}
+
+// Whoever reads "ready" may ask for a job at once, although the run that wrote
+// it has not returned yet.
+func TestAJobCanStartAsSoonAsReadyIsStored(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		var m *reconciler.Manager
+		answer := make(chan error, 1)
+		var once sync.Once
+		w.OnStep = func(r reconciler.StepResult) {
+			if r.Key != plan.Report {
+				return
+			}
+			once.Do(func() {
+				_, err := m.RunJob(t.Context(), r.Env, core.RunJobRequest{Component: "e2e"}, "user:anna@test")
+				answer <- err
+			})
+		}
+		m = w.Start()
+		ready(t, w, "shop")
+		if err := <-answer; err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// A shared server that was down before the environment was provisioned on it
+// says nothing about the environment.
+func TestAnOldCheckOfASharedServerDoesNotDegrade(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Servers.Server("postgres").SetDown(true)
+		w.Start()
+		time.Sleep(time.Second) // the first check fails
+		w.Servers.Server("postgres").SetDown(false)
+		id := ready(t, w, "shop")
+		for range 90 {
+			time.Sleep(time.Second)
+			if e := w.Env(id); e.State != core.StateReady {
+				t.Fatalf("state %s, problem %+v", e.State, e.Problem)
+			}
+		}
+	})
+}
+
+func TestASharedServerThatIsBackCountsSoon(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		w.Servers.Server("rabbitmq").SetDown(true)
+		if e := w.Await(id, 3*time.Minute, core.StateDegraded); e.Problem.Reason != core.ReasonSharedServerDown || e.Problem.Component != "rabbitmq" {
+			t.Errorf("problem %+v", e.Problem)
+		}
+		w.Servers.Server("rabbitmq").SetDown(false)
+		w.Await(id, 10*time.Second, core.StateReady)
+	})
+}
+
+// What may work the next time is tried five times.
+func TestAStepThatKeepsFailingStopsAfterFiveAttempts(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Cat.Components["accounts"] = core.Descriptor{Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Shared: &core.SharedSpec{URL: "https://accounts.test", EnvHook: "/hook"}}
+		api := w.Cat.Components["api"]
+		api.Needs.Shared = []string{"accounts"}
+		w.Cat.Components["api"] = api
+		w.Break("accounts", "", true)
+		w.Start()
+		id := w.Create("shop")
+		e := w.Await(id, time.Hour, core.StateFailed)
+		if p := e.Problem; p.Reason != core.ReasonSharedHookFailed || p.Attempts != 5 {
+			t.Errorf("problem %+v", p)
+		}
+		w.Break("accounts", "", false)
+		w.Change(id, func(e *core.Environment) { e.Redeploy = map[string]int{"api": 1}; e.Problem = nil })
+		w.Await(id, 5*time.Minute, core.StateReady)
 	})
 }

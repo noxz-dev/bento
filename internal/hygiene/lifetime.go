@@ -150,7 +150,7 @@ func (h *Hygiene) lifetime(ctx context.Context, id core.EnvID) error {
 	switch {
 	case !f.at.IsZero() && !now.Before(f.at):
 		h.Log.Info("destroying an environment", "env", e.Name, "because", f.why)
-		_, err := h.Control.Destroy(ctx, core.SystemIdentity, e.Name, core.ConfirmRequest{Confirm: true})
+		_, err := h.Control.Destroy(ctx, core.SystemIdentity, string(e.ID), core.ConfirmRequest{Confirm: true})
 		return err
 	case !f.at.IsZero() && !now.Before(f.warn) && !f.warned(e):
 		if err := h.warn(ctx, e, f, now); err != nil {
@@ -161,7 +161,7 @@ func (h *Hygiene) lifetime(ctx context.Context, id core.EnvID) error {
 		return nil
 	}
 	h.Log.Info("stopping an idle environment", "env", e.Name, "last_used", e.LastUsed)
-	_, err = h.Control.Stop(ctx, core.SystemIdentity, e.Name)
+	_, err = h.Control.Stop(ctx, core.SystemIdentity, string(e.ID))
 	return err
 }
 

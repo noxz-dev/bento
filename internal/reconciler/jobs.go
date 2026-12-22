@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/logs"
 	"bento/internal/reconciler/plan"
 	"bento/internal/render"
 )
@@ -110,7 +111,7 @@ func (m *Manager) attach(ctx context.Context, e core.Environment, out render.Out
 	}
 	j.ExitCode, j.StartedAt, j.LogRef = &res.ExitCode, res.StartedAt, res.Instance
 	if len(res.Report) > 0 {
-		j.ReportRef = path.Join(core.LogPrefix(e.Name, e.ID), "reports", j.ID, path.Base(path.Clean("/"+res.ReportName)))
+		j.ReportRef = logs.ReportKey(e.Name, e.ID, j.ID, path.Base(path.Clean("/"+res.ReportName)))
 		if err := m.Blobs.Put(ctx, j.ReportRef, bytes.NewReader(res.Report), int64(len(res.Report))); err != nil {
 			m.log(e).Error("keep the job report", "job", j.ID, "error", err)
 			j.ReportRef = ""

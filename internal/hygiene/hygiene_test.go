@@ -122,12 +122,12 @@ func (m mailbox) Notify(_ context.Context, n core.Notification) error {
 type control struct{ f *fixture }
 
 func (c control) change(op string, actor core.Identity, env string, change func(*core.Environment)) (core.ChangeResult, error) {
-	e, err := c.f.Store.EnvironmentByName(context.Background(), env)
+	e, err := c.f.Store.Environment(context.Background(), core.EnvID(env))
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
 	c.f.mu.Lock()
-	c.f.calls = append(c.f.calls, op+" "+env)
+	c.f.calls = append(c.f.calls, op+" "+e.Name)
 	c.f.mu.Unlock()
 	if !actor.Same(core.SystemIdentity) {
 		c.f.t.Errorf("%s by %s", op, actor)
@@ -136,7 +136,7 @@ func (c control) change(op string, actor core.Identity, env string, change func(
 	if c.f.m == nil {
 		c.f.settle(e.ID)
 	}
-	return core.ChangeResult{Name: env, Changed: true}, nil
+	return core.ChangeResult{Name: e.Name, Changed: true}, nil
 }
 
 func (c control) Stop(_ context.Context, actor core.Identity, env string) (core.ChangeResult, error) {

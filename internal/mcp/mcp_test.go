@@ -142,6 +142,7 @@ func TestStartEnvironment(t *testing.T) {
 		calls    string
 	}{
 		{"creates", missing, in, "Describe Create Wait"},
+		{"creates again while the old one is torn down", core.Status{Summary: core.Summary{Name: "a", State: core.StateDestroying}}, in, "Describe Create Wait"},
 		{"changes", core.Status{Summary: core.Summary{Name: "a", State: core.StateReady}}, in, "Describe Update Wait"},
 		{"starts", core.Status{Summary: core.Summary{Name: "a", State: core.StateStopped}}, args{"name": "a"}, "Describe Start Wait"},
 		{"changes and starts", core.Status{Summary: core.Summary{Name: "a", State: core.StateStopped}}, in, "Describe Update Start Wait"},

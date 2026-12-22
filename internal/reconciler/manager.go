@@ -4,6 +4,7 @@
 package reconciler
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"io"
@@ -72,16 +73,22 @@ type Deps struct {
 	Render   plan.Renderer
 	// GateImage is the full reference of the gate image on the runners.
 	GateImage string
-	Drivers   DriverOpener
-	Secrets   core.SecretSource
-	Prober    Prober
-	Hook      Hook
-	Blobs     core.BlobStore
-	Config    func() *config.Config
-	Central   func() core.Catalog
-	Rand      io.Reader
-	Log       *slog.Logger     // nil: the default logger
-	Observe   func(StepResult) // may be nil
+	// GateService is the container that every project has beside its components
+	// and servers, and that starts first. Default core.GateService.
+	GateService string
+	Drivers     DriverOpener
+	Secrets     core.SecretSource
+	Prober      Prober
+	Hook        Hook
+	Blobs       core.BlobStore
+	Config      func() *config.Config
+	Central     func() core.Catalog
+	Rand        io.Reader
+	Log         *slog.Logger     // nil: the default logger
+	Observe     func(StepResult) // may be nil
+	// SharedServices is the last check of the shared services, by name:
+	// platform.Platform.Health. nil: their health is not known.
+	SharedServices func() map[string]core.SharedHealth
 }
 
 type Manager struct {
@@ -110,6 +117,7 @@ func New(d Deps) *Manager {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
+	d.GateService = cmp.Or(d.GateService, core.GateService)
 	m := &Manager{
 		Deps:        d,
 		credentials: plan.Credentials{Secrets: d.Secrets},

@@ -78,8 +78,12 @@ type group struct {
 }
 
 func (in *Intake) pass(ctx context.Context, sc scope) error {
-	in.passMu.Lock()
-	defer in.passMu.Unlock()
+	select {
+	case in.passing <- struct{}{}:
+		defer func() { <-in.passing }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	p := &pass{
 		Intake: in, ctx: ctx, now: time.Now(),
 		read: map[core.RepoName]bool{}, byID: map[core.EnvID]*core.Environment{},
@@ -89,6 +93,11 @@ func (in *Intake) pass(ctx context.Context, sc scope) error {
 		return err // the store failed; nothing can be decided
 	}
 	p.assign()
+	// The control service reads the records when it decides whether a destroyed
+	// environment may come back, so a dismissal that ended has to be there first.
+	for _, pl := range p.pulls {
+		p.fail(p.saveRecord(p.ctx, pl))
+	}
 	for _, name := range slices.Sorted(maps.Keys(p.groups)) {
 		p.apply(p.groups[name])
 	}

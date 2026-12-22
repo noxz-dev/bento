@@ -31,7 +31,7 @@ func healthy(c core.ContainerState, probed bool) (bool, string) {
 }
 
 func (r *run) probed(service string) bool {
-	return service != core.GateService && r.rev.Descriptors[service].Health != nil
+	return service != r.m.GateService && r.rev.Descriptors[service].Health != nil
 }
 
 func (r *run) healthTimeout(service string) time.Duration {
@@ -75,7 +75,7 @@ func (r *run) waitHealthy(ctx context.Context, runner core.Runner, services []st
 			left := r.healthTimeout(name) - time.Since(began)
 			if left <= 0 {
 				reason := core.ReasonHealthTimeout
-				if name == core.GateService {
+				if name == r.m.GateService {
 					reason = core.ReasonGateDown
 				}
 				e := core.Errorf(reason, "%s %s after %s", name, why, r.healthTimeout(name))
@@ -144,7 +144,7 @@ func (w *worker) health(ctx context.Context, e core.Environment) (missing bool, 
 	for _, c := range p.Containers {
 		states[c.Service] = c
 	}
-	for _, name := range append(expected, core.GateService) {
+	for _, name := range append(expected, w.m.GateService) {
 		if _, ok := states[name]; ok && present {
 			continue
 		}
@@ -159,8 +159,8 @@ func (w *worker) health(ctx context.Context, e core.Environment) (missing bool, 
 		})
 		return err == nil, err
 	}
-	if ok, why := healthy(states[core.GateService], false); !ok {
-		return false, w.degrade(ctx, e, core.Problem{Reason: core.ReasonGateDown, Component: core.GateService, Message: "the gate " + why})
+	if ok, why := healthy(states[w.m.GateService], false); !ok {
+		return false, w.degrade(ctx, e, core.Problem{Reason: core.ReasonGateDown, Component: w.m.GateService, Message: "the gate " + why})
 	}
 	slices.Sort(expected)
 	for _, name := range expected {
@@ -172,11 +172,29 @@ func (w *worker) health(ctx context.Context, e core.Environment) (missing bool, 
 		if t.Mode != core.ModeShared {
 			continue
 		}
-		if h, checked := w.m.sharedHealth(t.Name); checked && !h.OK {
+		if h, checked := w.m.sharedHealth(t.Name); checked && !h.OK && h.At.After(w.appliedAt) {
 			return false, w.degrade(ctx, e, core.Problem{Reason: core.ReasonSharedServerDown, Component: t.Name, Message: fmt.Sprintf("the shared server %s does not answer", t.Name)})
 		}
 	}
+	if name := w.m.serviceDown(rev); name != "" {
+		return false, w.degrade(ctx, e, core.Problem{Reason: core.ReasonSharedServerDown, Component: name, Message: fmt.Sprintf("the shared service %s does not answer", name)})
+	}
 	return false, w.recovered(ctx, e, true)
+}
+
+// serviceDown names a shared service that the revision uses and that fails its check.
+func (m *Manager) serviceDown(rev core.Revision) string {
+	if m.SharedServices == nil {
+		return ""
+	}
+	checks, services := m.SharedServices(), m.Central().Shared()
+	for _, name := range slices.Sorted(maps.Keys(rev.Dependencies)) {
+		h, checked := checks[name]
+		if _, service := services[name]; service && rev.Dependencies[name] == core.ModeShared && checked && !h.OK {
+			return name
+		}
+	}
+	return ""
 }
 
 func (w *worker) degrade(ctx context.Context, e core.Environment, p core.Problem) error {
@@ -225,25 +243,31 @@ func (w *worker) setHealth(ctx context.Context, e core.Environment, s core.State
 
 // ---- shared servers ---------------------------------------------------------
 
-const sharedCheckTimeout = 10 * time.Second
+const (
+	sharedCheckTimeout = 10 * time.Second
+	sharedRetry        = 5 * time.Second
+)
 
-// watchShared checks every shared server the catalog names.
+// watchShared checks every shared server the catalog names. One that is down is
+// checked more often, because environments count as degraded until it is back.
 func (m *Manager) watchShared(ctx context.Context) {
-	t := time.NewTicker(checkEvery)
-	defer t.Stop()
 	for {
-		m.checkShared(ctx)
+		next := checkEvery
+		if !m.checkShared(ctx) {
+			next = sharedRetry
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-time.After(next):
 		}
 	}
 }
 
-func (m *Manager) checkShared(ctx context.Context) {
+// checkShared reports whether all of them answer.
+func (m *Manager) checkShared(ctx context.Context) bool {
 	deps := m.Central().Dependencies
-	changed := false
+	changed, all := false, true
 	for _, name := range slices.Sorted(maps.Keys(deps)) {
 		dep := deps[name]
 		if len(dep.Modes) > 0 && !slices.Contains(dep.Modes, core.ModeShared) {
@@ -254,11 +278,11 @@ func (m *Manager) checkShared(ctx context.Context) {
 		}
 		err := m.checkServer(ctx, dep)
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		h := core.SharedHealth{OK: err == nil, At: time.Now()}
 		if err != nil {
-			h.Message = err.Error()
+			h.Message, all = err.Error(), false
 		}
 		m.mu.Lock()
 		before, known := m.shared[name]
@@ -272,6 +296,7 @@ func (m *Manager) checkShared(ctx context.Context) {
 	if changed {
 		m.pokeAll(nil)
 	}
+	return all
 }
 
 func (m *Manager) checkServer(ctx context.Context, dep core.Dependency) error {

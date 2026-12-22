@@ -104,8 +104,13 @@ func (t *table) put(ctx context.Context, env core.Environment) (site, error) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if now, ok := t.byName[env.Name]; ok && now.env.ID == env.ID && now.env.Version > env.Version {
-		return now, nil // somebody else read a newer version meanwhile
+	if now, ok := t.byName[env.Name]; ok {
+		if now.env.ID == env.ID && now.env.Version > env.Version {
+			return now, nil // somebody else read a newer version meanwhile
+		}
+		if now.env.ID != env.ID && now.env.Goal != core.GoalDestroyed && env.Goal == core.GoalDestroyed {
+			return now, nil // the name went to a newer environment while this one is torn down
+		}
 	}
 	t.byName[env.Name], t.byID[env.ID] = s, env.Name
 	return s, nil

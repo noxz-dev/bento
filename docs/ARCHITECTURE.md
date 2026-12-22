@@ -246,7 +246,7 @@ Order of a run with goal `running`: resolve, place, provision, render, start gat
 
 - A reset runs when `Applied.DataEpoch < ResetWanted`: stop the project, `RotateGenerated`, `Driver.Reset`, clear `Applied.Migrations` and `JobDigests`, raise `DataEpoch`, continue with migrate.
 - A job stage runs when its digest differs from `Applied.JobDigests`, with these exceptions: bootstrap and seed run only when absent from `JobDigests` (once per data epoch).
-- A step that fails is retried with backoff 5 s doubling to 5 min, five attempts, then `failed` until a new revision or a redeploy. Failures that a retry cannot fix (`job_exit_nonzero`, `job_timeout`, `catalog_invalid`, `sandbox_violation`, `image_build_failed`, schema reasons) are not retried.
+- A step that fails is retried with backoff 5 s doubling to 5 min, five attempts, then `failed` until a new revision or a redeploy. Failures that a retry cannot fix (`job_exit_nonzero`, `job_timeout`, `health_timeout`, `catalog_invalid`, `sandbox_violation`, `image_build_failed`, schema reasons) are not retried.
 - Re-placement of a lost host rotates credentials on every shared server before the new placement is stored.
 
 ## Deviations from the design

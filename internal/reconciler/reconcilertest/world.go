@@ -8,13 +8,13 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log/slog"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"bento/internal/blob"
@@ -90,10 +90,14 @@ dependencies:
 `
 
 type World struct {
+	OnStep func(reconciler.StepResult) // called inside the run, set before Start; may be nil
+	Hooks                              // set before Start
+
 	T        testing.TB
 	Config   *config.Config
 	Cat      core.Catalog
 	Git      *Git
+	Provider core.Provider // what the control process reads; Git unless Options say otherwise
 	Registry *Registry
 	Servers  *fake.Factory
 	Store    core.Store
@@ -118,39 +122,65 @@ type World struct {
 	calls   int
 	crashAt int
 	Notices []reconciler.HookNotice
+	// down holds the shared services that fail their check.
+	down map[string]bool
+
+	opts     Options
+	file     *crashing
+	failJobs map[string]int
+	marks    map[string]map[string]string // by database incarnation
 }
 
-func New(t testing.TB) *World {
+func New(t testing.TB) *World { return NewWith(t, Options{}) }
+
+// NewWith builds a world that differs from the one of New as the options say.
+func NewWith(t testing.TB, o Options) *World {
 	w := &World{
 		T: t, Git: newGit(), Registry: &Registry{have: map[string]bool{}}, Hosts: map[core.HostID]*Host{},
-		end: make(chan struct{}), broken: map[string]bool{}, took: map[string]time.Duration{},
+		end: make(chan struct{}), broken: map[string]bool{}, down: map[string]bool{}, took: map[string]time.Duration{},
+		opts: o, failJobs: map[string]int{}, marks: map[string]map[string]string{},
+	}
+	w.Provider = w.Git
+	if o.Provider != nil {
+		w.Provider = o.Provider
 	}
 	w.Config = &config.Config{BaseDomain: "envs.test", Registry: config.Registry{URL: "reg.test/p"}}
 	w.Config.ApplyDefaults("/tmp")
+	if o.Config != nil {
+		o.Config(w.Config)
+	}
 	var err error
 	if w.Cat, err = catalog.ParseCentral([]byte(Central)); err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(filepath.Join(t.TempDir(), "bento.db"))
+	path := filepath.Join(t.TempDir(), "bento.db")
+	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.Store = &crashing{Store: st, w: w}
-	w.Rand = &random{r: rand.NewChaCha8([32]byte{1})}
+	w.file = &crashing{Store: st, w: w, path: path}
+	w.Store = w.file
+	seed := o.Seed
+	if seed == ([32]byte{}) {
+		seed = [32]byte{1}
+	}
+	w.Rand = &random{r: rand.NewChaCha8(seed)}
 	w.Secrets = secret.New(w.Store, make([]byte, 32), w.Rand)
 	w.Blobs = blob.NewDir(t.TempDir())
 	w.Servers = fake.New(w.Config.Naming())
 	w.Servers.ServerName = serverName
-	w.Loader = &catalog.Loader{Provider: w.Git, Store: w.Store, Central: w.Central}
-	w.Resolver = resolver.New(resolver.Deps{Provider: w.Git, Registry: w.Registry, Store: w.Store, Loader: w.Loader, Central: w.Central, Config: w.Config})
-	for _, repo := range []core.RepoName{"api", "worker", "web", "migrator", "jobs"} {
-		w.Push(repo, "main", map[string]string{"db/001.sql": "create"})
+	w.Loader = &catalog.Loader{Provider: w.Provider, Store: w.Store, Central: w.Central}
+	w.Resolver = resolver.New(resolver.Deps{Provider: w.Provider, Registry: w.Registry, Store: w.Store, Loader: w.Loader, Central: w.Central, Config: w.Config})
+	if o.Provider == nil {
+		for _, repo := range []core.RepoName{"api", "worker", "web", "migrator", "jobs"} {
+			w.Push(repo, "main", map[string]string{"db/001.sql": "create"})
+		}
 	}
 	t.Cleanup(func() {
 		w.Stop()
 		close(w.end)
 		w.life.Wait()
-		st.Close()
+		w.file.Store.Close()
 	})
 	return w
 }
@@ -167,6 +197,23 @@ func (r *random) Read(p []byte) (int, error) {
 }
 
 func (w *World) Central() core.Catalog { return w.Cat }
+
+// SetDown makes a shared service fail its check.
+func (w *World) SetDown(service string, down bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.down[service] = down
+}
+
+func (w *World) services() map[string]core.SharedHealth {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := map[string]core.SharedHealth{}
+	for name := range w.Cat.Shared() {
+		out[name] = core.SharedHealth{OK: !w.down[name], At: time.Now()}
+	}
+	return out
+}
 
 // Push commits to a branch and builds the images of the repository.
 func (w *World) Push(repo core.RepoName, branch string, files map[string]string) core.Commit {
@@ -262,9 +309,12 @@ func (w *World) NewManager() *reconciler.Manager {
 		Store: w.Store, Pool: w, Resolver: w.Resolver, Render: render.Render, GateImage: "bento-gate:dev",
 		Drivers: &reconciler.Drivers{Factory: counted{w}, Config: func() *config.Config { return w.Config }, Secrets: w.Secrets},
 		Secrets: w.Secrets, Prober: prober{w}, Hook: hook{w}, Blobs: w.Blobs,
-		Config: func() *config.Config { return w.Config }, Central: w.Central, Rand: w.Rand,
-		Log: slog.New(slog.NewTextHandler(w.T.Output(), &slog.HandlerOptions{Level: slog.LevelWarn})),
+		Config: func() *config.Config { return w.Config }, Central: w.Central, Rand: w.Rand, SharedServices: w.services,
+		Log: w.Logger(),
 		Observe: func(r reconciler.StepResult) {
+			if w.OnStep != nil {
+				w.OnStep(r)
+			}
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			if r.Err == nil {
@@ -278,14 +328,24 @@ func (w *World) NewManager() *reconciler.Manager {
 func (w *World) Start() *reconciler.Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	m, stopped := w.NewManager(), make(chan struct{})
+	parts := []func(context.Context) error{m.Run}
+	if w.Process != nil {
+		parts = append(parts, w.Process(ctx, m)...)
+	}
 	w.mu.Lock()
 	w.manager, w.cancel, w.stopped = m, cancel, stopped
 	w.mu.Unlock()
+	var running sync.WaitGroup
+	for _, run := range parts {
+		running.Go(func() {
+			if err := run(ctx); ctx.Err() == nil {
+				w.T.Errorf("a part of the control process ended: %v", err)
+			}
+		})
+	}
 	go func() {
-		defer close(stopped)
-		if err := m.Run(ctx); ctx.Err() == nil {
-			w.T.Errorf("manager ended: %v", err)
-		}
+		running.Wait()
+		close(stopped)
 	}()
 	w.mu.Lock()
 	hosts := make([]*Host, 0, len(w.Hosts))
@@ -294,7 +354,7 @@ func (w *World) Start() *reconciler.Manager {
 	}
 	w.mu.Unlock()
 	for _, h := range hosts {
-		if h.available(ctx) == nil {
+		if !h.remote && h.available(ctx) == nil {
 			m.HostConnected(h.Info)
 			m.StateReported(h.report())
 		}
@@ -356,7 +416,8 @@ func (w *World) point(ctx context.Context, what string) error {
 
 type crashing struct {
 	core.Store
-	w *World
+	w    *World
+	path string
 }
 
 func (s *crashing) UpdateEnvironment(ctx context.Context, id core.EnvID, fn func(*core.Environment) (*core.Revision, []core.Event, error)) (core.Environment, error) {
@@ -383,12 +444,13 @@ type counted struct{ w *World }
 
 func (c counted) Open(ctx context.Context, dep core.Dependency, target core.ServerTarget) (core.Driver, error) {
 	d, err := c.w.Servers.Open(ctx, dep, target)
-	return countedDriver{d, c.w}, err
+	return countedDriver{d, c.w, serverName(dep, target)}, err
 }
 
 type countedDriver struct {
 	core.Driver
-	w *World
+	w      *World
+	server string
 }
 
 func (d countedDriver) count(ctx context.Context, op string, env core.EnvID, do func() error) error {
@@ -396,10 +458,16 @@ func (d countedDriver) count(ctx context.Context, op string, env core.EnvID, do 
 	if err != nil {
 		return err
 	}
-	if err := do(); err != nil {
-		return err
+	c := Call{Op: op, Env: env, Server: d.server}
+	if d.w.before(&c) {
+		return done()
+	}
+	if c.Err = do(); c.Err != nil {
+		d.w.after(c)
+		return c.Err
 	}
 	d.w.note(op, env)
+	d.w.after(c)
 	return done()
 }
 
@@ -439,6 +507,7 @@ func (h hook) Call(ctx context.Context, d core.Descriptor, n reconciler.HookNoti
 	h.w.mu.Lock()
 	h.w.Notices = append(h.w.Notices, n)
 	h.w.mu.Unlock()
+	h.w.after(Call{Op: "hook " + n.Event, Env: n.ID})
 	return done()
 }
 
@@ -454,7 +523,15 @@ func serverName(dep core.Dependency, target core.ServerTarget) string {
 		return "unreachable"
 	}
 	defer conn.Close()
-	return string(conn.(stream).env) + "/" + dep.Name
+	if direct, ok := conn.(stream); ok {
+		return string(direct.env) + "/" + dep.Name
+	}
+	conn.SetReadDeadline(time.Now().Add(time.Minute))
+	env, err := io.ReadAll(conn)
+	if err != nil || len(env) == 0 {
+		return "unreachable"
+	}
+	return string(env) + "/" + dep.Name
 }
 
 func (w *World) server(env core.EnvID, dep string, p *project) *fake.Server {
@@ -482,8 +559,10 @@ func (w *World) Log() []string {
 	return out
 }
 
-// Steps returns the rows that succeeded since the last call.
+// Steps returns the rows that succeeded since the last call. A state is stored
+// a moment before its row counts, so it lets the run finish first.
 func (w *World) Steps() []string {
+	synctest.Wait()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	out := w.steps

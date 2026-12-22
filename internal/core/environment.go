@@ -274,6 +274,11 @@ func (e *Environment) RoleOf(id Identity) Role {
 			return RoleMember
 		}
 	}
+	for _, o := range e.Layers.Overrides { // joined with bento up
+		if o.Source == id.String() {
+			return RoleMember
+		}
+	}
 	return RoleReader
 }
 

@@ -312,7 +312,7 @@ func (h *Hygiene) RefreshAll(ctx context.Context) error {
 			h.Log.Info("the nightly refresh skips an environment that runs a job", "env", e.Name)
 			continue
 		}
-		if _, err := h.Control.Refresh(ctx, core.SystemIdentity, e.Name, false); err != nil {
+		if _, err := h.Control.Refresh(ctx, core.SystemIdentity, string(e.ID), false); err != nil {
 			errs = append(errs, fmt.Errorf("refresh %s: %w", e.Name, err))
 		}
 	}

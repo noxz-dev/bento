@@ -521,12 +521,19 @@ func TestRoutesFollowTheStore(t *testing.T) {
 
 	// The name moves to a new environment before the old one's last event is read.
 	old := env
-	old.State = core.StateDestroyed
-	f.store.set(old)
+	old.State, old.Goal = core.StateDestroying, core.GoalDestroyed
 	env2, rev2 := environment()
 	env2.ID, rev2.Env = "zzzzz1", "zzzzz1"
 	f.store.set(env2, rev2)
 	send(core.Event{Env: env2.ID})
+	f.store.set(old)
+	send(core.Event{Env: old.ID})
+	f.do("GET", app+"/", "")
+	if last := f.streams[len(f.streams)-1]; last != "zzzzz1 gate_way 8080" {
+		t.Errorf("while the old one is torn down: stream %q", last)
+	}
+	old.State = core.StateDestroyed
+	f.store.set(old)
 	send(core.Event{Env: old.ID, State: core.StateDestroyed, EnvName: "shop"})
 	f.do("GET", app+"/", "")
 	if last := f.streams[len(f.streams)-1]; last != "zzzzz1 gate_way 8080" {

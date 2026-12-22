@@ -302,7 +302,7 @@ func (r *run) prepare(ctx context.Context, _ plan.Item) error {
 		return err
 	}
 	tenants := plan.Tenants(r.rev, r.m.Central(), r.e.Applied.Provisioned)
-	services := append([]string{core.GateService}, plan.Dedicated(tenants)...)
+	services := append([]string{r.m.GateService}, plan.Dedicated(tenants)...)
 	if _, err := runner.Apply(ctx, core.ApplyRequest{Project: r.out.Project, Services: services, Values: r.out.Values}); err != nil {
 		return err
 	}
@@ -365,6 +365,10 @@ func (r *run) start(ctx context.Context, _ plan.Item) error {
 		return err
 	}
 	handled := maps.Clone(r.e.Redeploy)
+	maps.DeleteFunc(handled, func(name string, _ int) bool { // a job notes by itself that it ran
+		d := r.rev.Descriptors[name]
+		return d.Kind == core.KindJob && d.Stage != core.StageOnDemand
+	})
 	recreate := slices.Clone(r.plan.Force)
 	for name := range r.plan.Fingerprints {
 		_, dependency := r.m.Central().Dependencies[name]
@@ -443,6 +447,9 @@ func (r *run) cleanup(ctx context.Context, _ plan.Item) error {
 }
 
 func (r *run) report(ctx context.Context, _ plan.Item) error {
+	// Before anybody can read "ready", so that a job asked for on that word is
+	// not refused because this run has yet to return.
+	r.w.endChange()
 	return r.transition(ctx, func(e *core.Environment) ([]core.Event, error) {
 		if e.Applied.Revision != r.rev.Number && r.rev.Number == e.Revision {
 			e.LastUsed = time.Now() // a deployment counts as use

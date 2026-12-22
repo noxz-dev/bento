@@ -1,0 +1,263 @@
+package control
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"slices"
+	"time"
+
+	"bento/internal/core"
+	"bento/internal/reconciler/plan"
+)
+
+// change is one intent for an environment that exists.
+type change struct {
+	actor core.Identity // who is checked and whose use it counts as
+	cause core.Cause
+	say   string // for the timeline
+	need  core.Role
+	// prepare looks at the environment and everything outside, and returns what
+	// to do to it. It runs again when the environment changed meanwhile, so the
+	// edit itself has to be pure.
+	prepare func(ctx context.Context, e core.Environment, rev core.Revision) (edit, error)
+	// revision replaces composing from the layers. A rollback uses it.
+	revision func(next core.Environment) core.Revision
+	// guard may refuse the revision before anything is stored.
+	guard func(ctx context.Context, next core.Environment, rev core.Revision) error
+
+	again  bool // run the plan once more, also without a difference
+	unseen bool // does not count as use of the environment
+	dryRun bool
+	noPlan bool // nobody reads the plan
+}
+
+type edit func(e *core.Environment)
+
+// attempts bounds how often a change starts over because another one came first.
+const attempts = 8
+
+var errChanged = errors.New("the environment changed meanwhile")
+
+// change carries out an intent. What it stores was composed and planned from
+// exactly the layers that are in the store at the commit.
+func (s *Service) change(ctx context.Context, id core.EnvID, c change) (core.Environment, core.ChangeResult, error) {
+	for range attempts {
+		e, err := s.Store.Environment(ctx, id)
+		if err != nil {
+			return e, core.ChangeResult{}, err
+		}
+		if !alive(e) {
+			return e, core.ChangeResult{}, core.Errorf(core.ReasonConflict, "environment %s is being destroyed", e.Name)
+		}
+		if c.need != "" {
+			if err := need(e, c.actor, c.need); err != nil {
+				return e, core.ChangeResult{}, err
+			}
+		}
+		p, err := s.propose(ctx, e, c)
+		if err != nil {
+			return e, core.ChangeResult{}, err
+		}
+		if c.dryRun || !p.changed {
+			return e, p.result, nil
+		}
+		now, err := s.commit(ctx, e, p, c)
+		if errors.Is(err, errChanged) {
+			continue
+		}
+		if err != nil {
+			return e, core.ChangeResult{}, err
+		}
+		s.Manager.Notify(now.ID)
+		p.result.Revision = now.Revision
+		return now, p.result, nil
+	}
+	return core.Environment{}, core.ChangeResult{}, core.Errorf(core.ReasonConflict, "the environment changes too often; repeat the request")
+}
+
+// proposal is a change worked out against one state of the environment.
+type proposal struct {
+	edit    edit
+	rev     *core.Revision // nil: the newest one stays
+	behind  []string       // set together with rev
+	changed bool
+	deploys bool // the reconciler has to run
+	result  core.ChangeResult
+}
+
+func (s *Service) propose(ctx context.Context, e core.Environment, c change) (proposal, error) {
+	newest, err := s.Store.Revision(ctx, e.ID, e.Revision)
+	if err != nil {
+		return proposal{}, err
+	}
+	var p proposal
+	if p.edit, err = c.prepare(ctx, e, newest); err != nil {
+		return p, err
+	}
+	next := clone(e)
+	p.edit(&next)
+	rev := newest
+	if !same(layers(e), layers(next)) {
+		var composed core.Revision
+		if c.revision != nil {
+			composed = c.revision(next)
+		} else if composed, err = s.Resolver.Compose(ctx, next, c.cause); err != nil {
+			return p, err
+		}
+		if !same(content(composed), content(newest)) {
+			composed.Env, composed.Number, composed.Cause = e.ID, e.Revision+1, c.cause
+			rev, p.rev = composed, &composed
+		}
+	}
+	if c.guard != nil && p.rev != nil {
+		if err := c.guard(ctx, next, rev); err != nil {
+			return p, err
+		}
+	}
+	p.deploys = next.Goal == core.GoalRunning && (c.again || p.rev != nil || e.Goal != next.Goal ||
+		e.ResetWanted != next.ResetWanted || !maps.Equal(e.Redeploy, next.Redeploy))
+	p.changed = p.deploys || p.rev != nil || !same(clone(e), next)
+	if p.deploys {
+		next.Problem, next.State = nil, core.StateRequested
+	}
+	next.Revision = rev.Number
+	p.result = core.ChangeResult{Name: e.Name, ID: e.ID, Revision: rev.Number, Changed: p.changed, DryRun: c.dryRun, Plan: core.Plan{Actions: []core.PlanAction{}, Recreates: []string{}, MemoryBytes: e.Reserved}}
+	if p.changed && !c.noPlan {
+		if p.result.Plan, err = s.plan(ctx, next, rev); err != nil {
+			return p, err
+		}
+	}
+	if p.rev != nil {
+		p.behind = s.behind(ctx, next, rev)
+	}
+	return p, nil
+}
+
+func (s *Service) commit(ctx context.Context, seen core.Environment, p proposal, c change) (core.Environment, error) {
+	return s.Store.UpdateEnvironment(ctx, seen.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+		if !alive(*e) || !same(intent(seen), intent(*e)) {
+			return nil, nil, errChanged
+		}
+		*e = clone(*e)
+		p.edit(e)
+		switch {
+		case p.deploys:
+			e.Problem, e.State, e.StoppedAt = nil, core.StateRequested, nil
+		case seen.Goal != e.Goal: // stopped
+			e.Problem, e.QueuedAt = nil, nil
+		}
+		if p.rev != nil {
+			e.Behind = p.behind
+		}
+		if !c.unseen && c.actor.Kind != core.IdentitySystem {
+			e.LastUsed = time.Now()
+		}
+		ev := core.Event{Type: "action", Actor: c.cause.Actor, State: e.State, Message: c.say}
+		if p.rev != nil {
+			ev.Type = "revision"
+		}
+		return p.rev, []core.Event{ev}, nil
+	})
+}
+
+// plan is what the reconciler would do now. A plan that cannot be carried out
+// is an answer too: the obstacle is in Problems, and the environment shows the
+// same reason after the change.
+func (s *Service) plan(ctx context.Context, e core.Environment, rev core.Revision) (core.Plan, error) {
+	p, err := s.Manager.Planner().Plan(ctx, e, rev, false)
+	if ctx.Err() != nil {
+		return core.Plan{}, ctx.Err()
+	}
+	out := p.View()
+	if err != nil {
+		out.Problems = plan.Problems(err)
+		return out, nil
+	}
+	if e.Goal == core.GoalRunning && len(p.Items) == 0 {
+		out.MemoryBytes = e.Reserved
+	}
+	if p.Has(plan.Place) {
+		queued, err := s.Manager.WouldQueue(ctx, e, p.Reserve, p.Limit)
+		if err != nil {
+			return out, err
+		}
+		if queued {
+			out.Problems = append(out.Problems, core.Problem{Step: core.StepPlace, Reason: core.ReasonNoCapacity, Message: "there is no room now; the environment waits in the queue"})
+		}
+	}
+	return out, nil
+}
+
+// refreshSkipped in Environment.Behind says that the baseline could not move.
+const refreshSkipped = "baseline"
+
+// behind lists the overrides that lack commits of the baseline. It is a hint,
+// so an unreachable Git host only keeps the old answer.
+func (s *Service) behind(ctx context.Context, e core.Environment, rev core.Revision) []string {
+	counts, err := s.Resolver.Behind(ctx, rev)
+	if err != nil {
+		s.Log.Warn("compare with the baseline", "env", e.Name, "error", err)
+		return e.Behind
+	}
+	out := slices.Sorted(maps.Keys(counts))
+	if slices.Contains(e.Behind, refreshSkipped) {
+		out = append(out, refreshSkipped)
+	}
+	return out
+}
+
+// ---- comparing ---------------------------------------------------------------
+
+// intent is everything that intents write and that a change is worked out from.
+// The reconciler writes the rest.
+func intent(e core.Environment) any {
+	return []any{layers(e), e.Goal, e.Revision, e.ResetWanted, e.Owners, e.ExpiresAt, e.Conflict, e.Applied.DataEpoch}
+}
+
+func layers(e core.Environment) core.Layers {
+	l := e.Layers
+	filled(&l.Members)
+	filled(&l.Overrides)
+	filled(&l.Dependencies)
+	filled(&l.Baseline.Commits)
+	return l
+}
+
+func filled[K comparable, V any](m *map[K]V) {
+	if *m == nil {
+		*m = map[K]V{}
+	}
+}
+
+// content is the part of a revision that decides what runs.
+func content(r core.Revision) any {
+	return []any{r.Baseline.Commits, r.Components, r.Descriptors, r.Dependencies, r.Policy}
+}
+
+// same compares by value as the store would write it.
+func same(a, b any) bool {
+	x, errX := json.Marshal(a)
+	y, errY := json.Marshal(b)
+	return errX == nil && errY == nil && string(x) == string(y)
+}
+
+// clone makes a copy that can be edited without touching the original.
+func clone(e core.Environment) core.Environment {
+	out := e
+	out.Layers = layers(e)
+	out.Layers.Members = maps.Clone(out.Layers.Members)
+	out.Layers.Overrides = maps.Clone(out.Layers.Overrides)
+	out.Layers.Dependencies = maps.Clone(out.Layers.Dependencies)
+	out.Layers.Baseline.Commits = maps.Clone(out.Layers.Baseline.Commits)
+	out.Redeploy = maps.Clone(e.Redeploy)
+	out.Owners = slices.Clone(e.Owners)
+	out.Behind = slices.Clone(e.Behind)
+	return out
+}
+
+func bump(e *core.Environment, name string) {
+	filled(&e.Redeploy)
+	e.Redeploy[name]++
+}

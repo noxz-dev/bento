@@ -1,0 +1,702 @@
+package control_test
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"bento/internal/config"
+	"bento/internal/control"
+	"bento/internal/core"
+	"bento/internal/intake"
+	"bento/internal/logs"
+	"bento/internal/reconciler/reconcilertest"
+)
+
+const gib = int64(1) << 30
+
+var (
+	anna  = core.Identity{Kind: core.IdentityUser, ID: "anna@test", Name: "Anna"}
+	ben   = core.Identity{Kind: core.IdentityUser, ID: "ben@test", Name: "Ben"}
+	cara  = core.Identity{Kind: core.IdentityUser, ID: "cara@test"}
+	root  = core.Identity{Kind: core.IdentityUser, ID: "root@test", Admin: true}
+	agent = core.Identity{Kind: core.IdentityAgent, ID: "review-bot", Responsible: "anna@test"}
+)
+
+// platform is the whole control plane without its edges: a world with one host,
+// the service and the intake.
+type platform struct {
+	*reconcilertest.World
+	t   *testing.T
+	ops *control.Service
+	in  *intake.Intake
+}
+
+func bubble(t *testing.T, test func(t *testing.T, p *platform)) {
+	t.Helper()
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		p := &platform{World: reconcilertest.New(t), t: t}
+		p.Config.Quotas.People.ChangesPerMinute = 1000
+		p.AddHost("h1", 32*gib)
+		p.start()
+		test(t, p)
+	})
+}
+
+// start brings up a control process, also after Stop.
+func (p *platform) start() {
+	m := p.World.Start()
+	identity := func(u core.GitUser) (core.Identity, bool) {
+		if u.Email == "" {
+			return core.Identity{}, false
+		}
+		return core.Identity{Kind: core.IdentityUser, ID: u.Email, Name: u.Name}, true
+	}
+	p.ops = control.New(control.Deps{
+		Store: p.Store, Manager: m, Pool: p.World, Resolver: p.Resolver, Provider: p.Git, Secrets: p.Secrets, Blobs: p.Blobs,
+		Config: func() *config.Config { return p.Config }, Central: p.Central, Identity: identity, Rand: p.Rand,
+		Refused: &logs.Refused{}, Log: slog.New(slog.NewTextHandler(p.t.Output(), nil)),
+	})
+	p.in = intake.New(intake.Deps{
+		Provider: p.Git, Store: p.Store, Resolver: p.Resolver, Control: p.ops.Intake(), Config: p.Config, Central: p.Central, Identity: identity,
+	})
+}
+
+func (p *platform) poll() {
+	p.t.Helper()
+	if err := p.in.PollOnce(p.t.Context()); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+func (p *platform) create(by core.Identity, req core.CreateRequest) core.ChangeResult {
+	p.t.Helper()
+	return ok[core.ChangeResult](p.t)(p.ops.Create(p.t.Context(), by, req))
+}
+
+// up creates an environment and waits until it runs.
+func (p *platform) up(by core.Identity, req core.CreateRequest) core.EnvID {
+	p.t.Helper()
+	res := p.create(by, req)
+	p.ready(res.ID)
+	return res.ID
+}
+
+func (p *platform) ready(id core.EnvID) core.Environment {
+	p.t.Helper()
+	return p.Await(id, 10*time.Minute, core.StateReady)
+}
+
+func (p *platform) named(name string) core.Environment {
+	p.t.Helper()
+	return ok[core.Environment](p.t)(p.Store.EnvironmentByName(p.t.Context(), name))
+}
+
+func (p *platform) describe(by core.Identity, name string) core.Status {
+	p.t.Helper()
+	return ok[core.Status](p.t)(p.ops.Describe(p.t.Context(), by, name))
+}
+
+// pr opens or edits a pull request.
+func (p *platform) pr(repo core.RepoName, number int, by core.Identity, branch, title string) core.PRKey {
+	key := core.PRKey{Repo: repo, Number: number}
+	p.Git.OpenPR(core.PullRequest{
+		PRKey: key, Title: title, SourceBranch: branch, TargetBranch: "main", Head: p.Git.Head(repo, branch), State: core.PROpen,
+		Author: core.GitUser{ID: "DOM\\" + by.Name, Email: by.ID, Name: by.Name}, CreatedAt: time.Date(2000, 1, number, 0, 0, 0, 0, time.UTC),
+	})
+	return key
+}
+
+func ok[T any](t *testing.T) func(T, error) T {
+	return func(v T, err error) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+}
+
+func refused(t *testing.T, err error, reason core.Reason) {
+	t.Helper()
+	if !core.IsReason(err, reason) {
+		t.Errorf("got %v, want %s", err, reason)
+	}
+}
+
+func branch(repo core.RepoName, name string) core.CreateRequest {
+	return core.CreateRequest{Repositories: map[core.RepoName]string{repo: name}}
+}
+
+func TestCreateToReady(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		c := p.Push("api", "feature/checkout", nil)
+		req := branch("api", "feature/checkout")
+		dry := req
+		dry.DryRun = true
+		planned := p.create(anna, dry)
+		if envs := ok[[]core.Summary](t)(p.ops.List(t.Context(), anna)); len(envs) != 0 || !planned.DryRun || planned.Name != "checkout" {
+			t.Fatalf("the dry run made %v and answered %+v", envs, planned)
+		}
+		id := p.up(anna, req)
+		st := p.describe(anna, "checkout")
+		if st.Role != core.RoleOwner || st.Revision != 1 || st.Applied != 1 || st.Owner.ID != anna.ID || st.Host != "h1" {
+			t.Errorf("status %+v", st.Summary)
+		}
+		if got := st.Components["api"]; got.State != "healthy" || got.Commit != c || !got.Override || got.Ref != "feature/checkout" || got.Instance == "" {
+			t.Errorf("api %+v", got)
+		}
+		if st.Components["web"].State != "healthy" || st.Components["web"].Override || st.Components["migrator"].State != "succeeded" || st.Components["e2e"].State != "pending" {
+			t.Errorf("components %+v", st.Components)
+		}
+		if st.URLs["app"] != "https://app-checkout.envs.test" || st.Login == nil || st.Login.Password == "" || st.Login.Username != "admin" {
+			t.Errorf("urls %v, login %v", st.URLs, st.Login != nil)
+		}
+		if st.ExpiresAt == nil || time.Until(*st.ExpiresAt).Round(time.Hour) != 72*time.Hour {
+			t.Errorf("expires at %v", st.ExpiresAt)
+		}
+		if p.describe(ben, "checkout").Login != nil {
+			t.Error("a reader sees the login")
+		}
+
+		// The same request again changes nothing, neither by its branch nor by name.
+		if again := p.create(anna, req); again.Changed || again.ID != id {
+			t.Errorf("repeated: %+v", again)
+		}
+		req.Name = "checkout"
+		if again := p.create(anna, req); again.Changed || again.ID != id {
+			t.Errorf("repeated with the name: %+v", again)
+		}
+		req.Repositories = map[core.RepoName]string{"api": "main"}
+		_, err := p.ops.Create(t.Context(), anna, req)
+		refused(t, err, core.ReasonConflict)
+		_, err = p.ops.Create(t.Context(), ben, req)
+		refused(t, err, core.ReasonConflict)
+
+		// Another branch with the same last segment is something else.
+		p.Push("web", "bugfix/checkout", nil)
+		if other := p.create(ben, branch("web", "bugfix/checkout")); other.ID == id || !strings.HasPrefix(other.Name, "checkout-") {
+			t.Errorf("other branch: %+v", other)
+		}
+	})
+}
+
+func TestUpAddsBranchesToAnEnvironment(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "shop", nil)
+		w := p.Push("web", "shop", nil)
+		id := p.up(anna, branch("api", "shop"))
+		if res := p.create(ben, branch("web", "shop")); res.ID != id || res.Revision != 2 {
+			t.Fatalf("joined %+v", res)
+		}
+		p.ready(id)
+		if p.Hosts["h1"].Running(id)["web"] != w || p.describe(ben, "shop").Role != core.RoleMember {
+			t.Error("ben's branch does not run, or he is no member")
+		}
+		// The jobs repository describes three components.
+		c := p.Push("jobs", "tests", nil)
+		req := branch("jobs", "tests")
+		req.Name, req.Join = "shop", true
+		p.create(ben, req)
+		rev := ok[core.Revision](t)(p.Store.Revision(t.Context(), id, 3))
+		for _, name := range []string{"bootstrap", "seed", "e2e"} {
+			if rev.Components[name].Commit != c {
+				t.Errorf("%s is at %s", name, rev.Components[name].Commit)
+			}
+		}
+		// The branch moves, and repeating the command brings the new commit.
+		c = p.Push("web", "shop", nil)
+		p.create(ben, branch("web", "shop"))
+		p.ready(id)
+		if p.Hosts["h1"].Running(id)["web"] != c {
+			t.Error("the new commit does not run")
+		}
+		_, err := p.ops.Create(t.Context(), agent, func() core.CreateRequest { r := branch("worker", "main"); r.Name, r.Join = "nothing", true; return r }())
+		if err != nil {
+			t.Errorf("a join creates what does not exist: %v", err)
+		}
+		req.Repositories = map[core.RepoName]string{"web": "tests"}
+		p.Push("web", "tests", nil)
+		_, err = p.ops.Create(t.Context(), core.Identity{Kind: core.IdentityAgent, ID: "stranger"}, req)
+		refused(t, err, core.ReasonForbidden)
+	})
+}
+
+func TestTwoPullRequestsShareAnEnvironmentThatFollowsPushes(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "a", nil)
+		p.Push("web", "b", nil)
+		p.pr("api", 1, anna, "a", "Pay by card [env:shop]")
+		p.pr("web", 2, ben, "b", "Card form [env:shop]")
+		p.poll()
+		id := p.named("shop").ID
+		p.ready(id)
+		st := p.describe(ben, "shop")
+		if len(st.Members) != 2 || st.Owner.ID != anna.ID || st.Role != core.RoleMember || st.ExpiresAt != nil {
+			t.Errorf("status %+v %+v", st.Summary, st.Members)
+		}
+		if st.Components["api"].Source != "pr:api#1" || st.Components["web"].Source != "pr:web#2" || st.Components["worker"].Source != "baseline" {
+			t.Errorf("components %+v", st.Components)
+		}
+
+		c := p.Push("web", "b", nil)
+		p.pr("web", 2, ben, "b", "Card form [env:shop]")
+		p.poll()
+		e := p.ready(id)
+		if e.Revision != 2 || p.Hosts["h1"].Running(id)["web"] != c {
+			t.Errorf("revision %d does not run the pushed commit", e.Revision)
+		}
+		p.poll()
+		if e := p.named("shop"); e.Revision != 2 {
+			t.Errorf("a poll without news made revision %d", e.Revision)
+		}
+
+		// A stopped environment wakes up for a push.
+		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), ben, "shop"))
+		p.Await(id, time.Minute, core.StateStopped)
+		p.pr("web", 2, ben, "b", "Card form, reworded [env:shop]")
+		p.poll()
+		if e := p.named("shop"); e.Goal != core.GoalStopped {
+			t.Error("an edited title started the environment")
+		}
+		p.Push("api", "a", nil)
+		p.pr("api", 1, anna, "a", "Pay by card [env:shop]")
+		p.poll()
+		p.ready(id)
+	})
+}
+
+func TestMergedPullRequestMovesTheBaseline(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "a", nil)
+		p.Push("web", "b", nil)
+		key := p.pr("api", 1, anna, "a", "[env:shop]")
+		p.pr("web", 2, anna, "b", "[env:shop]")
+		p.poll()
+		id := p.named("shop").ID
+		p.ready(id)
+
+		// The merge has no image yet, so the environment keeps the branch.
+		merge := p.Git.Commit("api", "main", nil)
+		p.Git.OpenPR(core.PullRequest{PRKey: key, Title: "[env:shop]", SourceBranch: "a", State: core.PRCompleted, Head: p.Git.Head("api", "a"), MergeCommit: merge, Author: core.GitUser{Email: anna.ID}})
+		p.poll()
+		if m := p.named("shop").Layers.Members[key.String()]; m.State != core.PRCompleted {
+			t.Fatalf("member %+v", m)
+		}
+		p.Build("api", merge)
+		p.poll()
+		e := p.ready(id)
+		if _, still := e.Layers.Members[key.String()]; still || e.Layers.Baseline.Commits["api"] != merge || p.Hosts["h1"].Running(id)["api"] != merge {
+			t.Errorf("layers %+v", e.Layers)
+		}
+
+		// A verified baseline that is older than the merge does not take it away.
+		old := p.Baseline()
+		old.Commits["api"] = p.Git.Head("api", "main")
+		older := maps.Clone(old.Commits)
+		older["api"] = first(p, "api")
+		worker := p.Push("worker", "main", nil)
+		older["worker"] = worker
+		if err := p.Store.SaveVerifiedBaseline(t.Context(), core.Baseline{Ref: "main", PinnedAt: time.Now(), Commits: older}); err != nil {
+			t.Fatal(err)
+		}
+		if res := ok[core.ChangeResult](t)(p.ops.Refresh(t.Context(), core.SystemIdentity, string(id), false)); !res.Changed {
+			t.Errorf("refresh %+v", res)
+		}
+		e = p.ready(id)
+		if e.Layers.Baseline.Commits["api"] != merge || e.Layers.Baseline.Commits["worker"] != worker {
+			t.Errorf("baseline %v", e.Layers.Baseline.Commits)
+		}
+	})
+}
+
+// first is the oldest main commit of a repository, as its revision 1 has it.
+func first(p *platform, repo core.RepoName) core.Commit {
+	return ok[core.Revision](p.t)(p.Store.Revision(p.t.Context(), p.named("shop").ID, 1)).Baseline.Commits[string(repo)]
+}
+
+func TestSchemaConflictAsksAndAResetResolvesIt(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("migrator", "wide", map[string]string{"db/002.sql": "alter"})
+		p.Push("migrator", "other", map[string]string{"db/003.sql": "drop"})
+		id := p.up(anna, branch("migrator", "wide"))
+		before := p.Hosts["h1"].Running(id)
+
+		req := core.UpdateRequest{Repositories: map[core.RepoName]string{"migrator": "other"}, DryRun: true}
+		dry := ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "wide", req))
+		if len(dry.Plan.Problems) != 1 || dry.Plan.Problems[0].Reason != core.ReasonDataResetRequired || !slices.Equal(dry.Plan.Problems[0].Missing, []string{"db/002.sql"}) {
+			t.Errorf("dry run %+v", dry.Plan)
+		}
+		req.DryRun = false
+		ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "wide", req))
+		res := ok[core.WaitResult](t)(p.ops.Wait(t.Context(), anna, "wide", core.WaitRequest{}))
+		if st := res.Status; !res.Done || st.State != core.StateReady || st.Reason != core.ReasonDataResetRequired || !slices.Contains(st.NextActions, core.ActionResetData) || st.Applied != 1 {
+			t.Errorf("asked with %+v", st)
+		}
+		if !maps.Equal(p.Hosts["h1"].Running(id), before) {
+			t.Error("the last good revision does not run any more")
+		}
+
+		_, err := p.ops.ResetData(t.Context(), anna, "wide", core.ConfirmRequest{})
+		refused(t, err, core.ReasonConfirmNeeded)
+		dry = ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "wide", core.ConfirmRequest{DryRun: true}))
+		if !dry.Plan.Destructive || dry.Plan.DataEffect == "" || len(dry.Plan.Problems) != 0 {
+			t.Errorf("reset plan %+v", dry.Plan)
+		}
+		ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "wide", core.ConfirmRequest{Confirm: true}))
+		if e := p.ready(id); e.Applied.Revision != 2 || e.Applied.DataEpoch != 1 || e.Problem != nil {
+			t.Errorf("after the reset %+v, %+v", e.Applied, e.Problem)
+		}
+	})
+}
+
+func TestAgentsResetByThemselves(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("migrator", "wide", map[string]string{"db/002.sql": "alter"})
+		p.Push("migrator", "other", map[string]string{"db/003.sql": "drop"})
+		id := p.up(agent, branch("migrator", "wide"))
+		ok[core.ChangeResult](t)(p.ops.Update(t.Context(), agent, "wide", core.UpdateRequest{Repositories: map[core.RepoName]string{"migrator": "other"}}))
+		if e := p.ready(id); e.Applied.Revision != 2 || e.Applied.DataEpoch != 1 {
+			t.Errorf("applied %+v", e.Applied)
+		}
+		// The person behind the agent manages its environments.
+		if r := p.describe(anna, "wide").Role; r != core.RoleOwner {
+			t.Errorf("anna is %s", r)
+		}
+	})
+}
+
+// The plan of a dry run is what the reconciler does then.
+func TestDryRunEqualsExecution(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		executed := func(what string, planned core.ChangeResult, real core.ChangeResult) {
+			t.Helper()
+			if fmt.Sprint(planned.Plan) != fmt.Sprint(real.Plan) {
+				t.Errorf("%s: planned %+v, then %+v", what, planned.Plan, real.Plan)
+			}
+			p.ready(real.ID)
+			var steps []string
+			for _, a := range planned.Plan.Actions {
+				if a.Component != "" && a.Step == core.StepMigrate || a.Step == core.StepBootstrap || a.Step == core.StepSeed {
+					steps = append(steps, "job "+a.Component)
+				}
+			}
+			var done, applied []string
+			for _, line := range p.Log() {
+				if strings.HasPrefix(line, "job ") {
+					done = append(done, line)
+				} else if names, is := strings.CutPrefix(line, "apply"); is {
+					applied = append(applied, strings.Fields(names)...)
+				}
+			}
+			slices.Sort(applied)
+			applied = slices.Compact(applied)
+			if what == "reset" { // a stopped container that did not change is started again instead
+				applied = planned.Plan.Recreates
+			}
+			if !slices.Equal(steps, done) || !slices.Equal(applied, planned.Plan.Recreates) {
+				t.Errorf("%s: planned %v and %v, done %v and %v", what, steps, planned.Plan.Recreates, done, applied)
+			}
+		}
+		p.Push("api", "shop", nil)
+		p.Push("migrator", "shop", map[string]string{"db/002.sql": "alter"})
+		req := branch("api", "shop")
+		dry := req
+		dry.DryRun = true
+		planned := p.create(anna, dry)
+		executed("create", planned, p.create(anna, req))
+
+		update := core.UpdateRequest{Set: map[string]core.Override{"migrator": {Ref: "shop"}}, DryRun: true}
+		planned = ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", update))
+		update.DryRun = false
+		executed("update", planned, ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", update)))
+
+		again := core.RedeployRequest{Component: "worker", DryRun: true}
+		planned = ok[core.ChangeResult](t)(p.ops.Redeploy(t.Context(), anna, "shop", again))
+		again.DryRun = false
+		executed("redeploy", planned, ok[core.ChangeResult](t)(p.ops.Redeploy(t.Context(), anna, "shop", again)))
+
+		planned = ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "shop", core.ConfirmRequest{DryRun: true}))
+		executed("reset", planned, ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true})))
+	})
+}
+
+func TestWaitHonoursCommits(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		c := p.Push("api", "shop", nil)
+		res := p.create(anna, branch("api", "shop"))
+		wait := func(limit time.Duration, commits map[core.RepoName]core.Commit) core.WaitResult {
+			t.Helper()
+			return ok[core.WaitResult](t)(p.ops.Wait(t.Context(), anna, "shop", core.WaitRequest{Commits: commits, Timeout: core.Duration(limit)}))
+		}
+		if r := wait(time.Second, nil); r.Done || r.Status.Name != "shop" {
+			t.Errorf("done after a second: %+v", r)
+		}
+		if r := wait(5*time.Minute, map[core.RepoName]core.Commit{"api": c[:7]}); !r.Done || r.Status.State != core.StateReady {
+			t.Errorf("not ready: %+v", r.Status.Summary)
+		}
+
+		// The next push is not there yet: ready, but at the wrong commit.
+		next := p.Push("api", "shop", nil)
+		began := time.Now()
+		var r core.WaitResult
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r, _ = p.ops.Wait(t.Context(), anna, "shop", core.WaitRequest{Commits: map[core.RepoName]core.Commit{"api": next}, Timeout: core.Duration(time.Hour)})
+		}()
+		time.Sleep(time.Minute)
+		p.poll()
+		<-done
+		if !r.Done || r.Status.Components["api"].Commit != next || r.Status.State != core.StateReady || time.Since(began) > 5*time.Minute {
+			t.Errorf("after %s: %+v", time.Since(began), r.Status.Summary)
+		}
+		// An older commit of the branch is contained in the newer one.
+		if r := wait(time.Second, map[core.RepoName]core.Commit{"api": c}); !r.Done {
+			t.Error("the older commit is not recognised")
+		}
+		_, err := p.ops.Wait(t.Context(), anna, "shop", core.WaitRequest{Commits: map[core.RepoName]core.Commit{"api": "abc"}})
+		refused(t, err, core.ReasonInvalidRequest)
+
+		// Failing is an end too.
+		bad := p.Push("api", "shop", nil)
+		p.Break("api", bad, true)
+		p.poll()
+		if r := wait(time.Hour, map[core.RepoName]core.Commit{"api": bad}); !r.Done || r.Status.State != core.StateFailed || r.Status.Reason != core.ReasonHealthTimeout || !strings.Contains(r.Status.Logs, "component=api") {
+			t.Errorf("failed: %+v", r.Status)
+		}
+		_ = res
+	})
+}
+
+func TestDestroyedStaysDestroyed(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "a", nil)
+		key := p.pr("api", 1, anna, "a", "[env:shop]")
+		p.poll()
+		id := p.named("shop").ID
+		p.ready(id)
+		_, err := p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{})
+		refused(t, err, core.ReasonConfirmNeeded)
+		_, err = p.ops.Destroy(t.Context(), ben, "shop", core.ConfirmRequest{Confirm: true})
+		refused(t, err, core.ReasonForbidden)
+		if res := ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{DryRun: true})); !res.Plan.Destructive || p.named("shop").Goal != core.GoalRunning {
+			t.Errorf("dry run %+v", res)
+		}
+		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true}))
+		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true}))
+		p.poll()
+		if e, err := p.Store.EnvironmentByName(t.Context(), "shop"); err == nil && e.Goal != core.GoalDestroyed {
+			t.Fatal("the tag brought it back while the teardown runs")
+		}
+		p.Await(id, 10*time.Minute, core.StateDestroyed)
+		p.poll()
+		_, err = p.ops.Describe(t.Context(), anna, "shop")
+		refused(t, err, core.ReasonNotFound)
+		if ev := ok[[]core.Event](t)(p.ops.Timeline(t.Context(), anna, core.AuditFilter{Env: "shop"})); len(ev) == 0 {
+			t.Error("the history of the destroyed environment cannot be read")
+		}
+
+		// A changed tag is a new action, and so is the old one after that.
+		p.pr("api", 1, anna, "a", "[env:other]")
+		p.poll()
+		if p.named("other").Layers.Members[key.String()].Branch != "a" {
+			t.Error("the new tag does not count")
+		}
+
+		// bento up ends a dismissal too.
+		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "other", core.ConfirmRequest{Confirm: true}))
+		p.poll()
+		back := p.create(anna, branch("api", "a"))
+		p.poll()
+		if r := ok[core.PRRecord](t)(p.Store.PRRecord(t.Context(), key)); r.Dismissed {
+			t.Errorf("record %+v after %+v", r, back)
+		}
+	})
+}
+
+// raceControl lets a test act in the middle of a poll.
+type raceControl struct {
+	intake.Control
+	before func()
+}
+
+func (c *raceControl) SyncMembers(ctx context.Context, name string, members []core.Member, cause core.Cause) (core.Environment, error) {
+	if do := c.before; do != nil {
+		c.before = nil
+		do()
+	}
+	return c.Control.SyncMembers(ctx, name, members, cause)
+}
+
+// The poll read everything, then the owner destroys the environment, then the
+// poll applies what it knows.
+func TestAPollThatIsLateDoesNotRecreate(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "a", nil)
+		p.pr("api", 1, anna, "a", "[env:shop]")
+		p.poll()
+		first := p.named("shop").ID
+		p.ready(first)
+
+		race := &raceControl{Control: p.ops.Intake()}
+		in := intake.New(intake.Deps{Provider: p.Git, Store: p.Store, Resolver: p.Resolver, Control: race, Config: p.Config, Central: p.Central,
+			Identity: func(core.GitUser) (core.Identity, bool) { return anna, true }})
+		p.Push("api", "a", nil)
+		p.pr("api", 1, anna, "a", "[env:shop]")
+		race.before = func() {
+			ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true}))
+		}
+		if err := in.PollOnce(t.Context()); !core.IsReason(err, core.ReasonConflict) && err == nil {
+			t.Error("the late poll reports nothing")
+		}
+		for range 3 {
+			p.poll()
+			if all := ok[[]core.Environment](t)(p.Store.Environments(t.Context(), true)); len(all) != 1 || all[0].Goal != core.GoalDestroyed {
+				t.Fatalf("%d environments, the last is %s", len(all), all[len(all)-1].State)
+			}
+		}
+		p.Await(first, 10*time.Minute, core.StateDestroyed)
+		p.poll()
+		_, err := p.Store.EnvironmentByName(t.Context(), "shop")
+		refused(t, err, core.ReasonNotFound)
+	})
+}
+
+func TestANameIsFreeDuringTheTeardown(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "shop", nil)
+		old := p.up(anna, branch("api", "shop"))
+		p.Hosts["h1"].SetConnected(false) // the teardown cannot finish
+		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true}))
+		if st := p.describe(anna, "shop"); st.ID != old || st.State != core.StateDestroying || st.Login != nil {
+			t.Errorf("describe %+v", st.Summary)
+		}
+		_, err := p.ops.Update(t.Context(), anna, "shop", core.UpdateRequest{Set: map[string]core.Override{"web": {Ref: "main"}}})
+		refused(t, err, core.ReasonConflict)
+		res := p.create(anna, branch("api", "shop"))
+		if res.ID == old || res.Name != "shop" {
+			t.Fatalf("created %+v", res)
+		}
+		if got := p.describe(anna, "shop"); got.ID != res.ID {
+			t.Errorf("the name leads to %s", got.ID)
+		}
+		p.Hosts["h1"].SetConnected(true)
+		p.Await(old, 10*time.Minute, core.StateDestroyed)
+		p.ready(res.ID)
+	})
+}
+
+func TestRestartInTheMiddle(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "shop", nil)
+		id := p.create(anna, branch("api", "shop")).ID
+		p.Await(id, time.Minute, core.StateMigrating)
+		p.Stop()
+		p.start()
+		if again := p.create(anna, branch("api", "shop")); again.Changed || again.ID != id {
+			t.Errorf("repeated after the restart: %+v", again)
+		}
+		p.ready(id)
+		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true}))
+		p.Stop()
+		p.start()
+		p.Await(id, 10*time.Minute, core.StateDestroyed)
+	})
+}
+
+func TestLogsComeFromTheArchiveWhenTheHostIsGone(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "shop", nil)
+		id := p.up(anna, branch("api", "shop"))
+		instance := p.Hosts["h1"].Instances(id)["api"]
+		archive := &logs.Archive{Store: p.Store, Blobs: p.Blobs}
+		err := archive.LogChunk(t.Context(), "h1", core.LogInstance{ID: instance, Env: id, Component: "api", Revision: 1, StartedAt: time.Now()},
+			[]core.LogLine{{At: time.Now(), Stream: "stdout", Text: "archived"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		read := func(q core.LogsRequest) string {
+			t.Helper()
+			page := ok[core.LogPage](t)(p.ops.Logs(t.Context(), ben, "shop", q))
+			if len(page.Lines) != 1 || page.Instance.Component != q.Component {
+				t.Fatalf("page %+v", page)
+			}
+			return page.Lines[0].Text
+		}
+		if got := read(core.LogsRequest{Component: "api"}); got != "line of api" {
+			t.Errorf("from the host: %q", got)
+		}
+		p.Hosts["h1"].SetConnected(false)
+		if got := read(core.LogsRequest{Component: "api"}); got != "archived" {
+			t.Errorf("without the host: %q", got)
+		}
+		_, err = p.ops.Logs(t.Context(), ben, "shop", core.LogsRequest{Component: "web"})
+		refused(t, err, core.ReasonRunnerUnavailable)
+		_, err = p.ops.Logs(t.Context(), ben, "shop", core.LogsRequest{Component: "nothing"})
+		refused(t, err, core.ReasonNotFound)
+		p.Hosts["h1"].SetConnected(true)
+		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true}))
+		p.Await(id, 10*time.Minute, core.StateDestroyed)
+		p.Hosts["h1"].SetConnected(false)
+		if got := read(core.LogsRequest{Component: "api"}); got != "archived" {
+			t.Errorf("after the destroy: %q", got)
+		}
+	})
+}
+
+func TestJobsRunOnDemand(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "shop", nil)
+		p.up(anna, branch("api", "shop"))
+		_, err := p.ops.RunJob(t.Context(), ben, "shop", core.RunJobRequest{Component: "e2e"})
+		refused(t, err, core.ReasonForbidden)
+		run := ok[core.JobRun](t)(p.ops.RunJob(t.Context(), anna, "shop", core.RunJobRequest{Component: "e2e", Params: map[string]string{"GREP": "cart"}}))
+		time.Sleep(time.Minute)
+		run = ok[core.JobRun](t)(p.ops.JobRun(t.Context(), ben, "shop", run.ID))
+		if run.State != "succeeded" || run.Actor != "user:anna@test" {
+			t.Errorf("run %+v", run)
+		}
+		name, content, err := p.ops.JobReport(t.Context(), ben, "shop", run.ID)
+		if err != nil || name != "junit.xml" || string(content) != "param=cart" {
+			t.Errorf("report %s %q %v", name, content, err)
+		}
+		if st := p.describe(anna, "shop"); st.Components["e2e"].State != "succeeded" {
+			t.Errorf("e2e %+v", st.Components["e2e"])
+		}
+		p.Push("web", "x", nil)
+		p.up(ben, branch("web", "x"))
+		_, err = p.ops.JobRun(t.Context(), ben, "x", run.ID)
+		refused(t, err, core.ReasonNotFound)
+	})
+}
+
+func TestEventsReplayAndFollow(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "shop", nil)
+		id := p.up(anna, branch("api", "shop"))
+		stored := ok[[]core.Event](t)(p.Store.Events(t.Context(), id, 0, 0))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		events := ok[<-chan core.Event](t)(p.ops.Events(ctx, ben, "shop", stored[1].Seq))
+		for _, want := range stored[2:] {
+			if got := <-events; got.Seq != want.Seq {
+				t.Fatalf("replayed %d, want %d", got.Seq, want.Seq)
+			}
+		}
+		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), anna, "shop"))
+		if got := <-events; got.Message != "Stopped" || got.Actor != "user:anna@test" {
+			t.Errorf("followed %+v", got)
+		}
+		cancel()
+		for range events {
+		}
+	})
+}

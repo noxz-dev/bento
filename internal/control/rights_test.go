@@ -1,0 +1,482 @@
+package control_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"bento/internal/core"
+)
+
+// Who may do what, as the design's table of roles says.
+func TestRoles(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "a", nil)
+		p.Push("web", "b", nil)
+		p.Push("worker", "c", nil)
+		p.pr("api", 1, anna, "a", "[env:shop]")
+		p.pr("web", 2, ben, "b", "[env:shop]")
+		p.poll()
+		p.ready(p.named("shop").ID)
+
+		set := func(component, ref string) func(context.Context, core.Identity) error {
+			return func(ctx context.Context, by core.Identity) error {
+				_, err := p.ops.Update(ctx, by, "shop", core.UpdateRequest{Set: map[string]core.Override{component: {Ref: ref}}, DryRun: true})
+				return err
+			}
+		}
+		result := func(_ core.ChangeResult, err error) error { return err }
+		reset := "reset"
+		someone := core.Identity{Kind: core.IdentityAgent, ID: "other-bot", Responsible: "cara@test"}
+		const owner, member, reader = 2, 1, 0
+		for _, c := range []struct {
+			name string
+			need int
+			do   func(context.Context, core.Identity) error
+		}{
+			{"describe", reader, func(ctx context.Context, by core.Identity) error {
+				_, err := p.ops.Describe(ctx, by, "shop")
+				return err
+			}},
+			{"revisions", reader, func(ctx context.Context, by core.Identity) error {
+				_, err := p.ops.Revisions(ctx, by, "shop")
+				return err
+			}},
+			{"logs", reader, func(ctx context.Context, by core.Identity) error {
+				_, err := p.ops.Logs(ctx, by, "shop", core.LogsRequest{Component: "api"})
+				return err
+			}},
+			{"override what nobody chose", member, set("worker", "c")},
+			{"override what another's pull request brings", owner, set("api", "main")},
+			{"redeploy", member, func(ctx context.Context, by core.Identity) error {
+				return result(p.ops.Redeploy(ctx, by, "shop", core.RedeployRequest{Component: "web", DryRun: true}))
+			}},
+			{"redeploy on a new baseline", owner, func(ctx context.Context, by core.Identity) error {
+				return result(p.ops.Redeploy(ctx, by, "shop", core.RedeployRequest{RefreshBaseline: true, DryRun: true}))
+			}},
+			{"change the policy", owner, func(ctx context.Context, by core.Identity) error {
+				return result(p.ops.Update(ctx, by, "shop", core.UpdateRequest{Policy: &core.PolicyPatch{OnSchemaConflict: &reset}, DryRun: true}))
+			}},
+			{"change a mode", owner, func(ctx context.Context, by core.Identity) error {
+				return result(p.ops.Update(ctx, by, "shop", core.UpdateRequest{Dependencies: map[string]core.Mode{"postgres": core.ModeDedicated}, DryRun: true}))
+			}},
+			{"refresh", owner, func(ctx context.Context, by core.Identity) error { return result(p.ops.Refresh(ctx, by, "shop", true)) }},
+			{"reset data", owner, func(ctx context.Context, by core.Identity) error {
+				return result(p.ops.ResetData(ctx, by, "shop", core.ConfirmRequest{DryRun: true}))
+			}},
+			{"extend", owner, func(ctx context.Context, by core.Identity) error {
+				_, err := p.ops.Extend(ctx, by, "shop", core.Duration(time.Minute))
+				return err
+			}},
+			{"name owners", owner, func(ctx context.Context, by core.Identity) error {
+				return result(p.ops.SetOwners(ctx, by, "shop", []core.Identity{anna}))
+			}},
+			{"destroy", owner, func(ctx context.Context, by core.Identity) error {
+				return result(p.ops.Destroy(ctx, by, "shop", core.ConfirmRequest{DryRun: true}))
+			}},
+			{"start", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop")) }},
+			{"stop", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Stop(ctx, by, "shop")) }},
+			{"start again", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop")) }},
+		} {
+			for _, who := range []struct {
+				id   core.Identity
+				role int
+			}{{cara, reader}, {someone, reader}, {ben, member}, {anna, owner}, {root, owner}} {
+				err := c.do(t.Context(), who.id)
+				if allowed := who.role >= c.need; allowed && err != nil {
+					t.Errorf("%s may not %s: %v", who.id.ID, c.name, err)
+				} else if !allowed && !core.IsReason(err, core.ReasonForbidden) {
+					t.Errorf("%s may %s: %v", who.id.ID, c.name, err)
+				}
+			}
+		}
+		// Admin work is for admins, and never for an agent.
+		robot := core.Identity{Kind: core.IdentityAgent, ID: "x", Admin: true}
+		for name, do := range map[string]func(core.Identity) error{
+			"drain": func(by core.Identity) error { return p.ops.DrainHost(t.Context(), by, "h1", false) },
+			"secret": func(by core.Identity) error {
+				return p.ops.SetSecret(t.Context(), by, "k", core.SecretRequest{Value: "long-enough", Grants: []string{"api"}})
+			},
+			"list": func(by core.Identity) error { _, err := p.ops.Secrets(t.Context(), by); return err },
+			"egress": func(by core.Identity) error {
+				return p.ops.AllowEgress(t.Context(), by, core.EgressRequest{Component: "api", Host: "example.test"})
+			},
+		} {
+			for _, by := range []core.Identity{anna, robot, {Kind: core.IdentityPipeline, ID: "ci"}} {
+				if err := do(by); !core.IsReason(err, core.ReasonForbidden) {
+					t.Errorf("%s may %s: %v", by.ID, name, err)
+				}
+			}
+			if err := do(root); err != nil {
+				t.Errorf("an admin may not %s: %v", name, err)
+			}
+		}
+		_, err := p.ops.List(t.Context(), core.Identity{})
+		refused(t, err, core.ReasonUnauthorized)
+	})
+}
+
+func TestMembersChangeTheirOwnOverridesOnly(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		for _, repo := range []core.RepoName{"api", "web"} {
+			p.Push(repo, "shop", nil)
+			p.Push(repo, "x", nil)
+		}
+		p.up(anna, branch("api", "shop"))
+		p.create(ben, branch("web", "shop"))
+		update := func(by core.Identity, req core.UpdateRequest) error {
+			_, err := p.ops.Update(t.Context(), by, "shop", req)
+			return err
+		}
+		refused(t, update(ben, core.UpdateRequest{Remove: []string{"api"}}), core.ReasonForbidden)
+		refused(t, update(ben, core.UpdateRequest{Set: map[string]core.Override{"api": {Ref: "x"}}}), core.ReasonForbidden)
+		if err := update(ben, core.UpdateRequest{Set: map[string]core.Override{"web": {Ref: "x"}}}); err != nil {
+			t.Error(err)
+		}
+		if err := update(ben, core.UpdateRequest{Remove: []string{"web"}}); err != nil {
+			t.Error(err)
+		}
+		// With his last branch gone, he is no member any more.
+		refused(t, update(ben, core.UpdateRequest{Set: map[string]core.Override{"web": {Ref: "x"}}}), core.ReasonForbidden)
+	})
+}
+
+func TestQuotas(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Config.Quotas.Agents.ChangesPerMinute = 100
+		named := func(name string) core.CreateRequest { return core.CreateRequest{Name: name} }
+		for _, c := range []struct {
+			by    core.Identity
+			limit int
+		}{{anna, 3}, {agent, 2}, {root, 3}} {
+			for i := range c.limit {
+				p.create(c.by, named(string(c.by.Kind)+c.by.ID[:4]+string(rune('a'+i))))
+			}
+			_, err := p.ops.Create(t.Context(), c.by, named("one-more"))
+			refused(t, err, core.ReasonQuotaExceeded)
+		}
+		// The system's own environment counts for nobody, and nobody else gets its name.
+		_, err := p.ops.Create(t.Context(), ben, named(core.MainEnvName))
+		refused(t, err, core.ReasonInvalidName)
+		main := p.create(core.SystemIdentity, named(core.MainEnvName))
+		if e := p.Env(main.ID); e.ExpiresAt != nil || e.Owners[0].Kind != core.IdentitySystem {
+			t.Errorf("main %+v", e)
+		}
+
+		// A tag is refused in the same way, and works as soon as there is room.
+		p.Push("api", "a", nil)
+		p.pr("api", 1, anna, "a", "[env:shop]")
+		p.poll()
+		if _, err := p.Store.EnvironmentByName(t.Context(), "shop"); !core.IsReason(err, core.ReasonNotFound) {
+			t.Errorf("created over the limit: %v", err)
+		}
+		_, err = p.ops.Intake().SyncMembers(t.Context(), "shop", []core.Member{{PRKey: core.PRKey{Repo: "api", Number: 1}, Author: anna, State: core.PROpen, Head: p.Git.Head("api", "a")}}, core.Cause{})
+		refused(t, err, core.ReasonQuotaExceeded)
+		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "useranna"+"a", core.ConfirmRequest{Confirm: true}))
+		p.poll()
+		p.named("shop")
+	})
+}
+
+func TestLifetimes(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		h := func(n int) core.Duration { return core.Duration(time.Duration(n) * time.Hour) }
+		idle := h(5)
+		for _, c := range []struct {
+			by     core.Identity
+			change func(*core.CreateRequest)
+			reason core.Reason
+		}{
+			{anna, func(r *core.CreateRequest) { r.Lifetime = h(24 * 15) }, core.ReasonQuotaExceeded},
+			{agent, func(r *core.CreateRequest) { r.Lifetime = h(25) }, core.ReasonQuotaExceeded},
+			{anna, func(r *core.CreateRequest) { r.Policy = &core.PolicyPatch{IdleStopAfter: &idle} }, core.ReasonQuotaExceeded},
+			{anna, func(r *core.CreateRequest) { r.Name = "Shop!" }, core.ReasonInvalidName},
+			{anna, func(r *core.CreateRequest) { r.Name = "" }, core.ReasonInvalidRequest},
+			{anna, func(r *core.CreateRequest) { r.Overrides = map[string]core.Override{"api": {Commit: "abc1234"}} }, core.ReasonInvalidRequest},
+			{anna, func(r *core.CreateRequest) { r.Overrides = map[string]core.Override{"api": {Ref: "nothing"}} }, core.ReasonRefNotFound},
+			{anna, func(r *core.CreateRequest) { r.Repositories = map[core.RepoName]string{"other": "x"} }, core.ReasonInvalidRequest},
+			{anna, func(r *core.CreateRequest) { r.Dependencies = map[string]core.Mode{"rabbitmq": core.ModeDedicated} }, core.ReasonInvalidRequest},
+		} {
+			req := core.CreateRequest{Name: "shop"}
+			c.change(&req)
+			_, err := p.ops.Create(t.Context(), c.by, req)
+			refused(t, err, c.reason)
+		}
+
+		id := p.create(agent, core.CreateRequest{Name: "bot"}).ID
+		e := p.Env(id)
+		if left := time.Until(*e.ExpiresAt).Round(time.Second); left != 8*time.Hour || e.Layers.Policy.OnSchemaConflict != "reset" || e.Layers.Policy.IdleStopAfter != h(1) {
+			t.Errorf("an agent's environment lives %s with %+v", left, e.Layers.Policy)
+		}
+		_, err := p.ops.Extend(t.Context(), agent, "bot", h(17))
+		refused(t, err, core.ReasonQuotaExceeded)
+		ok[core.ChangeResult](t)(p.ops.Extend(t.Context(), agent, "bot", h(16)))
+		if left := time.Until(*p.Env(id).ExpiresAt).Round(time.Second); left != 24*time.Hour {
+			t.Errorf("extended to %s", left)
+		}
+		// The person behind the agent has the longer limit.
+		ok[core.ChangeResult](t)(p.ops.Extend(t.Context(), anna, "bot", h(48)))
+	})
+}
+
+func TestRateLimit(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Config.Quotas.Agents.ChangesPerMinute = 3
+		p.create(agent, core.CreateRequest{Name: "bot"})
+		extend := func() error {
+			_, err := p.ops.Extend(t.Context(), agent, "bot", core.Duration(time.Minute))
+			return err
+		}
+		for range 2 {
+			if err := extend(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		refused(t, extend(), core.ReasonRateLimited)
+		if _, err := p.ops.Redeploy(t.Context(), agent, "bot", core.RedeployRequest{DryRun: true}); err != nil {
+			t.Errorf("a dry run counts: %v", err)
+		}
+		time.Sleep(20 * time.Second)
+		if err := extend(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestTokens(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		create := func(by core.Identity, req core.TokenRequest) (core.TokenResponse, error) {
+			return p.ops.CreateToken(t.Context(), by, req)
+		}
+		mine := ok[core.TokenResponse](t)(create(anna, core.TokenRequest{Kind: core.IdentityAgent, ID: "bot"}))
+		if mine.Token == "" || mine.Info.Identity.Responsible != anna.ID || mine.Info.ExpiresAt == nil {
+			t.Errorf("token info %+v", mine.Info)
+		}
+		_, err := create(ben, core.TokenRequest{Kind: core.IdentityAgent, ID: "bot"})
+		refused(t, err, core.ReasonConflict)
+		_, err = create(ben, core.TokenRequest{Kind: core.IdentityAgent, ID: "bot2", Responsible: "anna@test"})
+		refused(t, err, core.ReasonForbidden)
+		_, err = create(ben, core.TokenRequest{Kind: core.IdentityRunner, ID: "h2"})
+		refused(t, err, core.ReasonForbidden)
+		_, err = create(agent, core.TokenRequest{Kind: core.IdentityAgent, ID: "bot3"})
+		refused(t, err, core.ReasonForbidden)
+		join := ok[core.TokenResponse](t)(create(root, core.TokenRequest{Kind: core.IdentityRunner, ID: "h2"}))
+		if !join.Info.OneTime || join.Info.Purpose != "join" || join.Info.ExpiresAt.Sub(join.Info.CreatedAt) != time.Hour {
+			t.Errorf("join token %+v", join.Info)
+		}
+		if n := len(ok[[]core.Token](t)(p.ops.Tokens(t.Context(), ben))); n != 0 {
+			t.Errorf("ben sees %d tokens", n)
+		}
+		if n := len(ok[[]core.Token](t)(p.ops.Tokens(t.Context(), anna))); n != 1 {
+			t.Errorf("anna sees %d tokens", n)
+		}
+		if n := len(ok[[]core.Token](t)(p.ops.Tokens(t.Context(), root))); n != 2 {
+			t.Errorf("the admin sees %d tokens", n)
+		}
+		refused(t, p.ops.DeleteToken(t.Context(), ben, mine.Info.ID), core.ReasonNotFound)
+		if err := p.ops.DeleteToken(t.Context(), anna, mine.Info.ID); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestRollback(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		one := p.Push("api", "shop", nil)
+		id := p.up(anna, branch("api", "shop"))
+		p.Push("api", "shop", nil)
+		p.poll()
+		p.ready(id)
+		ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", core.UpdateRequest{Dependencies: map[string]core.Mode{"postgres": core.ModeDedicated}, Confirm: true}))
+		p.ready(id)
+		_, err := p.ops.Rollback(t.Context(), anna, "shop", 9, false)
+		refused(t, err, core.ReasonNotFound)
+		res := ok[core.ChangeResult](t)(p.ops.Rollback(t.Context(), anna, "shop", 1, false))
+		e := p.ready(id)
+		rev := ok[core.Revision](t)(p.Store.Revision(t.Context(), id, res.Revision))
+		if res.Revision != 4 || rev.RollbackOf != 1 || rev.Components["api"].Commit != one || p.Hosts["h1"].Running(id)["api"] != one || len(e.Layers.Dependencies) != 0 {
+			t.Errorf("revision %d: %+v", res.Revision, rev.Components["api"])
+		}
+		// The branch does not pull it forward again.
+		p.Push("api", "shop", nil)
+		p.poll()
+		if e := p.Env(id); e.Revision != 4 {
+			t.Errorf("the poll made revision %d", e.Revision)
+		}
+		// Other changes build on what the rollback left.
+		c := p.Push("web", "shop", nil)
+		ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", core.UpdateRequest{Set: map[string]core.Override{"web": {Commit: c}}}))
+		p.ready(id)
+		if run := p.Hosts["h1"].Running(id); run["api"] != one || run["web"] != c {
+			t.Errorf("running %v", run)
+		}
+	})
+}
+
+func TestRefreshIsSkippedWhenTheMigratorWouldFallBehind(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("migrator", "shop", map[string]string{"db/002.sql": "alter"})
+		id := p.up(anna, branch("migrator", "shop"))
+		worker := p.Push("worker", "main", nil)
+		p.Push("migrator", "main", map[string]string{"db/003.sql": "index"})
+		p.poll() // the heads of main
+		res := ok[core.ChangeResult](t)(p.ops.Refresh(t.Context(), anna, "shop", false))
+		if res.Changed || len(res.Plan.Problems) != 1 || res.Plan.Problems[0].Reason != core.ReasonOverrideBehindBaseline {
+			t.Errorf("refresh %+v", res)
+		}
+		if e := p.Env(id); e.Revision != 1 || e.State != core.StateReady || len(e.Behind) != 1 || e.Behind[0] != "baseline" {
+			t.Errorf("environment is %s at %d, behind %v", e.State, e.Revision, e.Behind)
+		}
+		// The branch catches up.
+		p.Push("migrator", "shop", map[string]string{"db/003.sql": "index"})
+		p.poll()
+		p.ready(id)
+		ok[core.ChangeResult](t)(p.ops.Refresh(t.Context(), core.SystemIdentity, string(id), false))
+		if e := p.ready(id); p.Hosts["h1"].Running(id)["worker"] != worker || len(e.Behind) > 0 && e.Behind[len(e.Behind)-1] == "baseline" {
+			t.Errorf("behind %v", e.Behind)
+		}
+	})
+}
+
+func TestJoinByClick(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "shop", nil)
+		id := p.up(anna, branch("api", "shop"))
+		c := p.Push("web", "card", nil)
+		key := p.pr("web", 7, ben, "card", "Card form")
+		_, err := p.ops.JoinPullRequest(t.Context(), cara, "shop", key)
+		refused(t, err, core.ReasonForbidden)
+		ok[core.ChangeResult](t)(p.ops.JoinPullRequest(t.Context(), ben, "shop", key))
+		p.ready(id)
+		if p.Hosts["h1"].Running(id)["web"] != c {
+			t.Error("the pull request does not run")
+		}
+		p.poll()
+		if _, in := p.Env(id).Layers.Members["web#7"]; !in {
+			t.Error("the poll removed it")
+		}
+		other := p.pr("web", 8, anna, "shop2", "Other")
+		p.Push("web", "shop2", nil)
+		p.pr("web", 8, anna, "shop2", "Other")
+		_, err = p.ops.JoinPullRequest(t.Context(), anna, "shop", other)
+		refused(t, err, core.ReasonTagConflict)
+	})
+}
+
+func TestTheQueueShowsInStatusAndCapacity(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Config.Capacity.Max = "1"
+		p.up(anna, core.CreateRequest{Name: "first"})
+		res := p.create(ben, core.CreateRequest{Name: "second"})
+		if len(res.Plan.Problems) != 1 || res.Plan.Problems[0].Reason != core.ReasonNoCapacity {
+			t.Errorf("plan %+v", res.Plan.Problems)
+		}
+		time.Sleep(10 * time.Second)
+		if st := p.describe(ben, "second"); st.QueuePosition != 1 || st.Reason != core.ReasonNoCapacity {
+			t.Errorf("status %+v", st)
+		}
+		view := ok[core.CapacityView](t)(p.ops.Capacity(t.Context(), ben))
+		if len(view.Queue) != 1 || view.Queue[0].Name != "second" || view.MaxEnvs != 1 || len(view.Hosts) != 1 || view.Components["api"].Containers != 1 {
+			t.Errorf("capacity %+v", view)
+		}
+		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), anna, "first"))
+		p.ready(res.ID)
+	})
+}
+
+func TestAWaitingImageIsNamed(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		c := p.Git.Commit("api", "shop", nil)
+		id := p.create(anna, branch("api", "shop")).ID
+		time.Sleep(10 * time.Second)
+		st := p.describe(anna, "shop")
+		if len(st.WaitingFor) != 1 || st.Components["api"].State != "waiting_image" || st.Components["web"].State != "pending" {
+			t.Errorf("waiting for %v: %+v", st.WaitingFor, st.Components)
+		}
+		p.Build("api", c)
+		p.ready(id)
+	})
+}
+
+func TestAllowedCallsReachTheGate(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		id := p.up(anna, core.CreateRequest{Name: "shop"})
+		before := p.Hosts["h1"].Instances(id)
+		if err := p.ops.AllowEgress(t.Context(), root, core.EgressRequest{Component: "api", Host: "Pay.Example.test", Port: 443}); err != nil {
+			t.Fatal(err)
+		}
+		p.ready(id)
+		after := p.Hosts["h1"].Instances(id)
+		if before[core.GateService] == after[core.GateService] || before["web"] != after["web"] {
+			t.Errorf("instances %v, then %v", before, after)
+		}
+		refused(t, p.ops.AllowEgress(t.Context(), root, core.EgressRequest{Component: "api", Host: "nowhere.test", Remove: true}), core.ReasonNotFound)
+		refused(t, p.ops.AllowEgress(t.Context(), root, core.EgressRequest{Component: "api", Host: "not a host"}), core.ReasonInvalidRequest)
+	})
+}
+
+func TestTheTestTokenOfASharedService(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Cat.Components["accounts"] = core.Descriptor{
+			Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Origin: core.OriginCentral,
+			Shared: &core.SharedSpec{URL: "https://accounts.test", TestToken: "/test-token"},
+		}
+		api := p.Cat.Components["api"]
+		api.Needs.Shared = []string{"accounts"}
+		p.Cat.Components["api"] = api
+		asked, down := 0, false
+		p.ops.TestLogin = func(_ context.Context, d core.Descriptor, env string) (*core.Login, error) {
+			asked++
+			if down {
+				return nil, core.Errorf(core.ReasonSharedServerDown, "no answer")
+			}
+			return &core.Login{Token: d.Component + "/" + env}, nil
+		}
+		p.up(anna, core.CreateRequest{Name: "shop"})
+		for range 3 {
+			if l := p.describe(anna, "shop").Login; l == nil || l.Token != "accounts/shop" || l.Password == "" {
+				t.Fatalf("login %+v", l)
+			}
+		}
+		if p.describe(ben, "shop").Login != nil || asked != 1 {
+			t.Errorf("a reader sees the token, or the service was asked %d times", asked)
+		}
+		if st := ok[core.Status](t)(p.ops.Intake().Status(t.Context(), p.named("shop").ID)); st.Login != nil {
+			t.Error("a comment would show the token")
+		}
+		down = true
+		time.Sleep(2 * time.Minute)
+		if st := p.describe(anna, "shop"); st.Login == nil || st.Login.Token != "" || st.State != core.StateReady {
+			t.Errorf("without the service: %s with login %v", st.State, st.Login != nil)
+		}
+	})
+}
+
+func TestStoppedEnvironments(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "shop", nil)
+		id := p.up(anna, branch("api", "shop"))
+		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), core.SystemIdentity, "shop"))
+		res := ok[core.WaitResult](t)(p.ops.Wait(t.Context(), anna, "shop", core.WaitRequest{}))
+		if st := res.Status; !res.Done || st.State != core.StateStopped || st.Components["api"].State != "stopped" || st.Reserved != 0 {
+			t.Errorf("stopped: %+v", res.Status)
+		}
+		if again := ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), anna, "shop")); again.Changed {
+			t.Error("stopping twice is a change")
+		}
+		// The nightly refresh moves the baseline, but wakes nobody.
+		worker := p.Push("worker", "main", nil)
+		p.poll()
+		ok[core.ChangeResult](t)(p.ops.Refresh(t.Context(), core.SystemIdentity, "shop", false))
+		if e := p.Env(id); e.Goal != core.GoalStopped || e.State != core.StateStopped || e.Revision != 2 {
+			t.Errorf("after the refresh: %s, %s, revision %d", e.Goal, e.State, e.Revision)
+		}
+		// A push to a branch that bento up follows does.
+		p.Push("api", "shop", nil)
+		p.poll()
+		p.ready(id)
+		if p.Hosts["h1"].Running(id)["worker"] != worker {
+			t.Error("the refreshed baseline does not run")
+		}
+	})
+}

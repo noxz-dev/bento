@@ -44,8 +44,12 @@ func (r *Resolver) saveHeads(ctx context.Context, repo core.RepoName, heads []co
 // TrackMain records the current head of a repository's default branch and
 // moves each of its components to the newest recorded commit that has an image.
 func (r *Resolver) TrackMain(ctx context.Context, repo core.RepoName) error {
-	r.mainMu.Lock()
-	defer r.mainMu.Unlock()
+	select {
+	case r.tracking <- struct{}{}:
+		defer func() { <-r.tracking }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	branch, err := r.Provider.DefaultBranch(ctx, repo)
 	if err != nil {
 		return err

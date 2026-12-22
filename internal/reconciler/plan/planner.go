@@ -386,7 +386,20 @@ func Problems(err error) []core.Problem {
 		p.Step = s.Step
 	}
 	if e, ok := errors.AsType[*core.Error](err); ok {
-		p.Message, p.Component, p.Missing = e.Message, e.Component, e.Missing
+		p.Message, p.Component, p.Missing = Message(e), e.Component, e.Missing
 	}
 	return []core.Problem{p}
+}
+
+// Message says what went wrong, with the cause when that is written for users
+// too. "bootstrap: config.ADMIN" alone helps nobody. Other causes stay in the log.
+func Message(err error) string {
+	e, ok := errors.AsType[*core.Error](err)
+	if !ok {
+		return err.Error()
+	}
+	if cause, ok := errors.AsType[*core.Error](e.Cause); ok && cause.Message != e.Message {
+		return e.Message + ": " + Message(cause)
+	}
+	return e.Message
 }

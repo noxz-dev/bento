@@ -26,6 +26,10 @@ type Control interface {
 	// first member's author becomes the owner. Idempotent: equal members change
 	// nothing.
 	//
+	// A pull request whose record says that it was dismissed, or that belongs to
+	// an environment which is destroyed, is not taken in. The answer is
+	// ReasonConflict: the pass began before the destroy, and the next one knows.
+	//
 	// A member takes over the overrides of its repository's components that
 	// follow the same branch and are not pinned: they are removed in the same
 	// change, so that the branch's end is the pull request's end.
@@ -65,7 +69,7 @@ type Health struct {
 
 type Intake struct {
 	Deps
-	passMu sync.Mutex // one pass at a time
+	passing chan struct{} // one pass at a time; a channel, because it is held across I/O
 
 	mu     sync.Mutex
 	poked  map[core.RepoName]bool
@@ -74,7 +78,10 @@ type Intake struct {
 }
 
 func New(d Deps) *Intake {
-	return &Intake{Deps: d, poked: map[core.RepoName]bool{}, wake: make(chan struct{}, 1), health: Health{Failing: map[core.RepoName]string{}}}
+	return &Intake{
+		Deps: d, passing: make(chan struct{}, 1), poked: map[core.RepoName]bool{}, wake: make(chan struct{}, 1),
+		health: Health{Failing: map[core.RepoName]string{}},
+	}
 }
 
 // Poke asks for a poll of one repository now. It never blocks, and unknown

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sync"
 
 	"golang.org/x/sync/errgroup"
 
@@ -33,10 +32,13 @@ type Deps struct {
 
 type Resolver struct {
 	Deps
-	mainMu sync.Mutex // serialises the read-modify-write of the remembered heads
+	// tracking serialises the read-modify-write of the remembered heads. It is a
+	// channel because it is held across I/O: waiting for it ends with the context,
+	// and does not stop the clock of a synctest bubble.
+	tracking chan struct{}
 }
 
-func New(d Deps) *Resolver { return &Resolver{Deps: d} }
+func New(d Deps) *Resolver { return &Resolver{Deps: d, tracking: make(chan struct{}, 1)} }
 
 const lookups = 8 // registry requests at a time for one revision
 
