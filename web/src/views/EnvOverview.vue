@@ -71,7 +71,7 @@ const idle = computed(() => goDuration(env.value.policy?.idle_stop_after))
                 <span class="wrap-anywhere" :class="!c.override && 'quiet'">{{ source(c) }}</span>
                 {{ ' ' }}<span v-if="c.pinned" class="tag" title="Stays on this commit"><AppIcon name="pin" class="size-3" />Pinned</span>
                 <p v-if="c.behind" class="hint">{{ c.behind === 1 ? '1 commit' : `${c.behind} commits` }} behind main</p>
-                <p v-if="c.descriptor_origin === 'branch'" class="hint">Descriptor from its branch</p>
+                <p v-if="c.descriptor_origin" class="hint">{{ { branch: 'Descriptor from its branch', main: 'Descriptor from main', central: 'Descriptor from the catalog' }[c.descriptor_origin] }}</p>
               </td>
               <td data-label="Memory" class="end whitespace-nowrap tabular-nums" :class="{ none: !c.memory_bytes }">
                 <template v-if="c.memory_bytes">

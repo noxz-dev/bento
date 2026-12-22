@@ -209,7 +209,7 @@ func tokenRejected(f Facts) ([]Finding, bool) {
 	if !f.Git.TokenRejected {
 		return nil, !f.Git.LastPoll.IsZero() // only a pass that succeeded proves the token
 	}
-	return []Finding{{Subject: "The Git host rejects the token", Body: "Environments stay as they are and follow no pull requests. Create a new token, write it to git.token_file and restart bento."}}, true
+	return []Finding{{Subject: "The Git host rejects the token", Body: "Environments stay as they are and follow no pull requests. Create a new token and write it to git.token_file; bento reads it at once."}}, true
 }
 
 func tokenExpiring(f Facts) ([]Finding, bool) {
@@ -217,7 +217,7 @@ func tokenExpiring(f Facts) ([]Finding, bool) {
 		return nil, true
 	}
 	return []Finding{{Subject: "The token of the Git host expires",
-		Body: "It ends on " + f.TokenExpires.Format(time.DateOnly) + ". Create a new token, write it to git.token_file, set git.token_expires and restart bento."}}, true
+		Body: "It ends on " + f.TokenExpires.Format(time.DateOnly) + ". Create a new token, write it to git.token_file and set git.token_expires; bento takes both over without a restart."}}, true
 }
 
 func diskLow(f Facts) (found []Finding, known bool) {

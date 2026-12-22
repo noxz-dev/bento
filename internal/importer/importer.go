@@ -33,8 +33,8 @@ type Input struct {
 // Question is something a person has to decide. Component is empty for a
 // question about the whole platform.
 type Question struct {
-	Component string
-	Text      string
+	Component string `json:"component,omitempty"`
+	Text      string `json:"text"`
 }
 
 type Draft struct {

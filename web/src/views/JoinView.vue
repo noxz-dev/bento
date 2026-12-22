@@ -30,11 +30,13 @@ const view = useResource(async () => {
 const task = useTask()
 const pull = computed(() => `${link.value.repo} #${link.value.pr}`)
 const done = ref(false)
+/** The server knows who opened the pull request, so it decides; this only prepares people for a refusal. */
+const onlyAuthors = computed(() => !!view.data.value && view.data.value.env.role !== 'owner')
 const refused = computed(() => {
   const env = view.data.value?.env
   if (!env) return undefined
   if (env.state === 'destroying') return `${env.name} is being destroyed.`
-  return env.role === 'owner' ? undefined : `Only an owner of ${env.name} can add a pull request with this link. You can also comment /bento join ${env.name} on the pull request.`
+  return undefined
 })
 
 async function join() {
@@ -67,6 +69,7 @@ async function join() {
               <p v-else class="text-pretty">The catalog names no component from {{ link.repo }}, so nothing would be deployed yet.</p>
               <p class="text-pretty">From then on it follows every push. When the pull request is completed or abandoned, it leaves by itself. The data stays.</p>
               <p v-if="data.other" class="notice notice-warn"><AppIcon name="alert" /><span>{{ data.other.repo }} #{{ data.other.number }} is already in this environment. Two open pull requests of one repository are a conflict, and the environment stays as it is until one leaves.</span></p>
+              <p v-if="onlyAuthors && !refused" class="notice"><AppIcon name="info" /><span>You can add it if you opened the pull request. Otherwise ask an owner of {{ data.env.name }}.</span></p>
               <p v-if="refused" class="notice"><AppIcon name="info" /><span>{{ refused }}</span></p>
             </template>
             <ErrorNotice v-if="task.error.value" :error="task.error.value" />

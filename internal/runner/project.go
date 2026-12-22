@@ -382,7 +382,8 @@ func (p *projects) hostPart(file composeFile) []byte {
 	services, volumes := object{}, object{}
 	for name := range file.services {
 		s := object{"labels": object{labelHost: string(p.host)}}
-		if p.runtime != "" && name != core.GateService {
+		// Without a commit it is the gate or a database server: an official image, which no branch controls.
+		if p.runtime != "" && file.services[name].labels["bento.commit"] != "" {
 			s["runtime"] = p.runtime
 		}
 		services[name] = s

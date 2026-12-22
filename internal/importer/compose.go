@@ -215,7 +215,7 @@ func (im *importer) setImage(d *core.Descriptor, svc fields) {
 		d.Image = image
 	default:
 		d.Image = path.Join(registry, path.Base(image))
-		im.ask(d.Component, "The image %s is not in the registry %s. The draft assumes a copy at %s, tagged with the commit like every other image. It is not a server bento manages, so each environment runs its own and its data is lost with the container. Is that right?", image, registry, d.Image)
+		im.ask(d.Component, "The image %s is not in the registry %s. The draft assumes a copy at %s, tagged with the commit like every other image. Is that where the pipeline pushes it? If this is a server with data of its own, such as a cache or a search index, each environment gets an empty one and loses it with the container.", image, registry, d.Image)
 	}
 }
 
