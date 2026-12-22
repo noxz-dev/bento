@@ -75,18 +75,41 @@ export function listen(l: Listener): () => void {
   return () => listeners.delete(l)
 }
 
-/** Follows every event until the signal aborts, and reconnects with backoff. */
+/** Resolves when the page is hidden or shown, or when the signal aborts. */
+function pageTurns(hidden: boolean, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const check = () => {
+      if (document.hidden !== hidden && !signal.aborted) return
+      document.removeEventListener('visibilitychange', check)
+      signal.removeEventListener('abort', check)
+      resolve()
+    }
+    document.addEventListener('visibilitychange', check)
+    signal.addEventListener('abort', check)
+    check()
+  })
+}
+
+/**
+ * Follows every event until the signal aborts, and reconnects with backoff.
+ * A hidden page lets go of its stream: without HTTP/2 a browser opens only six
+ * connections to a server, and other tabs and left pages would hold them all.
+ */
 export async function follow(signal: AbortSignal): Promise<void> {
   let last: number | undefined
   let delay = 1000
   while (!signal.aborted) {
+    await pageTurns(false, signal)
+    if (signal.aborted) return
+    const attempt = new AbortController()
+    void pageTurns(true, AbortSignal.any([signal, attempt.signal])).then(() => attempt.abort())
     try {
       const newest = (await api.audit({ limit: 1 }))[0]?.seq ?? 0
       const reconnect = last !== undefined
       // A restored server can be behind what this page has seen.
       last = Math.min(last ?? newest, newest)
       const res = await send('GET', `/events?after=${last}`, undefined, {
-        signal, headers: { Accept: 'text/event-stream' },
+        signal: attempt.signal, headers: { Accept: 'text/event-stream' },
       })
       connection.value = 'live'
       delay = 1000
@@ -107,8 +130,11 @@ export async function follow(signal: AbortSignal): Promise<void> {
     } catch (e) {
       if (signal.aborted) return
       if (e instanceof ApiError && e.status === 401) return
+    } finally {
+      attempt.abort()
     }
     if (signal.aborted) return
+    if (document.hidden) continue
     connection.value = 'offline'
     await new Promise((r) => setTimeout(r, delay))
     delay = Math.min(delay * 2, 30_000)

@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BentoEvent, Summary } from '../src/api.ts'
-import { applyToList, SseParser } from '../src/live.ts'
+import { applyToList, follow, SseParser } from '../src/live.ts'
 
 const env = (id: string, over: Partial<Summary> = {}): Summary => ({
   id, name: `env-${id}`, state: 'ready', owner: { kind: 'user', id: 'a@x' }, role: 'owner', reserved_bytes: 0, revision: 1,
@@ -52,5 +52,39 @@ describe('applyToList', () => {
     expect(applyToList(list, event({ env: 'a', type: 'revision' })).reread).toBe(true)
     expect(applyToList(list, event({ env: 'a', type: 'job' })).reread).toBe(false)
     expect(applyToList(list, event({ env: undefined, type: 'sweep' })).reread).toBe(false)
+  })
+})
+
+describe('follow', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('holds a connection only while the page is shown', async () => {
+    const page = Object.assign(new EventTarget(), { hidden: false })
+    vi.stubGlobal('document', page)
+    const open = new Set<string>()
+    const asked: string[] = []
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+      if (path.includes('/audit')) return new Response('[{"seq":7}]')
+      asked.push(path)
+      open.add(path)
+      const body = new ReadableStream({
+        start: (c) => init.signal!.addEventListener('abort', () => { open.delete(path); c.error(init.signal!.reason) }),
+      })
+      return new Response(body)
+    })
+    const turn = (hidden: boolean) => { page.hidden = hidden; page.dispatchEvent(new Event('visibilitychange')) }
+    const stop = new AbortController()
+    const done = follow(stop.signal)
+    await vi.waitFor(() => expect(open.size).toBe(1))
+    turn(true)
+    await vi.waitFor(() => expect(open.size).toBe(0))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(asked.length).toBe(1)
+    turn(false)
+    await vi.waitFor(() => expect(open.size).toBe(1))
+    expect(asked.at(-1)).toContain('after=7')
+    stop.abort()
+    await done
+    expect(open.size).toBe(0)
   })
 })
