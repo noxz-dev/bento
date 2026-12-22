@@ -75,7 +75,13 @@ func (r *runner) apply(ctx context.Context, req core.ApplyRequest) (core.ApplyRe
 	if err != nil {
 		return res, err
 	}
-	for _, s := range req.Recreate {
+	recreate := slices.Clone(req.Recreate)
+	for _, c := range before {
+		if s := c.label(labelService); slices.Contains(services, s) && c.broken(file.services[s].networks) {
+			recreate = append(recreate, s)
+		}
+	}
+	for _, s := range recreate {
 		if slices.Contains(services, s) {
 			changed[s] = true
 		}
@@ -108,7 +114,7 @@ func (r *runner) apply(ctx context.Context, req core.ApplyRequest) (core.ApplyRe
 				}
 			}
 		}
-		if err := r.replace(ctx, rec, group, changed, req.Recreate, before, env); err != nil {
+		if err := r.replace(ctx, rec, group, changed, recreate, before, env); err != nil {
 			return res, err
 		}
 	}

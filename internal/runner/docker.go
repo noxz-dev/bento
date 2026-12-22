@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -133,7 +134,8 @@ type container struct {
 	}
 	Mounts          []struct{ Type, Name, Destination string }
 	NetworkSettings struct {
-		Ports map[string][]struct{ HostIp, HostPort string }
+		Ports    map[string][]struct{ HostIp, HostPort string }
+		Networks map[string]struct{ NetworkID string }
 	}
 }
 
@@ -160,6 +162,15 @@ const (
 func (c container) label(name string) string { return c.Config.Labels[name] }
 func (c container) short() string            { return shortID(c.ID) }
 func (c container) active() bool             { return c.State.Running || c.State.Restarting }
+
+// broken reports a container that Compose would start as it is, although it
+// cannot work: after a failed start Docker keeps it, but takes it off its networks.
+func (c container) broken(networks []string) bool {
+	return c.State.Status == "created" || slices.ContainsFunc(networks, func(n string) bool {
+		_, on := c.NetworkSettings.Networks[c.label(labelProject)+"_"+n]
+		return !on
+	})
+}
 
 func (c container) published(port int) string {
 	for _, b := range c.NetworkSettings.Ports[fmt.Sprintf("%d/tcp", port)] {

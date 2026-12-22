@@ -378,7 +378,7 @@ func (r *runner) probeOne(ctx context.Context, c container, h *core.Health) bool
 	env := core.EnvID(c.label(labelEnv))
 	addr, gated := r.route(env, service, h.Port)
 	if !gated && addr == "" {
-		return image
+		return image && len(c.NetworkSettings.Networks) > 0 // nobody reaches it without one
 	}
 	conn, _, err := r.connect(ctx, env, service, h.Port)
 	if err != nil {

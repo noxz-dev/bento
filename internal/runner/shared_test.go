@@ -3,6 +3,7 @@ package runner_test
 import (
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -401,4 +402,53 @@ func TestReloadOfAServiceThatJustStarted(t *testing.T) {
 	if _, err := docker("exec", p.container("front"), "ls", "/tmp/owed"); err != nil {
 		t.Error("the reload that failed was forgotten")
 	}
+}
+
+// A container whose start failed keeps its configuration but loses its
+// networks, and Compose would start it like that.
+func TestApplyRepairsAContainerWithoutItsNetwork(t *testing.T) {
+	h := newHost(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	published := fmt.Sprintf("127.0.0.1:%d:3000", port)
+	other := mustDocker(t, "run", "-d", "--label", "bento.prefix="+h.prefix, "-p", published, "alpine:3", "sleep", "1000")
+
+	p := h.project("repair", "eeeeee")
+	p.networks = m{"inside": m{}}
+	serve := shell("nc -lk -p 3000 -e echo here")
+	serve["ports"] = []string{published}
+	p.add(h.prefix, "web", serve, nil).Health = &core.Health{Port: 3000}
+	p.add(h.prefix, "worker", shell("sleep 1000"), nil)
+	if _, err := h.runner().Apply(t.Context(), p.request()); !core.IsReason(err, core.ReasonApplyFailed) {
+		t.Fatalf("an apply whose port is taken: %v", err)
+	}
+	mustDocker(t, "rm", "-f", other)
+	answers := func(when string) {
+		t.Helper()
+		h.archive.eventually(t, "web to be healthy "+when, func() bool { return h.health(p.Env)["web"] == "healthy" })
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(10 * time.Second))
+		if raw, _ := io.ReadAll(c); string(raw) != "here\n" {
+			t.Errorf("%s the port answers %q", when, raw)
+		}
+	}
+	h.apply(p)
+	answers("after the failed start")
+	if got := h.apply(p).Recreated; len(got) != 0 {
+		t.Errorf("a repeated apply recreated %v", got)
+	}
+
+	mustDocker(t, "network", "disconnect", p.Name+"_inside", p.container("web"))
+	if got := h.apply(p).Recreated; !slices.Equal(got, []string{"web"}) {
+		t.Errorf("a container without its network: recreated %v", got)
+	}
+	answers("after it lost its network")
 }

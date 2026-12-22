@@ -50,6 +50,8 @@ type composeService struct {
 	labels map[string]string
 	vars   []string // host-side variables it refers to
 	report string   // name of the volume at reportDir
+	// networks are those the service is attached to.
+	networks []string
 }
 
 // variableRE also matches $$, which Compose turns into a plain $.
@@ -77,6 +79,7 @@ func parseCompose(raw []byte) (composeFile, error) {
 			Profiles []string          `yaml:"profiles"`
 			Labels   map[string]string `yaml:"labels"`
 			Volumes  []yaml.Node       `yaml:"volumes"`
+			Networks yaml.Node         `yaml:"networks"`
 		}
 		if err := node.Decode(&s); err != nil {
 			return invalid(fmt.Errorf("service %s: %w", name, err))
@@ -86,6 +89,17 @@ func parseCompose(raw []byte) (composeFile, error) {
 			return invalid(err)
 		}
 		cs := composeService{image: s.Image, job: len(s.Profiles) > 0, labels: s.Labels}
+		// A list of names, or names with settings.
+		if s.Networks.Kind == yaml.MappingNode {
+			var named map[string]yaml.Node
+			err = s.Networks.Decode(&named)
+			cs.networks = slices.Sorted(maps.Keys(named))
+		} else if s.Networks.Kind != 0 {
+			err = s.Networks.Decode(&cs.networks)
+		}
+		if err != nil {
+			return invalid(fmt.Errorf("networks of service %s: %w", name, err))
+		}
 		for _, node := range s.Volumes {
 			var v struct{ Type, Source, Target string }
 			if node.Kind == yaml.MappingNode && node.Decode(&v) == nil && v.Type == "volume" && v.Target == reportDir {
