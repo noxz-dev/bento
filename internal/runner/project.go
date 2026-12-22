@@ -30,6 +30,8 @@ type record struct {
 	Revision int                          `json:"revision"` // of the last apply
 	Services map[string]core.ProjectEntry `json:"services"`
 	Subnets  map[string]netip.Prefix      `json:"subnets,omitempty"` // by network
+	// Reload names the services that still have to be told about a replaced one.
+	Reload []string `json:"reload,omitempty"`
 	// Sensitive names the variables whose values are redacted, never the values.
 	Sensitive map[string][]string `json:"sensitive"`
 }
@@ -219,7 +221,7 @@ func (p *projects) save(project core.Project, file composeFile, fileName string,
 	}
 	r := record{
 		Name: project.Name, Env: project.Env, EnvName: project.EnvName, Revision: project.Revision,
-		Services: map[string]core.ProjectEntry{}, Subnets: old.Subnets, Sensitive: map[string][]string{},
+		Services: map[string]core.ProjectEntry{}, Subnets: old.Subnets, Reload: old.Reload, Sensitive: map[string][]string{},
 	}
 	if !applied {
 		r.Revision = old.Revision
@@ -295,6 +297,17 @@ func (p *projects) setSubnets(name string, subnets map[string]netip.Prefix) erro
 		return err
 	}
 	r.Subnets = subnets
+	return p.store(r)
+}
+
+func (p *projects) setReload(name string, services []string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r := p.records[name]
+	if len(r.Reload) == 0 && len(services) == 0 {
+		return nil
+	}
+	r.Reload = slices.Compact(slices.Sorted(slices.Values(services)))
 	return p.store(r)
 }
 

@@ -19,7 +19,9 @@ import (
 const (
 	composeName   = "compose.yaml"
 	reloadTimeout = 30 * time.Second
-	precheckLimit = 2 * time.Minute
+	// reloadPatience is how long a failing reload is repeated.
+	reloadPatience = 5 * time.Second
+	precheckLimit  = 2 * time.Minute
 )
 
 // Apply makes the containers equal to the project and changes only what differs.
@@ -79,6 +81,13 @@ func (r *runner) apply(ctx context.Context, req core.ApplyRequest) (core.ApplyRe
 		}
 	}
 
+	// Noted before anything is replaced: a repeated apply finds nothing to
+	// replace, but still owes the reload.
+	owed := slices.Concat(rec.Reload, rec.behind(func(s string) bool { return changed[s] }))
+	if err := r.projects.setReload(name, owed); err != nil {
+		return res, err
+	}
+
 	// A service with a precheck, such as nginx, needs the names of the others, so it comes last.
 	var first, last []string
 	for _, s := range services {
@@ -133,7 +142,13 @@ func (r *runner) apply(ctx context.Context, req core.ApplyRequest) (core.ApplyRe
 		}
 	}
 	slices.Sort(res.Recreated)
-	return res, r.reload(ctx, rec, after, res.Recreated)
+	replaced := func(s string) bool { return slices.Contains(res.Recreated, s) }
+	owed = slices.DeleteFunc(slices.Concat(owed, rec.behind(replaced)), replaced)
+	slices.Sort(owed)
+	if err := r.reload(ctx, rec, after, slices.Compact(owed)); err != nil {
+		return res, err
+	}
+	return res, r.projects.setReload(name, nil)
 }
 
 // projectContainers lists a project's service containers, without job runs.
@@ -335,27 +350,54 @@ func (r *runner) precheck(ctx context.Context, rec record, service string, env [
 	return nil
 }
 
-// reload tells services that depend on a replaced one, and were not replaced
-// themselves, to look it up again.
-func (r *runner) reload(ctx context.Context, rec record, list []container, recreated []string) error {
-	for _, service := range slices.Sorted(maps.Keys(rec.Services)) {
-		s := rec.Services[service]
-		behind := slices.ContainsFunc(s.ReloadAfter, func(n string) bool { return slices.Contains(recreated, n) })
-		if len(s.Reload) == 0 || !behind || slices.Contains(recreated, service) {
-			continue
+// behind lists the services that have to look up a changed one again.
+func (r record) behind(changed func(service string) bool) []string {
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(r.Services)) {
+		if s := r.Services[name]; len(s.Reload) > 0 && !changed(name) && slices.ContainsFunc(s.ReloadAfter, changed) {
+			out = append(out, name)
 		}
+	}
+	return out
+}
+
+// reload tells the services to look up the ones they depend on again.
+func (r *runner) reload(ctx context.Context, rec record, list []container, services []string) error {
+	for _, service := range services {
 		i := slices.IndexFunc(list, func(c container) bool { return c.label(labelService) == service && c.State.Running })
 		if i < 0 {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(ctx, reloadTimeout)
-		_, err := output(ctx, r.docker, append([]string{"exec", list[i].ID}, s.Reload...)...)
-		cancel()
-		if err != nil {
+		if err := r.reloadOne(ctx, list[i], rec.Services[service].Reload); err != nil {
 			return r.composeError(rec.Name, service, err, "reload "+service)
 		}
 	}
 	return nil
+}
+
+// reloadOne repeats a reload that fails for a few seconds, because a process
+// that has just started cannot take one yet: nginx has no pid file.
+func (r *runner) reloadOne(ctx context.Context, c container, command []string) error {
+	ctx, cancel := context.WithTimeout(ctx, reloadTimeout)
+	defer cancel()
+	for began := time.Now(); ; {
+		_, err := output(ctx, r.docker, append([]string{"exec", c.ID}, command...)...)
+		if err == nil {
+			return nil
+		}
+		now, ierr := inspect(ctx, r.docker, c.ID)
+		if ierr == nil && (len(now) == 0 || !now[0].State.Running || !now[0].State.StartedAt.Equal(c.State.StartedAt)) {
+			return nil // its next start, or the one just now, looks everything up
+		}
+		if time.Since(began) > reloadPatience {
+			return err
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-ctx.Done():
+			return err
+		}
+	}
 }
 
 // Stop stops a project's containers and keeps them, with networks and volumes.

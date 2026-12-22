@@ -364,3 +364,41 @@ func TestProjectWithoutAGate(t *testing.T) {
 		t.Errorf("a stream to a stopped service: %v", err)
 	}
 }
+
+// A stopped project starts again and one service is replaced. The one in front
+// was only started, and cannot take a reload in its first moments.
+func TestReloadOfAServiceThatJustStarted(t *testing.T) {
+	h := newHost(t)
+	p := h.project("reload", "rrrrrr")
+	front := p.add(h.prefix, "front", shell("sleep 1; touch /tmp/up; sleep 1000"), nil)
+	front.ReloadAfter = []string{"back"}
+	front.Reload = []string{"sh", "-c", "test -f /tmp/up || { echo no pid file >&2; exit 1; }; touch /tmp/reloaded"}
+	p.add(h.prefix, "back", shell("sleep 1000"), map[string]core.Value{"V": {V: "1"}})
+	h.apply(p)
+	if err := h.runner().Stop(t.Context(), p.Name); err != nil {
+		t.Fatal(err)
+	}
+	p.values["back"]["V"] = core.Value{V: "2"}
+	if got := h.apply(p).Recreated; !slices.Equal(got, []string{"back"}) {
+		t.Errorf("recreated %v", got)
+	}
+	if _, err := docker("exec", p.container("front"), "ls", "/tmp/reloaded"); err != nil {
+		t.Error("the service in front was not reloaded")
+	}
+
+	// One that refuses for good is still an error.
+	i := slices.IndexFunc(p.Services, func(e core.ProjectEntry) bool { return e.Service == "front" })
+	p.Services[i].Reload = []string{"sh", "-c", "echo bad config >&2; exit 1"}
+	p.values["back"]["V"] = core.Value{V: "3"}
+	if _, err := h.runner().Apply(t.Context(), p.request()); !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(err.Error(), "bad config") {
+		t.Errorf("a reload that never works: %v", err)
+	}
+	// The repeated apply replaces nothing, and still owes the reload.
+	p.Services[i].Reload = []string{"touch", "/tmp/owed"}
+	if got := h.apply(p).Recreated; len(got) != 0 {
+		t.Errorf("recreated %v", got)
+	}
+	if _, err := docker("exec", p.container("front"), "ls", "/tmp/owed"); err != nil {
+		t.Error("the reload that failed was forgotten")
+	}
+}
