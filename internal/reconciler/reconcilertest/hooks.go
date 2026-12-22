@@ -243,6 +243,16 @@ func (h *Host) Recover() {
 	}
 }
 
+// Startup is how long a new container needs until it is healthy.
+func (h *Host) Startup() time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.startup > 0 {
+		return h.startup
+	}
+	return startup
+}
+
 // StartTakes sets how long a new container needs until it is healthy.
 func (h *Host) StartTakes(d time.Duration) {
 	h.mu.Lock()
@@ -290,11 +300,12 @@ func (h *Host) Truth() []Project {
 }
 
 // Plant puts a project on the host that the control process never asked for.
-func (h *Host) Plant(name string, env core.EnvID) {
+// Its one container holds the values given.
+func (h *Host) Plant(name string, env core.EnvID, values map[string]core.Value) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.projects[name] = &project{env: env, containers: map[string]*container{
-		"app": {service: "app", instance: "planted", started: time.Now()},
+		"app": {service: "app", instance: "planted", started: time.Now(), values: values},
 	}}
 }
 

@@ -57,6 +57,7 @@ func (r *run) waitHealthy(ctx context.Context, runner core.Runner, services []st
 		states := map[string]core.ContainerState{}
 		for _, p := range projects {
 			if p.Env == r.e.ID {
+				r.m.saw(r.e.Host, p)
 				for _, c := range p.Containers {
 					states[c.Service] = c
 				}

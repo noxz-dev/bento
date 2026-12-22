@@ -265,6 +265,17 @@ func (m *Manager) observed(e core.Environment, since time.Time) (p core.ProjectS
 	return p, present, true
 }
 
+// saw replaces what the newest report said about one environment by a later
+// answer of its host. Otherwise a report from the middle of a start would make
+// an environment degraded that has just become ready.
+func (m *Manager) saw(host core.HostID, p core.ProjectState) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if h := m.hosts[host]; h != nil && h.projects != nil {
+		h.projects[p.Env] = p
+	}
+}
+
 // Hosts returns every host with its capacity and what is reserved on it.
 func (m *Manager) Hosts(ctx context.Context) ([]core.HostView, error) {
 	envs, err := m.Store.Environments(ctx, false)

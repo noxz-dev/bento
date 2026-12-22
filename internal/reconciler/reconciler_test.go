@@ -660,3 +660,33 @@ func TestAStepThatKeepsFailingStopsAfterFiveAttempts(t *testing.T) {
 		w.Await(id, 5*time.Minute, core.StateReady)
 	})
 }
+
+// A run asks the host itself whether everything serves. The last pushed report
+// may be older and show the start; it must not make "ready" flicker.
+func TestAReportFromTheStartDoesNotDegrade(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		m := w.Start()
+		id := ready(t, w, "shop")
+		// An update without a job goes from healthy to ready at once. It gets
+		// healthy between two reports, which come once a second, and the
+		// wake-ups make the run see that before the next report.
+		w.Hosts["h1"].StartTakes(4500 * time.Millisecond)
+		w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))
+		for range 100 {
+			time.Sleep(130 * time.Millisecond)
+			m.Notify(id)
+		}
+		if e := w.Await(id, 2*time.Minute, core.StateReady); e.Applied.Revision != 2 {
+			t.Fatalf("applied revision %d", e.Applied.Revision)
+		}
+		evs, err := w.Store.Events(t.Context(), id, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range evs {
+			if ev.State == core.StateDegraded {
+				t.Errorf("degraded: %s", ev.Message)
+			}
+		}
+	})
+}
