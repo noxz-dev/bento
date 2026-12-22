@@ -142,6 +142,78 @@ func (s *stack) restoredFromSnapshot(t *testing.T) {
 	before, running := list(), s.containers(t, st.ID)
 
 	s.control.stop()
+	s.loseData(t)
+	// After a restore every environment is checked against its host, so its state differs for a moment.
+	s.eventually(t, "the environments are as before", 60*time.Second, func() error {
+		if after := list(); !maps.Equal(before, after) {
+			return fmt.Errorf("before %v, now %v", before, after)
+		}
+		return nil
+	})
+	st = s.ready(t, name, nil)
+	s.get(t, st, order)
+	if now := s.containers(t, st.ID); !maps.Equal(running, now) {
+		t.Errorf("the restore touched the containers: %v, now %v", running, now)
+	}
+	if !strings.Contains(s.cli(t, "logs", name, "migrator"), "up to date") {
+		t.Error("the log from before the restore is gone")
+	}
+	at := s.push(t, "api", "feature/phoenix", map[string]string{"VERSION": "5.2.0"})
+	if v := s.apiVersion(t, s.ready(t, name, commits{"api": at})); v != "5.2.0" {
+		t.Errorf("after a push the API answers as version %s", v)
+	}
+}
+
+// restoredFromOlderSnapshot loses the changes since a snapshot: a push, and a
+// reset that replaced the data and its passwords. The data has to survive.
+func (s *stack) restoredFromOlderSnapshot(t *testing.T) {
+	const name = "phoenix"
+	s.watch(t, name)
+	s.ready(t, name, nil)
+	s.control.stop() // takes a snapshot
+	pattern := filepath.Join(s.lab.Loaded().Blob.Dir, "state", "*.db.gz")
+	older, err := filepath.Glob(pattern)
+	if err != nil || len(older) == 0 {
+		t.Fatalf("no snapshot in %s, %v", pattern, err)
+	}
+	s.startControl(t)
+	s.connected(t)
+
+	at := s.push(t, "api", "feature/phoenix", map[string]string{"VERSION": "5.3.0"})
+	s.ready(t, name, commits{"api": at})
+	s.cli(t, "reset-data", name, "--yes")
+	st := s.ready(t, name, commits{"api": at})
+	order := s.placeOrder(t, st)
+
+	s.control.kill()
+	all, err := filepath.Glob(pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range all {
+		if !slices.Contains(older, path) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	s.loseData(t)
+	now := s.ready(t, name, commits{"api": at})
+	if now.ID != st.ID {
+		t.Errorf("the environment was %s and is %s", st.ID, now.ID)
+	}
+	s.alone(t, now)
+	s.get(t, now, order)
+	s.placeOrder(t, now)
+	if v := s.apiVersion(t, now); v != "5.3.0" {
+		t.Errorf("the API answers as version %s", v)
+	}
+}
+
+// loseData removes the data folder of the stopped control process, except for
+// the snapshots in it, and starts the process again.
+func (s *stack) loseData(t *testing.T) {
+	t.Helper()
 	data := s.lab.Loaded().DataDir
 	entries, err := os.ReadDir(data)
 	if err != nil {
@@ -159,21 +231,6 @@ func (s *stack) restoredFromSnapshot(t *testing.T) {
 		t.Error("control did not restore a snapshot")
 	}
 	s.connected(t)
-	if after := list(); !maps.Equal(before, after) {
-		t.Errorf("environments before %v, after %v", before, after)
-	}
-	st = s.ready(t, name, nil)
-	s.get(t, st, order)
-	if now := s.containers(t, st.ID); !maps.Equal(running, now) {
-		t.Errorf("the restore touched the containers: %v, now %v", running, now)
-	}
-	if !strings.Contains(s.cli(t, "logs", name, "migrator"), "up to date") {
-		t.Error("the log from before the restore is gone")
-	}
-	at := s.push(t, "api", "feature/phoenix", map[string]string{"VERSION": "5.2.0"})
-	if v := s.apiVersion(t, s.ready(t, name, commits{"api": at})); v != "5.2.0" {
-		t.Errorf("after a push the API answers as version %s", v)
-	}
 }
 
 // connected waits until both runners are back.

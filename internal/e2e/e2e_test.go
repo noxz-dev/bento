@@ -50,6 +50,7 @@ func TestBento(t *testing.T) {
 	t.Run("a runner dies", s.runnerDies)
 	t.Run("drain and queue", s.drainAndQueue)
 	t.Run("restored from a snapshot", s.restoredFromSnapshot)
+	t.Run("restored from an older snapshot", s.restoredFromOlderSnapshot)
 	t.Run("the grace period ends", s.graceEnds)
 	t.Run("nothing is left", s.nothingIsLeft)
 }
