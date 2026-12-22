@@ -466,6 +466,30 @@ func TestAudit(t *testing.T) {
 	}
 }
 
+func TestRevisionsNameWhatChanged(t *testing.T) {
+	f := setup(t)
+	pin := func(commit string, override bool) core.Pin {
+		return core.Pin{Commit: core.Commit(commit), Override: override}
+	}
+	f.ops.Set("Revisions", []core.Revision{
+		{Number: 3, Cause: core.Cause{Actor: "user:ada@example.com", Intent: "rollback"}, RollbackOf: 1, Components: map[string]core.Pin{"api": pin("aaaaaaaaaaaa", true), "web": pin("bbbbbbbbbbbb", false)}},
+		{Number: 2, Cause: core.Cause{Intent: "override-updated"}, Components: map[string]core.Pin{"api": pin("cccccccccccc", true), "web": pin("bbbbbbbbbbbb", false), "worker": pin("dddddddddddd", true)}},
+		{Number: 1, Cause: core.Cause{Intent: "create"}, Components: map[string]core.Pin{"api": pin("aaaaaaaaaaaa", true), "web": pin("bbbbbbbbbbbb", false)}},
+	})
+	lines := strings.Split(strings.TrimSpace(f.run(0, "revisions", "shop")), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("%q", lines)
+	}
+	contains(t, lines[1], "rollback to 1", "api aaaaaaa", "worker removed")
+	contains(t, lines[2], "api ccccccc", "worker ddddddd")
+	contains(t, lines[3], "api aaaaaaa")
+	for _, line := range lines[1:] {
+		if strings.Contains(line, "web") {
+			t.Errorf("a component that did not change is listed: %q", line)
+		}
+	}
+}
+
 // Scripts read standard output, so with --json it is one JSON value and nothing else.
 func TestEveryCommandHasJSONOutput(t *testing.T) {
 	f := setup(t)
@@ -478,7 +502,7 @@ func TestEveryCommandHasJSONOutput(t *testing.T) {
 	f.ops.Set("RunJob", core.JobRun{ID: "r1", Component: "e2e", State: "succeeded"})
 	for _, args := range []string{
 		"up", "up a --dry-run", "ls", "logs a api", "logs a api --instances", "rm a --yes", "rm a --dry-run", "describe a", "wait a", "redeploy a api", "redeploy a --no-wait",
-		"refresh a", "rollback a 1", "stop a", "start a", "reset-data a --yes", "extend a 24h", "owners a", "owners a ada@example.com",
+		"refresh a", "revisions a", "rollback a 1", "stop a", "start a", "reset-data a --yes", "extend a 24h", "owners a", "owners a ada@example.com",
 		"job run a e2e", "job ls a", "job report a r1", "catalog", "audit",
 		"host ls", "host drain h", "host rm h --yes", "token ls", "token create agent bot", "token rm t",
 		"secret ls", "secret set S", "secret rm S --yes", "egress ls", "egress allow api x.test:443", "egress revoke api x.test",

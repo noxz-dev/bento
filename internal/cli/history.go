@@ -3,8 +3,10 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"bento/internal/core"
@@ -116,6 +118,57 @@ func (c *call) audit() error {
 	}
 	c.table([]string{"NUMBER", "TIME", "WHO", "ENVIRONMENT", "WHAT"}, rows)
 	return nil
+}
+
+func (c *call) revisions() error {
+	args, err := c.parse(1, 1)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	revisions, err := cl.Revisions(c.ctx, nobody, args[0])
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(revisions)
+		return nil
+	}
+	var rows [][]string
+	for i, r := range revisions {
+		var before map[string]core.Pin
+		if i+1 < len(revisions) {
+			before = revisions[i+1].Components
+		}
+		why := r.Cause.Intent
+		if r.RollbackOf > 0 {
+			why = fmt.Sprintf("%s to %d", why, r.RollbackOf)
+		}
+		rows = append(rows, []string{strconv.Itoa(r.Number), since(r.CreatedAt), orDash(r.Cause.Actor), why, changed(before, r.Components)})
+	}
+	c.table([]string{"REVISION", "CREATED", "BY", "WHY", "CHANGED"}, rows)
+	return nil
+}
+
+// changed names what differs between two revisions. The first one has only its overrides to name.
+func changed(before, after map[string]core.Pin) string {
+	var out []string
+	for _, name := range slices.Sorted(maps.Keys(after)) {
+		pin := after[name]
+		old, had := before[name]
+		if before == nil && pin.Override || before != nil && (!had || old.Commit != pin.Commit) {
+			out = append(out, name+" "+pin.Commit.Short())
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(before)) {
+		if _, still := after[name]; !still {
+			out = append(out, name+" removed")
+		}
+	}
+	return orDash(strings.Join(out, ", "))
 }
 
 func (c *call) confirmSweep() error {

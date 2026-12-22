@@ -168,6 +168,7 @@ func commands() []command {
 		{"wait", "<environment>", "Wait until an environment is ready or has failed", (*call).wait},
 		{"redeploy", "<environment> [component]", "Recreate one component or all", (*call).redeploy},
 		{"refresh", "<environment>", "Move the baseline to the newest verified main", (*call).refresh},
+		{"revisions", "<environment>", "List the revisions, with what changed in each", (*call).revisions},
 		{"rollback", "<environment> <revision>", "Return to an earlier revision", (*call).rollback},
 		{"stop", "<environment>", "Stop the containers and keep the data", (*call).stop},
 		{"start", "<environment>", "Start a stopped environment", (*call).start},
