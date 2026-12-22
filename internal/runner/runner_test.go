@@ -307,6 +307,30 @@ func TestApplyRefuses(t *testing.T) {
 	}
 }
 
+func TestApplyWithoutDockerIsAnOutage(t *testing.T) {
+	down := false
+	d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
+		"compose --project-name env-a-k3f9q2": func(c runner.Command) (string, error) {
+			down = true
+			return fails("Cannot connect to the Docker daemon")(c)
+		},
+		"version": func(c runner.Command) (string, error) {
+			if down {
+				return fails("Cannot connect to the Docker daemon")(c)
+			}
+			return "28.1.0", nil
+		},
+	}}
+	r := connect(t, fakeOptions(t, d))
+	_, err := r.Apply(t.Context(), core.ApplyRequest{
+		Project: core.Project{Name: "env-a-k3f9q2", Compose: compose("a")},
+		Values:  core.Values{"api": {"TOKEN": {V: "value-of-token", Sensitive: true}}},
+	})
+	if !core.IsReason(err, core.ReasonRunnerUnavailable) {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestRemoveLeavesForeignContainers(t *testing.T) {
 	d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
 		"ps --all --quiet --no-trunc --filter label=com.docker.compose.project=env-mine-k3f9q2": says("f00"),

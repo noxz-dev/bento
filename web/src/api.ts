@@ -483,7 +483,7 @@ export const api = {
     call<ChangeResult>('DELETE', envPath(env) + query(req)).then(change),
   redeploy: (env: string, req: RedeployRequest) => post(env, 'redeploy', req),
   refresh: (env: string, dry_run = false) => post(env, 'refresh', { dry_run }),
-  rollback: (env: string, revision: number, dry_run = false) => post(env, 'rollback', { revision, dry_run }),
+  rollback: (env: string, revision: number, req: { confirm?: boolean; dry_run?: boolean }) => post(env, 'rollback', { revision, ...req }),
   stop: (env: string) => post(env, 'stop'),
   start: (env: string) => post(env, 'start'),
   resetData: (env: string, req: { confirm?: boolean; dry_run?: boolean }) => post(env, 'reset-data', req),

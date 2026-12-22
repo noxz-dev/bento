@@ -88,7 +88,7 @@ func secret.NewRedactor(values []string) *secret.Redactor    // (r) Redact(strin
 func blob.NewDir(dir string) core.BlobStore
 func blob.NewS3(config.Blob) (core.BlobStore, error)
 type blob.Snapshotter struct{ Store core.Store; Blobs core.BlobStore; Dir string }  // Run(ctx) every 5 min and at shutdown; Now(ctx); Last() time.Time
-func blob.Restore(ctx context.Context, b core.BlobStore, dbPath string) (restored bool, at time.Time, err error)  // err when the bucket cannot be read
+func blob.Restore(ctx context.Context, b core.BlobStore, dbPath string, prepare func(path string) error) (restored bool, at time.Time, err error)  // err when the bucket cannot be read
 
 // driver
 func driver.NewFactory(n core.Naming) core.DriverFactory
@@ -319,7 +319,8 @@ Order of a run with goal `running`: resolve, place, provision, render, start gat
 
 - A reset runs when `Applied.DataEpoch < ResetWanted`: stop the project, `RotateGenerated`, `Driver.Reset`, clear `Applied.Migrations` and `JobDigests`, raise `DataEpoch`, continue with migrate.
 - A job stage runs when its digest differs from `Applied.JobDigests`, with these exceptions: bootstrap and seed run only when absent from `JobDigests` (once per data epoch).
-- A step that fails is retried with backoff 5 s doubling to 5 min, five attempts, then `failed` until a new revision or a redeploy. Failures that a retry cannot fix (`job_exit_nonzero`, `job_timeout`, `health_timeout`, `catalog_invalid`, `sandbox_violation`, `image_build_failed`, schema reasons) are not retried.
+- A step that fails is retried with backoff 5 s doubling to 5 min, five attempts, then `failed` until a new revision or a redeploy. Failures that a retry cannot fix (`job_exit_nonzero`, `job_timeout`, `health_timeout`, `catalog_invalid`, `sandbox_violation`, `image_build_failed`, schema reasons) are not retried. Outages (`no_capacity`, `runner_unavailable`, `shared_server_down`, `git_unavailable`, `registry_unavailable`) are retried without a limit, because they end without a change to the environment.
+- `Environment.Carrier` is the person or agent whose quota counts the environment. It is kept apart from the owners, so naming owners moves nobody's quota without consent.
 - Re-placement of a lost host rotates credentials on every shared server before the new placement is stored.
 
 ## Deviations from the design

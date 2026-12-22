@@ -82,15 +82,21 @@ export function act(
         apply: () => api.refresh(name),
         done: `Refreshing the baseline of ${name}.`, after,
       })
-    case 'rollback':
+    case 'rollback': {
+      let confirm = false // only what the person saw in the plan
       return propose({
         title: `Roll ${name} back to revision ${revision}?`,
         intro: `A new revision is made with the commits and settings of revision ${revision}. The history stays.`,
         verb: `Roll back to ${revision}`,
-        preview: () => api.rollback(name, revision!, true),
-        apply: () => api.rollback(name, revision!),
+        preview: async () => {
+          const result = await api.rollback(name, revision!, { dry_run: true })
+          confirm = result.plan.destructive
+          return result
+        },
+        apply: () => api.rollback(name, revision!, { confirm }),
         done: `Rolling ${name} back to revision ${revision}.`, after,
       })
+    }
     case 'reset-data':
       return propose({
         title: `Reset the data of ${name}?`,

@@ -265,6 +265,10 @@ func (r *runner) composeError(project, component string, err error, what string)
 		e.Component, e.Output = component, r.secrets.redact(project, output)
 		return e
 	}
+	if r.dockerDown() {
+		// An outage, which control waits out, and not a fault of the project.
+		return core.Errorf(core.ReasonRunnerUnavailable, "%s: Docker does not answer on this host", what)
+	}
 	if e, ok := isExit(err); ok && e.Stderr != "" {
 		text := e.Stderr
 		var keep []string
@@ -286,6 +290,14 @@ func (r *runner) composeError(project, component string, err error, what string)
 		return core.Wrap(core.ReasonApplyFailed, err, "%s", what)
 	}
 	return fail(what+": "+r.secrets.redact(project, err.Error()), "")
+}
+
+// dockerDown asks Docker itself, because a branch controls part of what a failed command printed.
+func (r *runner) dockerDown() bool {
+	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
+	defer cancel()
+	_, err := output(ctx, r.docker, "version", "--format", "{{.Server.Version}}")
+	return err != nil && r.ctx.Err() == nil
 }
 
 func (r *runner) revisionOf(c container) int {
