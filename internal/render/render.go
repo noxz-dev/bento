@@ -224,7 +224,7 @@ func (r *renderer) gate() error {
 			upstream = "http://" + net.JoinHostPort(r.cfg.Shared.Address, strconv.Itoa(publishedPort(r.cfg, name, port)))
 		}
 		aliases = append(aliases, name)
-		g.Shared = append(g.Shared, gate.Shared{Name: name, Port: port, Upstream: upstream})
+		g.Shared = append(g.Shared, gate.Shared{Name: name, Port: port, Upstream: upstream, Refuse: controlOnly(s)})
 	}
 	if err := r.egress(&g, forward); err != nil {
 		return err
@@ -320,6 +320,9 @@ func (r *renderer) egress(g *gate.Config, forward func(string, gate.Forward) err
 	tcp := map[target]bool{}
 	for _, name := range r.names() {
 		for _, e := range r.components[name].Egress {
+			if catalog.FromRepository(r.components[name]) && catalog.Covers(e.Host, r.cfg.Shared.Address) {
+				return invalid(name, "egress %s leads to the shared servers; list what you need under needs, shared services under needs.shared", e.Host)
+			}
 			t := target{strings.ToLower(e.Host), e.Port}
 			if e.TCP {
 				if tcp[t] {
@@ -347,6 +350,19 @@ func (r *renderer) egress(g *gate.Config, forward func(string, gate.Forward) err
 		return cmp.Or(strings.Compare(a.Host, b.Host), cmp.Compare(a.Port, b.Port))
 	})
 	return nil
+}
+
+// controlOnly are the paths of a shared service that take the word of the control
+// service. The token of the test identity is not among them: jobs fetch the one
+// of their own environment there, which the gate names in X-Bento-Environment.
+func controlOnly(s *core.SharedSpec) []string {
+	var out []string
+	for _, p := range []string{s.EnvHook, s.Redeem} {
+		if p = strings.TrimSuffix(p, "/"); p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func sharedPort(s *core.SharedSpec) int { return cmp.Or(s.Port, 80) }
@@ -400,6 +416,7 @@ func (p *project) server(dep core.Dependency, password string, networks any, pub
 	case core.EnginePostgres:
 		values["POSTGRES_USER"], values["POSTGRES_PASSWORD"], values["POSTGRES_DB"] = plain(AdminUser), secret, plain("postgres")
 		writable = []string{"/var/run/postgresql"}
+		dep.Command = PostgresCommand(dep.Command)
 	case core.EngineMongoDB:
 		values["MONGO_INITDB_ROOT_USERNAME"], values["MONGO_INITDB_ROOT_PASSWORD"] = plain(AdminUser), secret
 		writable = []string{"/data/configdb"}
@@ -429,6 +446,20 @@ func (p *project) server(dep core.Dependency, password string, networks any, pub
 		limit: core.Limit{Reserve: memory, Memory: memory, CPUs: p.cfg.Limit(dep.Name).CPUs}, pids: cmp.Or(pids, dependencyPIDs),
 		capabilities: dep.Capabilities, writable: writable, writableRoot: dep.WritableRoot, fields: fields, values: values,
 	})
+}
+
+// PostgresCommand adds how many connections the server has. The driver limits
+// each environment to a small part of them, and the last ones are for the admin.
+// What the catalog says comes later on the command line, so it wins.
+func PostgresCommand(command []string) []string {
+	own := []string{"postgres", "-c", "max_connections=1000", "-c", "superuser_reserved_connections=10"}
+	switch {
+	case len(command) > 0 && command[0] == own[0]:
+		command = command[1:]
+	case len(command) > 0 && !strings.HasPrefix(command[0], "-"):
+		return command // a program of its own
+	}
+	return append(own, command...)
 }
 
 // ClickHouseCommand adds what keeps tenants inside the server to the command of

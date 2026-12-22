@@ -49,18 +49,24 @@ type job struct {
 
 func (j *jobs) open() error { return os.MkdirAll(j.dir, 0o700) }
 
-func (j *jobs) path(run string) string { return filepath.Join(j.dir, run+".json") }
+// runKey names a run together with its project, so nobody gets the result of
+// another project by its run ID. Neither part can hold a dot.
+func runKey(project, run string) string { return project + "." + run }
 
-func (j *jobs) finished(run string) (core.JobResult, bool) {
+func (c container) runKey() string { return runKey(c.label(labelProject), c.label(labelRun)) }
+
+func (j *jobs) path(key string) string { return filepath.Join(j.dir, key+".json") }
+
+func (j *jobs) finished(key string) (core.JobResult, bool) {
 	var res core.JobResult
-	raw, err := os.ReadFile(j.path(run))
+	raw, err := os.ReadFile(j.path(key))
 	return res, err == nil && json.Unmarshal(raw, &res) == nil
 }
 
-func (j *jobs) get(run string) *job {
+func (j *jobs) get(key string) *job {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.active[run]
+	return j.active[key]
 }
 
 func (j *jobs) prune(now time.Time) {
@@ -78,20 +84,21 @@ func (r *runner) RunJob(ctx context.Context, req core.JobRequest) (core.JobResul
 	if !runIDRE.MatchString(req.RunID) {
 		return core.JobResult{}, core.Errorf(core.ReasonInvalidRequest, "run id %q is not usable as a file name", req.RunID)
 	}
-	if res, ok := r.jobs.finished(req.RunID); ok {
-		return res, nil
-	}
-	if j := r.jobs.get(req.RunID); j != nil {
-		return j.wait(ctx)
-	}
 	if err := r.checkProject(req.Project.Name); err != nil {
 		return core.JobResult{}, err
+	}
+	key := runKey(req.Project.Name, req.RunID)
+	if res, ok := r.jobs.finished(key); ok {
+		return res, nil
+	}
+	if j := r.jobs.get(key); j != nil {
+		return j.wait(ctx)
 	}
 	releaseJob, err := r.jobTurn(ctx, req)
 	if err != nil {
 		return core.JobResult{}, err
 	}
-	if res, ok := r.jobs.finished(req.RunID); ok {
+	if res, ok := r.jobs.finished(key); ok {
 		releaseJob()
 		return res, nil
 	}
@@ -100,7 +107,7 @@ func (r *runner) RunJob(ctx context.Context, req core.JobRequest) (core.JobResul
 		releaseJob()
 		return core.JobResult{}, err
 	}
-	j, fresh := r.jobs.start(req.RunID)
+	j, fresh := r.jobs.start(key)
 	if !fresh { // housekeeping has just taken it over
 		releaseProject()
 		releaseJob()
@@ -115,7 +122,7 @@ func (r *runner) RunJob(ctx context.Context, req core.JobRequest) (core.JobResul
 		if err == nil {
 			res, err = r.supervise(r.ctx, req.RunID, id)
 		}
-		r.jobs.finish(req.RunID, j, res, err)
+		r.jobs.finish(key, j, res, err)
 	})
 	return j.wait(ctx)
 }
@@ -163,7 +170,9 @@ func (r *runner) earlierRuns(ctx context.Context, req core.JobRequest) (started 
 	}
 	var dead []container
 	for _, c := range list {
-		if c.State.StartedAt.IsZero() {
+		if !c.job() {
+			continue
+		} else if c.State.StartedAt.IsZero() {
 			dead = append(dead, c)
 		} else if c.label(labelRun) != req.RunID {
 			started = append(started, c)
@@ -175,33 +184,33 @@ func (r *runner) earlierRuns(ctx context.Context, req core.JobRequest) (started 
 func jobLock(project, component string) string { return "job/" + project + "/" + component }
 
 // start registers a run. fresh is false when someone watches it already.
-func (j *jobs) start(run string) (running *job, fresh bool) {
+func (j *jobs) start(key string) (running *job, fresh bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if running := j.active[run]; running != nil {
+	if running := j.active[key]; running != nil {
 		return running, false
 	}
 	running = &job{done: make(chan struct{})}
-	j.active[run] = running
+	j.active[key] = running
 	return running, true
 }
 
-func (j *jobs) store(run string, res core.JobResult) error {
+func (j *jobs) store(key string, res core.JobResult) error {
 	raw, err := json.Marshal(res)
 	if err != nil {
 		return err
 	}
-	return writeFile(j.path(run), raw)
+	return writeFile(j.path(key), raw)
 }
 
 // finish answers everyone who waits. An error is not stored anywhere, so
 // repeating the call tries again.
-func (j *jobs) finish(run string, running *job, res core.JobResult, err error) {
+func (j *jobs) finish(key string, running *job, res core.JobResult, err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	running.result, running.err = res, err
 	close(running.done)
-	delete(j.active, run)
+	delete(j.active, key)
 }
 
 func (j *job) wait(ctx context.Context) (core.JobResult, error) {
@@ -250,7 +259,7 @@ func (r *runner) launch(ctx context.Context, req core.JobRequest) (id string, er
 	out, err := r.composeRun(ctx, name, fileName, environ(req.Values),
 		"run", "--detach", "--no-deps", "--no-TTY",
 		"--name", name+"-"+req.Component+"-"+req.RunID,
-		"--label", labelRun+"="+req.RunID,
+		"--label", labelRun+"="+req.RunID, "--label", labelHelper+"=",
 		"--label", labelRevision+"="+strconv.Itoa(req.Project.Revision),
 		"--label", labelTimeout+"="+strconv.Itoa(max(1, int(timeout.Seconds()))),
 		req.Component)
@@ -283,7 +292,7 @@ func (r *runner) startedRun(ctx context.Context, req core.JobRequest) (string, e
 		return "", err
 	}
 	for _, c := range list {
-		if !c.State.StartedAt.IsZero() {
+		if c.job() && !c.State.StartedAt.IsZero() {
 			return c.ID, nil
 		}
 	}
@@ -329,7 +338,7 @@ func (r *runner) freshReport(ctx context.Context, project, component string, fil
 		return fail(err)
 	}
 	_, err := output(ctx, r.docker, slices.Concat([]string{"create", "--name", helper, "--pull", "never", "--network", "none", "--volume", volume + ":" + reportDir},
-		labels(labelHost+"="+string(r.opts.HostID), labelOneoff+"=True", labelHelper+"=true"), []string{service.image, "none"})...)
+		labels(labelHost+"="+string(r.opts.HostID), labelOneoff+"=True", labelHelper+"=true", labelRun+"="), []string{service.image, "none"})...)
 	if err != nil {
 		return fail(err)
 	}
@@ -407,7 +416,7 @@ func (r *runner) supervise(ctx context.Context, run, id string) (core.JobResult,
 	if ctx.Err() != nil {
 		return res, ctx.Err()
 	}
-	if err := r.jobs.store(run, res); err != nil {
+	if err := r.jobs.store(c.runKey(), res); err != nil {
 		// Without the container a repeated call would start the job again.
 		slog.Error("job result not stored; its container is kept", "run", run, "error", err)
 		return res, nil
@@ -507,7 +516,7 @@ func (r *runner) jobReport(ctx context.Context, c container) (name string, conte
 // asks again, and those whose result could not be stored.
 func (r *runner) resumeJobs(list []container) {
 	for _, c := range list {
-		if runIDRE.MatchString(c.label(labelRun)) && !c.State.StartedAt.IsZero() {
+		if c.job() && !c.State.StartedAt.IsZero() {
 			r.resume(c)
 		}
 	}
@@ -516,7 +525,7 @@ func (r *runner) resumeJobs(list []container) {
 // resume watches a job container, unless someone does already.
 func (r *runner) resume(c container) *job {
 	run := c.label(labelRun)
-	j, fresh := r.jobs.start(run)
+	j, fresh := r.jobs.start(c.runKey())
 	if fresh {
 		r.wg.Go(func() {
 			release, err := r.locks.acquire(r.ctx, jobLock(c.label(labelProject), c.label(labelService)))
@@ -525,7 +534,7 @@ func (r *runner) resume(c container) *job {
 				defer release()
 				res, err = r.supervise(r.ctx, run, c.ID)
 			}
-			r.jobs.finish(run, j, res, err)
+			r.jobs.finish(c.runKey(), j, res, err)
 		})
 	}
 	return j

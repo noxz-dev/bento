@@ -25,8 +25,16 @@ func (*forMachines) TestToken(context.Context) (core.Login, error) {
 }
 
 func TestDevelopersMachines(t *testing.T) {
-	m := &forMachines{}
-	f := setup(t, func(d *api.Deps) { d.Local = m })
+	m, busy := &forMachines{}, false
+	f := setup(t, func(d *api.Deps) {
+		d.Local = m
+		d.Preview = func(id core.Identity) error {
+			if busy {
+				return core.Errorf(core.ReasonRateLimited, "too many")
+			}
+			return nil
+		}
+	})
 	for _, who := range []string{"user", "agent"} {
 		if rec := f.do(who, "GET", "/api/v1/local/bundle?from=shop", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "an-nginx") {
 			t.Errorf("%s: %d %s", who, rec.Code, rec.Body)
@@ -46,6 +54,12 @@ func TestDevelopersMachines(t *testing.T) {
 			if rec := f.do(who, call[0], "/api/v1/local/"+call[1], ""); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
 				t.Errorf("%q may call %s: %d", who, call[1], rec.Code)
 			}
+		}
+	}
+	busy = true
+	for _, call := range [][2]string{{"GET", "bundle"}, {"POST", "test-token"}} {
+		if rec := f.do("user", call[0], "/api/v1/local/"+call[1], ""); rec.Code != http.StatusTooManyRequests {
+			t.Errorf("%s above the limit: %d", call[1], rec.Code)
 		}
 	}
 	if rec := setup(t).do("user", "GET", "/api/v1/local/bundle", ""); rec.Code != http.StatusNotFound {

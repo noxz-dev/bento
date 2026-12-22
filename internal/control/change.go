@@ -33,6 +33,10 @@ type change struct {
 	unseen bool // does not count as use of the environment
 	dryRun bool
 	noPlan bool // nobody reads the plan
+	// asks refuses the change when it deletes data, and says what does. The plan
+	// then also tells what a stopped environment loses with its next start.
+	asks      string
+	confirmed bool
 }
 
 type edit func(e *core.Environment)
@@ -130,11 +134,33 @@ func (s *Service) propose(ctx context.Context, e core.Environment, c change) (pr
 		if p.result.Plan, err = s.plan(ctx, next, rev); err != nil {
 			return p, err
 		}
+		if c.asks != "" {
+			if err := s.ask(ctx, next, rev, c, &p.result.Plan); err != nil {
+				return p, err
+			}
+		}
 	}
 	if p.rev != nil {
 		p.behind = s.behind(ctx, next, rev)
 	}
 	return p, nil
+}
+
+func (s *Service) ask(ctx context.Context, next core.Environment, rev core.Revision, c change, view *core.Plan) error {
+	if next.Goal == core.GoalStopped {
+		next.Goal, next.State = core.GoalRunning, core.StateRequested
+		started, _ := s.Manager.Planner().Plan(ctx, next, rev, false) // usable up to an obstacle
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if effect := started.View().DataEffect; effect != "" {
+			view.Destructive, view.DataEffect = true, "With the next start: "+effect
+		}
+	}
+	if view.DataEffect == "" || c.confirmed || c.dryRun {
+		return nil
+	}
+	return core.Errorf(core.ReasonConfirmNeeded, "%s deletes data. %s", c.asks, view.DataEffect)
 }
 
 func (s *Service) commit(ctx context.Context, seen core.Environment, p proposal, c change) (core.Environment, error) {

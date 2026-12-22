@@ -16,6 +16,9 @@ const (
 	schemaFile = ".env.schema"
 )
 
+// maxFile is the size of the largest file that is read from a repository.
+const maxFile = 96 << 10
+
 // Loader finds the descriptors that apply to a repository at a commit.
 type Loader struct {
 	Provider core.Provider
@@ -94,6 +97,9 @@ func (l *Loader) read(ctx context.Context, repo core.RepoName, at core.Commit, k
 	}
 	files := make(map[string][]byte, len(got))
 	for name, content := range got {
+		if len(content) > maxFile { // enough to tell that it is too large
+			content = content[:maxFile+1]
+		}
 		if p != folder {
 			files[p] = content // a single file, whatever the provider calls it
 			break
@@ -102,7 +108,9 @@ func (l *Loader) read(ctx context.Context, repo core.RepoName, at core.Commit, k
 		if name != p && !strings.HasPrefix(name, p+"/") {
 			name = path.Join(p, name) // a provider may answer with paths below p
 		}
-		files[name] = content
+		if descriptorFile(name) {
+			files[name] = content
+		}
 	}
 	raw, err = json.Marshal(files)
 	if err != nil {
@@ -111,17 +119,28 @@ func (l *Loader) read(ctx context.Context, repo core.RepoName, at core.Commit, k
 	return files, l.Store.SaveGitCache(ctx, repo, at, key, raw)
 }
 
+func descriptorFile(p string) bool {
+	ext := path.Ext(p)
+	return path.Dir(p) == folder && (ext == ".yaml" || ext == ".yml")
+}
+
+func checkSize(component, file string, content []byte) error {
+	if len(content) > maxFile {
+		return invalid(component, "%s is larger than %d KiB", file, maxFile>>10)
+	}
+	return nil
+}
+
 // parseFolder adds the descriptors of a .bento folder to out: the YAML files
 // directly in it. A component that out already has is skipped unread, so a
 // broken file on main does not block the branch that repairs it.
 func parseFolder(out map[string]core.Descriptor, repo core.RepoName, files map[string][]byte, origin core.DescriptorOrigin) error {
 	from := map[string]bool{}
 	for _, p := range sortedKeys(files) {
-		ext := path.Ext(p)
-		if path.Dir(p) != folder || (ext != ".yaml" && ext != ".yml") {
+		if !descriptorFile(p) {
 			continue
 		}
-		name := strings.TrimSuffix(path.Base(p), ext)
+		name := strings.TrimSuffix(path.Base(p), path.Ext(p))
 		if from[name] {
 			return invalid(name, "%s has both a .yaml and a .yml file", folder)
 		}
@@ -129,6 +148,9 @@ func parseFolder(out map[string]core.Descriptor, repo core.RepoName, files map[s
 			continue
 		}
 		from[name] = true
+		if err := checkSize(name, p, files[p]); err != nil {
+			return err
+		}
 		d, err := parseBare(name, files[p])
 		if err != nil {
 			return err
@@ -154,6 +176,9 @@ func attach(ds map[string]core.Descriptor, read func(path string) ([]byte, bool,
 	}
 	var vars []core.SchemaVar
 	if ok {
+		if err := checkSize("", schemaFile, raw); err != nil {
+			return err
+		}
 		if vars, err = ParseEnvSchema(raw); err != nil {
 			return err
 		}
@@ -171,6 +196,9 @@ func attach(ds map[string]core.Descriptor, read func(path string) ([]byte, bool,
 			}
 			if !ok {
 				return invalid(name, "the nginx config %s does not exist in %s", d.Nginx, d.Repository)
+			}
+			if err := checkSize(name, "the nginx config "+d.Nginx, conf); err != nil {
+				return err
 			}
 			d.NginxConf = string(conf)
 		}

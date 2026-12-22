@@ -54,8 +54,8 @@ type Parts struct {
 
 	// The rest has the server's parts as default.
 	Render      plan.Renderer
-	GateService string             // see reconciler.Deps
-	Edge        core.Authenticator // who may open environments
+	GateService string              // see reconciler.Deps
+	Edge        proxy.Authenticator // who may open environments
 }
 
 // System is a control process without its listener.
@@ -200,7 +200,7 @@ func Assemble(p Parts) (*System, error) {
 				Store: p.Store, Provider: p.Provider, Registry: registry, Resolver: s.Resolver,
 				Central: p.Central, Config: p.Config, TestLogin: shared.TestLogin,
 			},
-			Secure: !cfg.InsecureTLS, Log: p.Log,
+			Preview: s.Control.Preview, Secure: !cfg.InsecureTLS, Log: p.Log,
 		}),
 	})
 	return s, nil

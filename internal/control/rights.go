@@ -31,18 +31,54 @@ func caller(id core.Identity) error {
 // maxLimiters bounds the memory of the rate limits.
 const maxLimiters = 1000
 
-// changing is the check of every operation that writes. A dry run reads only.
+// previewsPerChange: a dry run writes nothing, but it asks the Git host and the
+// registry. Its limit is apart, so looking at plans never uses up the changes.
+const previewsPerChange = 4
+
+// changing is the check of every operation that writes.
 func (s *Service) changing(id core.Identity, dryRun bool) error {
+	if dryRun {
+		return s.Preview(id)
+	}
+	return s.throttle(id, "", 1, "changes")
+}
+
+// Preview is the check of every operation that changes nothing and makes bento
+// ask other systems.
+func (s *Service) Preview(id core.Identity) error {
+	return s.throttle(id, "preview ", previewsPerChange, "dry runs")
+}
+
+// throttle counts a call for the caller. An agent's call counts for all agents of
+// its person as well, because a person can make any number of them.
+func (s *Service) throttle(id core.Identity, budget string, times int, what string) error {
 	if err := caller(id); err != nil {
 		return err
 	}
-	perMinute := s.Config().Quota(id.Kind).ChangesPerMinute
-	if dryRun || id.Kind == core.IdentitySystem || perMinute <= 0 {
+	if id.Kind == core.IdentitySystem {
 		return nil
 	}
+	cfg := s.Config()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	l := s.limits[id.String()]
+	if limit := cfg.Quota(id.Kind).ChangesPerMinute * times; !s.allow(budget+id.String(), limit) {
+		return core.Errorf(core.ReasonRateLimited, "you made more than %d %s in a minute", limit, what)
+	}
+	if id.Kind != core.IdentityAgent || id.Responsible == "" {
+		return nil
+	}
+	if limit := cfg.Quotas.People.ChangesPerMinute * times; !s.allow(budget+"agents of "+strings.ToLower(id.Responsible), limit) {
+		return core.Errorf(core.ReasonRateLimited, "the agents of %s together made more than %d %s in a minute", id.Responsible, limit, what)
+	}
+	return nil
+}
+
+// allow takes one from a limit. Call it with mu held.
+func (s *Service) allow(key string, perMinute int) bool {
+	if perMinute <= 0 {
+		return true
+	}
+	l := s.limits[key]
 	if l == nil {
 		if len(s.limits) >= maxLimiters {
 			for key, l := range s.limits {
@@ -52,14 +88,11 @@ func (s *Service) changing(id core.Identity, dryRun bool) error {
 			}
 		}
 		l = rate.NewLimiter(0, perMinute)
-		s.limits[id.String()] = l
+		s.limits[key] = l
 	}
 	l.SetLimit(rate.Every(time.Minute / time.Duration(perMinute)))
 	l.SetBurst(perMinute)
-	if !l.Allow() {
-		return core.Errorf(core.ReasonRateLimited, "you made more than %d changes in a minute", perMinute)
-	}
-	return nil
+	return l.Allow()
 }
 
 // admin is a person with the admin role, or bento itself. An agent never is one.
@@ -123,27 +156,39 @@ func mayOverride(e core.Environment, rev core.Revision, id core.Identity, compon
 
 // ---- quota ------------------------------------------------------------------
 
-// room checks that somebody may own one more environment. Call it with naming held.
+// room checks that somebody may own one more environment. All agents of a person
+// together hold as many as a person, because a person can make any number of
+// agents. They do not count against the person's own. Call it with naming held.
 func (s *Service) room(ctx context.Context, owner core.Identity) error {
-	limit := s.Config().Quota(owner.Kind).Environments
-	if owner.Kind == core.IdentitySystem || limit <= 0 {
+	if owner.Kind == core.IdentitySystem {
 		return nil
 	}
 	envs, err := s.Store.Environments(ctx, false)
 	if err != nil {
 		return err
 	}
-	var owned []string
-	for _, e := range envs {
-		if alive(e) && e.Name != core.MainEnvName && e.CarriedBy().Same(owner) {
-			owned = append(owned, e.Name)
+	full := func(limit int, whose string, counts func(core.Identity) bool) error {
+		var owned []string
+		for _, e := range envs {
+			if alive(e) && e.Name != core.MainEnvName && counts(e.CarriedBy()) {
+				owned = append(owned, e.Name)
+			}
 		}
+		if limit <= 0 || len(owned) < limit {
+			return nil
+		}
+		slices.Sort(owned)
+		return core.Errorf(core.ReasonQuotaExceeded, "the quota of %s holds %d of %d environments: %s", whose, len(owned), limit, strings.Join(owned, ", "))
 	}
-	if len(owned) < limit {
+	if err := full(s.Config().Quota(owner.Kind).Environments, owner.ID, owner.Same); err != nil {
+		return err
+	}
+	if owner.Kind != core.IdentityAgent || owner.Responsible == "" {
 		return nil
 	}
-	slices.Sort(owned)
-	return core.Errorf(core.ReasonQuotaExceeded, "the quota of %s holds %d of %d environments: %s", owner.ID, len(owned), limit, strings.Join(owned, ", "))
+	return full(s.Config().Quotas.People.Environments, "all agents of "+owner.Responsible, func(o core.Identity) bool {
+		return o.Kind == core.IdentityAgent && strings.EqualFold(o.Responsible, owner.Responsible)
+	})
 }
 
 // lifetime checks a wanted lifetime. Zero means the default.

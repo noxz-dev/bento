@@ -252,6 +252,8 @@ func TestValidate(t *testing.T) {
 		{"value set twice", base + "compose: { environment: { A: x } }\nconfig: { A: y }", core.ReasonCatalogInvalid, "both"},
 		{"proxy override", base + "compose: { environment: { HTTPS_PROXY: http://x } }", core.ReasonCatalogInvalid, "HTTPS_PROXY"},
 		{"egress with a scheme", base + "egress: [{ host: 'https://x.y' }]", core.ReasonCatalogInvalid, "https://x.y"},
+		{"wildcard for a top-level domain", base + "egress: ['*.com']", core.ReasonCatalogInvalid, "two labels"},
+		{"wildcard for a top-level domain with a dot", base + "egress: ['*.com.']", core.ReasonCatalogInvalid, "*.com."},
 		{"tcp to a wildcard", base + "egress: [{ host: '*.x.y', port: 1, protocol: tcp }]", core.ReasonCatalogInvalid, "exact host"},
 		{"tcp without port", base + "egress: [{ host: 'x.y', protocol: tcp }]", core.ReasonCatalogInvalid, "needs a port"},
 		{"shared outside the central catalog", base + "scope: shared\nshared: { port: 80 }", core.ReasonCatalogInvalid, "central catalog"},
@@ -316,6 +318,61 @@ func TestCheckSignIn(t *testing.T) {
 	for _, name := range []string{"api", "nobody"} {
 		if err := catalog.CheckSignIn(name, core.Catalog{Components: map[string]core.Descriptor{"api": {}}}); !core.IsReason(err, core.ReasonCatalogInvalid) {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The gate names the environment only on the way over needs.shared. On any other
+// way a branch could say it itself.
+func TestEgressToSharedServices(t *testing.T) {
+	shared := func(s core.SharedSpec) core.Descriptor {
+		return core.Descriptor{Component: "auth", Image: registry + "/auth", Scope: core.ScopeShared, Shared: &s, Origin: core.OriginCentral}
+	}
+	cat := core.Catalog{Components: map[string]core.Descriptor{
+		"auth": shared(core.SharedSpec{Port: 80, SignIn: "https://Login.example.com:8443/start"}),
+		"mail": {Component: "mail", Scope: core.ScopeShared, Shared: &core.SharedSpec{URL: "https://mail.internal.example.com/api"}, Origin: core.OriginCentral},
+	}}
+	for _, tt := range []struct {
+		egress  core.Egress
+		service string // "" when it is allowed
+	}{
+		{core.Egress{Host: "login.example.com"}, "auth"},
+		{core.Egress{Host: "LOGIN.example.com", Port: 8443}, "auth"},
+		{core.Egress{Host: "login.example.com", Port: 8443, TCP: true}, "auth"},
+		{core.Egress{Host: "*.example.com"}, "auth"},
+		{core.Egress{Host: "*.internal.example.com"}, "mail"},
+		{core.Egress{Host: "mail.internal.example.com"}, "mail"},
+		{core.Egress{Host: "*.login.example.com"}, ""},
+		{core.Egress{Host: "api.example.com"}, ""},
+		{core.Egress{Host: "notlogin.example.com"}, ""},
+	} {
+		for origin, checked := range map[core.DescriptorOrigin]bool{core.OriginBranch: true, core.OriginMain: true, core.OriginCentral: false} {
+			d := core.Descriptor{Component: "web", Image: registry + "/web", Origin: origin, Egress: []core.Egress{tt.egress}}
+			components := map[string]core.Descriptor{"web": d}
+			errs := catalog.Validate(components, cat, registry, "b.c")
+			if tt.service == "" || !checked {
+				if len(errs) > 0 {
+					t.Errorf("%+v from %s: %v", tt.egress, origin, errs)
+				}
+			} else if len(errs) != 1 || !strings.Contains(errs[0].Message, "needs.shared") || !strings.Contains(errs[0].Message, tt.service) {
+				t.Errorf("%+v from %s: got %v, want one about %s", tt.egress, origin, errs, tt.service)
+			}
+		}
+	}
+}
+
+// The gate refuses these paths, so there must be one way to write them.
+func TestPathsForControlOnly(t *testing.T) {
+	for path, ok := range map[string]bool{
+		"/redeem": true, "/bento/env-hook/": true, "/v1.2/hook": true,
+		"/": false, "/a/../hook": false, "/a//b": false, "/%68ook": false, "/hook?key=x": false, "/hook;a": false, "/a\\b": false, "/hook$": false,
+	} {
+		for _, spec := range []core.SharedSpec{{Port: 80, EnvHook: path}, {Port: 80, Redeem: path}} {
+			d := core.Descriptor{Component: "auth", Image: registry + "/auth", Scope: core.ScopeShared, Shared: &spec, Origin: core.OriginCentral}
+			cat := core.Catalog{Components: map[string]core.Descriptor{"auth": d}}
+			if errs := catalog.Validate(cat.Components, cat, registry, "b.c"); (len(errs) == 0) != ok {
+				t.Errorf("%q: %v", path, errs)
+			}
 		}
 	}
 }
@@ -405,6 +462,24 @@ func TestLint(t *testing.T) {
 	errs := catalog.Lint(map[string]core.Descriptor{"api": d})
 	if len(errs) != 2 || !strings.Contains(errs[0].Message, "MISSING") || !strings.Contains(errs[1].Message, "TYPO") || errs[0].Component != "api" {
 		t.Errorf("got %v", errs)
+	}
+}
+
+func TestNginxDepth(t *testing.T) {
+	nested := func(n int) string { return strings.Repeat("a{", n) + "listen 81;" + strings.Repeat("}", n) }
+	if ports := catalog.NginxPorts(nested(64)); !reflect.DeepEqual(ports, []int{81}) {
+		t.Errorf("64 levels: %v", ports)
+	}
+	if _, err := catalog.ParseNginx(nested(65)); err == nil || !strings.Contains(err.Error(), "64 levels") {
+		t.Errorf("65 levels: %v", err)
+	}
+	d := core.Descriptor{Component: "web", Nginx: "nginx.conf", NginxConf: nested(65), Origin: core.OriginBranch}
+	errs := catalog.Validate(map[string]core.Descriptor{"web": d}, core.Catalog{}, registry, "b.c")
+	if len(errs) != 1 || !strings.Contains(errs[0].Message, "64 levels") {
+		t.Errorf("validate: %v", errs)
+	}
+	if ds, err := catalog.ParseNginx(strings.Repeat("a{", 1<<20)); err == nil || len(ds) > 1 {
+		t.Errorf("deep and unfinished: %v", err)
 	}
 }
 

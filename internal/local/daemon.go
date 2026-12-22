@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -29,7 +30,7 @@ import (
 const (
 	lockFile   = "daemon.lock"
 	addrFile   = "daemon.addr" // where the socket is
-	portFile   = "port"        // the last one used
+	portFile   = "port"        // the usual one
 	logFile    = "daemon.log"
 	maxLog     = 5 << 20
 	maxSpec    = 64 << 20
@@ -44,6 +45,7 @@ type status struct {
 	Build string `json:"build"`
 	PID   int    `json:"pid"`
 	Port  int    `json:"port"`
+	Usual int    `json:"usual_port"` // the one that addresses had the first time
 }
 
 // buildID tells one build of the program from another.
@@ -66,7 +68,7 @@ func daemon(ctx context.Context, h home, docker runner.Docker) error {
 		return nil // another one runs already, which is what was wanted
 	}
 	defer release()
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	log := slog.New(slog.NewTextHandler(newLogFile(os.Stderr, h.file(logFile), maxLog), nil))
 	slog.SetDefault(log)
 	build := buildID() // of the file as it is now; it may be replaced later
 	s, err := h.settings()
@@ -79,7 +81,7 @@ func daemon(ctx context.Context, h home, docker runner.Docker) error {
 	}
 	defer own.Close()
 
-	web, err := h.listen(s)
+	web, usual, err := h.listen(s)
 	if err != nil {
 		return err
 	}
@@ -115,7 +117,14 @@ func daemon(ctx context.Context, h home, docker runner.Docker) error {
 	mux := http.NewServeMux()
 	mux.Handle(api.Base+"/", api.New(api.Deps{Ops: f, Fixed: &f.person, Log: log}))
 	mux.HandleFunc("GET /local/status", func(w http.ResponseWriter, r *http.Request) {
-		wire.WriteJSON(w, http.StatusOK, status{Build: build, PID: os.Getpid(), Port: port})
+		wire.WriteJSON(w, http.StatusOK, status{Build: build, PID: os.Getpid(), Port: port, Usual: usual})
+	})
+	mux.HandleFunc("GET /local/docker", func(w http.ResponseWriter, r *http.Request) {
+		at, err := endpointOf(r.Context(), docker)
+		if err != nil {
+			log.Warn("Docker does not say which one it is", "error", err)
+		}
+		wire.WriteJSON(w, http.StatusOK, at)
 	})
 	mux.HandleFunc("POST /local/stop", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -231,31 +240,35 @@ func person() core.Identity {
 }
 
 // listen opens the port of all local environments. It stays the same from one
-// start to the next, because addresses with it are in the environments' settings.
-func (h home) listen(s settings) (net.Listener, error) {
+// start to the next, because addresses with it are in the environments' settings
+// and in lists of sign-in services. While another program has it, a different one
+// is used, and usual stays what it was.
+func (h home) listen(s settings) (l net.Listener, usual int, err error) {
 	on := func(port int) (net.Listener, error) {
 		return net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	}
 	if s.Port != 0 {
 		l, err := on(s.Port)
 		if err != nil {
-			return nil, fmt.Errorf("port %d from %s cannot be used: %w", s.Port, h.file("config.yaml"), err)
+			return nil, 0, fmt.Errorf("port %d from %s cannot be used: %w", s.Port, h.file("config.yaml"), err)
 		}
-		return l, nil
+		return l, s.Port, nil
 	}
-	last := 0
 	if raw, err := os.ReadFile(h.file(portFile)); err == nil {
-		last, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+		usual, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
 	}
-	for _, port := range []int{cmp.Or(last, defaultPort), defaultPort, 0} {
+	for _, port := range []int{cmp.Or(usual, defaultPort), defaultPort, 0} {
 		l, err := on(port)
 		if err != nil {
 			continue
 		}
 		got := l.Addr().(*net.TCPAddr).Port
-		return l, write(h.file(portFile), []byte(strconv.Itoa(got)))
+		if usual != 0 {
+			return l, usual, nil
+		}
+		return l, got, write(h.file(portFile), []byte(strconv.Itoa(got)))
 	}
-	return nil, errors.New("no port on 127.0.0.1 is free")
+	return nil, 0, errors.New("no port on 127.0.0.1 is free")
 }
 
 // socket returns the path for the socket, in a directory only this person can
@@ -289,6 +302,35 @@ func (h home) dropSocket(path string) {
 	if dir := filepath.Dir(path); dir != string(h) {
 		os.Remove(dir)
 	}
+}
+
+// logFileWriter keeps the log from growing without end. The process that starts
+// this one opens the file for appending, so it can be emptied while it is open.
+type logFileWriter struct {
+	out  io.Writer
+	path string
+	size int64
+	most int64
+}
+
+func newLogFile(out io.Writer, path string, most int64) *logFileWriter {
+	w := &logFileWriter{out: out, path: path, most: most}
+	if info, err := os.Stat(path); err == nil {
+		w.size = info.Size()
+	}
+	return w
+}
+
+// Write is called by a log handler, one record after another.
+func (w *logFileWriter) Write(p []byte) (int, error) {
+	if w.size > w.most {
+		if raw, err := os.ReadFile(w.path); err == nil && write(w.path+".1", raw) == nil && os.Truncate(w.path, 0) == nil {
+			w.size = 0
+		}
+	}
+	n, err := w.out.Write(p)
+	w.size += int64(n)
+	return n, err
 }
 
 // lastWords is the end of the log, for a process that did not start.

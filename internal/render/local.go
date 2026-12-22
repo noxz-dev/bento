@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -189,6 +190,9 @@ func (r *renderer) standInConf(ports []int, missing map[string]core.Descriptor, 
 		line("server {")
 		listen("")
 		line("  server_name %s;", name)
+		for _, p := range controlOnly(r.in.Catalog.Components[name].Shared) {
+			line("  location ~* \"^%s([/.;]|$)\" { return 403 'bento: only the control service may call this path\\n'; }", regexp.QuoteMeta(p))
+		}
 		line("  location / {")
 		if u.Scheme == "https" {
 			line("    proxy_ssl_server_name on; proxy_ssl_name %s; proxy_ssl_verify on; proxy_ssl_verify_depth 5;", u.Hostname())

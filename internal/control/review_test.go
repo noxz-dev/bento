@@ -3,6 +3,9 @@ package control_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -370,5 +373,184 @@ func TestAChangedSecretReachesWhatUsesIt(t *testing.T) {
 		}
 		set("third-value")
 		p.ready(id)
+	})
+}
+
+// needsReports is the api on a branch that uses one more server.
+const needsReports = `
+kind: service
+image: reg.test/p/api
+health: { http: /health, port: 8080, timeout: 60s }
+expose: { name: api, port: 8080 }
+needs: { postgres: { databases: [app] }, rabbitmq: {}, reports: { databases: [r] } }
+config: { POSTGRES_DB_URL: "{{ postgres.app.url }}", RABBIT: "{{ rabbitmq.url }}", REPORTS: "{{ reports.r.url }}" }
+`
+
+func (p *platform) reports() {
+	d := p.Cat.Dependencies["postgres"]
+	d.Name, d.Ports = "reports", []int{5433}
+	p.Cat.Dependencies["reports"] = d
+	p.Push("api", "reports", map[string]string{".bento/api.yaml": needsReports})
+}
+
+func (p *platform) dropped() bool {
+	return slices.ContainsFunc(p.Log(), func(op string) bool { return op == "reset" || op == "drop" })
+}
+
+// The data of a dependency that a revision does not need stays, and so does its
+// mode. Otherwise the next change that needs it would replace the data unasked.
+func TestARollbackKeepsTheDataThatItDoesNotNeed(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.reports()
+		id := p.up(anna, core.CreateRequest{Name: "shop"})
+		with := core.UpdateRequest{Set: map[string]core.Override{"api": {Ref: "reports"}}}
+		first := with
+		first.Dependencies, first.Confirm = map[string]core.Mode{"reports": core.ModeDedicated}, true
+		ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", first))
+		p.ready(id)
+		p.Log()
+		if res := ok[core.ChangeResult](t)(p.ops.Rollback(t.Context(), anna, "shop", 1, core.ConfirmRequest{})); res.Plan.Destructive {
+			t.Errorf("plan %+v", res.Plan)
+		}
+		p.ready(id)
+		if res := ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", with)); res.Plan.Destructive {
+			t.Errorf("plan %+v", res.Plan)
+		}
+		p.ready(id)
+		if p.dropped() {
+			t.Error("the data on the dedicated server was dropped")
+		}
+	})
+}
+
+func TestARollbackAsksForWhatItsPlanDeletes(t *testing.T) {
+	// asks expects that a rollback to the first revision deletes data, also when
+	// the environment is stopped and does so with the next start.
+	asks := func(t *testing.T, p *platform, id core.EnvID) {
+		t.Helper()
+		for _, stopped := range []bool{false, true} {
+			if stopped {
+				ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), anna, "shop", false))
+				p.Await(id, time.Minute, core.StateStopped)
+			}
+			before := p.Env(id).Revision
+			_, err := p.ops.Rollback(t.Context(), anna, "shop", 1, core.ConfirmRequest{})
+			refused(t, err, core.ReasonConfirmNeeded)
+			if res := ok[core.ChangeResult](t)(p.ops.Rollback(t.Context(), anna, "shop", 1, core.ConfirmRequest{DryRun: true})); !res.Plan.Destructive || res.Plan.DataEffect == "" {
+				t.Errorf("stopped %t: plan %+v", stopped, res.Plan)
+			}
+			if p.Env(id).Revision != before {
+				t.Error("rolled back without a confirmation")
+			}
+		}
+		ok[core.ChangeResult](t)(p.ops.Rollback(t.Context(), anna, "shop", 1, core.ConfirmRequest{Confirm: true}))
+	}
+	t.Run("a mode from before the last revision", func(t *testing.T) {
+		bubble(t, func(t *testing.T, p *platform) {
+			p.reports()
+			id := p.up(anna, core.CreateRequest{Name: "shop", Overrides: map[string]core.Override{"api": {Ref: "reports"}}})
+			ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", core.UpdateRequest{Dependencies: map[string]core.Mode{"reports": core.ModeDedicated}, Confirm: true}))
+			p.ready(id)
+			ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", core.UpdateRequest{Remove: []string{"api"}}))
+			p.ready(id)
+			asks(t, p, id)
+		})
+	})
+	t.Run("a migration", func(t *testing.T) {
+		bubble(t, func(t *testing.T, p *platform) {
+			p.Push("migrator", "more", map[string]string{"db/9.sql": "create table more ()"})
+			reset := "reset"
+			id := p.up(anna, core.CreateRequest{Name: "shop", Policy: &core.PolicyPatch{OnSchemaConflict: &reset}})
+			ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", core.UpdateRequest{Set: map[string]core.Override{"migrator": {Ref: "more"}}}))
+			p.ready(id)
+			asks(t, p, id)
+		})
+	})
+	t.Run("a migration that needs an answer", func(t *testing.T) {
+		bubble(t, func(t *testing.T, p *platform) {
+			p.Push("migrator", "more", map[string]string{"db/9.sql": "create table more ()"})
+			id := p.up(anna, core.CreateRequest{Name: "shop"})
+			ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", core.UpdateRequest{Set: map[string]core.Override{"migrator": {Ref: "more"}}}))
+			p.ready(id)
+			p.Log()
+			ok[core.ChangeResult](t)(p.ops.Rollback(t.Context(), anna, "shop", 1, core.ConfirmRequest{}))
+			time.Sleep(10 * time.Minute)
+			if e := p.Env(id); p.dropped() || e.Problem == nil || e.Problem.Reason != core.ReasonDataResetRequired {
+				t.Errorf("the data was dropped, or nobody is asked: %+v", e.Problem)
+			}
+		})
+	})
+}
+
+// An agent is a token, and a person can make any number of those.
+func TestTheAgentsOfAPersonShareALimit(t *testing.T) {
+	bot := func(n int, person string) core.Identity {
+		return core.Identity{Kind: core.IdentityAgent, ID: "bot-" + strconv.Itoa(n), Responsible: person}
+	}
+	t.Run("environments", func(t *testing.T) {
+		bubble(t, func(t *testing.T, p *platform) {
+			made := 0
+			for n := range 5 {
+				for i := range 3 {
+					_, err := p.ops.Create(t.Context(), bot(n, "Anna@test"), core.CreateRequest{Name: fmt.Sprintf("bot-%d-%d", n, i)})
+					if err == nil {
+						made++
+					} else {
+						refused(t, err, core.ReasonQuotaExceeded)
+					}
+				}
+			}
+			if made != 3 {
+				t.Errorf("the agents of one person got %d environments, want the 3 of a person", made)
+			}
+			p.create(anna, core.CreateRequest{Name: "own"}) // the person's own limit is apart
+			p.create(bot(9, ben.ID), core.CreateRequest{Name: "other"})
+		})
+	})
+	t.Run("changes", func(t *testing.T) {
+		bubble(t, func(t *testing.T, p *platform) {
+			p.Config.Quotas.People.ChangesPerMinute, p.Config.Quotas.Agents.ChangesPerMinute = 5, 3
+			p.create(anna, core.CreateRequest{Name: "shop"})
+			made := 0
+			for n := range 5 {
+				for range 4 {
+					_, err := p.ops.Redeploy(t.Context(), bot(n, anna.ID), "shop", core.RedeployRequest{})
+					if core.IsReason(err, core.ReasonForbidden) {
+						made++ // it was let through to the question of rights
+					} else {
+						refused(t, err, core.ReasonRateLimited)
+					}
+				}
+			}
+			if made != 5 {
+				t.Errorf("the agents of one person made %d changes in a minute, want the 5 of a person", made)
+			}
+			ok[core.ChangeResult](t)(p.ops.Redeploy(t.Context(), anna, "shop", core.RedeployRequest{}))
+		})
+	})
+}
+
+func TestDryRunsHaveALimitOfTheirOwn(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Config.Quotas.People.ChangesPerMinute = 5
+		p.create(anna, core.CreateRequest{Name: "shop"})
+		plan := func() error {
+			_, err := p.ops.Redeploy(t.Context(), anna, "shop", core.RedeployRequest{DryRun: true})
+			return err
+		}
+		n := 0
+		for ; n < 100 && plan() == nil; n++ {
+		}
+		if n < 10 || n == 100 {
+			t.Errorf("%d dry runs in a minute", n)
+		}
+		refused(t, plan(), core.ReasonRateLimited)
+		for range 4 { // the creation was the first of five
+			ok[core.ChangeResult](t)(p.ops.Redeploy(t.Context(), anna, "shop", core.RedeployRequest{}))
+		}
+		time.Sleep(time.Minute)
+		if err := plan(); err != nil {
+			t.Error(err)
+		}
 	})
 }

@@ -67,6 +67,33 @@ func TestRedeemOpensOneSignIn(t *testing.T) {
 	}
 }
 
+// Branch code can fetch the token of its own environment. It must not open another.
+func TestTestTokenIsForOneEnvironment(t *testing.T) {
+	h := newServer(t)
+	ask := func(path, env, token string) *http.Response {
+		r := httptest.NewRequest("GET", path, nil)
+		if env != "" {
+			r.Header.Set("X-Bento-Environment", env)
+		}
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		return do(h, r)
+	}
+	for _, tt := range []struct {
+		issued, used string
+		want         int
+	}{{"a", "a", 200}, {"a", "b", 401}, {"a", "", 401}, {"", "b", 401}, {"~local", "b", 200}} {
+		var login struct{ Token string }
+		if err := json.NewDecoder(ask("/test-token", tt.issued, "").Body).Decode(&login); err != nil {
+			t.Fatal(err)
+		}
+		if got := ask("/check", tt.used, login.Token).StatusCode; got != tt.want {
+			t.Errorf("a token for %q in %q: status %d, want %d", tt.issued, tt.used, got, tt.want)
+		}
+	}
+}
+
 // Whatever reaches an environment must not lead to a sign-in at Bento.
 func TestCredentialsOfEnvironmentsStayThere(t *testing.T) {
 	h := newServer(t)

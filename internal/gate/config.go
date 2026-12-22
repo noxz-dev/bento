@@ -38,6 +38,10 @@ type Shared struct {
 	Name     string `json:"name"`
 	Port     int    `json:"port"`
 	Upstream string `json:"upstream"` // URL
+	// Refuse are paths that only the control service may call, each with everything
+	// below it. They begin with / and are written as the caller inside sends them,
+	// without the path of Upstream.
+	Refuse []string `json:"refuse,omitempty"`
 }
 
 // Allow is one allowed destination of the HTTP proxy.

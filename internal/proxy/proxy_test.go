@@ -135,6 +135,7 @@ type fixture struct {
 	started  []core.Identity
 	startErr error
 	registry *prometheus.Registry
+	auth     *apitest.Auth
 	streams  []string
 }
 
@@ -153,7 +154,7 @@ func environment() (core.Environment, core.Revision) {
 }
 
 func setup(t *testing.T, change ...func(*proxy.Deps)) *fixture {
-	f := &fixture{t: t, store: &memory{envs: map[core.EnvID]core.Environment{}, revs: map[string]core.Revision{}, events: make(chan core.Event)}, registry: prometheus.NewRegistry()}
+	f := &fixture{t: t, store: &memory{envs: map[core.EnvID]core.Environment{}, revs: map[string]core.Revision{}, events: make(chan core.Event)}, registry: prometheus.NewRegistry(), auth: &apitest.Auth{Users: users}}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { f.backend(w, r) }))
 	t.Cleanup(backend.Close)
 	f.backend = func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "backend "+r.RequestURI) }
@@ -162,7 +163,7 @@ func setup(t *testing.T, change ...func(*proxy.Deps)) *fixture {
 		return backend.Listener.Addr().String(), true
 	}}}
 	cfg := &config.Config{BaseDomain: "envs.example.test", ControlHost: "bento.envs.example.test", InsecureTLS: true}
-	d := proxy.Deps{Config: cfg, Store: f.store, Pool: f.pool, Auth: &apitest.Auth{Users: users}, Metrics: f.registry,
+	d := proxy.Deps{Config: cfg, Store: f.store, Pool: f.pool, Auth: f.auth, Metrics: f.registry,
 		Control: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "control "+r.URL.Path) }),
 		Start: func(_ context.Context, actor core.Identity, env string, _ bool) (core.ChangeResult, error) {
 			f.started = append(f.started, actor)
@@ -492,6 +493,15 @@ func TestStartButton(t *testing.T) {
 	}
 	if res, _ := f.do("GET", app+"/.bento/start?to=%2Forders", "", "Cookie", "session=anna"); res.StatusCode != 303 || res.Header.Get("Location") != "/orders" {
 		t.Errorf("sign-in link while signed in: %d %s", res.StatusCode, res.Header.Get("Location"))
+	}
+	// Branch code sees what its visitors send to the platform's authentication
+	// service, and could use it on another environment.
+	f.auth.Edge = map[string]core.Identity{"captured": {Kind: core.IdentityUser, ID: "anna"}}
+	if res := post("Authorization", "Bearer captured", "Origin", app); res.StatusCode != 401 {
+		t.Errorf("a credential of an environment: %d", res.StatusCode)
+	}
+	if res, body := f.do("GET", app+"/", "", "Accept", html, "Authorization", "Bearer captured"); res.StatusCode != 503 || strings.Contains(body, "<form") || !strings.Contains(body, "/.bento/start?to=") {
+		t.Errorf("the page of a stopped environment: %d %s", res.StatusCode, body)
 	}
 	if len(f.started) != 0 {
 		t.Fatalf("started by %v", f.started)

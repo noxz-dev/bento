@@ -19,6 +19,8 @@ import (
 type Spec struct {
 	Name string      `json:"name"`
 	Host core.HostID `json:"host"` // of its own runner, fixed when it is created
+	// Docker is where the containers are.
+	Docker endpoint `json:"docker"`
 	// Where the bundle came from, for a refresh and for test tokens.
 	Server  string        `json:"server,omitempty"`
 	Catalog string        `json:"catalog,omitempty"` // a file, without a server
@@ -184,10 +186,13 @@ func selection(all map[string]core.Descriptor, asked []string) ([]string, error)
 	}
 	if len(missing) > 0 {
 		slices.Sort(missing)
-		e := core.Errorf(core.ReasonInvalidRequest, "the platform has no component %s; it has: %s", list(missing), list(slices.Sorted(maps.Keys(all))))
-		return nil, e
+		return nil, unknown(missing, all)
 	}
 	return slices.Sorted(maps.Keys(chosen)), nil
+}
+
+func unknown(names []string, all map[string]core.Descriptor) error {
+	return core.Errorf(core.ReasonInvalidRequest, "the platform has no component %s; it has: %s", list(names), list(slices.Sorted(maps.Keys(all))))
 }
 
 // ---- comparing -------------------------------------------------------------------

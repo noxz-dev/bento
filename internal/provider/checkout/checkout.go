@@ -155,6 +155,21 @@ func (c Checkout) compare(ctx context.Context, base core.Commit) (core.Compariso
 	return core.Comparison{Contains: n == 0, Behind: n}, err == nil
 }
 
+// Resolve follows every link on the way to name, a path in the repository at dir.
+// The result is relative to dir and starts with ../ when a link leads out of it.
+func Resolve(dir, name string) (string, error) {
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(filepath.Join(root, filepath.FromSlash(name)))
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(root, real)
+	return filepath.ToSlash(rel), err
+}
+
 // onDisk reads one repository from the working copy and all others elsewhere.
 type onDisk struct {
 	core.Provider
@@ -170,7 +185,16 @@ func (d onDisk) ReadFiles(ctx context.Context, repo core.RepoName, at core.Commi
 		if name != p && !strings.HasPrefix(name, p+"/") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(d.Dir, filepath.FromSlash(name)))
+		real, err := Resolve(d.Dir, name)
+		if err != nil {
+			return nil, core.Wrap(core.ReasonInvalidRequest, err, "read %s in %s", name, d.Dir)
+		}
+		// Inside is not enough: a link to .git/config or to an ignored .env would
+		// give the containers what only this machine should have.
+		if _, known := d.blobs[real]; !known {
+			return nil, core.Errorf(core.ReasonInvalidRequest, "%s in %s is a link to something that is not part of the repository; Bento follows links only to files that Git keeps or would add", name, d.Dir)
+		}
+		raw, err := os.ReadFile(filepath.Join(d.Dir, filepath.FromSlash(real)))
 		if err != nil {
 			return nil, core.Wrap(core.ReasonInvalidRequest, err, "read %s in %s", name, d.Dir)
 		}

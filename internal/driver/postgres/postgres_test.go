@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"bento/internal/core"
 	"bento/internal/driver"
 	"bento/internal/driver/drivertest"
+	"bento/internal/render"
 )
 
 type session struct{ *pgx.Conn }
@@ -64,8 +66,8 @@ func (s server) open(t *testing.T, n core.Naming, target core.ServerTarget) core
 
 func TestPostgres(t *testing.T) {
 	s := server{
-		Container: drivertest.Start(t, "postgres:17-alpine", []int{5432}, "-e", "POSTGRES_USER="+drivertest.AdminUser, "-e", "POSTGRES_PASSWORD="+drivertest.AdminPass, "-e", "POSTGRES_DB=postgres",
-			"--", "-c", "fsync=off", "-c", "full_page_writes=off"), // only for speed
+		Container: drivertest.Start(t, "postgres:17-alpine", []int{5432}, append([]string{"-e", "POSTGRES_USER=" + drivertest.AdminUser, "-e", "POSTGRES_PASSWORD=" + drivertest.AdminPass, "-e", "POSTGRES_DB=postgres", "--"},
+			render.PostgresCommand([]string{"-c", "fsync=off", "-c", "full_page_writes=off", "-c", "log_statement=all"})...)...), // the first two only for speed
 		dep: core.Dependency{Name: "postgres", Engine: core.EnginePostgres, Ports: []int{5432}, Extensions: []string{"pgcrypto", "uuid-ossp"}},
 	}
 	naming := core.Naming{Prefix: "env"}
@@ -183,16 +185,89 @@ func TestPostgres(t *testing.T) {
 		}
 		more := s // an operator adds one while the tenant is there
 		more.dep.Extensions = []string{"pgcrypto", "uuid-ossp", "citext"}
-		if err := more.open(t, naming, s.Target()).Create(t.Context(), a); err != nil {
-			t.Fatal(err)
+		withMore := more.open(t, naming, s.Target())
+		err = withMore.Create(t.Context(), a)
+		if !core.IsReason(err, core.ReasonDataResetRequired) || !strings.Contains(err.Error(), "citext") || !strings.Contains(err.Error(), "reset") {
+			t.Errorf("an extension in a database that a tenant could change: %v", err)
 		}
 		var super bool
-		var schema string
 		if err := c.QueryRow(t.Context(), `SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) current_user`).Scan(&super); err != nil || super {
 			t.Errorf("the tenant made itself a superuser: %v", err)
 		}
+		if err := withMore.Reset(t.Context(), a); err != nil {
+			t.Fatal(err)
+		}
+		if c, err = s.login(t.Context(), url); err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		var schema string
 		if err := c.QueryRow(t.Context(), `SELECT extnamespace::regnamespace::text FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) 'citext'::name`).Scan(&schema); err != nil || schema != "public" {
 			t.Errorf("citext is in %q, %v", schema, err)
+		}
+	})
+
+	// Stops the creation of a database after every step, and looks in.
+	t.Run("NobodyEntersAnUnfinishedDatabase", func(t *testing.T) {
+		url, urlB := setup(t)
+		more := core.Tenant{Env: a.Env, Databases: []string{"app", "audit"}, Password: a.Password}
+		for cut := 1; ; cut++ {
+			target := s.Target()
+			target.Dial = drivertest.CutAfter(target.Dial, cut)
+			broken := s.open(t, naming, target)
+			ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+			failed := broken.Create(ctx, more)
+			cancel()
+			if c, err := connect(t, urlB, "env_bbbbbb", b.Password, "env_aaaaaa_audit"); err == nil {
+				c.Close()
+				t.Errorf("cut after %d: another tenant is in", cut)
+			}
+			if c, err := connect(t, url, "env_aaaaaa", a.Password, "env_aaaaaa_audit"); err == nil {
+				var extensions int
+				if err := c.QueryRow(t.Context(), `SELECT count(*) FROM pg_extension WHERE extname IN ('pgcrypto', 'uuid-ossp')`).Scan(&extensions); err != nil || extensions != 2 {
+					t.Errorf("cut after %d: the tenant is in before its extensions: %d, %v", cut, extensions, err)
+				}
+				c.Close()
+			}
+			if failed == nil {
+				return
+			}
+			if err := d.Create(t.Context(), more); err != nil {
+				t.Fatalf("cut after %d: %v", cut, err)
+			}
+			if err := d.Reset(t.Context(), a); err != nil { // without audit
+				t.Fatal(err)
+			}
+		}
+	})
+
+	t.Run("AFewTenantsCannotTakeEveryConnection", func(t *testing.T) {
+		url, _ := setup(t)
+		c, err := s.login(t.Context(), url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		var perRole, all, admin int
+		err = c.QueryRow(t.Context(), `SELECT rolconnlimit, current_setting('max_connections')::int, current_setting('superuser_reserved_connections')::int
+			FROM pg_roles WHERE rolname = current_user`).Scan(&perRole, &all, &admin)
+		if err != nil || perRole*15 > all-admin || admin < 10 {
+			t.Errorf("%d for each role of %d, %d for the admin, %v", perRole, all, admin, err)
+		}
+	})
+
+	t.Run("PasswordsStayOutOfTheLog", func(t *testing.T) {
+		tenant := core.Tenant{Env: "dddddd", Databases: []string{"app"}, Password: "never-in-a-log"}
+		t.Cleanup(func() { d.Remove(context.Background(), tenant.Env) })
+		if err := d.Create(t.Context(), tenant); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Rotate(t.Context(), tenant); err != nil {
+			t.Fatal(err)
+		}
+		log := s.Logs(t)
+		if !strings.Contains(log, "env_dddddd") || strings.Contains(log, tenant.Password) {
+			t.Error("the log has no statement about the role, or its password")
 		}
 	})
 

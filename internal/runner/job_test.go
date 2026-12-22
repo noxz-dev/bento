@@ -184,6 +184,88 @@ func TestAReportIsNotTrusted(t *testing.T) {
 	}
 }
 
+// An image brings labels of its own, and a branch builds the image.
+func TestLabelsOfAnImageAreNotTrusted(t *testing.T) {
+	h := newHost(t)
+	image := h.prefix + "-labels:1"
+	from := mustDocker(t, "create", "--label", "bento.prefix="+h.prefix, "alpine:3")
+	mustDocker(t, "commit", "--change", "LABEL bento.helper=true bento.run=fake-1 bento.timeout=1 bento.revision=99", from, image)
+	t.Cleanup(func() { docker("image", "rm", "-f", image) })
+	mustDocker(t, "rm", from)
+
+	p := h.project("labels", "aaaaaa") // without a gate
+	web := p.add(h.prefix, "web", shell("echo up; sleep 1000"), nil)
+	web.Precheck = []string{"true"}
+	p.job(h.prefix, "migrate", "echo migrated; sleep 2; exit 4")
+	p.services["web"].(m)["image"], p.services["migrate"].(m)["image"] = image, image
+	h.apply(p)
+	id := func() string { return mustDocker(t, "inspect", "--format", "{{.Id}}", p.container("web"))[:12] }
+	web1 := id()
+	seen := func(service string) bool {
+		list, err := h.runner().Projects(t.Context())
+		if err != nil || len(list) != 1 {
+			t.Fatalf("%v %v", list, err)
+		}
+		return slices.ContainsFunc(list[0].Containers, func(c core.ContainerState) bool { return c.Service == service })
+	}
+	if !seen("web") {
+		t.Error("the service is not reported")
+	}
+	h.archive.eventually(t, "the log of the service", func() bool { return len(h.archive.lines[web1]) > 0 })
+	if got := h.archive.instances[web1].Revision; got != p.Revision {
+		t.Errorf("the log belongs to revision %d, not to %d", got, p.Revision)
+	}
+
+	h.stop()
+	time.Sleep(time.Second) // past the timeout that the image claims
+	h.start()
+	if !seen("web") {
+		t.Error("the service is not reported after a restart")
+	}
+
+	res, err := h.runner().RunJob(t.Context(), jobRequest(p, "run-1", "migrate", time.Minute))
+	if err != nil || res.ExitCode != 4 || res.TimedOut {
+		t.Fatalf("the job: %+v %v", res, err)
+	}
+	h.archive.eventually(t, "the log of the job", func() bool { return h.archive.instances[res.Instance].EndedAt != nil })
+	if got := h.archive.text(res.Instance); !slices.Equal(got, []string{"migrated"}) {
+		t.Errorf("the job's log: %q", got)
+	}
+	if id() != web1 || mustDocker(t, "inspect", "--format", "{{.State.Running}}", p.container("web")) != "true" {
+		t.Error("the service was stopped like a job that ran out of time")
+	}
+}
+
+func TestARunBelongsToItsProject(t *testing.T) {
+	h := newHost(t)
+	first, second := h.project("first", "bbbbbb"), h.project("second", "cccccc")
+	first.job(h.prefix, "migrate", "sleep 2; exit 1")
+	second.job(h.prefix, "migrate", "sleep 2; exit 2")
+	for _, name := range []string{"bento.host", "bento.run", "bento.helper", "bento.timeout", "bento.revision"} {
+		first.services["migrate"].(m)["labels"].(m)[name] = "" // as rendered; the runner's own values win
+	}
+	exit := func(p *project) int {
+		res, err := h.runner().RunJob(t.Context(), jobRequest(p, "run-1", "migrate", time.Minute))
+		if err != nil {
+			t.Error(err)
+		}
+		return res.ExitCode
+	}
+	var wg sync.WaitGroup // while both run, and then from what is stored
+	wg.Go(func() {
+		if got := exit(first); got != 1 {
+			t.Errorf("the first project got exit code %d", got)
+		}
+	})
+	if got := exit(second); got != 2 {
+		t.Errorf("the second project got exit code %d", got)
+	}
+	wg.Wait()
+	if a, b := exit(first), exit(second); a != 1 || b != 2 {
+		t.Errorf("stored results: %d and %d", a, b)
+	}
+}
+
 func TestAResultThatCannotBeStored(t *testing.T) {
 	h := newHost(t)
 	p := h.project("disk", "kkkkkk")

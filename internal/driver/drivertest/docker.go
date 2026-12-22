@@ -81,6 +81,16 @@ func docker(t *testing.T, args ...string) (string, error) {
 	return string(out), err
 }
 
+// Logs is everything the server has printed.
+func (c *Container) Logs(t *testing.T) string {
+	t.Helper()
+	out, err := docker(t, "logs", c.Name)
+	if err != nil {
+		t.Fatalf("read the log of %s: %s", c.Name, out)
+	}
+	return out
+}
+
 // Addr maps a container port to the published address.
 func (c *Container) Addr(port int) string { return c.ports[port] }
 

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"bento/internal/core"
@@ -59,11 +60,15 @@ func (m *machine) up(ctx context.Context, req Request) (Outcome, error) {
 	if err != nil {
 		return out, err
 	}
-	release, err := m.home.lock(ctx, filepath.Join("locks", name), true)
+	release, err := m.alone(ctx, name)
 	if err != nil {
 		return out, err
 	}
 	defer release()
+	at, err := m.sameDocker(ctx)
+	if err != nil {
+		return out, err
+	}
 
 	old, err := m.home.spec(name)
 	exists := err == nil
@@ -72,17 +77,21 @@ func (m *machine) up(ctx context.Context, req Request) (Outcome, error) {
 	}
 	s := old
 	if !exists {
-		s = Spec{Name: name, Host: core.HostID(name + "-" + randomID())}
+		s = Spec{Name: name, Host: newHost(name)}
 	}
+	s.Docker = at
 	defer func() {
 		if exists {
 			return
 		}
 		if _, err := m.home.spec(name); core.IsReason(err, core.ReasonNotFound) {
-			// It never came to be, so nobody will remember the images of this host name.
+			// It never came to be, so nobody will remember its images.
 			clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 			defer cancel()
-			_ = removeImages(clean, m.app.Docker, s.Host, nil)
+			built, _ := m.home.images(name)
+			if _, err := removeImages(clean, m.app.Docker, name, built, nil); err == nil {
+				_ = os.RemoveAll(m.home.env(name))
+			}
 		}
 	}()
 	if err := m.versions(ctx, req, &s, exists); err != nil {
@@ -116,12 +125,71 @@ func (m *machine) up(ctx context.Context, req Request) (Outcome, error) {
 	return out, nil
 }
 
+// alone takes the lock of an environment, and says so when it has to wait for it.
+func (m *machine) alone(ctx context.Context, name string) (release func(), err error) {
+	release, err = m.home.lock(ctx, lockOf(name), false)
+	if !errors.Is(err, syscall.EWOULDBLOCK) {
+		return release, err
+	}
+	fmt.Fprintf(m.progress, "Another command works on %s. Waiting until it is done.\n", name)
+	if m.patience > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, m.patience)
+		defer cancel()
+	}
+	release, err = m.home.lock(ctx, lockOf(name), true)
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = core.Errorf(core.ReasonConflict, "another command still works on %s; repeat this in a moment", name)
+	}
+	return release, err
+}
+
+// sameDocker returns the Docker of this command. All environments have one
+// background process, so they have to be on the same.
+func (m *machine) sameDocker(ctx context.Context) (endpoint, error) {
+	at, err := endpointOf(ctx, m.app.Docker)
+	if err != nil {
+		return at, core.Wrap(core.ReasonInvalidRequest, err, "Docker does not say which one it is")
+	}
+	specs, err := m.specs()
+	if err != nil {
+		return at, err
+	}
+	for _, s := range specs {
+		if s.Docker != (endpoint{}) && !s.Docker.same(at) {
+			return at, core.Errorf(core.ReasonInvalidRequest, "this command uses the Docker at %s, and the local environment %s is on the one at %s; use the same DOCKER_HOST and Docker context, or remove %s there first", at.Host, s.Name, s.Docker.Host, s.Name)
+		}
+	}
+	return at, nil
+}
+
+// specs reads the descriptions, and tells the person about damaged ones.
+func (m *machine) specs() ([]Spec, error) {
+	specs, damaged, err := m.home.specs()
+	m.tellDamaged(damaged)
+	return specs, err
+}
+
+func (m *machine) tellDamaged(damaged map[string]error) {
+	for _, name := range slices.Sorted(maps.Keys(damaged)) {
+		m.warn("%s", damaged[name].(*core.Error).Message)
+	}
+}
+
+// warn says everything once.
+func (m *machine) warn(format string, a ...any) {
+	text := fmt.Sprintf(format, a...)
+	if _, said := m.said.LoadOrStore(text, true); !said {
+		m.app.Warn("%s", text)
+	}
+}
+
 // nameFor finds the environment of a checkout, or a free name for a new one.
 func (m *machine) nameFor(wanted string, here checkout.Checkout) (string, error) {
 	if wanted != "" {
 		return wanted, core.ValidateEnvName(wanted)
 	}
-	specs, err := m.home.specs()
+	specs, err := m.specs()
 	if err != nil {
 		return "", err
 	}
@@ -243,6 +311,9 @@ func (m *machine) checkouts(ctx context.Context, req Request, here checkout.Chec
 			}
 			c.Repo = p.Repo
 		}
+		if c.Dir != p.Dir {
+			out.warn("%s now takes %s from %s. Before, it was from %s.", s.Name, p.Repo, c.Dir, p.Dir)
+		}
 		all = append(all, c)
 		delete(byRepo, p.Repo)
 	}
@@ -312,6 +383,11 @@ func (m *machine) assemble(ctx context.Context, req Request, old Spec, exists bo
 	}
 	slices.Sort(unready)
 
+	for _, name := range req.Components {
+		if _, ok := all[name]; !ok && !slices.Contains(unready, name) {
+			return false, unknown([]string{name}, all)
+		}
+	}
 	s.Asked = asked(req, old, exists)
 	if len(s.Asked) > 0 {
 		for name, repo := range local {
@@ -321,7 +397,7 @@ func (m *machine) assemble(ctx context.Context, req Request, old Spec, exists bo
 		}
 		slices.Sort(s.Asked)
 	}
-	for _, name := range s.Asked {
+	for _, name := range slices.Concat(req.Components, s.Asked) {
 		if slices.Contains(unready, name) {
 			return false, core.Errorf(core.ReasonInvalidRequest, "%s has no image of main yet; add its checkout with --with, or leave it out", name)
 		}
@@ -427,18 +503,18 @@ func (m *machine) needSecrets(ctx context.Context, all map[string]core.Descripto
 	defer own.Close()
 	var missing []string
 	for _, name := range slices.Sorted(maps.Keys(needed)) {
-		ok, err := own.has(ctx, name)
+		text, err := own.lacking(ctx, name, needed[name])
 		if err != nil {
 			return err
 		}
-		if !ok {
-			missing = append(missing, fmt.Sprintf("%s, for %s: %s", name, list(needed[name]), setCommand(name)))
+		if text != "" {
+			missing = append(missing, text)
 		}
 	}
 	if len(missing) == 0 {
 		return nil
 	}
-	e := core.Errorf(core.ReasonSecretMissing, "these secrets have no value on this machine. Values on the server are never downloaded")
+	e := core.Errorf(core.ReasonSecretMissing, "these secrets have no value on this machine for components that ask for them. Give one only to code you trust. Values on the server are never downloaded")
 	e.Missing = missing
 	return e
 }
@@ -472,11 +548,14 @@ func (m *machine) buildAll(ctx context.Context, s Spec, all map[string]core.Desc
 		id, ok := done[key]
 		if !ok {
 			fmt.Fprintf(m.progress, "Building %s from %s\n", name, dir)
-			tag := "bento-local/" + s.Name + "/" + strings.ToLower(name)
+			tag := tagPrefix(s.Name) + strings.ToLower(name)
 			if id, err = build(ctx, m.app.Docker, m.progress, s.Host, dir, tag, *how); err != nil {
 				if e, is := errors.AsType[*core.Error](err); is && e.Component == "" {
 					e.Component = name
 				}
+				return nil, err
+			}
+			if err := m.remember(s.Name, id); err != nil {
 				return nil, err
 			}
 			done[key] = id
@@ -486,11 +565,44 @@ func (m *machine) buildAll(ctx context.Context, s Spec, all map[string]core.Desc
 	return out, nil
 }
 
+// remember keeps the ID of an image, because its tag goes to the next build.
+func (m *machine) remember(env string, id core.Digest) error {
+	built, err := m.home.images(env)
+	if err != nil || slices.Contains(built, id) {
+		return err
+	}
+	return m.home.saveImages(env, append(built, id))
+}
+
 // tidy removes the images of earlier builds, once their containers are gone.
-func (m *machine) tidy(ctx context.Context, s Spec) error {
+// What Docker still needs stays for the next time. While another command works
+// on the environment it does nothing: the newest images are not in use yet, and
+// that command tidies in its turn.
+func (m *machine) tidy(ctx context.Context, name string) error {
+	release, err := m.home.lock(ctx, lockOf(name), false)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
+	s, err := m.home.spec(name) // the one of now, not of the command that is done
+	if core.IsReason(err, core.ReasonNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	built, err := m.home.images(name)
+	if err != nil {
+		return err
+	}
 	keep := map[core.Digest]bool{}
 	for _, b := range s.Built {
 		keep[b.Image] = true
 	}
-	return removeImages(ctx, m.app.Docker, s.Host, keep)
+	left, _ := removeImages(ctx, m.app.Docker, name, built, keep)
+	left = slices.Concat(left, slices.DeleteFunc(slices.Sorted(maps.Keys(keep)), func(id core.Digest) bool { return id == "" }))
+	return m.home.saveImages(name, left)
 }

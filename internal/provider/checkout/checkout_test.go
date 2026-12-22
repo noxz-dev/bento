@@ -222,3 +222,62 @@ func TestProviderKnowsOnlySnapshots(t *testing.T) {
 		t.Errorf("an unknown comparison: %+v, %v", c, err)
 	}
 }
+
+func TestLinksInAWorkingCopy(t *testing.T) {
+	const secret = "PASSWORD=of-another-repository"
+	link := func(t *testing.T, dir, name, target string) {
+		t.Helper()
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	take := func(t *testing.T, dir string) (checkout.Snapshot, error) {
+		t.Helper()
+		snap, _, err := state(t, dir).Take(t.Context(), checkout.New(), core.Catalog{})
+		return snap, err
+	}
+	for what, c := range map[string]struct {
+		name   string
+		target func(dir string) string
+	}{
+		"to another repository":     {".env.schema", func(string) string { return "../other/.env" }},
+		"by its full path":          {".env.schema", func(dir string) string { return filepath.Join(filepath.Dir(dir), "other", ".env") }},
+		"through a second link":     {".env.schema", func(string) string { return "elsewhere/.env" }},
+		"of a descriptor":           {".bento/web.yaml", func(string) string { return "../../other/.env" }},
+		"of the descriptors folder": {".bento", func(string) string { return "../other" }},
+		"to a file Git ignores":     {".env.schema", func(string) string { return "secret.log" }},
+		"to the settings of Git":    {".env.schema", func(string) string { return ".git/config" }},
+	} {
+		t.Run(what, func(t *testing.T) {
+			dir := repository(t)
+			write(t, filepath.Dir(dir), map[string]string{"other/.env": secret})
+			write(t, dir, map[string]string{"secret.log": secret})
+			link(t, dir, "elsewhere", "../other")
+			if err := os.RemoveAll(filepath.Join(dir, c.name)); err != nil {
+				t.Fatal(err)
+			}
+			link(t, dir, c.name, c.target(dir))
+			snap, err := take(t, dir)
+			if !core.IsReason(err, core.ReasonInvalidRequest) || !strings.Contains(err.Error(), c.name+" in ") || !strings.Contains(err.Error(), "not part of the repository") {
+				t.Errorf("got %v", err)
+			}
+			for name, content := range snap.Files {
+				if strings.Contains(string(content), secret) {
+					t.Errorf("%s delivers a file that is not of the repository", name)
+				}
+			}
+			if err != nil && strings.Contains(err.Error(), secret) {
+				t.Error("the message shows the content")
+			}
+		})
+	}
+	t.Run("inside", func(t *testing.T) {
+		dir := repository(t)
+		write(t, dir, map[string]string{"config/schema": "# @public\nMODE=dev\n"})
+		link(t, dir, ".env.schema", "config/schema")
+		snap, err := take(t, dir)
+		if err != nil || string(snap.Files[".env.schema"]) != "# @public\nMODE=dev\n" {
+			t.Errorf("got %q, %v", snap.Files[".env.schema"], err)
+		}
+	})
+}

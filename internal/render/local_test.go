@@ -108,6 +108,9 @@ func TestLocalSharedAddresses(t *testing.T) {
 	if c := conf(local(t, needsAuth, far)); !strings.Contains(c, "proxy_ssl_verify on") || !strings.Contains(c, "https://auth.example.com/base") || !strings.Contains(c, "BENTO_CA") {
 		t.Errorf("a service with a certificate of the company: %s", c)
 	}
+	if c := conf(local(t, needsAuth)); !strings.Contains(c, `location ~* "^/redeem([/.;]|$)" { return 403`) || !strings.Contains(c, `"^/hooks/env([/.;]|$)"`) || strings.Contains(c, "test-token") {
+		t.Errorf("paths for the control service only: %s", c)
+	}
 	if c := conf(local(t, needsAuth, func(in *render.Input) { in.Local.Shared = nil })); !strings.Contains(c, "address of the shared service auth is not known") {
 		t.Errorf("a service without an address: %s", c)
 	}

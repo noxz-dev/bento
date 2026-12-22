@@ -3,6 +3,11 @@ package postgres
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -17,8 +22,9 @@ import (
 	"bento/internal/driver/internal/engine"
 )
 
-// connectionLimit leaves room for other environments on one server and for
-// about 16 services with small pools.
+// connectionLimit is enough for about 16 services with small pools. A managed
+// server has 1000 connections (render.PostgresCommand), an external one should
+// have 50 for each environment that runs at the same time.
 const connectionLimit = 50
 
 const (
@@ -167,52 +173,80 @@ func (d *driver) ensureRole(ctx context.Context, c *pgx.Conn, t core.Tenant) err
 			return err
 		}
 	}
-	return exec(ctx, c, `ALTER ROLE %s LOGIN CONNECTION LIMIT %d PASSWORD %s`, ident(name), connectionLimit, literal(t.Password))
+	secret, err := verifier(t.Password)
+	if err != nil {
+		return err
+	}
+	return exec(ctx, c, `ALTER ROLE %s LOGIN CONNECTION LIMIT %d PASSWORD '%s'`, ident(name), connectionLimit, secret)
 }
 
+// ensureDatabase gives a new database to its tenant as the last step. Until then
+// it belongs to the admin and nobody else can connect, so extensions are
+// installed where no tenant has put anything. A creation that was interrupted is
+// recognised by the owner and continues.
 func (d *driver) ensureDatabase(ctx context.Context, c *pgx.Conn, name, owner string) error {
 	var actual string
 	err := c.QueryRow(ctx, `SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = $1`, name).Scan(&actual)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		// template1 cannot be copied while anybody is connected to it; nobody can connect to template0.
-		err = exec(ctx, c, `CREATE DATABASE %s OWNER %s TEMPLATE template0`, ident(name), ident(owner))
-	case err == nil && actual != owner:
-		err = exec(ctx, c, `ALTER DATABASE %s OWNER TO %s`, ident(name), ident(owner))
+		err = exec(ctx, c, `CREATE DATABASE %s TEMPLATE template0 ALLOW_CONNECTIONS false`, ident(name))
+	case err == nil && actual == owner:
+		return d.requireExtensions(ctx, name)
 	}
 	if err != nil {
 		return err
 	}
-	if err := exec(ctx, c, `REVOKE ALL ON DATABASE %s FROM PUBLIC`, ident(name)); err != nil {
-		return err
-	}
-	if len(d.Dep.Extensions) == 0 {
-		return nil
-	}
-	return d.with(ctx, name, "create the extensions", func(c *pgx.Conn) error {
-		return d.ensureExtensions(ctx, c)
-	})
-}
-
-func (d *driver) ensureExtensions(ctx context.Context, c *pgx.Conn) error {
-	rows, err := c.Query(ctx, `SELECT e FROM pg_catalog.unnest($1::pg_catalog.text[]) e WHERE e NOT IN (SELECT extname FROM pg_catalog.pg_extension)`, d.Dep.Extensions)
-	if err != nil {
-		return err
-	}
-	missing, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return err
-	}
-	for _, name := range missing {
-		err := exec(ctx, c, `CREATE EXTENSION IF NOT EXISTS %s SCHEMA public CASCADE`, ident(name))
-		if code := sqlState(err); code == codeNotSupported || code == codeUndefinedFile {
-			return core.Wrap(core.ReasonCatalogInvalid, err, "%s: the server has no extension %q", d.Dep.Name, name)
-		}
-		if err != nil {
+	for _, statement := range []string{`REVOKE ALL ON DATABASE %s FROM PUBLIC`, `ALTER DATABASE %s ALLOW_CONNECTIONS true`} {
+		if err := exec(ctx, c, statement, ident(name)); err != nil {
 			return err
 		}
 	}
-	return nil
+	if err := d.installExtensions(ctx, name); err != nil {
+		return err
+	}
+	return exec(ctx, c, `ALTER DATABASE %s OWNER TO %s`, ident(name), ident(owner))
+}
+
+func (d *driver) installExtensions(ctx context.Context, database string) error {
+	if len(d.Dep.Extensions) == 0 {
+		return nil
+	}
+	return d.with(ctx, database, "create the extensions", func(c *pgx.Conn) error {
+		for _, name := range d.Dep.Extensions {
+			err := exec(ctx, c, `CREATE EXTENSION IF NOT EXISTS %s SCHEMA public CASCADE`, ident(name))
+			if code := sqlState(err); code == codeNotSupported || code == codeUndefinedFile {
+				return core.Wrap(core.ReasonCatalogInvalid, err, "%s: the server has no extension %q", d.Dep.Name, name)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// requireExtensions only looks. The script of an extension runs as the admin, and
+// the tenant can have prepared the schema for it.
+func (d *driver) requireExtensions(ctx context.Context, database string) error {
+	if len(d.Dep.Extensions) == 0 {
+		return nil
+	}
+	return d.with(ctx, database, "check the extensions", func(c *pgx.Conn) error {
+		rows, err := c.Query(ctx, `SELECT e FROM pg_catalog.unnest($1::pg_catalog.text[]) e WHERE e NOT IN (SELECT extname FROM pg_catalog.pg_extension)`, d.Dep.Extensions)
+		if err != nil {
+			return err
+		}
+		missing, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		if len(missing) > 0 {
+			return core.Errorf(core.ReasonDataResetRequired, "%s: the database %s lacks the extension %s, which the catalog asks for; Bento installs extensions into new databases only, so a data reset adds it",
+				d.Dep.Name, database, strings.Join(missing, ", "))
+		}
+		return nil
+	})
 }
 
 // closeServerDatabases takes away the right every role has by default to
@@ -384,8 +418,26 @@ func exec(ctx context.Context, c *pgx.Conn, format string, args ...any) error {
 
 func ident(name string) string { return pgx.Identifier{name}.Sanitize() }
 
-// literal relies on standard_conforming_strings, which is on unless an operator turned it off.
-func literal(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+// verifier is what the server stores of a password (RFC 5803). The statement that
+// sets it may end up in the server's log. Bento's passwords are plain ASCII, so
+// they need no normalization.
+func verifier(password string) (string, error) {
+	const rounds = 4096
+	salt := make([]byte, 16)
+	rand.Read(salt)
+	salted, err := pbkdf2.Key(sha256.New, password, salt, rounds, sha256.Size)
+	if err != nil {
+		return "", err
+	}
+	mac := func(text string) []byte {
+		h := hmac.New(sha256.New, salted)
+		h.Write([]byte(text))
+		return h.Sum(nil)
+	}
+	stored := sha256.Sum256(mac("Client Key"))
+	b64 := base64.StdEncoding.EncodeToString
+	return fmt.Sprintf("SCRAM-SHA-256$%d:%s$%s:%s", rounds, b64(salt), b64(stored[:]), b64(mac("Server Key"))), nil
+}
 
 func sqlState(err error) string {
 	if e, ok := errors.AsType[*pgconn.PgError](err); ok {

@@ -288,16 +288,7 @@ func (a *App) explain(r roleUsage) int {
 	return code
 }
 
-// advice is a refusal that knows better what to do than its reason code does.
-type advice struct {
-	cause *core.Error
-	fix   string
-}
-
-func (a advice) Error() string { return a.cause.Error() + ". " + a.fix }
-func (a advice) Unwrap() error { return a.cause }
-
-func advise(fix string, err *core.Error) error { return advice{err, fix} }
+func advise(fix string, err *core.Error) error { return wire.Advice{Err: err, Hint: fix} }
 
 func find(args []string) (command, []string, bool) {
 	for words := min(2, len(args)); words > 0; words-- {
@@ -338,12 +329,9 @@ func (a *App) finish(ctx context.Context, err error, asJSON bool) int {
 		return 130
 	}
 	e, known := errors.AsType[*core.Error](err)
-	better, advised := errors.AsType[advice](err)
+	better, advised := errors.AsType[wire.Advice](err)
 	if asJSON {
 		body := wire.Of(err)
-		if advised {
-			body.Hint = better.fix
-		}
 		if !known {
 			body.Message = err.Error()
 		}
@@ -367,7 +355,9 @@ func (a *App) finish(ctx context.Context, err error, asJSON bool) int {
 		fmt.Fprintf(a.Err, "  %s\n", clean(m))
 	}
 	if advised {
-		fmt.Fprintln(a.Err, better.fix)
+		if better.Hint != "" {
+			fmt.Fprintln(a.Err, better.Hint)
+		}
 	} else if e.Reason != core.ReasonInternal {
 		fmt.Fprintln(a.Err, e.Reason.Info().Hint)
 	}

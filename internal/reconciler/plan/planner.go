@@ -119,6 +119,8 @@ func doomed(rev core.Revision, cat core.Catalog, provisioned map[string]string) 
 func (p *Planner) gather(ctx context.Context, f *facts, cat core.Catalog) error {
 	rev := f.Revision
 	f.ResetData = ResetPending(f.env)
+	// First, so that the plan tells what is lost also when it meets an obstacle.
+	f.Tenants = Tenants(rev, cat, f.env.Applied.Provisioned)
 
 	digests, waiting, err := p.Resolver.Images(ctx, rev)
 	if err != nil {
@@ -135,7 +137,6 @@ func (p *Planner) gather(ctx context.Context, f *facts, cat core.Catalog) error 
 		return blocked(core.StepResolve, err)
 	}
 
-	f.Tenants = Tenants(rev, cat, f.env.Applied.Provisioned)
 	record, err := p.containers(ctx, f.env)
 	if err != nil {
 		return blocked(core.StepResolve, err)

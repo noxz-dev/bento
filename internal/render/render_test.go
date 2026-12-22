@@ -66,7 +66,7 @@ components:
   auth:
     scope: shared
     image: registry.internal/platform/auth
-    shared: { port: 8090, authorize: /check }
+    shared: { port: 8090, authorize: /check, sign_in: "https://auth.example.com/", redeem: /redeem, test_token: /test-token, env_hook: /hooks/env }
     config: { KEY: "{{ secret.auth-key }}" }
 dependencies:
   postgres: { engine: postgres, image: "postgres:16" }
@@ -252,6 +252,12 @@ func TestEveryContainerIsHardened(t *testing.T) {
 			labels["bento.component"] != name || labels["bento.commit"] != wantCommit {
 			t.Errorf("%s: labels %v", name, labels)
 		}
+		// The LABEL lines of an image fill in what the file leaves out.
+		for _, key := range []string{"host", "run", "helper", "timeout", "revision"} {
+			if v, set := labels["bento."+key]; !set || v != "" {
+				t.Errorf("%s: an image can choose the label bento.%s", name, key)
+			}
+		}
 		for _, v := range asList(s["volumes"]) {
 			if v.(map[string]any)["type"] != "volume" {
 				t.Errorf("%s: mounts %v", name, v)
@@ -294,7 +300,7 @@ func TestGateConfig(t *testing.T) {
 			{Name: "rabbitmq", Port: 5672, Upstream: "host.docker.internal:5672", Private: true},
 			{Name: "smtp.example.com", Port: 587, Upstream: "smtp.example.com:587"},
 		},
-		Shared: []gate.Shared{{Name: "auth", Port: 8090, Upstream: "http://host.docker.internal:8090"}},
+		Shared: []gate.Shared{{Name: "auth", Port: 8090, Upstream: "http://host.docker.internal:8090", Refuse: []string{"/hooks/env", "/redeem"}}},
 		Egress: []gate.Allow{
 			{Host: "*.stripe.com", Port: 80}, {Host: "*.stripe.com", Port: 443},
 			{Host: "hooks.example.com", Port: 8443, Private: true},
@@ -474,6 +480,9 @@ func TestRenderRefuses(t *testing.T) {
 		{"unknown driver key", component("api", func(d *core.Descriptor) { d.Config["X"] = "{{ postgres.app.nope }}" }), nil, core.ReasonCatalogInvalid, "postgres.app.nope"},
 		{"unknown template", component("api", func(d *core.Descriptor) { d.Config["X"] = "{{ env.nope }}" }), nil, core.ReasonCatalogInvalid, "env.nope"},
 		{"capability", component("api", func(d *core.Descriptor) { d.Capabilities = []string{"SYS_ADMIN"} }), nil, core.ReasonSandboxViolation, "SYS_ADMIN"},
+		{"way around the gate", component("api", func(d *core.Descriptor) {
+			d.Origin, d.Egress = core.OriginBranch, []core.Egress{{Host: "*.platform.example.com", Port: 8090}}
+		}), func(in *render.Input) { in.Config.Shared.Address = "shared.platform.example.com" }, core.ReasonCatalogInvalid, "needs.shared"},
 		{"foreign image", component("api", func(d *core.Descriptor) { d.Image = "docker.io/library/api" }), nil, core.ReasonSandboxViolation, "registry"},
 		{"secret not granted", component("api", func(d *core.Descriptor) { d.Config["X"] = "{{ secret.stripe-key }}" }), nil, core.ReasonSecretMissing, "api"},
 		{"no login to hand out", nil, func(in *render.Input) { in.AdminLogin = nil }, core.ReasonCatalogInvalid, "bootstrap"},
@@ -573,11 +582,28 @@ func TestPlatform(t *testing.T) {
 			t.Errorf("%s is on %v", name, got)
 		}
 	}
+	if got := fmt.Sprint(svcs["postgres"]["command"]); !strings.Contains(got, "max_connections=1000") || !strings.Contains(got, "superuser_reserved_connections=10") {
+		t.Errorf("postgres runs %s", got)
+	}
 	if svcs["rabbitmq"]["hostname"] != "rabbitmq" {
 		t.Error("the broker loses its data with its host name")
 	}
 	if v["auth"]["KEY"].V != "authkeysecret" || !v["auth"]["KEY"].Sensitive || v["postgres"]["POSTGRES_PASSWORD"].V != "pgadminsecret" {
 		t.Error("values are missing")
+	}
+}
+
+func TestPostgresCommand(t *testing.T) {
+	own := []string{"postgres", "-c", "max_connections=1000", "-c", "superuser_reserved_connections=10"}
+	for _, tt := range []struct{ catalog, want []string }{
+		{nil, own},
+		{[]string{"postgres", "-c", "max_connections=500"}, append(slices.Clone(own), "-c", "max_connections=500")}, // the last one counts
+		{[]string{"-c", "fsync=off"}, append(slices.Clone(own), "-c", "fsync=off")},
+		{[]string{"/start.sh"}, []string{"/start.sh"}},
+	} {
+		if got := render.PostgresCommand(tt.catalog); !slices.Equal(got, tt.want) {
+			t.Errorf("%v: got %v, want %v", tt.catalog, got, tt.want)
+		}
 	}
 }
 

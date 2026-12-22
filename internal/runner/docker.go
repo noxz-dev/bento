@@ -161,7 +161,17 @@ const (
 
 func (c container) label(name string) string { return c.Config.Labels[name] }
 func (c container) short() string            { return shortID(c.ID) }
-func (c container) active() bool             { return c.State.Running || c.State.Restarting }
+
+// job and helper tell apart what the runner starts itself. An image can bring
+// any label, so only containers of "compose run" count, which Compose marks,
+// and the runner sets both labels on each of them. Empty means absent.
+func (c container) job() bool {
+	return c.label(labelOneoff) == "True" && runIDRE.MatchString(c.label(labelRun))
+}
+func (c container) helper() bool {
+	return c.label(labelOneoff) == "True" && c.label(labelRun) == "" && c.label(labelHelper) != ""
+}
+func (c container) active() bool { return c.State.Running || c.State.Restarting }
 
 // broken reports a container that Compose would start as it is, although it
 // cannot work: after a failed start Docker keeps it, but takes it off its networks.

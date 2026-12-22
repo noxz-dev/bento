@@ -18,8 +18,9 @@ func MCP(ctx context.Context, app *cli.App) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	m := newMachine(app)
+	m.patience = lockWait
 	s := &starter{m: m, life: ctx, running: map[string]*attempt{}}
-	err := mcp.ServeLocal(ctx, m.operations(), s.start, cli.Version, mcp.Standard(app.In, app.Out))
+	err := mcp.ServeLocal(ctx, m.operations(), s.start, m.explain, cli.Version, mcp.Standard(app.In, app.Out))
 	cancel()
 	s.wg.Wait()
 	return err
@@ -27,6 +28,9 @@ func MCP(ctx context.Context, app *cli.App) error {
 
 // buildWait leaves the rest of a call's time for the environment to start.
 const buildWait = 50 * time.Second
+
+// lockWait is for a command in a terminal that works on the same environment.
+const lockWait = 45 * time.Second
 
 // starter lets a build go on when the call that asked for it has to end. The
 // same call finds it again.
@@ -71,9 +75,9 @@ func (s *starter) start(ctx context.Context, in mcp.LocalStart) (core.ChangeResu
 	select {
 	case <-a.done:
 		if a.err == nil {
-			s.wg.Go(func() { s.tidy(a.out.Spec) })
+			s.wg.Go(func() { s.tidy(a.out.Spec.Name) })
 		}
-		return a.out.Result, a.out.Warnings, false, s.m.explain(a.err)
+		return a.out.Result, a.out.Warnings, false, a.err
 	case <-time.After(buildWait):
 		return core.ChangeResult{}, nil, true, nil
 	case <-ctx.Done():
@@ -82,9 +86,9 @@ func (s *starter) start(ctx context.Context, in mcp.LocalStart) (core.ChangeResu
 }
 
 // tidy removes the images of earlier builds when the new containers run.
-func (s *starter) tidy(spec Spec) {
-	res, err := s.m.client().Wait(s.life, core.Identity{}, spec.Name, core.WaitRequest{Timeout: core.Duration(4 * time.Minute)})
+func (s *starter) tidy(name string) {
+	res, err := s.m.client().Wait(s.life, core.Identity{}, name, core.WaitRequest{Timeout: core.Duration(4 * time.Minute)})
 	if err == nil && res.Done && res.Status.State == core.StateReady {
-		_ = s.m.tidy(s.life, spec) // what stays goes with the next start, or with the environment
+		_ = s.m.tidy(s.life, name) // what stays goes with the next start, or with the environment
 	}
 }

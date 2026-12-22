@@ -97,24 +97,39 @@ func New(o Options) (*Service, error) {
 	return s, nil
 }
 
-// Authenticate accepts a Bento token, or the session cookie of the hostname the
-// request was sent to. On an environment's hostname it also accepts what the
-// platform's shared authentication service accepts. Environments receive those
-// credentials, so on the control hostname they prove nothing.
+// Authenticate accepts what AuthenticateBento does. On an environment's hostname
+// it also accepts what the platform's shared authentication service accepts.
+// Environments receive those credentials, so on the control hostname they prove
+// nothing.
 func (s *Service) Authenticate(r *http.Request) (core.Identity, bool, error) {
-	ctx := r.Context()
-	if token, ok := BearerToken(r); ok && strings.HasPrefix(token, TokenPrefix) {
-		return s.Tokens.Bearer(ctx, token)
-	}
-	if secret := s.cookie(r, cookieSession); secret != "" {
-		purpose, bind := s.sessionScope(Hostname(r))
-		tok, ok, err := s.Tokens.find(ctx, secret, []string{purpose}, bind...)
-		if err != nil || ok {
-			return tok.Identity, ok, err
-		}
+	id, ok, err := s.AuthenticateBento(r)
+	if err != nil || ok || isBentoBearer(r) {
+		return id, ok, err
 	}
 	if _, env, ok := s.Environment(Hostname(r)); ok && s.shared != nil {
 		return s.shared.authorize(r, env)
+	}
+	return core.Identity{}, false, nil
+}
+
+func isBentoBearer(r *http.Request) bool {
+	token, ok := BearerToken(r)
+	return ok && strings.HasPrefix(token, TokenPrefix)
+}
+
+// AuthenticateBento accepts a Bento token, or Bento's session cookie of the
+// hostname the request was sent to. No environment ever receives one of them.
+func (s *Service) AuthenticateBento(r *http.Request) (core.Identity, bool, error) {
+	if isBentoBearer(r) {
+		token, _ := BearerToken(r)
+		return s.Tokens.Bearer(r.Context(), token)
+	}
+	if secret := s.cookie(r, cookieSession); secret != "" {
+		purpose, bind := s.sessionScope(Hostname(r))
+		tok, ok, err := s.Tokens.find(r.Context(), secret, []string{purpose}, bind...)
+		if err != nil || ok {
+			return tok.Identity, ok, err
+		}
 	}
 	return core.Identity{}, false, nil
 }

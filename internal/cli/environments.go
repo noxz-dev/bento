@@ -312,8 +312,8 @@ func (c *call) rollback() error {
 		return err
 	}
 	res, err := cl.Rollback(c.ctx, nobody, args[0], revision, core.ConfirmRequest{Confirm: c.yes, DryRun: *f.dryRun})
-	if core.IsReason(err, core.ReasonConfirmNeeded) {
-		if err := c.confirm("This replaces data of " + args[0] + ", because a dependency changes its mode. Roll back?"); err != nil {
+	if refused := (*core.Error)(nil); errors.As(err, &refused) && refused.Reason == core.ReasonConfirmNeeded {
+		if err := c.confirm(refused.Message + ". Roll back?"); err != nil {
 			return err
 		}
 		res, err = cl.Rollback(c.ctx, nobody, args[0], revision, core.ConfirmRequest{Confirm: true})

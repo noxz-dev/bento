@@ -86,6 +86,9 @@ func write(path string, content []byte) error {
 	}
 	defer os.Remove(tmp.Name())
 	_, err = tmp.Write(content)
+	if err == nil {
+		err = tmp.Sync() // without it a power cut can leave the new name with nothing in it
+	}
 	if err = errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
@@ -104,7 +107,7 @@ func (h home) spec(name string) (Spec, error) {
 		err = json.Unmarshal(raw, &s)
 	}
 	if err != nil {
-		return s, fmt.Errorf("read the local environment %s: %w", name, err)
+		return s, core.Wrap(core.ReasonConflict, err, "the description of the local environment %s cannot be read; bento local rm %s removes the environment", name, name)
 	}
 	return s, nil
 }
@@ -133,24 +136,51 @@ func (h home) names() ([]string, error) {
 	return out, nil
 }
 
-func (h home) specs() ([]Spec, error) {
+// specs reads all descriptions. damaged are the environments whose description
+// cannot be read, which must not keep anybody from the others.
+func (h home) specs() (specs []Spec, damaged map[string]error, err error) {
 	names, err := h.names()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var out []Spec
+	damaged = map[string]error{}
 	for _, n := range names {
 		s, err := h.spec(n)
-		if core.IsReason(err, core.ReasonNotFound) {
-			continue // removed meanwhile
+		switch {
+		case err == nil:
+			specs = append(specs, s)
+		case !core.IsReason(err, core.ReasonNotFound): // that is one removed meanwhile
+			damaged[n] = err
 		}
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, s)
+	}
+	return specs, damaged, nil
+}
+
+// images are the IDs of the images built for an environment that may still be in
+// Docker. Whoever changes them holds the lock of the environment.
+func (h home) images(name string) ([]core.Digest, error) {
+	raw, err := os.ReadFile(filepath.Join(h.env(name), "images"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	var out []core.Digest
+	for id := range strings.FieldsSeq(string(raw)) {
+		out = append(out, core.Digest(id))
 	}
 	return out, nil
 }
+
+func (h home) saveImages(name string, ids []core.Digest) error {
+	var out strings.Builder
+	for _, id := range ids {
+		fmt.Fprintln(&out, id)
+	}
+	return write(filepath.Join(h.env(name), "images"), []byte(out.String()))
+}
+
+// lockOf is the name of the lock that everything holds that builds, changes or
+// removes an environment.
+func lockOf(env string) string { return filepath.Join("locks", env) }
 
 // lock holds a file lock until release is called or the process ends. Without
 // wait it fails at once when somebody else holds it.
@@ -203,12 +233,33 @@ func vault(dir string) (core.Store, core.SecretSource, error) {
 	return st, secret.New(st, key, rand.Reader), nil
 }
 
+// hostOf reads the host name of an environment from its store. One that never got
+// as far as having containers gets a new one.
+func (h home) hostOf(ctx context.Context, name string) (core.HostID, error) {
+	st, _, err := vault(h.env(name))
+	if err != nil {
+		return "", err
+	}
+	defer st.Close()
+	envs, err := st.Environments(ctx, true)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range envs {
+		if e.Host != "" {
+			return e.Host, nil
+		}
+	}
+	return newHost(name), nil
+}
+
 func (h home) blobs(name string) core.BlobStore {
 	return blob.NewDir(filepath.Join(h.env(name), "blobs"))
 }
 
-// ownSecrets are the values the person has set for this machine. Every
-// component may use them, because there is nobody else to protect them from.
+// ownSecrets are the values the person has set for this machine. Each has the
+// components it is for: a checkout may be somebody else's code, and must not get
+// a value only by naming it.
 type ownSecrets struct {
 	st  core.Store
 	src core.SecretSource
@@ -221,15 +272,56 @@ func (h home) ownSecrets() (ownSecrets, error) {
 
 func (o ownSecrets) Close() error { return o.st.Close() }
 
-const anyComponent = "local"
-
-func (o ownSecrets) set(ctx context.Context, name, value string) error {
-	return o.src.SetNamed(ctx, name, value, []string{anyComponent}, "local")
+// grants returns the components that a secret is for. known says that it has a value.
+func (o ownSecrets) grants(ctx context.Context, name string) (components []string, known bool, err error) {
+	all, err := o.src.ListNamed(ctx)
+	for _, s := range all {
+		if s.Name == name {
+			return s.Grants, true, err
+		}
+	}
+	return nil, false, err
 }
 
-func (o ownSecrets) has(ctx context.Context, name string) (bool, error) {
-	v, err := o.src.NamedVersion(ctx, name)
-	return v != "", err
+// set stores a value for components, beside the ones that had the last value.
+func (o ownSecrets) set(ctx context.Context, name, value string, components []string) error {
+	before, _, err := o.grants(ctx, name)
+	if err != nil {
+		return err
+	}
+	return o.src.SetNamed(ctx, name, value, slices.Concat(before, components), "local")
+}
+
+// allow gives the value that a secret has to more components.
+func (o ownSecrets) allow(ctx context.Context, name string, components []string) error {
+	before, known, err := o.grants(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !known || len(before) == 0 {
+		return core.Errorf(core.ReasonInvalidRequest, "the secret %s has no value on this machine; set one with: %s", name, setCommand(name, components))
+	}
+	value, err := o.src.Named(ctx, name, before[0])
+	if err != nil {
+		return err
+	}
+	return o.set(ctx, name, value, components)
+}
+
+// lacking says what to do when some of the components do not get a secret.
+func (o ownSecrets) lacking(ctx context.Context, name string, components []string) (string, error) {
+	granted, known, err := o.grants(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	without := slices.DeleteFunc(slices.Clone(components), func(c string) bool { return slices.Contains(granted, c) })
+	switch {
+	case len(without) == 0:
+		return "", nil
+	case !known:
+		return fmt.Sprintf("%s, for %s: %s", name, list(without), setCommand(name, without)), nil
+	}
+	return fmt.Sprintf("%s has a value, but not for %s: %s", name, list(without), allowCommand(name, without)), nil
 }
 
 // secrets are the generated values of one environment and the person's own.
@@ -238,12 +330,18 @@ type secrets struct {
 	own core.SecretSource
 }
 
-func setCommand(name string) string { return "bento local secret set " + name }
+func setCommand(name string, components []string) string {
+	return "bento local secret set " + name + " " + strings.Join(components, " ")
+}
+
+func allowCommand(name string, components []string) string {
+	return "bento local secret allow " + name + " " + strings.Join(components, " ")
+}
 
 func (s secrets) Named(ctx context.Context, name, component string) (string, error) {
-	v, err := s.own.Named(ctx, name, anyComponent)
+	v, err := s.own.Named(ctx, name, component)
 	if core.IsReason(err, core.ReasonSecretMissing) {
-		err := core.Errorf(core.ReasonSecretMissing, "%s needs the secret %s, which has no value on this machine; set one with: %s", component, name, setCommand(name))
+		err := core.Errorf(core.ReasonSecretMissing, "%s needs the secret %s, which has no value for it on this machine; set one with: %s", component, name, setCommand(name, []string{component}))
 		err.Component = component
 		return "", err
 	}
@@ -272,3 +370,5 @@ func hash(parts ...string) string {
 // environments of the same name, in two config directories, must not take each
 // other's containers for their own.
 func randomID() string { return strings.ToLower(rand.Text()[:8]) }
+
+func newHost(env string) core.HostID { return core.HostID(env + "-" + randomID()) }

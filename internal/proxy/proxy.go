@@ -41,11 +41,18 @@ type Store interface {
 	Subscribe(ctx context.Context) <-chan core.Event
 }
 
+// Authenticator also tells credentials of Bento itself apart from those of the
+// platform, which every environment receives from its visitors.
+type Authenticator interface {
+	core.Authenticator
+	AuthenticateBento(r *http.Request) (core.Identity, bool, error)
+}
+
 type Deps struct {
 	Config *config.Config
 	Store  Store
 	Pool   core.RunnerPool
-	Auth   core.Authenticator
+	Auth   Authenticator
 	// Control serves the control hostname; api.New builds it.
 	Control http.Handler
 	// Start is Operations.Start, for the button on the page of a stopped environment.

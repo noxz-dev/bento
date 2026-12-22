@@ -3,11 +3,13 @@ package catalog_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"bento/internal/catalog"
 	"bento/internal/core"
@@ -154,6 +156,61 @@ func TestLoaderErrors(t *testing.T) {
 	p.down = true
 	if _, err := l.Load(t.Context(), "shop", "unseen", "unseen"); !core.IsReason(err, core.ReasonGitUnavailable) {
 		t.Errorf("host down: %v", err)
+	}
+}
+
+// The files of a branch are untrusted: none may stop the control process or fill
+// its database.
+func TestLoaderRefusesHugeFiles(t *testing.T) {
+	const size = 2 << 20
+	for name, files := range map[string]map[string]string{
+		"the nginx config conf/nginx.conf": {"conf/nginx.conf": strings.Repeat("a{", size/2)},
+		".bento/api.yaml":                  {".bento/api.yaml": "image: x\nconfig: { A: " + strings.Repeat("a", size) + " }"},
+		".env.schema":                      {".env.schema": "A=\"" + strings.Repeat("x\n", size/2)},
+	} {
+		l, p := newLoader(t, map[core.Commit]map[string]string{"branch": files})
+		for range 2 {
+			if _, err := l.Load(t.Context(), "shop", "branch", ""); !core.IsReason(err, core.ReasonCatalogInvalid) || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "96 KiB") {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		if p.reads > 4 {
+			t.Errorf("%s: read %d times", name, p.reads)
+		}
+		for key, raw := range l.Store.(*fakeStore).cache {
+			if len(raw) > 200<<10 {
+				t.Errorf("%s: %s stores %d bytes", name, key, len(raw))
+			}
+		}
+	}
+}
+
+// Each file is as large as the loader permits and as hard to read as possible.
+func TestHardFilesAreReadQuickly(t *testing.T) {
+	const size = 96 << 10
+	bomb := "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n"
+	for i := range 9 {
+		bomb += fmt.Sprintf("a%d: &a%d [%s]\n", i+1, i+1, strings.TrimSuffix(strings.Repeat(fmt.Sprintf("*a%d, ", i), 10), ", "))
+	}
+	start := time.Now()
+	for name, raw := range map[string]string{
+		"bomb": bomb, "flow": strings.Repeat("[", size), "maps": strings.Repeat("{a: ", size/4), "dashes": strings.Repeat("- ", size/2),
+		"anchors": strings.Repeat("&a [", size/4), "comments": strings.Repeat("#\n", size/2), "itself": "a: &a [*a]",
+	} {
+		if _, err := catalog.ParseDescriptor("api", []byte(raw)); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	for name, raw := range map[string]string{
+		"open quote": "A=\"" + strings.Repeat("\n", size), "open call": "A=f(" + strings.Repeat("\n", size), "decorators": "# " + strings.Repeat("@a ", size/3),
+	} {
+		_, err := catalog.ParseEnvSchema([]byte(raw))
+		if strings.HasPrefix(name, "open") != (err != nil) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("reading took %v", took)
 	}
 }
 

@@ -118,15 +118,21 @@ func (s *server) routes(mux *http.ServeMux) {
 	})
 
 	if s.Local != nil {
-		s.handle(mux, "GET /local/bundle", caller, func(_ core.Identity, r *http.Request) (any, error) {
+		s.handle(mux, "GET /local/bundle", caller, func(actor core.Identity, r *http.Request) (any, error) {
 			q := query(r, "from")
 			from := q.str("from")
 			if q.err != nil {
 				return nil, q.err
 			}
+			if err := s.Preview(actor); err != nil {
+				return nil, err
+			}
 			return result(s.Local.Bundle(r.Context(), from))
 		})
-		s.handle(mux, "POST /local/test-token", caller, func(_ core.Identity, r *http.Request) (any, error) {
+		s.handle(mux, "POST /local/test-token", caller, func(actor core.Identity, r *http.Request) (any, error) {
+			if err := s.Preview(actor); err != nil {
+				return nil, err
+			}
 			return result(s.Local.TestToken(r.Context()))
 		})
 	}

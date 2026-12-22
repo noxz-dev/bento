@@ -192,6 +192,17 @@ func TestDestructiveCommandsNeedAnAnswer(t *testing.T) {
 	}
 }
 
+func TestRollbackAsksWithTheServersReason(t *testing.T) {
+	f := setup(t)
+	f.ops.Set("Rollback", core.Errorf(core.ReasonConfirmNeeded, "the plan deletes the data of postgres"))
+	f.app.Interactive, f.app.In = true, strings.NewReader("n\n")
+	f.run(1, "rollback", "shop", "3")
+	contains(t, f.out.String()+f.err.String(), "the plan deletes the data of postgres. Roll back?", "Nothing was changed.")
+	if n := len(f.ops.Calls("Rollback")); n != 1 {
+		t.Errorf("%d calls after a no", n)
+	}
+}
+
 func TestExitCodes(t *testing.T) {
 	f := setup(t)
 	f.run(2, "nonsense")

@@ -172,6 +172,9 @@ The platform project has two networks.
 - The limits: this stops connections, not single packets. A server can still send a packet that needs no answer to the local network, and on Linux it reaches the host itself through the bridge address, so services on the host need their own firewall or sign-in. Shared services keep their way out. External servers are the operator's.
 - The drivers close the same door in the server. ClickHouse tenants get no `SOURCES` and no `CREATE DICTIONARY`, and only table engines that stay on the server. Engine grants count only when `access_control_improvements.table_engines_require_grant` is on. Bento starts its managed server with it; whoever runs an external one has to set it. Needs ClickHouse 24 or newer.
 - PostgreSQL: statements of the admin run with `search_path = pg_catalog, pg_temp`, sent as a startup parameter, because a tenant can put functions into `public` of its own database and set defaults for it.
+- A new PostgreSQL database belongs to the admin until it is finished: created with `ALLOW_CONNECTIONS false`, rights of `PUBLIC` revoked, extensions installed, and only then given to its tenant. An interrupted creation is recognised by the owner and continues. Extensions are installed in that window only. When the catalog adds one later, an existing database is refused with `data_reset_required`; a data reset installs it.
+- A managed PostgreSQL has 1000 connections, 10 of them for the admin, and a role gets 50. `command` in the catalog can change the first two. An external server needs about 50 connections for each environment that runs at the same time.
+- The admin sends a SCRAM verifier instead of a password, so `log_statement` shows none.
 
 ## Gate
 
@@ -187,7 +190,7 @@ type Config struct {
 }
 type Target struct { Service string; Port int }
 type Forward struct { Name string; Port int; Upstream string; Private bool } // Upstream host:port; Private allows private addresses
-type Shared struct { Name string; Port int; Upstream string }                // Upstream is a URL
+type Shared struct { Name string; Port int; Upstream string; Refuse []string } // Upstream is a URL; Refuse are paths for the control service only
 type Allow struct { Host string; Port int; Private bool }
 ```
 
@@ -205,7 +208,8 @@ type Allow struct { Host string; Port int; Private bool }
 - If the control connection drops during `apply` or `run_job`, the runner finishes the work. The repeated call finds it done. Job results are kept on disk for 24 hours by run ID.
 - `bento runner join` exchanges a one-time token at `POST /runner/v1/join` for a host token.
 - Whether a host may run the shared servers is decided by its join token (`bento token create runner <name> --platform`) and stored with the host token. `bento runner join --platform` has to say the same. A `hello` or heartbeat that claims another role is refused.
-- What a program printed travels in `core.Error.Output`, apart from the message. Branch code controls it. It is redacted, `Error()` leaves it out, and every surface marks it as printed by a program: MCP puts it into a frame that says it is data, the CLI and the dashboard set it apart.
+- Every container gets all `bento.*` labels the runner reads from the renderer, empty when unused, because an image can bring labels of its own. Empty means absent.
+- What a program printed travels in `core.Error.Output`, apart from the message. Branch code controls it. It is redacted, `Error()` leaves it out, and every surface marks it as printed by a program: MCP puts it into a frame that says it is data, the CLI and the dashboard set it apart. MCP frames the messages of `catalog_invalid` and `sandbox_violation` as well, because they quote files of a branch.
 - `core.Value.Pieces` are parts of a value that are secret by themselves, such as the password in a URL. The redactor removes them like the value; pieces shorter than 8 characters are ignored.
 - Version rule: same major.minor, or the minor before. `dev` accepts anything.
 
@@ -240,6 +244,7 @@ Outside the base path: `/healthz`, `/readyz`, `/metrics`, `/mcp`, `/auth/*`, `/r
 ## Edge proxy
 
 - Environments are sibling sites under one domain, so `SameSite` does not keep the page of one from sending requests to another with the visitor's cookies. A request that can change something, or that opens a WebSocket, needs an `Origin` of the same environment. Without `Origin`, `Sec-Fetch-Site` must be missing, `same-origin` or `none`. A bearer token replaces the check, because a page cannot send one to another site unasked. An environment therefore cannot accept a form or a WebSocket from a page of another site.
+- The start button of a stopped environment accepts only a session or token of Bento itself. Every environment sees what its visitors send to the shared authentication service, and could use that on another environment.
 - Only WebSockets become tunnels. The proxy drops every other `Upgrade` header, and a service that answers 101 anyway gives a 502.
 
 ## Shared authentication service
@@ -289,6 +294,12 @@ Both calls have the same answers:
 | 401, 403 or a redirect | Nobody. For `redeem`: the ticket is unknown, used, expired or issued for another address |
 | anything else | The service is down |
 
+**What environments can reach.** The gate forwards every path of a shared service except `env_hook` and `redeem`, which only the control service may call: `gate.Shared.Refuse`, with everything below them. The gate sets `X-Bento-Environment` itself on every request and drops what the caller sent.
+
+That holds only on the way over `needs.shared`. A descriptor in a repository may therefore not list an egress host, also not by a wildcard, that covers the `url` or `sign_in` host of a shared service or the address of the shared servers. An admin can still allow such a host, in the central catalog or with `bento egress allow`. The check compares names: another name for the same address passes, and so does everybody who reaches the service without a gate, such as local mode. A service that can be reached from outside the platform network therefore has to protect `env_hook` and `test_token` itself, for example by accepting them on an internal address only or behind a secret in its ingress. `X-Bento-Environment` is no proof there. `redeem` protects itself, because it takes nothing but a ticket.
+
+`test_token` stays open, because test jobs fetch their token there. So the code of a branch can always get the test token of its own environment. The service has to issue it for the environment named in `X-Bento-Environment` and accept it for that environment only. For local mode Bento asks under the name `~local`, which no environment can have. Only a signed-in person gets such a token, and the service has to accept it under every name, because it does not know the environments on people's machines.
+
 `examples/shop/auth` is an implementation with tests.
 
 ## Local mode
@@ -299,16 +310,16 @@ Both calls have the same answers:
 | --- | --- | --- |
 | `core.Provider` | Azure DevOps | `provider/checkout`: working copies on disk. A working copy with changes gets a pseudo commit, the hash of its content. Every other repository answers from the bundle |
 | `core.Registry` | registry client | `local.Images`: the IDs of the images that `up` built from the checkouts, and the digests in the bundle. It asks nobody; Docker pulls with the person's login |
-| `core.Store`, `BlobStore`, `SecretSource` | data directory | the same implementations below the person's config directory; named secrets come from `bento local secret set` |
+| `core.Store`, `BlobStore`, `SecretSource` | data directory | the same implementations below the person's config directory; named secrets come from `bento local secret set <name> <component>...`, and only the named components get them |
 | runner transport | WebSocket | `net.Pipe` with the same protocol |
 
-- **Bundle.** `GET /api/v1/local/bundle?from=<env>` returns the central catalog, the effective limits, the verified baseline with descriptors and digests (or the revision of `from`), the registry and nginx image, and the address of each shared service. `POST /api/v1/local/test-token` returns a token for the test identity. Without a server, `--catalog <file>` takes its place and the newest main images are used. The bundle is kept with the environment until `--refresh` or another `--from`. It holds a snapshot of every repository: the descriptors, the files they name, and the hashes of the migrations. The registry, limits and nginx image for `--catalog` come from a `bento.yaml` next to the file; without one, the registry is what the images have in common. The other repositories are found next to the checkout's `origin`.
+- **Bundle.** `GET /api/v1/local/bundle?from=<env>` returns the central catalog, the effective limits, the verified baseline with descriptors and digests (or the revision of `from`), the registry and nginx image, and the address of each shared service. `POST /api/v1/local/test-token` returns a token for the test identity, issued for `~local`. Without a server, `--catalog <file>` takes its place and the newest main images are used. The bundle is kept with the environment until `--refresh` or another `--from`. It holds a snapshot of every repository: the descriptors, the files they name, and the hashes of the migrations. The registry, limits and nginx image for `--catalog` come from a `bento.yaml` next to the file; without one, the registry is what the images have in common. The other repositories are found next to the checkout's `origin`.
 - **Renderer.** `render.Input.Local` renders without the gate: the project network is a normal bridge, there are no proxy variables, every dependency is dedicated, and exposed ports, health ports and server ports are published on random loopback ports. Hardening stays the same. The runner opens a stream to a published port when a project has no gate.
 - **Up.** The command does everything that needs the person: it asks the server, reads the working copies, asks for missing secrets, and runs `docker build`. Then it hands a finished description to the background process, which calls `control.Service.Arrange`. A component whose image and description did not change keeps its commit, so nothing about it is replaced.
 - **Selection.** `up api` starts the component, the services and dependencies it needs (transitively), the job stages those dependencies need, and the shared services by address.
 - **Stand-in container.** One nginx container carries the names of left-out services and of shared services. For a left-out service it answers 503 with a text and JSON naming the service and the command that starts it. For a shared service it forwards to the real address and sets `X-Bento-Environment`. It uses the nginx image the gateway needs anyway, so a Mac needs no Linux build of Bento. For the reconciler it takes the place of the gate (`reconciler.Deps.GateService`).
-- **Addresses.** `http://<expose>-<env>.localhost:<port>`, one loopback port for all local environments, no sign-in at the edge. The port serves environments only, never the API. `config.yaml` in the `local` folder of the config directory can set `port`, `prefix` and `network_pool`.
-- **Process.** `up` starts `bento local daemon` when none runs, talks to it over a Unix socket in the config directory (or in a private folder below `/tmp`, when that path is too long for a socket) with the ordinary HTTP API, and the daemon ends when the last environment is removed. A crash leaves the containers running; the next command starts the daemon again on the same store.
+- **Addresses.** `http://<expose>-<env>.localhost:<port>`, one loopback port for all local environments, no sign-in at the edge. The port serves environments only, never the API. While another program has the port, a different one is used until the next start, with a warning. `config.yaml` in the `local` folder of the config directory can set `port`, `prefix` and `network_pool`.
+- **Process.** `up` starts `bento local daemon` when none runs, talks to it over a Unix socket in the config directory (or in a private folder below `/tmp`, when that path is too long for a socket) with the ordinary HTTP API, and the daemon ends when the last environment is removed. A crash leaves the containers running; the next command starts the daemon again on the same store. `up`, `rm` and the clean-up of old images hold one lock per environment. A runner that ends, because Docker does not answer, starts again by itself. All local environments are on one Docker; `up` refuses another one, and replaces a daemon that was started with other Docker settings. `rm` works without a readable description, from the store of the environment. It removes the images whose IDs `up` wrote down and the tags below `bento-local/<env>/`, and no image that has another name.
 - **Agents.** `bento mcp --local` serves the tools that make sense on one machine: list_components, list_environments, start_environment, get_environment, read_logs, run_job, redeploy, reset_data, destroy_environment.
 
 ## Reconciler

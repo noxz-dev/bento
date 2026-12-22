@@ -3,8 +3,10 @@ package local
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"path"
 	"path/filepath"
@@ -13,12 +15,16 @@ import (
 	"strings"
 
 	"bento/internal/core"
+	"bento/internal/provider/checkout"
 	"bento/internal/runner"
 )
 
 // imageLabel marks the images that local mode built, with the host name of the
-// environment they belong to. Nothing without it is ever removed.
+// environment they belong to, for people who look at their images. An image that
+// somebody builds on top of one has it too, so nothing is removed by it.
 const imageLabel = "bento.local"
+
+func tagPrefix(env string) string { return "bento-local/" + env + "/" }
 
 func output(ctx context.Context, d runner.Docker, args ...string) (string, error) {
 	var out bytes.Buffer
@@ -37,6 +43,23 @@ func checkDocker(ctx context.Context, d runner.Docker) error {
 	return nil
 }
 
+// endpoint is one Docker, told from another by either of its names: the ID is new
+// after a reset, and one Docker can have several addresses.
+type endpoint struct {
+	ID   string `json:"id,omitempty"`
+	Host string `json:"host,omitempty"`
+}
+
+func endpointOf(ctx context.Context, d runner.Docker) (endpoint, error) {
+	var p endpoint
+	var err, noHost error
+	p.Host, noHost = output(ctx, d, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	p.ID, err = output(ctx, d, "info", "--format", "{{.ID}}")
+	return p, errors.Join(noHost, err)
+}
+
+func (p endpoint) same(q endpoint) bool { return p.ID == q.ID || p.Host == q.Host }
+
 func dockerMemory(ctx context.Context, d runner.Docker) int64 {
 	raw, err := output(ctx, d, "info", "--format", "{{.MemTotal}}")
 	if err != nil {
@@ -51,6 +74,13 @@ func build(ctx context.Context, d runner.Docker, progress io.Writer, host core.H
 	inside := func(what, p string) (string, error) {
 		if p = path.Clean(p); path.IsAbs(p) || p == ".." || strings.HasPrefix(p, "../") {
 			return "", core.Errorf(core.ReasonCatalogInvalid, "build.%s %q must be a path inside the repository", what, p)
+		}
+		real, err := checkout.Resolve(dir, p)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) { // Docker says best what is missing
+			return "", core.Wrap(core.ReasonCatalogInvalid, err, "build.%s %q", what, p)
+		}
+		if err == nil && !filepath.IsLocal(real) {
+			return "", core.Errorf(core.ReasonCatalogInvalid, "build.%s %q is or goes through a link out of the repository %s; Bento builds only from files inside it", what, p, dir)
 		}
 		return filepath.Join(dir, filepath.FromSlash(p)), nil
 	}
@@ -91,23 +121,40 @@ func build(ctx context.Context, d runner.Docker, progress io.Writer, host core.H
 	return core.Digest(id), nil
 }
 
-// removeImages deletes the images built for one environment, except keep. One
-// that a container still uses stays, and goes the next time.
-func removeImages(ctx context.Context, d runner.Docker, host core.HostID, keep map[core.Digest]bool) error {
-	raw, err := output(ctx, d, "image", "ls", "--all", "--quiet", "--no-trunc", "--filter", "label="+imageLabel+"="+string(host))
+// removeImages deletes images that were built for an environment, except keep:
+// the ones in built, and whatever has a tag of the environment. An image that the
+// person gave a name of their own stays. left are the ones that Docker still
+// needs, with the reasons in err.
+func removeImages(ctx context.Context, d runner.Docker, env string, built []core.Digest, keep map[core.Digest]bool) (left []core.Digest, err error) {
+	raw, err := output(ctx, d, "image", "ls", "--all", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}")
 	if err != nil {
-		return fmt.Errorf("list the built images: %w", err)
+		return built, fmt.Errorf("list the images: %w", err)
 	}
-	ids := slices.Compact(slices.Sorted(strings.FieldsSeq(raw)))
-	ids = slices.DeleteFunc(ids, func(id string) bool { return keep[core.Digest(id)] })
-	for _, id := range ids {
-		args := []string{"image", "rm", id}
-		if keep == nil {
-			args = []string{"image", "rm", "--force", id} // it may have two names
-		}
-		if _, err := output(ctx, d, args...); err != nil && keep == nil {
-			return fmt.Errorf("remove the built image %s: %w", id, err)
+	ours, theirs := map[core.Digest][]string{}, map[core.Digest]bool{}
+	for line := range strings.Lines(raw) {
+		id, tag, _ := strings.Cut(strings.TrimSpace(line), " ")
+		switch id := core.Digest(id); {
+		case strings.HasPrefix(tag, tagPrefix(env)) && !strings.HasSuffix(tag, ":<none>"):
+			ours[id] = append(ours[id], tag)
+		case !strings.HasSuffix(tag, ":<none>"):
+			theirs[id] = true
+		case slices.Contains(built, id) && ours[id] == nil:
+			ours[id] = []string{} // there, without a name
 		}
 	}
-	return nil
+	for _, id := range slices.Sorted(maps.Keys(ours)) {
+		if keep[id] {
+			continue
+		}
+		names := ours[id]
+		if len(names) == 0 && !theirs[id] {
+			names = []string{string(id)}
+		}
+		for _, name := range names {
+			if _, problem := output(ctx, d, "image", "rm", name); problem != nil {
+				left, err = append(left, id), errors.Join(err, fmt.Errorf("remove the built image %s: %w", name, problem))
+			}
+		}
+	}
+	return slices.Compact(left), err
 }

@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +15,11 @@ type NginxDirective struct {
 	Block []NginxDirective
 	Line  int
 }
+
+// maxNginxDepth is far above what nginx itself has a use for.
+const maxNginxDepth = 64
+
+var errNginxDepth = fmt.Errorf("blocks may be nested %d levels deep at most", maxNginxDepth)
 
 // ParseNginx splits a config into directives. It knows the syntax, not the
 // meaning. With an error it returns what it could read.
@@ -45,15 +51,20 @@ func (p *nginxParser) block(depth int) []NginxDirective {
 		switch {
 		case !ok:
 			if depth > 0 {
-				p.fail("a closing } is missing")
+				p.fail(errors.New("a closing } is missing"))
 			} else if len(cur) > 0 {
-				p.fail("the last directive has no ;")
+				p.fail(errors.New("the last directive has no ;"))
 			}
 			flush(nil)
 			return out
 		case punct == ';':
 			flush(nil)
 		case punct == '{':
+			if depth == maxNginxDepth {
+				p.fail(errNginxDepth)
+				p.pos = len(p.src)
+				return out
+			}
 			body := p.block(depth + 1)
 			if body == nil {
 				body = []NginxDirective{}
@@ -61,7 +72,7 @@ func (p *nginxParser) block(depth int) []NginxDirective {
 			flush(body)
 		case punct == '}':
 			if depth == 0 {
-				p.fail("a } has no {")
+				p.fail(errors.New("a } has no {"))
 				continue
 			}
 			flush(nil)
@@ -75,9 +86,9 @@ func (p *nginxParser) block(depth int) []NginxDirective {
 	}
 }
 
-func (p *nginxParser) fail(msg string) {
+func (p *nginxParser) fail(err error) {
 	if p.err == nil {
-		p.err = errors.New("nginx config line " + strconv.Itoa(p.line) + ": " + msg)
+		p.err = fmt.Errorf("nginx config line %d: %w", p.line, err)
 	}
 }
 
@@ -109,7 +120,7 @@ func (p *nginxParser) token() (word string, punct byte, ok bool) {
 				b.WriteByte(p.src[p.pos])
 			}
 			if p.pos >= len(p.src) {
-				p.fail("a quote is not closed")
+				p.fail(errors.New("a quote is not closed"))
 			}
 			p.pos++
 			return b.String(), 0, true
@@ -142,7 +153,9 @@ func WalkNginx(ds []NginxDirective, fn func(d NginxDirective, parents []string))
 	walk = func(ds []NginxDirective, parents []string) {
 		for _, d := range ds {
 			fn(d, parents)
-			walk(d.Block, append(slices.Clone(parents), d.Name))
+			if len(d.Block) > 0 {
+				walk(d.Block, append(slices.Clip(parents), d.Name))
+			}
 		}
 	}
 	walk(ds, nil)

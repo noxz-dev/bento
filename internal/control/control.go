@@ -67,7 +67,7 @@ type Service struct {
 	egress chan struct{} // held while the list of allowed calls is changed
 
 	mu     sync.Mutex
-	limits map[string]*rate.Limiter // changes per minute, by identity
+	limits map[string]*rate.Limiter // changes and dry runs per minute, by who they count for
 	tokens map[string]core.Login    // test tokens by service and environment
 }
 

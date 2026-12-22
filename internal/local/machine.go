@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,6 +31,9 @@ type machine struct {
 	app  *cli.App
 	// progress receives the output of docker build.
 	progress io.Writer
+	// patience bounds the wait for another command; 0 waits until it is done.
+	patience time.Duration
+	said     sync.Map // warnings
 }
 
 func newMachine(app *cli.App) *machine {
@@ -62,7 +66,7 @@ func (m *machine) dial(ctx context.Context) (net.Conn, error) {
 	if len(names) == 0 {
 		return nil, core.Errorf(core.ReasonNotFound, "there is no local environment; bento local up in a checkout creates one")
 	}
-	if err := m.ensure(ctx); err != nil {
+	if err := m.ensure(ctx, endpoint{}); err != nil {
 		return nil, err
 	}
 	return m.connect(ctx)
@@ -111,20 +115,28 @@ func (m *machine) status(ctx context.Context) (status, error) {
 	return s, m.ask(ctx, http.MethodGet, "/local/status", nil, &s)
 }
 
-// ensure makes sure that a background process of this build runs. The
-// containers do not notice when an older one is replaced.
-func (m *machine) ensure(ctx context.Context) error {
+// ensure makes sure that a background process of this build runs, and works with
+// the Docker at, unless that is empty. It has the Docker settings of the command
+// that started it. The containers do not notice when it is replaced.
+func (m *machine) ensure(ctx context.Context, at endpoint) error {
 	release, err := m.home.lock(ctx, "start.lock", true)
 	if err != nil {
 		return err
 	}
 	defer release()
 	if now, err := m.status(ctx); err == nil {
-		if now.Build == buildID() {
+		var its endpoint
+		if now.Build == buildID() && at != its {
+			if err := m.ask(ctx, http.MethodGet, "/local/docker", nil, &its); err != nil {
+				return err
+			}
+		}
+		if now.Build == buildID() && its.same(at) {
+			m.tellPort(now)
 			return nil
 		}
 		if err := m.ask(ctx, http.MethodPost, "/local/stop", nil, nil); err != nil {
-			return fmt.Errorf("replace the older background process: %w", err)
+			return fmt.Errorf("replace the background process: %w", err)
 		}
 	}
 	// One that ends or has just started holds the lock. Only the first case frees it.
@@ -158,7 +170,8 @@ func (m *machine) ensure(ctx context.Context) error {
 	go func() { ended <- cmd.Wait() }()
 	deadline := time.After(startTime)
 	for {
-		if _, err := m.status(ctx); err == nil {
+		if now, err := m.status(ctx); err == nil {
+			m.tellPort(now)
 			return nil
 		}
 		select {
@@ -175,11 +188,17 @@ func (m *machine) ensure(ctx context.Context) error {
 	}
 }
 
+func (m *machine) tellPort(now status) {
+	if now.Usual != now.Port {
+		m.warn("Another program uses port %d, so the addresses have port %d until the background process starts again. A sign-in service may know only the usual ones.", now.Usual, now.Port)
+	}
+}
+
 // put hands a description to the background process.
 func (m *machine) put(ctx context.Context, s Spec) (core.ChangeResult, error) {
 	var res core.ChangeResult
 	for try := 0; ; try++ {
-		if err := m.ensure(ctx); err != nil {
+		if err := m.ensure(ctx, s.Docker); err != nil {
 			return res, err
 		}
 		err := m.ask(ctx, http.MethodPut, "/local/environments/"+url.PathEscape(s.Name), s, &res)

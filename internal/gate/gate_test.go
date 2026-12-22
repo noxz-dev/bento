@@ -404,12 +404,76 @@ func TestSharedServices(t *testing.T) {
 	}
 }
 
+// The service behind may read a path more loosely than the gate, and trusts the
+// environment header on these paths.
+func TestPathsOnlyControlMayCall(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, r.RequestURI)
+		if r.Header.Get("Upgrade") == "h2c" || r.Header.Get("X-Original-Url") != "" || r.Header.Get("X-Rewrite-Url") != "" {
+			t.Errorf("%s arrived with %v", r.RequestURI, r.Header)
+		}
+	}))
+	defer up.Close()
+	w := start(t, Config{Env: "login", Shared: []Shared{
+		{Name: "auth", Port: 4000, Upstream: up.URL + "/base", Refuse: []string{"/Bento/env-hook", "/redeem/"}},
+		{Name: "mail", Port: 4000, Upstream: up.URL},
+	}}, nil, nil)
+	call := func(host, target string, header ...string) (code int, arrived bool) {
+		t.Helper()
+		mu.Lock()
+		got = nil
+		mu.Unlock()
+		c := w.conn(4000)
+		c.SetDeadline(time.Now().Add(10 * time.Second))
+		fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Length: 0\r\n%s\r\n", target, host, strings.Join(append(header, ""), "\r\n"))
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+		c.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		return resp.StatusCode, len(got) > 0
+	}
+	for _, target := range []string{
+		"/bento/env-hook", "/bento/env-hook?a=b", "/bento/env-hook/", "/bento/env-hook/x", "/bento/env-hook.json", "/redeem", "/REDEEM",
+		"/BENTO/Env-Hook", "/bento/%65nv-hook", "/bento%2fenv-hook", "/bento%2Fenv-hook", "/bento/%2565nv-hook", "/bento%252fenv-hook",
+		"//bento/env-hook", "/bento//env-hook", "/bento/./env-hook", "/x/../bento/env-hook", "/x/%2e%2e/bento/env-hook", "/x/..%2fbento/env-hook",
+		"/../base/bento/env-hook", "/bento/env-hook//..", "/bento/env-hook/x/..",
+		"/bento\\env-hook", "/bento%5cenv-hook", "/x/..;/bento/env-hook", "/bento;v=1/env-hook", "/bento/env-hook;v=1", "/bento/env-hook%3b",
+		"/bento/env-hook%3fx", "/bento/env-hook%23x", "/bento/env-hook%00", "/bento/env-hook%20", "/bento/env-hook%0a", "/bento%c0%afenv-hook",
+		"http://auth/bento/env-hook", "http://auth//bento/env-hook", "x:/bento/env-hook", "x:bento/env-hook", "/\u212a/../redeem", "/bento/env-hoo\u212a",
+	} {
+		if code, arrived := call("auth", target); arrived || code != http.StatusForbidden && code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, arrived %v", target, code, arrived)
+		}
+	}
+	for _, target := range []string{
+		"/", "/bento", "/bento/env-hooks", "/bento/sign-in?next=/bento/env-hook", "/users/a%2Fb", "/x/redeem", "/files/a;v=1", "/a//b", "/100%25", "/caf%C3%A9",
+	} {
+		if code, arrived := call("auth", target); !arrived || code != http.StatusOK {
+			t.Errorf("%s: status %d, arrived %v", target, code, arrived)
+		}
+	}
+	if code, arrived := call("mail", "/x/../bento/env-hook"); !arrived || code != http.StatusOK {
+		t.Errorf("a service that refuses nothing: status %d, arrived %v", code, arrived)
+	}
+	// Other ways to name a path, or to get behind the gate with a raw connection.
+	call("auth", "/", "X-Original-URL: /bento/env-hook", "X-Rewrite-URL: /bento/env-hook")
+	call("auth", "/", "Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c", "HTTP2-Settings: AAMAAABkAAQAAP__")
+}
+
 func TestConfigErrors(t *testing.T) {
 	for name, cfg := range map[string]Config{
-		"two uses of one port":     {Forwards: []Forward{{Name: "a", Port: 5432, Upstream: "a:1"}, {Name: "b", Port: 5432, Upstream: "b:1"}}},
-		"a port the gate uses":     {Forwards: []Forward{{Name: "a", Port: ProxyPort, Upstream: "a:1"}}},
-		"an upstream with no port": {Forwards: []Forward{{Name: "a", Port: 1, Upstream: "a"}}},
-		"a shared service URL":     {Shared: []Shared{{Name: "a", Port: 1, Upstream: "a:1"}}},
+		"two uses of one port":        {Forwards: []Forward{{Name: "a", Port: 5432, Upstream: "a:1"}, {Name: "b", Port: 5432, Upstream: "b:1"}}},
+		"a port the gate uses":        {Forwards: []Forward{{Name: "a", Port: ProxyPort, Upstream: "a:1"}}},
+		"an upstream with no port":    {Forwards: []Forward{{Name: "a", Port: 1, Upstream: "a"}}},
+		"a shared service URL":        {Shared: []Shared{{Name: "a", Port: 1, Upstream: "a:1"}}},
+		"a path that has no one form": {Shared: []Shared{{Name: "a", Port: 1, Upstream: "http://a:1", Refuse: []string{"/x/../hook"}}}},
 	} {
 		if err := Run(t.Context(), cfg); err == nil {
 			t.Errorf("%s was accepted", name)

@@ -19,7 +19,8 @@ import (
 //   - Only names of this installation's prefix plus an ID count, and the runner's label has to agree.
 //   - An orphan is removed only an hour after the sweep saw it first.
 //   - For a day after a restore, or after a start without any state, it only reports.
-//     The day counts from when every shared server answers.
+//     The day counts from when every shared server answers. What a host brings back
+//     after that day, within a day of its own, needs an admin.
 //   - More than three environments in one run, or one that is in doubt, halt it until an admin confirms.
 //
 // In doubt is an ID that the store has no record of at all, not even of a
@@ -39,6 +40,9 @@ type sweepState struct {
 	// Lost: the store began without any state or was restored, so there may be
 	// environments, and hosts that run them, which it does not know.
 	Lost bool `json:"lost,omitempty"`
+	// Late is, for each host since the store was lost, until when it may still
+	// show something from before.
+	Late map[string]time.Time `json:"late,omitempty"`
 	// Seen is when each orphaned resource was seen first.
 	Seen map[string]time.Time `json:"seen"`
 	// Halted lists the environments an admin has to confirm.
@@ -79,7 +83,7 @@ func MarkRestored(ctx context.Context, s core.Store) error {
 	if err != nil {
 		return err
 	}
-	st.ReportUntil, st.Lost = time.Now().Add(reportOnly), true
+	st.ReportUntil, st.Lost, st.Late = time.Now().Add(reportOnly), true, nil
 	if err := save(ctx, s, sweepKey, st); err != nil {
 		return err
 	}
@@ -153,6 +157,11 @@ func (h *Hygiene) sweep(ctx context.Context, confirmedBy *core.Identity) (core.S
 		return core.SweepReport{}, err
 	}
 	st.remember(orphans, silent, now)
+	hosts, err := h.Store.Hosts(ctx)
+	if err != nil {
+		return core.SweepReport{}, err
+	}
+	st.expect(hosts, silent, now)
 	// What a silent server holds would look new once it is back, so the day of
 	// reports only counts from when every server answers.
 	if now.Before(st.ReportUntil) && slices.ContainsFunc(slices.Collect(maps.Keys(silent)), func(p string) bool { return strings.HasPrefix(p, "server ") }) {
@@ -162,10 +171,7 @@ func (h *Hygiene) sweep(ctx context.Context, confirmedBy *core.Identity) (core.S
 	report := core.SweepReport{At: now, Orphans: []string{}, Removed: []string{}, ReportOnly: now.Before(st.ReportUntil)}
 	var due []orphan
 	doubts := map[core.EnvID]string{}
-	away, err := h.away(ctx, silent, now)
-	if err != nil {
-		return core.SweepReport{}, err
-	}
+	away := away(hosts, silent, now)
 	for _, o := range orphans {
 		for _, r := range o.resources {
 			report.Orphans = append(report.Orphans, r.String())
@@ -264,7 +270,7 @@ func (h *Hygiene) inventory(ctx context.Context) (found []resource, silent map[s
 		return nil, nil, err
 	}
 	for _, host := range hosts {
-		place := "host " + string(host.ID)
+		place := placeOf(host.ID)
 		r, ok := h.Pool.Runner(host.ID)
 		if !ok {
 			silent[place] = true // the alert for silent runners tells operators
@@ -398,21 +404,38 @@ func (st *sweepState) remember(orphans []orphan, silent map[string]bool, now tim
 
 // away names a silent host that nobody has heard of for so long that waiting for
 // it has no end in sight.
-func (h *Hygiene) away(ctx context.Context, silent map[string]bool, now time.Time) (string, error) {
-	hosts, err := h.Store.Hosts(ctx)
-	if err != nil {
-		return "", err
-	}
+func away(hosts []core.Host, silent map[string]bool, now time.Time) string {
 	name := ""
 	for _, host := range hosts {
-		if silent["host "+string(host.ID)] {
+		if silent[placeOf(host.ID)] {
 			if now.Sub(host.LastHeartbeat) < silentWait {
-				return "", nil // this one may still tell
+				return "" // this one may still tell
 			}
 			name = string(host.ID)
 		}
 	}
-	return name, nil
+	return name
+}
+
+func placeOf(id core.HostID) string { return "host " + string(id) }
+
+// expect gives every host a day, counted from when it answers, to show what the
+// lost store does not know. Only what that host holds waits for it, so one that
+// is gone for good blocks nothing else.
+func (st *sweepState) expect(hosts []core.Host, silent map[string]bool, now time.Time) {
+	if !st.Lost {
+		return
+	}
+	late := map[string]time.Time{}
+	for _, host := range hosts {
+		place := placeOf(host.ID)
+		until, known := st.Late[place]
+		if !known || silent[place] && now.Before(until) {
+			until = now.Add(reportOnly)
+		}
+		late[place] = until
+	}
+	st.Late = late
 }
 
 // doubt looks for signs that the store is wrong about an orphan. wait means
@@ -432,7 +455,8 @@ func (st *sweepState) doubt(o orphan, silent map[string]bool, away string) (wait
 			return true, ""
 		}
 	}
-	if st.Lost && o.oldest.Before(st.ReportUntil) {
+	late := func(r resource) bool { return st.Seen[r.String()].Before(st.Late[r.place]) }
+	if st.Lost && (o.oldest.Before(st.ReportUntil) || slices.ContainsFunc(o.resources, late)) {
 		return false, "it is older than the data of this installation"
 	}
 	return false, ""

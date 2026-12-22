@@ -380,6 +380,7 @@ func (s *Service) Rollback(ctx context.Context, actor core.Identity, env string,
 	return s.on(ctx, env, change{
 		actor: actor, need: core.RoleOwner, dryRun: req.DryRun,
 		cause: core.Cause{Intent: "rollback"}, say: fmt.Sprintf("Rolled back to revision %d", number),
+		asks: fmt.Sprintf("a rollback to revision %d", number), confirmed: req.Confirm,
 		prepare: func(ctx context.Context, e core.Environment, now core.Revision) (edit, error) {
 			var err error
 			if old, err = s.Store.Revision(ctx, e.ID, number); core.IsReason(err, core.ReasonNotFound) {
@@ -416,7 +417,17 @@ func (s *Service) Rollback(ctx context.Context, actor core.Identity, env string,
 func (s *Service) layersOf(e core.Environment, old core.Revision, by core.Identity) core.Layers {
 	l := clone(e).Layers
 	l.Baseline = old.Baseline
-	l.Dependencies = map[string]core.Mode{}
+	// The data of a server that the old revision does not need stays, so its mode
+	// does too. Without it, whatever needs the server next would replace the data.
+	servers := s.Central().Dependencies
+	maps.DeleteFunc(l.Dependencies, func(name string, _ core.Mode) bool {
+		_, server := servers[name]
+		_, needed := old.Dependencies[name]
+		return !server || needed
+	})
+	if l.Dependencies == nil {
+		l.Dependencies = map[string]core.Mode{}
+	}
 	for name, m := range old.Dependencies {
 		if m == core.ModeDedicated {
 			l.Dependencies[name] = m

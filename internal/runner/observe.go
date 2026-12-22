@@ -164,7 +164,7 @@ func (r *runner) refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	list = slices.DeleteFunc(list, func(c container) bool { return c.label(labelHelper) != "" })
+	list = slices.DeleteFunc(list, container.helper)
 	present := map[string]bool{}
 	for _, c := range list {
 		present[c.short()] = true
@@ -318,7 +318,7 @@ func (r *runner) probeDue(ctx context.Context, now time.Time) {
 		}
 		rec, _ := r.projects.get(c.label(labelProject))
 		var h *core.Health
-		if c.label(labelRun) == "" {
+		if !c.job() {
 			h = rec.Services[c.label(labelService)].Health
 		}
 		list = append(list, due{c, p, h})
@@ -491,7 +491,7 @@ func (r *runner) route(env core.EnvID, service string, port int) (addr string, g
 		} else if rec, _ := r.projects.get(c.label(labelProject)); rec.Services[core.GateService].Service != "" {
 			gated = true // someone removed its container
 		}
-		if c.label(labelService) == service && c.label(labelRun) == "" && c.State.Running {
+		if c.label(labelService) == service && !c.job() && c.State.Running {
 			addr = cmp.Or(addr, c.published(port))
 		}
 	}

@@ -279,6 +279,12 @@ func TestCredentialsOfEnvironmentsDoNotOpenBento(t *testing.T) {
 			t.Errorf("%s accepted a credential of an environment: %+v %v", host, id, err)
 		}
 	}
+	req := httptest.NewRequest("GET", envA+"/", nil)
+	req.Header.Set("Authorization", "Bearer json")
+	if _, ok, err := s.AuthenticateBento(req); ok || err != nil {
+		t.Errorf("a credential of an environment counts as one of Bento: %v", err)
+	}
+	service.calls = 0
 	start := func(authorization string) {
 		t.Helper()
 		req := httptest.NewRequest("GET", control+"/auth/login", nil)

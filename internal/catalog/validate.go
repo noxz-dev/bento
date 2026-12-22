@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 	"net/url"
@@ -18,15 +19,16 @@ var PermittedCapabilities = []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", 
 
 const (
 	maxDatabaseName = 40 // with prefix and ID it stays below the 63 bytes of PostgreSQL
-	maxNginxConf    = 96 << 10
 )
 
 var (
-	databaseRE  = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
-	variableRE  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	secretRE    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]*$`)
-	mountPathRE = regexp.MustCompile(`^(/[A-Za-z0-9._@+-]+)+$`)
-	hostRE      = regexp.MustCompile(`^(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
+	databaseRE = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+	variableRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	secretRE   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]*$`)
+	// Paths that only the control service calls; the gate compares requests with them.
+	controlPathRE = regexp.MustCompile(`^(/[A-Za-z0-9._~-]+)+/?$`)
+	mountPathRE   = regexp.MustCompile(`^(/[A-Za-z0-9._@+-]+)+$`)
+	hostRE        = regexp.MustCompile(`^(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
 )
 
 // ReservedVariables are set by the renderer on every component.
@@ -154,7 +156,7 @@ func (v *validator) dependency(name string, d core.Dependency) {
 
 func (v *validator) component(name string, d core.Descriptor) {
 	central, isCentral := v.cat.Components[name]
-	fromFolder := d.Origin == core.OriginBranch || d.Origin == core.OriginMain
+	fromFolder := FromRepository(d)
 	if fromFolder && isCentral && d.Repository != "" && central.Repository != d.Repository {
 		if central.Repository == "" {
 			v.invalid(name, "the central catalog lists this name without a repository; use another name, or set repository: %s there", d.Repository)
@@ -212,6 +214,8 @@ func (v *validator) component(name string, d core.Descriptor) {
 		switch {
 		case !hostRE.MatchString(e.Host):
 			v.invalid(name, "egress host %q is not a host name; leave out the scheme and the path", e.Host)
+		case strings.HasPrefix(e.Host, "*.") && !strings.Contains(e.Host[2:], "."):
+			v.invalid(name, "egress %s covers a whole top-level domain; name at least two labels after the star, such as *.example%s", e.Host, e.Host[1:])
 		case e.TCP && e.Port == 0:
 			v.invalid(name, "egress %s: protocol tcp needs a port", e.Host)
 		case e.TCP && strings.HasPrefix(e.Host, "*."):
@@ -220,7 +224,43 @@ func (v *validator) component(name string, d core.Descriptor) {
 		if e.Port != 0 {
 			v.port(name, "egress port", e.Port)
 		}
+		if service := v.sharedAt(e.Host); service != "" && FromRepository(d) {
+			v.invalid(name, "egress %s leads to the shared service %s; list it under needs.shared instead, or ask an admin to allow the host", e.Host, service)
+		}
 	}
+}
+
+// FromRepository tells whether a branch could have written the descriptor.
+func FromRepository(d core.Descriptor) bool {
+	return d.Origin == core.OriginBranch || d.Origin == core.OriginMain
+}
+
+// Covers tells whether an egress entry for allowed, which may begin with "*.",
+// lets through calls to host.
+func Covers(allowed, host string) bool {
+	allowed, host = strings.ToLower(allowed), strings.ToLower(strings.TrimSuffix(host, "."))
+	if below, wild := strings.CutPrefix(allowed, "*"); wild {
+		return strings.HasSuffix(host, below)
+	}
+	return allowed == host
+}
+
+// sharedAt names a shared service with an address that the egress entry covers.
+// It trusts X-Bento-Environment, which only the gate sets, and only on the way
+// over needs.shared.
+func (v *validator) sharedAt(allowed string) string {
+	for _, name := range sortedKeys(v.shared) {
+		s := v.shared[name].Shared
+		if s == nil {
+			continue
+		}
+		for _, address := range []string{s.URL, s.SignIn} {
+			if u, err := url.Parse(address); err == nil && u.Host != "" && Covers(allowed, u.Hostname()) {
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 func (v *validator) image(name string, d core.Descriptor) {
@@ -235,8 +275,10 @@ func (v *validator) image(name string, d core.Descriptor) {
 		if !repoPath(d.Nginx) {
 			v.invalid(name, "nginx %q must be a path from the root of the repository", d.Nginx)
 		}
-		if len(d.NginxConf) > maxNginxConf {
-			v.invalid(name, "%s is larger than %d KiB", d.Nginx, maxNginxConf>>10)
+		if len(d.NginxConf) > maxFile {
+			v.invalid(name, "%s is larger than %d KiB", d.Nginx, maxFile>>10)
+		} else if _, err := ParseNginx(d.NginxConf); errors.Is(err, errNginxDepth) { // nginx judges the rest itself
+			v.invalid(name, "%s: %v", d.Nginx, err)
 		}
 	case d.Image == "":
 		if !external {
@@ -314,6 +356,8 @@ func (v *validator) sharedSpec(name string, d core.Descriptor) {
 	for field, p := range map[string]string{"authorize": s.Authorize, "redeem": s.Redeem, "test_token": s.TestToken, "env_hook": s.EnvHook} {
 		if p != "" && !strings.HasPrefix(p, "/") {
 			v.invalid(name, "shared.%s %q must be a path on the shared service", field, p)
+		} else if p != "" && (field == "redeem" || field == "env_hook") && (!controlPathRE.MatchString(p) || path.Clean(p) != strings.TrimSuffix(p, "/")) {
+			v.invalid(name, "shared.%s %q must be a plain path without parameters, because environments are refused there", field, p)
 		}
 	}
 }

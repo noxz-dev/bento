@@ -50,6 +50,8 @@ type Deps struct {
 	Metrics http.Handler // /metrics, for admins
 
 	Local Local // what a developer's machine asks for; nil: not offered
+	// Preview limits calls that change nothing and make Bento ask other systems.
+	Preview func(core.Identity) error
 
 	// Secure says that clients use HTTPS.
 	Secure bool

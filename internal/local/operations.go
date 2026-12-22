@@ -29,7 +29,7 @@ func (m *machine) operations() *operations {
 }
 
 func (o *operations) List(ctx context.Context, id core.Identity) ([]core.Summary, error) {
-	if names, err := o.m.home.names(); err != nil || len(names) == 0 {
+	if specs, err := o.m.specs(); err != nil || len(specs) == 0 {
 		return []core.Summary{}, err // no reason to start anything
 	}
 	return o.Client.List(ctx, id)
@@ -38,6 +38,7 @@ func (o *operations) List(ctx context.Context, id core.Identity) ([]core.Summary
 func (o *operations) Describe(ctx context.Context, id core.Identity, env string) (core.Status, error) {
 	st, err := o.Client.Describe(ctx, id, env)
 	if err == nil {
+		o.m.advise(&st)
 		o.signIn(ctx, &st)
 	}
 	return st, err
@@ -45,10 +46,24 @@ func (o *operations) Describe(ctx context.Context, id core.Identity, env string)
 
 func (o *operations) Wait(ctx context.Context, id core.Identity, env string, req core.WaitRequest) (core.WaitResult, error) {
 	res, err := o.Client.Wait(ctx, id, env, req)
+	o.m.advise(&res.Status)
 	if err == nil && res.Done {
 		o.signIn(ctx, &res.Status)
 	}
 	return res, err
+}
+
+// Destroy waits for an "up" that is not done, which would bring the environment
+// back after its removal.
+func (o *operations) Destroy(ctx context.Context, id core.Identity, env string, req core.ConfirmRequest) (core.ChangeResult, error) {
+	if req.Confirm && !req.DryRun {
+		release, err := o.m.alone(ctx, env)
+		if err != nil {
+			return core.ChangeResult{}, err
+		}
+		defer release()
+	}
+	return o.Client.Destroy(ctx, id, env, req)
 }
 
 // tokenWait: a server that does not answer must not hold up the status.
@@ -101,7 +116,7 @@ func (o *operations) token(ctx context.Context, s Spec) (core.Login, error) {
 // Catalog is the platform as the environment of this checkout has it, or as the
 // server has it now when there is none yet.
 func (o *operations) Catalog(ctx context.Context, _ core.Identity) (core.CatalogView, error) {
-	specs, err := o.m.home.specs()
+	specs, err := o.m.specs()
 	if err != nil {
 		return core.CatalogView{}, err
 	}

@@ -62,6 +62,7 @@ func TestLocalMode(t *testing.T) {
 		{"logs and jobs", w.logsAndJobs},
 		{"an agent works", w.agentWorks},
 		{"the background process dies", w.daemonDies},
+		{"a background process without Docker", w.wrongDocker},
 		{"versions of an environment on the server", w.fromEnvironment},
 		{"the server is gone", w.serverGone},
 		{"rm leaves nothing", w.removes},
@@ -653,7 +654,7 @@ func (w *world) missingSecret(t *testing.T) {
 	if pid := w.daemonPID(t); pid != 0 {
 		t.Errorf("a refused up started the background process %d", pid)
 	}
-	if r := w.run(t, w.dir, "my own value\n", "local", "secret", "set", secret); r.code != 0 {
+	if r := w.run(t, w.dir, "my own value\n", "local", "secret", "set", secret, "api"); r.code != 0 {
 		t.Fatal(r)
 	}
 	if r := w.must(t, "secret", "ls"); !strings.Contains(r.stdout, secret) || strings.Contains(r.stdout, "my own value") {
@@ -1016,6 +1017,47 @@ func (w *world) daemonDies(t *testing.T) {
 	}
 }
 
+func (w *world) killDaemon(t *testing.T) {
+	t.Helper()
+	if pid := w.daemonPID(t); pid != 0 {
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.eventually(t, "it is gone", 10*time.Second, func() error {
+		if w.daemonPID(t) != 0 {
+			return errors.New("it still runs")
+		}
+		return nil
+	})
+}
+
+// wrongDocker starts the background process in a terminal with other settings.
+func (w *world) wrongDocker(t *testing.T) {
+	before := w.containers(t)
+	w.killDaemon(t)
+	right := w.docker
+	w.docker = []string{"DOCKER_HOST=unix://" + filepath.Join(w.dir, "no.sock"), right[1]}
+	began := time.Now()
+	r := w.must(t, "ls")
+	if took := time.Since(began); took > 8*time.Second || !strings.Contains(r.stdout, "degraded") {
+		t.Errorf("after %s: %s", took, r)
+	}
+	w.refused(t, "Docker does not answer", "describe")
+	w.refused(t, "Docker does not answer", "up")
+	w.docker = right
+	w.refused(t, "Docker does not answer", "describe") // it is the process that has the wrong one
+	pid := w.daemonPID(t)
+	w.must(t, "up", "--timeout", upTime)
+	if now := w.daemonPID(t); now == pid {
+		t.Error("the background process was not replaced")
+	}
+	if after := w.containers(t); !mapsEqual(before, after) {
+		t.Errorf("containers changed: %v, then %v", before, after)
+	}
+	w.say(t, "it is back on the right Docker")
+}
+
 func (w *world) serverGone(t *testing.T) {
 	st := w.status(t)
 	w.control.stop()
@@ -1045,7 +1087,18 @@ func (w *world) serverGone(t *testing.T) {
 
 func (w *world) removes(t *testing.T) {
 	w.refused(t, "--yes", "rm")
-	w.must(t, "rm", "--yes")
+	// A power cut has emptied the description, and one image has a name of the person.
+	mine := "bento-local-test/" + env + ":mine"
+	docker(t, "tag", w.built(t)[0], mine)
+	t.Cleanup(func() { _, _ = dockerRun("image", "rm", mine) })
+	w.killDaemon(t)
+	put(t, filepath.Join(w.local(), "envs", env, "spec.json"), "")
+	w.refused(t, "bento local rm "+env, "rm", "--yes", "--name", "unknown")
+	w.must(t, "rm", "--yes", "--name", env)
+	if _, err := dockerRun("image", "inspect", mine); err != nil {
+		t.Errorf("the person's image is gone: %v", err)
+	}
+	docker(t, "image", "rm", mine)
 	if left := w.leftovers(t); len(left) > 0 {
 		t.Errorf("left on Docker: %s", strings.Join(left, ", "))
 	}

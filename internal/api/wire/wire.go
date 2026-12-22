@@ -21,6 +21,21 @@ type Error struct {
 	NextActions []core.Action `json:"next_actions"`
 }
 
+// Advice is an error with a better next step than the one of its reason code.
+// An empty hint says that the message is enough.
+type Advice struct {
+	Err  error
+	Hint string
+}
+
+func (a Advice) Error() string {
+	if a.Hint == "" {
+		return a.Err.Error()
+	}
+	return a.Err.Error() + ". " + a.Hint
+}
+func (a Advice) Unwrap() error { return a.Err }
+
 type ErrorBody struct {
 	Error Error `json:"error"`
 }
@@ -33,6 +48,9 @@ func Of(err error) Error {
 		e = core.Errorf(core.ReasonInternal, "the request failed unexpectedly")
 	}
 	info := e.Reason.Info()
+	if a, ok := errors.AsType[Advice](err); ok {
+		info.Hint = a.Hint
+	}
 	return Error{Reason: e.Reason, Message: e.Message, Component: e.Component, Missing: e.Missing, Output: e.Output, Hint: info.Hint, NextActions: info.Actions}
 }
 

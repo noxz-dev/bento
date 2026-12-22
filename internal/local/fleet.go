@@ -31,9 +31,12 @@ type fleet struct {
 
 // open starts everything that is on disk.
 func (f *fleet) open(ctx context.Context) error {
-	specs, err := f.home.specs()
+	specs, damaged, err := f.home.specs()
 	if err != nil {
 		return err
+	}
+	for name, err := range damaged {
+		f.log.Error("an environment does not start", "environment", name, "error", err)
 	}
 	for _, s := range specs {
 		e, err := f.begin(s)
@@ -45,9 +48,11 @@ func (f *fleet) open(ctx context.Context) error {
 			f.log.Error("an environment does not start", "environment", s.Name, "error", err)
 		}
 	}
+	var wg sync.WaitGroup
 	for _, e := range f.all() {
-		e.reported(ctx)
+		wg.Go(func() { e.reported(ctx) })
 	}
+	wg.Wait()
 	return ctx.Err()
 }
 
@@ -117,7 +122,9 @@ func (f *fleet) put(ctx context.Context, s Spec) (core.ChangeResult, error) {
 const cleanupTime = 2 * time.Minute
 
 // retire forgets an environment whose teardown is complete.
-func (f *fleet) retire(e *engine) {
+func (f *fleet) retire(e *engine) { e.retired.Do(func() { f.forget(e) }) }
+
+func (f *fleet) forget(e *engine) {
 	f.changing.Lock()
 	defer f.changing.Unlock()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(f.life), cleanupTime)
@@ -138,13 +145,24 @@ func (f *fleet) retire(e *engine) {
 // find returns the operations of one environment.
 func (f *fleet) find(name string) (*engine, core.Operations, error) {
 	e := f.get(name)
+	if e == nil && f.onDisk(name) {
+		return nil, nil, core.Errorf(core.ReasonConflict, "the local environment %s did not start; bento local up tries it again, and bento local rm %s removes it. The reason is in %s", name, name, f.home.file(logFile))
+	}
 	if e == nil {
 		return nil, nil, core.Errorf(core.ReasonNotFound, "there is no local environment %s; bento local ls shows the ones there are", name)
 	}
 	if err := e.failed.Load(); err != nil {
 		return nil, nil, *err
 	}
+	if t := e.trouble.Load(); t != nil {
+		return nil, nil, t
+	}
 	return e, e.system.Control, nil
+}
+
+func (f *fleet) onDisk(name string) bool {
+	names, _ := f.home.names()
+	return slices.Contains(names, name)
 }
 
 func (f *fleet) List(ctx context.Context, id core.Identity) ([]core.Summary, error) {
@@ -154,6 +172,12 @@ func (f *fleet) List(ctx context.Context, id core.Identity) ([]core.Summary, err
 		if err != nil {
 			return nil, err
 		}
+		if t := e.trouble.Load(); t != nil {
+			for i := range some {
+				some[i].State = core.StateDegraded
+				some[i].Problem = &core.Problem{Reason: t.Reason, Message: t.Message, Since: time.Now()}
+			}
+		}
 		out = append(out, some...)
 	}
 	return out, nil
@@ -162,6 +186,14 @@ func (f *fleet) List(ctx context.Context, id core.Identity) ([]core.Summary, err
 // Destroy returns when nothing is left, because a person or an agent on the same
 // machine sees at once what would remain.
 func (f *fleet) Destroy(ctx context.Context, id core.Identity, env string, req core.ConfirmRequest) (core.ChangeResult, error) {
+	if f.get(env) == nil && f.onDisk(env) {
+		if req.DryRun {
+			return changed{Name: env, Changed: true, DryRun: true}, nil
+		}
+		if err := f.salvage(ctx, env); err != nil {
+			return core.ChangeResult{}, err
+		}
+	}
 	e, ops, err := f.find(env)
 	if err != nil {
 		return core.ChangeResult{}, err
@@ -187,6 +219,31 @@ func (f *fleet) Destroy(ctx context.Context, id core.Identity, env string, req c
 		}
 		return res, err
 	}
+}
+
+// salvage starts an environment that did not start with the others, so that it can
+// be removed. What a removal needs is in its store, not in its description.
+func (f *fleet) salvage(ctx context.Context, name string) error {
+	f.changing.Lock()
+	defer f.changing.Unlock()
+	s, err := f.home.spec(name)
+	if f.get(name) != nil || core.IsReason(err, core.ReasonNotFound) {
+		return nil // somebody else was faster
+	}
+	if err == nil {
+		if _, err = f.begin(s); err == nil {
+			return nil
+		}
+	}
+	f.log.Warn("an environment is removed without its description", "environment", name, "error", err)
+	bare := Spec{Name: name, Host: s.Host}
+	if bare.Host == "" {
+		if bare.Host, err = f.home.hostOf(ctx, name); err != nil {
+			return err
+		}
+	}
+	_, err = f.begin(bare)
+	return err
 }
 
 // ---- the operations of one environment ----------------------------------------------

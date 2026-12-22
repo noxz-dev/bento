@@ -480,3 +480,39 @@ func TestSweepHaltsForWhatRunsWithoutARecord(t *testing.T) {
 		})
 	}
 }
+
+// A host that was silent for the whole time in which the sweep only reports may
+// return with an environment that the store lost.
+func TestSweepAsksAboutWhatALateHostBringsBack(t *testing.T) {
+	for name, late := range map[string]func(y *yard) (back func()){
+		"known": func(y *yard) func() {
+			y.h1.off = true
+			return func() { y.h1.off = false }
+		},
+		"joins again": func(y *yard) func() {
+			return func() { y.h1 = y.join("h2") }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			yardTest(t, func(t *testing.T, y *yard) {
+				back := late(y)
+				for hour := range 24 * 4 {
+					if hour == 48 {
+						back()
+						y.h1.run("aaaaa1", "exited")
+					}
+					if r := y.sweep(); len(r.Removed) != 0 || r.ReportOnly != (hour < 24) {
+						t.Fatalf("hour %d: %+v", hour, r)
+					}
+					time.Sleep(time.Hour)
+				}
+				if r := y.sweep(); !r.Halted || len(y.h1.names()) != 1 {
+					t.Errorf("report %+v", r)
+				}
+				if y.confirm(); len(y.h1.names()) != 0 {
+					t.Error("an admin cannot decide")
+				}
+			})
+		})
+	}
+}

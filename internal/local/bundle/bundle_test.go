@@ -125,7 +125,7 @@ func TestBundleTakesVerifiedVersions(t *testing.T) {
 
 func TestTestToken(t *testing.T) {
 	s := source(t)
-	if l, err := s.TestToken(t.Context()); err != nil || l.Token != "for auth in local" {
+	if l, err := s.TestToken(t.Context()); err != nil || l.Token != "for auth in ~local" {
 		t.Errorf("got %+v, %v", l, err)
 	}
 	s.TestLogin = nil

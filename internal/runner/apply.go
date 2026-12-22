@@ -302,7 +302,7 @@ func (r *runner) dockerDown() bool {
 
 func (r *runner) revisionOf(c container) int {
 	rec, _ := r.projects.get(c.label(labelProject))
-	if n := atoi(c.label(labelRevision)); n > 0 {
+	if n := atoi(c.label(labelRevision)); c.job() && n > 0 {
 		return n
 	}
 	return rec.Revision
@@ -366,7 +366,7 @@ func (r *runner) precheck(ctx context.Context, rec record, service string, env [
 	if _, err := output(ctx, r.docker, "rm", "--force", container); err != nil && !missing(err) { // left by a crash
 		return core.Wrap(core.ReasonApplyFailed, err, "remove the previous check")
 	}
-	args := []string{"run", "--rm", "--no-deps", "--no-TTY", "--label", labelHelper + "=true", "--name", container, service}
+	args := []string{"run", "--rm", "--no-deps", "--no-TTY", "--label", labelHelper + "=true", "--label", labelRun + "=", "--name", container, service}
 	args = append(args, rec.Services[service].Precheck...)
 	if _, err := r.composeRun(ctx, rec.Name, composeName, env, args...); err != nil {
 		return r.composeError(rec.Name, service, err, fmt.Sprintf("the check of %s failed; the running one was kept", service))

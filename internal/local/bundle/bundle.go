@@ -268,13 +268,17 @@ func (s *Source) tokenService() core.Descriptor {
 	return core.Descriptor{}
 }
 
+// localMode stands for the name of the environment, which the server does not
+// know. No environment can be called that, so none can fetch such a token itself.
+const localMode = "~local"
+
 // TestToken returns a token for the test identity.
 func (s *Source) TestToken(ctx context.Context) (core.Login, error) {
 	d := s.tokenService()
 	if d.Component == "" {
 		return core.Login{}, core.Errorf(core.ReasonNotFound, "no shared service of the platform offers a test token")
 	}
-	l, err := s.TestLogin(ctx, d, "local")
+	l, err := s.TestLogin(ctx, d, localMode)
 	if err != nil {
 		return core.Login{}, err
 	}

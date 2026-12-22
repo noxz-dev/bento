@@ -39,6 +39,10 @@ const (
 	ticketTTL   = time.Minute
 	testTTL     = time.Hour
 	internalTTL = 5 * time.Minute
+
+	// Bento asks for a token under this name for environments on a person's own
+	// machine. No environment can be called that.
+	localMode = "~local"
 )
 
 type person struct {
@@ -181,7 +185,11 @@ func (s *server) check(w http.ResponseWriter, r *http.Request) {
 	var p person
 	ok := false
 	if token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); bearer {
-		p, ok = s.verify(token, kit.UseTest, kit.UseSession)
+		if p, ok = s.verify(token, kit.UseSession); !ok {
+			var c kit.Claims
+			c, p, ok = s.claims(token, kit.UseTest)
+			ok = ok && (c.Environment == r.Header.Get("X-Bento-Environment") || c.Environment == localMode)
+		}
 	} else if c, err := r.Cookie(cookieName); err == nil {
 		p, ok = s.verify(c.Value, kit.UseSession)
 	}
@@ -197,12 +205,13 @@ func (s *server) check(w http.ResponseWriter, r *http.Request) {
 	kit.JSON(w, http.StatusOK, map[string]any{"email": p.Email, "name": p.Name, "roles": p.Roles, "workspace": p.Workspace})
 }
 
-// testToken signs in the test identity without a browser. The answer has the
+// testToken signs in the test identity without a browser, for the environment that
+// asks. Its code can ask as well, so the token opens no other one. The answer has the
 // field names bento's describe uses.
 func (s *server) testToken(w http.ResponseWriter, r *http.Request) {
 	slog.Info("test token issued", "env", r.Header.Get("X-Bento-Environment"))
 	kit.JSON(w, http.StatusOK, map[string]any{
-		"username": tester.Email, "token": s.issue(tester, kit.UseTest, testTTL),
+		"username": tester.Email, "token": s.issue(tester, kit.UseTest, testTTL, func(c *kit.Claims) { c.Environment = r.Header.Get("X-Bento-Environment") }),
 		"expires_at": time.Now().Add(testTTL).UTC().Format(time.RFC3339),
 	})
 }

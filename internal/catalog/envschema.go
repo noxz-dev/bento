@@ -136,22 +136,24 @@ func schemaValue(lines []string, at int, first string) (schemaDefault, error) {
 		if !strings.HasPrefix(s, q) {
 			continue
 		}
-		body := s[len(q):]
-		end := closing(body, q)
+		var text strings.Builder
+		line := s[len(q):]
+		end := closing(line, q)
 		for end < 0 {
-			line, ok := nextLine()
-			if !ok {
+			text.WriteString(line + "\n")
+			var ok bool
+			if line, ok = nextLine(); !ok {
 				return v, errors.New("the closing quote is missing")
 			}
-			body += "\n" + line
-			end = closing(body, q)
+			end = closing(line, q)
 		}
-		rest := strings.TrimSpace(body[end+len(q):])
+		text.WriteString(line[:end])
+		rest := strings.TrimSpace(line[end+len(q):])
 		if rest != "" && rest[0] != '#' {
 			return v, errors.New("unexpected text after the closing quote")
 		}
 		v.comment = strings.TrimPrefix(rest, "#")
-		v.text = body[:end]
+		v.text = text.String()
 		if q == `"` || q == "`" {
 			v.text = strings.NewReplacer(`\n`, "\n", `\"`, `"`).Replace(v.text)
 		}

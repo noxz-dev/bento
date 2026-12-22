@@ -145,7 +145,7 @@ type statusView struct {
 }
 
 func viewOf(st core.Status, done bool) statusView {
-	v := statusView{Name: st.Name, State: st.State, Settled: done, Revision: st.Revision, Step: st.Step, Reason: st.Reason, Message: st.Message, Output: quoted(st.Output),
+	v := statusView{Name: st.Name, State: st.State, Settled: done, Revision: st.Revision, Step: st.Step, Reason: st.Reason, Message: message(st.Reason, st.Message), Output: quoted(st.Output),
 		Hint: st.Hint, NextActions: st.NextActions, QueuePosition: st.QueuePosition, WaitingFor: st.WaitingFor, Behind: st.Behind,
 		URLs: st.URLs, Login: st.Login, Expires: st.ExpiresAt, Components: map[string]componentState{}}
 	for name, c := range st.Components {
@@ -171,7 +171,13 @@ type changeView struct {
 }
 
 func planOnly(res core.ChangeResult, note string) changeView {
-	return changeView{Plan: &res.Plan, Note: note}
+	plan := res.Plan
+	plan.Problems = slices.Clone(plan.Problems)
+	for i, p := range plan.Problems {
+		p.Message, p.Component, p.Output = message(p.Reason, p.Message), component(p.Component), quoted(p.Output)
+		plan.Problems[i] = p
+	}
+	return changeView{Plan: &plan, Note: note}
 }
 
 func (s *server) changed(ctx context.Context, actor core.Identity, res core.ChangeResult, commits map[core.RepoName]core.Commit) (any, error) {

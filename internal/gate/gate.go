@@ -90,7 +90,9 @@ func (g *gate) services() ([]service, error) {
 		if byPort[s.Port] == nil {
 			byPort[s.Port] = map[string]http.Handler{}
 		}
-		byPort[s.Port][normalHost(s.Name)] = g.shared(u)
+		if byPort[s.Port][normalHost(s.Name)], err = refuse(s.Refuse, g.shared(u)); err != nil {
+			return nil, fmt.Errorf("shared service %s: %w", s.Name, err)
+		}
 	}
 	for port, hosts := range byPort {
 		list = append(list, service{port, g.http(byHost(hosts))})
@@ -360,11 +362,19 @@ func (g *gate) shared(upstream *url.URL) http.Handler {
 		ErrorLog:      log.New(io.Discard, "", 0),
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(upstream)
-			// Some frameworks read X_Bento_Environment as the same header.
 			for name := range p.Out.Header {
-				if strings.EqualFold(strings.ReplaceAll(name, "_", "-"), envHeader) {
+				// Some frameworks read X_Bento_Environment as the same header, and
+				// some take the path from the other two.
+				switch strings.ToLower(strings.ReplaceAll(name, "_", "-")) {
+				case strings.ToLower(envHeader), "x-original-url", "x-rewrite-url":
 					delete(p.Out.Header, name)
 				}
+			}
+			// An upgrade to HTTP/2 would give the caller a connection on which the
+			// gate sees neither paths nor headers.
+			if up := p.Out.Header.Get("Upgrade"); up != "" && !strings.EqualFold(up, "websocket") {
+				p.Out.Header.Del("Upgrade")
+				p.Out.Header.Del("Connection")
 			}
 			p.Out.Header.Set(envHeader, g.cfg.Env)
 		},

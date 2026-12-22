@@ -36,7 +36,8 @@ Usage: bento local <command> [flags]
   events                    Print state changes as they happen
   token                     Print a token for the test identity
   rm                        Remove the containers, their data and the built images
-  secret set <name>         Set a named secret on this machine, from standard input
+  secret set <name> <component>...    Set a named secret for components, from standard input
+  secret allow <name> <component>...  Let more components have its value
   secret ls, secret rm <name>
 
 A command works on the environment of the checkout it runs in. --name <environment>
@@ -46,6 +47,11 @@ chooses another one. bento local up --help lists the flags of up.
 // Command is the body of bento local.
 func Command(ctx context.Context, app *cli.App, args []string) error {
 	m := newMachine(app)
+	return m.explain(m.command(ctx, args))
+}
+
+func (m *machine) command(ctx context.Context, args []string) error {
+	app := m.app
 	name, rest := "help", args
 	if len(args) > 0 {
 		name, rest = args[0], args[1:]
@@ -65,7 +71,7 @@ func Command(ctx context.Context, app *cli.App, args []string) error {
 		return m.rmCommand(ctx, rest)
 	case "token":
 		return m.tokenCommand(ctx, rest)
-	case "secret set", "secret ls", "secret", "secret rm":
+	case "secret set", "secret allow", "secret ls", "secret", "secret rm":
 		return m.secretCommand(ctx, strings.TrimPrefix(strings.TrimPrefix(name, "secret"), " "), rest)
 	case "ls":
 		return app.With(m.operations(), program).Command(ctx, append([]string{"ls"}, rest...)...)
@@ -91,7 +97,7 @@ func (m *machine) ordinary(ctx context.Context, name string, args []string) erro
 				rest = slices.Delete(slices.Clone(rest), i, i+1)
 			}
 		}
-		env, err := m.find(ctx, named)
+		env, err := m.find(ctx, named, name == "reset-data")
 		if err != nil {
 			return err
 		}
@@ -136,13 +142,18 @@ func positional(args []string) []string {
 	return out
 }
 
-// find returns the environment a command is about.
-func (m *machine) find(ctx context.Context, named string) (string, error) {
-	specs, err := m.home.specs()
+// find returns the environment a command is about. A command that loses data is
+// strict: it takes the only environment there is just when the checkout uses it.
+func (m *machine) find(ctx context.Context, named string, strict bool) (string, error) {
+	specs, damaged, err := m.home.specs()
 	if err != nil {
 		return "", err
 	}
-	var names []string
+	if damaged[named] != nil {
+		return named, nil
+	}
+	m.tellDamaged(damaged)
+	names := slices.Sorted(maps.Keys(damaged))
 	for _, s := range specs {
 		if s.Name == named {
 			return named, nil
@@ -161,11 +172,11 @@ func (m *machine) find(ctx context.Context, named string) (string, error) {
 			return s.Name, nil
 		}
 	}
-	switch len(names) {
-	case 0:
+	if len(names) == 0 {
 		return "", core.Errorf(core.ReasonInvalidRequest, "there is no local environment; bento local up in a checkout creates one")
-	case 1:
-		return names[0], nil
+	}
+	if len(specs) == 1 && !strict {
+		return specs[0].Name, nil
 	}
 	return "", core.Errorf(core.ReasonInvalidRequest, "this directory has no environment of its own; name one with --name: %s", list(names))
 }
@@ -255,7 +266,7 @@ func (m *machine) upCommand(ctx context.Context, args []string) error {
 		m.app.Warn("%s", w)
 	}
 	if err != nil {
-		return m.explain(err)
+		return err
 	}
 	s := out.Spec
 	if !*f.json {
@@ -277,18 +288,7 @@ func (m *machine) upCommand(ctx context.Context, args []string) error {
 	if err := m.app.With(m.operations(), program).Command(ctx, line...); err != nil {
 		return err
 	}
-	return m.tidy(ctx, s)
-}
-
-// explain replaces a hint that is written for servers.
-func (m *machine) explain(err error) error {
-	e, ok := errors.AsType[*core.Error](err)
-	if !ok || e.Reason != core.ReasonSecretMissing || len(e.Missing) == 0 {
-		return err
-	}
-	c := *e
-	c.Reason = core.ReasonInvalidRequest
-	return &c
+	return m.tidy(ctx, s.Name)
 }
 
 func (m *machine) leftOut(ctx context.Context, s Spec) []string {
@@ -313,7 +313,7 @@ func (m *machine) rmCommand(ctx context.Context, args []string) error {
 	if len(words) == 1 {
 		*named = words[0]
 	}
-	name, err := m.find(ctx, *named)
+	name, err := m.find(ctx, *named, true)
 	if err != nil {
 		return err
 	}
@@ -349,7 +349,7 @@ func (m *machine) tokenCommand(ctx context.Context, args []string) error {
 	if _, err := f.read(args, 0, 0); err != nil {
 		return err
 	}
-	name, err := m.find(ctx, *named)
+	name, err := m.find(ctx, *named, false)
 	if err != nil {
 		return err
 	}
@@ -370,13 +370,16 @@ func (m *machine) tokenCommand(ctx context.Context, args []string) error {
 }
 
 func (m *machine) secretCommand(ctx context.Context, what string, args []string) error {
-	use := map[string]string{"set": "secret set <name>", "rm": "secret rm <name>", "ls": "secret ls", "": "secret ls"}[what]
+	use := map[string]string{"set": "secret set <name> <component>...", "allow": "secret allow <name> <component>...", "rm": "secret rm <name>", "ls": "secret ls", "": "secret ls"}[what]
 	f := m.flags(use)
-	count := 1
-	if what == "ls" || what == "" {
-		count = 0
+	least, most := 0, 0
+	switch what {
+	case "set", "allow":
+		least, most = 2, manyComponents
+	case "rm":
+		least, most = 1, 1
 	}
-	words, err := f.read(args, count, count)
+	words, err := f.read(args, least, most)
 	if err != nil {
 		return err
 	}
@@ -391,11 +394,18 @@ func (m *machine) secretCommand(ctx context.Context, what string, args []string)
 		if err != nil {
 			return err
 		}
-		if err := own.set(ctx, words[0], value); err != nil {
+		if err := own.set(ctx, words[0], value, words[1:]); err != nil {
 			return err
 		}
 		if !*f.json {
-			m.app.Say("%s is set on this machine. A running environment takes it over with the next bento local up.", words[0])
+			m.app.Say("%s is set on this machine for %s. A running environment takes it over with the next bento local up.", words[0], list(words[1:]))
+		}
+	case "allow":
+		if err := own.allow(ctx, words[0], words[1:]); err != nil {
+			return err
+		}
+		if !*f.json {
+			m.app.Say("%s now get %s with the next bento local up.", list(words[1:]), words[0])
 		}
 	case "rm":
 		if err := own.src.DeleteNamed(ctx, words[0]); err != nil {
@@ -419,9 +429,9 @@ func (m *machine) secretCommand(ctx context.Context, what string, args []string)
 		}
 		var rows [][]string
 		for _, s := range all {
-			rows = append(rows, []string{s.Name, s.UpdatedAt.Local().Format(time.DateTime)})
+			rows = append(rows, []string{s.Name, list(s.Grants), s.UpdatedAt.Local().Format(time.DateTime)})
 		}
-		m.app.Table([]string{"NAME", "CHANGED"}, rows)
+		m.app.Table([]string{"NAME", "FOR", "CHANGED"}, rows)
 	}
 	return nil
 }

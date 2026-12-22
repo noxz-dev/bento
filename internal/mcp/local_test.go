@@ -28,7 +28,7 @@ func TestLocalTools(t *testing.T) {
 	server, client := sdk.NewInMemoryTransports()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = mcp.ServeLocal(ctx, ops, start, "test", server) }()
+	go func() { defer close(done); _ = mcp.ServeLocal(ctx, ops, start, nil, "test", server) }()
 	s, err := sdk.NewClient(&sdk.Implementation{Name: "agent"}, nil).Connect(t.Context(), client, nil)
 	if err != nil {
 		t.Fatal(err)

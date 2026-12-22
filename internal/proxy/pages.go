@@ -48,6 +48,7 @@ func (p *Proxy) status(w http.ResponseWriter, r *http.Request, s site) {
 	code := http.StatusServiceUnavailable
 	// Paths and components that do not sign people in at the edge lead here too.
 	_, known, _ := p.Auth.Authenticate(r)
+	_, mayStart, _ := p.Auth.AuthenticateBento(r)
 
 	switch {
 	case env.Goal == core.GoalDestroyed:
@@ -58,7 +59,7 @@ func (p *Proxy) status(w http.ResponseWriter, r *http.Request, s site) {
 		page.Badge, page.Title, page.Lead = "stopped", env.Name+" is stopped", "Its data is kept. Start it to continue where you left off."
 		page.Text = "Owners and members can start it here or with bento start " + env.Name + "."
 		to := auth.LocalPath(r.URL.RequestURI())
-		if known {
+		if mayStart {
 			page.Form = &auth.Form{Action: startPath, Button: "Start environment", Fields: map[string]string{"to": to}}
 		} else {
 			page.Links = append([]auth.Link{signInLink(to)}, page.Links...)
@@ -115,7 +116,8 @@ func signInLink(to string) auth.Link {
 
 // start handles the button and the link of a stopped environment. The post comes
 // from this hostname, because the API on the control hostname accepts no forms of
-// other hostnames.
+// other hostnames. Only Bento's own credentials count: another environment may
+// have captured any other one.
 func (p *Proxy) start(w http.ResponseWriter, r *http.Request, name string) {
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	to := auth.LocalPath(r.FormValue("to"))
@@ -127,7 +129,7 @@ func (p *Proxy) start(w http.ResponseWriter, r *http.Request, name string) {
 		p.refuse(w, r, core.Errorf(core.ReasonForbidden, "this form was sent from another site"))
 		return
 	}
-	id, ok, err := p.Auth.Authenticate(r)
+	id, ok, err := p.Auth.AuthenticateBento(r)
 	switch {
 	case err != nil:
 		p.refuse(w, r, err)

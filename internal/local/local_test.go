@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -147,14 +149,38 @@ func TestSecretsOfThisMachine(t *testing.T) {
 	defer own.Close()
 	src := secrets{own.src, own.src}
 	_, err = src.Named(ctx, "stripe-key", "api")
-	if !core.IsReason(err, core.ReasonSecretMissing) || !strings.Contains(err.Error(), "bento local secret set stripe-key") {
+	if !core.IsReason(err, core.ReasonSecretMissing) || !strings.Contains(err.Error(), "bento local secret set stripe-key api") {
 		t.Errorf("a missing value: %v", err)
 	}
-	if err := own.set(ctx, "stripe-key", "sk_very_private"); err != nil {
+	lacking := func(want string, components ...string) {
+		t.Helper()
+		if got, err := own.lacking(ctx, "stripe-key", components); err != nil || got != want {
+			t.Errorf("%v: got %q, %v, want %q", components, got, err, want)
+		}
+	}
+	lacking("stripe-key, for api, worker: bento local secret set stripe-key api worker", "api", "worker")
+	if err := own.allow(ctx, "stripe-key", []string{"api"}); !core.IsReason(err, core.ReasonInvalidRequest) {
+		t.Errorf("there is nothing to allow: %v", err)
+	}
+	if err := own.set(ctx, "stripe-key", "sk_first_value", []string{"api"}); err != nil {
 		t.Fatal(err)
 	}
-	if v, err := src.Named(ctx, "stripe-key", "any"); err != nil || v != "sk_very_private" {
-		t.Errorf("got %q, %v", v, err)
+	// A checkout of somebody else only has to name a secret to ask for it.
+	if v, err := src.Named(ctx, "stripe-key", "stranger"); !core.IsReason(err, core.ReasonSecretMissing) || v != "" {
+		t.Errorf("a component nobody allowed gets %q, %v", v, err)
+	}
+	lacking("stripe-key has a value, but not for stranger: bento local secret allow stripe-key stranger", "api", "stranger")
+	lacking("", "api")
+	if err := own.allow(ctx, "stripe-key", []string{"worker"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := own.set(ctx, "stripe-key", "sk_very_private", []string{"web"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"api", "worker", "web"} {
+		if v, err := src.Named(ctx, "stripe-key", name); err != nil || v != "sk_very_private" {
+			t.Errorf("%s: got %q, %v", name, v, err)
+		}
 	}
 	err = filepath.WalkDir(string(h), func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -332,10 +358,13 @@ func TestMirrors(t *testing.T) {
 
 type fakeDocker struct {
 	answer func(args []string) (string, error)
+	mu     sync.Mutex
 	calls  [][]string
 }
 
 func (d *fakeDocker) Run(_ context.Context, c runner.Command) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.calls = append(d.calls, c.Args)
 	out, err := d.answer(c.Args)
 	if c.Stdout != nil {
@@ -363,21 +392,116 @@ func TestBuildCommand(t *testing.T) {
 	}
 }
 
-func TestImagesThatAreRemoved(t *testing.T) {
-	d := &fakeDocker{answer: func(args []string) (string, error) {
-		if args[1] == "ls" {
-			return "sha256:new\nsha256:old\nsha256:new\n", nil
+func TestBuildFollowsNoLinkOutOfTheRepository(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "api")
+	for _, p := range []string{"other", "api/docker"} {
+		if err := os.MkdirAll(filepath.Join(parent, p), 0o755); err != nil {
+			t.Fatal(err)
 		}
-		return "", errors.New("in use")
+		if err := os.WriteFile(filepath.Join(parent, p, "Dockerfile"), []byte("FROM scratch\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, target := range map[string]string{"away": "../other", "Dockerfile.away": "../other/Dockerfile", "full": filepath.Join(parent, "other"), "near": "docker"} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := &fakeDocker{answer: func(args []string) (string, error) {
+		return map[string]string{"context": "my-context\n", "image": "sha256:abc\n"}[args[0]], nil
 	}}
-	if err := removeImages(t.Context(), d, "shop-1", map[core.Digest]bool{"sha256:new": true}); err != nil {
-		t.Errorf("an image in use may stay for now: %v", err)
+	for _, b := range []core.Build{
+		{Dockerfile: "Dockerfile.away", Context: "."},
+		{Dockerfile: "away/Dockerfile", Context: "."},
+		{Dockerfile: "docker/Dockerfile", Context: "away"},
+		{Dockerfile: "docker/Dockerfile", Context: "full"},
+	} {
+		if _, err := build(t.Context(), d, io.Discard, "shop-1", dir, "t", b); !core.IsReason(err, core.ReasonCatalogInvalid) || !strings.Contains(err.Error(), "link out of the repository") {
+			t.Errorf("%+v leaves the repository: %v", b, err)
+		}
 	}
-	if len(d.calls) != 2 || !slices.Contains(d.calls[0], "label=bento.local=shop-1") || !slices.Equal(d.calls[1], []string{"image", "rm", "sha256:old"}) {
-		t.Errorf("calls: %v", d.calls)
+	if len(d.calls) != 0 {
+		t.Errorf("Docker got %v", d.calls)
 	}
-	if err := removeImages(t.Context(), d, "shop-1", nil); err == nil {
-		t.Error("nothing says that an image is left at the end")
+	if _, err := build(t.Context(), d, io.Discard, "shop-1", dir, "t", core.Build{Dockerfile: "near/Dockerfile", Context: "near"}); err != nil {
+		t.Errorf("a link that stays inside: %v", err)
+	}
+}
+
+// imageStore answers like Docker for "image ls" and "image rm".
+type imageStore struct {
+	tags map[string][]string // by ID
+	busy []string            // IDs that containers use
+}
+
+func (i *imageStore) answer(args []string) (string, error) {
+	switch {
+	case args[0] != "image":
+		return "", nil
+	case args[1] == "ls":
+		var out strings.Builder
+		for id, tags := range i.tags {
+			if len(tags) == 0 {
+				fmt.Fprintln(&out, id, "<none>:<none>")
+			}
+			for _, tag := range tags {
+				fmt.Fprintln(&out, id, tag)
+			}
+		}
+		return out.String(), nil
+	case args[1] != "rm" || len(args) != 3:
+		return "", fmt.Errorf("unexpected: %v", args)
+	}
+	for id, tags := range i.tags {
+		if id != args[2] && !slices.Contains(tags, args[2]) {
+			continue
+		}
+		if slices.Contains(i.busy, id) {
+			return "", errors.New("in use")
+		}
+		if i.tags[id] = slices.DeleteFunc(tags, func(tag string) bool { return tag == args[2] }); len(i.tags[id]) == 0 || id == args[2] {
+			delete(i.tags, id)
+		}
+		return "", nil
+	}
+	return "", errors.New("no such image")
+}
+
+func (i *imageStore) ids() []string { return slices.Sorted(maps.Keys(i.tags)) }
+
+func TestImagesThatAreRemoved(t *testing.T) {
+	images := func() *imageStore {
+		return &imageStore{busy: []string{"sha256:busy"}, tags: map[string][]string{
+			"sha256:new":     {"bento-local/shop/api:latest"},
+			"sha256:old":     nil,
+			"sha256:busy":    nil,
+			"sha256:web":     {"bento-local/shop/web:latest"}, // built, and stopped before it was written down
+			"sha256:named":   {"mine:1", "bento-local/shop/job:latest"},
+			"sha256:renamed": {"mine:<none>", "mine:2"},
+			"sha256:derived": {"mine:3"}, // has the label of what it was built from
+			"sha256:other":   {"bento-local/shop-2/api:latest"},
+			"sha256:none":    nil,
+		}}
+	}
+	built := []core.Digest{"sha256:old", "sha256:busy", "sha256:new", "sha256:renamed", "sha256:gone"}
+	theirs := []string{"sha256:derived", "sha256:named", "sha256:none", "sha256:other", "sha256:renamed"}
+
+	i := images()
+	left, err := removeImages(t.Context(), &fakeDocker{answer: i.answer}, "shop", built, map[core.Digest]bool{"sha256:new": true})
+	if err == nil || !slices.Equal(left, []core.Digest{"sha256:busy"}) {
+		t.Errorf("left: %v, %v", left, err)
+	}
+	if want := slices.Sorted(slices.Values(append([]string{"sha256:busy", "sha256:new"}, theirs...))); !slices.Equal(i.ids(), want) {
+		t.Errorf("got %v, want %v", i.ids(), want)
+	}
+	i = images()
+	i.busy = nil
+	if left, err := removeImages(t.Context(), &fakeDocker{answer: i.answer}, "shop", built, nil); err != nil || len(left) != 0 {
+		t.Errorf("at the end: %v, %v", left, err)
+	}
+	if !slices.Equal(i.ids(), theirs) || !slices.Equal(i.tags["sha256:named"], []string{"mine:1"}) {
+		t.Errorf("at the end there is %v", i.tags)
 	}
 }
 
@@ -467,9 +591,9 @@ func TestSpecSurvivesTheDisk(t *testing.T) {
 	if err := h.save(want); err != nil {
 		t.Fatal(err)
 	}
-	specs, err := h.specs()
-	if err != nil || len(specs) != 1 {
-		t.Fatalf("got %v, %v", specs, err)
+	specs, damaged, err := h.specs()
+	if err != nil || len(specs) != 1 || len(damaged) != 0 {
+		t.Fatalf("got %v, %v, %v", specs, damaged, err)
 	}
 	a, _ := json.Marshal(want)
 	if b, _ := json.Marshal(specs[0]); !bytes.Equal(a, b) {

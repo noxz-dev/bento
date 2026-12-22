@@ -45,6 +45,9 @@ type engine struct {
 	ended  chan struct{} // closed when everything has stopped
 	gone   chan struct{} // closed when the environment and its files are removed
 	failed atomic.Pointer[error]
+	// trouble is why the runner does not run right now. It starts again by itself.
+	trouble atomic.Pointer[core.Error]
+	retired sync.Once
 }
 
 // view is a spec with what is worked out from it.
@@ -162,7 +165,10 @@ func (e *engine) render(in render.Input) (render.Output, error) {
 // open lets anyone on this machine open an environment.
 type open struct{ person core.Identity }
 
-func (o open) Authenticate(*http.Request) (core.Identity, bool, error)    { return o.person, true, nil }
+func (o open) Authenticate(*http.Request) (core.Identity, bool, error) { return o.person, true, nil }
+func (o open) AuthenticateBento(*http.Request) (core.Identity, bool, error) {
+	return o.person, true, nil
+}
 func (o open) Challenge(w http.ResponseWriter, r *http.Request, _ string) { http.NotFound(w, r) }
 func (o open) Routes() http.Handler                                       { return http.NotFoundHandler() }
 
@@ -213,11 +219,16 @@ func start(ctx context.Context, e *engine, spec Spec, own core.SecretSource, s s
 		})
 	}
 	part("control service", e.system.RunEnvironments)
-	part("runner", func(ctx context.Context) error {
-		return runner.Run(ctx, runner.Options{
-			DataDir: filepath.Join(e.home.env(e.name), "runner"), HostID: spec.Host, Version: cli.Version, Prefix: s.Prefix, NetworkPool: s.NetworkPool,
-			NewRedactor: func(values []string) runner.Redactor { return secret.NewRedactor(values) },
-			Docker:      e.docker, Dial: e.dial(ctx, &wg, spec.Host), SkipChecks: true,
+	wg.Go(func() {
+		e.keepRunning(ctx, func() error {
+			if err := e.rightDocker(ctx, spec); err != nil {
+				return err
+			}
+			return runner.Run(ctx, runner.Options{
+				DataDir: filepath.Join(e.home.env(e.name), "runner"), HostID: spec.Host, Version: cli.Version, Prefix: s.Prefix, NetworkPool: s.NetworkPool,
+				NewRedactor: func(values []string) runner.Redactor { return secret.NewRedactor(values) },
+				Docker:      e.docker, Dial: e.dial(ctx, &wg, spec.Host), SkipChecks: true,
+			})
 		})
 	})
 	wg.Go(func() { e.watch(ctx, retired) })
@@ -229,6 +240,62 @@ func start(ctx context.Context, e *engine, spec Spec, own core.SecretSource, s s
 		close(e.ended)
 	}()
 	return nil
+}
+
+const (
+	firstRetry = 500 * time.Millisecond
+	lastRetry  = 5 * time.Second // a person who has just started Docker waits for it
+)
+
+// keepRunning starts the runner again when it ends, which it does when Docker
+// does not answer at its start.
+func (e *engine) keepRunning(ctx context.Context, run func() error) {
+	wait := firstRetry
+	for {
+		err := run()
+		if ctx.Err() != nil {
+			return
+		}
+		before := e.trouble.Load()
+		if before == nil { // it was connected
+			wait = firstRetry
+		}
+		now := e.explain(ctx, err)
+		if before == nil || before.Message != now.Message {
+			e.log.Error("the runner of an environment ended and starts again", "environment", e.name, "error", err)
+		}
+		e.trouble.Store(now)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, lastRetry)
+	}
+}
+
+func (e *engine) explain(ctx context.Context, err error) *core.Error {
+	if known, ok := errors.AsType[*core.Error](err); ok {
+		return known
+	}
+	if _, problem := output(ctx, e.docker, "version", "--format", "{{.Server.Version}}"); problem != nil {
+		said, _, _ := strings.Cut(problem.Error(), "\n")
+		return core.Errorf(core.ReasonRunnerUnavailable, "Docker does not answer, so nothing can be done with %s. Start Docker and repeat the command. Docker says: %s", e.name, said)
+	}
+	return core.Errorf(core.ReasonRunnerUnavailable, "the runner of %s ended and starts again; repeat the command in a moment. It says: %v", e.name, err)
+}
+
+// rightDocker refuses a Docker that the environment is not on. The runner would
+// find no containers there and start everything anew.
+func (e *engine) rightDocker(ctx context.Context, s Spec) error {
+	if s.Docker == (endpoint{}) {
+		return nil
+	}
+	at, err := endpointOf(ctx, e.docker)
+	if err == nil && !at.same(s.Docker) {
+		return core.Errorf(core.ReasonRunnerUnavailable, "the background process uses the Docker at %s, and %s is on the one at %s; bento local up in a terminal with the right DOCKER_HOST or Docker context corrects this", at.Host, e.name, s.Docker.Host)
+	}
+	return err
 }
 
 // resume continues with what was wanted when the process ended.
@@ -255,8 +322,12 @@ func (e *engine) reported(ctx context.Context) {
 	look := time.NewTicker(20 * time.Millisecond)
 	defer look.Stop()
 	for {
-		_, connected := e.system.Pool.Runner(envs[0].Host)
-		if _, known := e.system.Pool.Observed(envs[0].Host, envs[0].ID); connected && known {
+		host := e.view.Load().Host
+		_, connected := e.system.Pool.Runner(host)
+		if _, known := e.system.Pool.Observed(host, envs[0].ID); connected && (known || envs[0].Applied.StartedRev == 0) {
+			return
+		}
+		if e.trouble.Load() != nil {
 			return
 		}
 		select {
@@ -272,6 +343,7 @@ func (e *engine) reported(ctx context.Context) {
 // dial connects the runner to the control service inside this process.
 func (e *engine) dial(life context.Context, wg *sync.WaitGroup, host core.HostID) func(context.Context, string) (net.Conn, error) {
 	return func(_ context.Context, kind string) (net.Conn, error) {
+		e.trouble.Store(nil) // it connects when it has seen what runs
 		near, far := net.Pipe()
 		wg.Go(func() {
 			if err := e.system.Pool.Serve(life, host, kind, addressed{far}); err != nil && life.Err() == nil {
@@ -322,7 +394,9 @@ func (e *engine) watch(ctx context.Context, retired func(*engine)) {
 func (e *engine) remove(ctx context.Context) error {
 	e.stop()
 	<-e.ended
-	return errors.Join(removeImages(ctx, e.docker, e.view.Load().Host, nil), os.RemoveAll(e.home.env(e.name)))
+	built, err := e.home.images(e.name)
+	_, problem := removeImages(ctx, e.docker, e.name, built, nil)
+	return errors.Join(err, problem, os.RemoveAll(e.home.env(e.name)))
 }
 
 // change takes over a new description.
@@ -337,7 +411,7 @@ func (e *engine) change(ctx context.Context, s Spec) (core.ChangeResult, error) 
 // parts were started with.
 func (e *engine) fits(s Spec) bool {
 	now := e.view.Load().Bundle
-	return now.CreatedAt.Equal(s.Bundle.CreatedAt) && sameSettings(now, s.Bundle) && e.failed.Load() == nil
+	return now.CreatedAt.Equal(s.Bundle.CreatedAt) && sameSettings(now, s.Bundle) && e.failed.Load() == nil && e.trouble.Load() == nil
 }
 
 func sameSettings(a, b bundle.Bundle) bool { return a.Registry == b.Registry && a.Nginx == b.Nginx }

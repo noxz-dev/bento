@@ -80,9 +80,17 @@ type container struct {
 	values       map[string]core.Value
 }
 
+// unusedLabels are the labels only the runner sets, on some containers. An image
+// can bring labels of its own, and those of the file win over them, so the file
+// names every one. Empty means absent.
+var unusedLabels = []string{"bento.host", "bento.run", "bento.helper", "bento.timeout", "bento.revision"}
+
 // add writes one hardened container. Every container goes through here.
 func (p *project) add(c container) error {
 	labels := m{"bento.component": c.name, "bento.commit": string(c.commit)}
+	for _, k := range unusedLabels {
+		labels[k] = ""
+	}
 	for k, v := range p.labels {
 		labels[k] = v
 	}

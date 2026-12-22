@@ -367,11 +367,12 @@ func TestUpdateWaitsForOnDemandJob(t *testing.T) {
 		if _, err = m.RunJob(t.Context(), id, core.RunJobRequest{Component: "e2e"}, "user:anna@test"); err != nil {
 			t.Fatal(err)
 		}
-		w.Log()
+		synctest.Wait() // the job runs on the host
+		wantLog(t, w, "job e2e")
 		m.SkipJobWait(id)
 		w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))
 		w.Await(id, time.Minute, core.StateReady)
-		wantLog(t, w, "job e2e", "apply web")
+		wantLog(t, w, "apply web")
 	})
 }
 
