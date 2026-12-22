@@ -75,6 +75,8 @@ type Descriptor struct {
 	WritableRoot bool              `yaml:"writable_root,omitempty" json:"writable_root,omitempty"` // last-resort opt-out, shown in plans
 	Capabilities []string          `yaml:"capabilities,omitempty" json:"capabilities,omitempty"`
 
+	Build *Build `yaml:"build,omitempty" json:"build,omitempty"` // local mode only; the server ignores it
+
 	// Jobs only.
 	Stage      Stage    `yaml:"stage,omitempty" json:"stage,omitempty"`
 	Rerun      string   `yaml:"rerun,omitempty" json:"rerun,omitempty"` // "on-image-change" (default) or "always"
@@ -88,6 +90,24 @@ type Descriptor struct {
 	Origin     DescriptorOrigin `yaml:"-" json:"origin,omitempty"`
 	NginxConf  string           `yaml:"-" json:"nginx_conf,omitempty"`  // content of Nginx at the commit
 	SchemaVars []SchemaVar      `yaml:"-" json:"schema_vars,omitempty"` // from .env.schema, when present
+}
+
+// Build says how local mode builds the component from a checkout. Paths are
+// given from the root of the repository. In YAML a plain string is the Dockerfile.
+type Build struct {
+	Dockerfile string            `yaml:"dockerfile" json:"dockerfile"`
+	Context    string            `yaml:"context,omitempty" json:"context,omitempty"` // default the repository root
+	Target     string            `yaml:"target,omitempty" json:"target,omitempty"`
+	Args       map[string]string `yaml:"args,omitempty" json:"args,omitempty"`
+}
+
+func (b *Build) UnmarshalYAML(unmarshal func(any) error) error {
+	if unmarshal(&b.Dockerfile) == nil {
+		return nil
+	}
+	b.Dockerfile = "" // a mapping
+	type plain Build
+	return unmarshal((*plain)(b))
 }
 
 type DescriptorOrigin string

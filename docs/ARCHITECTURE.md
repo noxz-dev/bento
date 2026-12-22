@@ -39,7 +39,11 @@
 | `proxy` | edge proxy | G |
 | `cli` | every command except the bodies of `serve`, `runner`, `gate` | G |
 | `web` | embedded dashboard, source in `/web` | H |
-| `hygiene`, `observe`, `serve`, `sim`, `e2e` | second wave | later |
+| `hygiene`, `observe`, `platform` | lifetimes, sweep, baseline; health, metrics, alerts; shared servers | second wave |
+| `lab`, `/examples` | stand-ins for Git host, pipelines and registry; example repositories | second wave |
+| `serve`, `cmd/bento` | wiring of the control process and the runner | lead |
+| `local`, `provider/checkout` | local mode | third wave |
+| `sim`, `e2e` | simulation; end-to-end tests on real Docker | third wave |
 
 An agent edits only its own packages. It does not edit `go.mod`, `internal/core`, `internal/config`, or another agent's package. If a contract is wrong, it works around it locally and reports the exact change it wants.
 
@@ -214,6 +218,25 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 | `POST /webhooks/git` | triggers a poll, carries no trusted data |
 
 Outside the base path: `/healthz`, `/readyz`, `/metrics`, `/mcp`, `/auth/*`, `/runner/v1/*`, everything else is the dashboard.
+
+## Local mode
+
+`bento local` runs an environment on a developer's machine. It is the same control service, reconciler, renderer, runner and proxy in one background process, with other implementations behind four seams. No core package asks "am I local".
+
+| Seam | On the server | In local mode |
+| --- | --- | --- |
+| `core.Provider` | Azure DevOps | `provider/checkout`: working copies on disk. A working copy with changes gets a pseudo commit, the hash of its content. Every other repository answers from the bundle |
+| `core.Registry` | registry client | `local.Images`: builds the checkout with the local Docker and answers with the image ID; everything else asks the registry with the person's Docker login |
+| `core.Store`, `BlobStore`, `SecretSource` | data directory | the same implementations below the person's config directory; named secrets come from `bento local secret set` |
+| runner transport | WebSocket | `net.Pipe` with the same protocol |
+
+- **Bundle.** `GET /api/v1/local/bundle?from=<env>` returns the central catalog, the effective limits, the verified baseline with descriptors and digests (or the revision of `from`), the registry and nginx image, and the address of each shared service. `POST /api/v1/local/test-token` returns a token for the test identity. Without a server, `--catalog <file>` takes its place and the newest main images are used. The bundle is kept with the environment until `--refresh`.
+- **Renderer.** `render.Input.Local` renders without the gate: the project network is a normal bridge, there are no proxy variables, every dependency is dedicated, and exposed ports, health ports and server ports are published on random loopback ports. Hardening stays the same. The runner opens a stream to a published port when a project has no gate.
+- **Selection.** `up api` starts the component, the services and dependencies it needs (transitively), the job stages those dependencies need, and the shared services by address.
+- **Stand-in container.** One nginx container carries the names of left-out services and of shared services. For a left-out service it answers 503 with a text and JSON naming the service and the command that starts it. For a shared service it forwards to the real address and sets `X-Bento-Environment`. It uses the nginx image the gateway needs anyway, so a Mac needs no Linux build of Bento.
+- **Addresses.** `http://<expose>-<env>.localhost:<port>`, one loopback port for all local environments, no sign-in at the edge.
+- **Process.** `up` starts `bento local daemon` when none runs, talks to it over a Unix socket in the config directory with the ordinary HTTP API, and the daemon ends when the last environment is removed. A crash leaves the containers running; the next command starts the daemon again on the same store.
+- **Agents.** `bento mcp --local` serves the tools that make sense on one machine: list_components, list_environments, start_environment, get_environment, read_logs, run_job, redeploy, reset_data, destroy_environment.
 
 ## Reconciler
 

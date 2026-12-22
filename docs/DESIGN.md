@@ -28,7 +28,7 @@ Today the platform is about 20 containers: frontend, APIs, microservices, worker
 
 - Seed data. The design provides bootstrap and seed stages, but the seed job ships empty. An environment starts with a migrated schema, and its users come from the shared authentication service.
 
-- Building images. Each repository's pipeline keeps building its own image.
+- Building images. Each repository's pipeline keeps building its own image. Only local mode builds, and only the developer’s own checkout.
 
 - Production or staging deployment.
 
@@ -58,6 +58,7 @@ Authentication | Entra ID through the existing token-exchange middleware, which 
 Baseline | Only a set of main images that has run together in bento’s own environment | 
 Schema changes | Compared by migration files. A version that lacks an applied migration needs a data reset | 
 Setup | The catalog is drafted from the existing Compose file and nginx config. Four groups of settings are required, the rest have defaults | 
+Local use | The same binary runs an environment on a developer’s machine, with the same catalog and sign-in. Planned as phase 8 | 
 
 ## Core concepts
 
@@ -582,6 +583,7 @@ egress | The outbound hosts the component may call. The gate refuses everything 
 scope | Per environment, which is the default, or shared. A shared component runs once and serves every environment | 
 migrations | Migrate jobs only: the folders with migration files, used to compare schemas | 
 writable, capabilities | Paths that must be writable, and Linux capabilities from a short permitted list. The plan shows both | 
+build | Local mode only: the Dockerfile that builds the component from a checkout. The server ignores it | 
 
 ### Ownership and validation
 
@@ -943,7 +945,7 @@ This is tested by hand in phase 1, before anything is built on it.
 
 - One redirect address. Entra ID only redirects to addresses registered on the app, and Microsoft recommends one shared redirect address that carries the original location in the state parameter (Microsoft Learn: redirect URI restrictions). The middleware’s fixed address is that one, so a new environment needs no change in Entra ID.
 
-- Checked return. After sign-in the middleware returns the browser only to a hostname under the environments’ base domain, so the sign-in cannot be used as an open redirect.
+- Checked return. After sign-in the middleware returns the browser only to a hostname under the environments’ base domain or, for local mode, to a .localhost address, which always means the person's own machine. So the sign-in cannot be used as an open redirect.
 
 - Separate cookies. A session cookie is valid for one hostname only. Bento’s own dashboard lives outside the environments’ base domain, so no environment receives another environment’s session or bento’s.
 
@@ -963,8 +965,9 @@ Need | Why |
 An endpoint that a gateway or the edge proxy can call to authenticate a request | The exchange runs once and is called from each environment’s gateway | 
 A token for a test identity without a browser | Test jobs and agents verify features end to end | 
 Its public keys under a fixed address | Services in every environment verify tokens the same way | 
+Permission to return the browser to a .localhost address | Developers sign in to a local environment. Needed for local mode only | 
 
-The first and last probably exist already in some form. The token for a test identity is the one possible change to the middleware, and it is listed as an open question.
+The endpoint and the public keys probably exist already in some form. The token for a test identity and the return to a local address are the two possible changes to the middleware, and both are listed as open questions.
 
 ## Sandboxing
 
@@ -1162,7 +1165,7 @@ destroy_environment | Removes the environment | Yes, needs confirm |
 
 There are two ways to connect:
 
-- Over the network. The address is https://bento.<base domain>/mcp, next to the dashboard, using MCP’s Streamable HTTP transport. The agent sends its own token. This suits agents that run on a server or in a pipeline.
+- Over the network. The address is the dashboard’s own hostname followed by /mcp, using MCP’s Streamable HTTP transport. The agent sends its own token. This suits agents that run on a server or in a pipeline.
 
 - On a developer’s machine. The agent starts bento mcp, which offers the same tools locally. It uses the person’s bento login to get a short-lived agent token, so no token is copied into a config file.
 
@@ -1492,6 +1495,7 @@ bento login | Signs a person in through the browser and stores a short-lived tok
 bento mcp | Offers the MCP tools to an agent on the developer’s machine, using their login | 
 bento init | Asks for the required settings and drafts the catalog from an existing Compose file and nginx config. Inside a repository it writes the .bento folder | 
 bento doctor | Checks the installation and names the fix for each problem | 
+bento local | Runs an environment on a developer’s machine instead of the server | 
 
 ### Choices that keep deployment simple
 
@@ -1588,7 +1592,7 @@ mcp | MCP server and its tools, each built from API operations |  |
 intake | Polling loop, tag parsing, intents |  | 
 provider/azuredevops | Azure DevOps Server calls | Provider | 
 catalog | Descriptor schema, validation, lint |  | 
-resolver | Image index, ref to commit to image |  | 
+resolver | Image index, ref to commit to image | Registry | 
 reconciler | Plan building, step execution, retries |  | 
 driver/postgres, mongodb, clickhouse, rabbitmq, config, routing | Create, check, reset, remove | Driver | 
 runner | Compose rendering, docker compose calls, state reports, log capture and stream tunnelling | Runner | 
@@ -1606,6 +1610,54 @@ auth | Edge authentication: the call to a shared authentication service, and bui
 
 - Testing. The reconciler is tested against fake Driver and Runner implementations. Each driver is tested against a real server started in a container. End-to-end tests always start two runners. The control plane’s behaviour under faults is covered by simulation testing.
 
+## Local mode
+
+Local mode runs an environment on a developer’s machine instead of the server. It is made for daily work with a normal network connection; working offline is a possible extra. It uses the same binary, catalog, migrations, startup order and sign-in, so a service behaves the same way in both places.
+
+```
+bento local up                      # main plus this checkout
+bento local up --from checkout-v2   # the versions of an existing environment plus this checkout
+bento local up api --with ../frontend
+bento local logs api
+bento local rm                      # removes the containers and their data
+```
+
+### What differs from the server
+
+Topic | On the server | In local mode | 
+Processes | Control process and runner under systemd | One background process that ends with the last environment | 
+Images | From the registry only | main images from the same registry, downloaded when missing; the checkout is built by the local Docker | 
+Databases and RabbitMQ | Shared servers | Small containers inside the environment, as in dedicated mode | 
+Sign-in | Entra ID through the shared middleware | The same: people sign in with their own account | 
+Addresses | app-<env>.<base domain> with a certificate | app-<env>.localhost on one port, reachable only from this machine | 
+Intake, quotas, roles, dashboard sign-in | Yes | No | 
+Gate | One per environment | None. Outbound calls are not filtered | 
+Container hardening | Yes | The same, so a service that breaks under it breaks early | 
+
+### Rules
+
+- One command. up gets the catalog, the limits and the tested main versions from the bento server, using the person’s bento login, and downloads missing images with their registry login. Until a bento server exists, a catalog file does the same job. A local environment keeps its versions until bento local up --refresh.
+
+- Start only what is needed. bento local up api starts the API and everything it needs. Without a name, all components start. This matters because a full environment needs 8 to 16 GB, plus its databases.
+
+- Left-out services answer clearly. nginx refuses to start when a service in its config cannot be found. The names of left-out services therefore point to a small responder that returns an error naming the missing service.
+
+- Several repositories. --with adds the checkout of another repository, so a feature that spans two of them can be tried before anything is pushed.
+
+- Building the checkout. The descriptor’s build field names the Dockerfile. Running up again rebuilds and replaces only what changed.
+
+- Secrets stay on the server. Generated values are created locally. Named secrets are never downloaded. up lists the ones a component needs, and the developer sets local values for them.
+
+- Real sign-in, same users. The local gateway calls the shared middleware over the company network, so users, permissions and workspaces are simply there, as on the server. The middleware has to be reachable from developer machines and must be allowed to return the browser to a .localhost address. If the frontend starts the sign-in, its local address has to be registered in Entra ID once.
+
+- Agents. bento mcp --local offers the tools that make sense on one machine. A token for the test identity comes from the bento server.
+
+Local mode is not proof that a feature works on the server: outbound calls are unfiltered, and images built for the server’s processor type run slowly, or not at all, on a different one. The shared environment that bento up creates remains the place for the final check.
+
+### Working offline
+
+Offline work is not part of phase 8. An environment that is already running keeps working without a network, except for new sign-ins and calls to outside services. Full offline use would need two additions later: a bento local pull that downloads everything in advance, and a test mode in the middleware that issues tokens without Entra ID, signed with a local key that no server accepts.
+
 ## Simulation testing
 
 The control plane is tested by running its real code against a simulated world: Git host, registry, runners, shared servers, object storage, clock and network. One random seed drives every action and every fault, so a failing run is replayed exactly from its seed.
@@ -1614,7 +1666,7 @@ The control plane is tested by running its real code against a simulated world: 
 
 Real thing | Simulated by | Faults it injects | 
 Git host | An in-memory Provider | Timeouts, stale lists, title edits with no webhook, a rejected token | 
-Registry | An in-memory image set | An image that appears late or never, a lost image hint | 
+Registry | An in-memory Registry | An image that appears late or never, a lost image hint | 
 Runners and Docker | An in-memory Runner that holds container states | Slow starts, failing health checks, job exit codes, a crash, a disconnect, a reconnect that reports old state, a cut-off host whose containers keep running | 
 Shared servers | In-memory Driver implementations | A create that fails halfway, a server that is down, an object that already exists | 
 Object storage | An in-memory BlobStore | Failed uploads, a missing or outdated snapshot, a bucket that cannot be read at start | 
@@ -1665,7 +1717,7 @@ Control process | The real code with a real SQLite store | Killed at any step an
 
 ### Rules the code follows to be simulable
 
-- All input and output behind interfaces. Core packages reach the outside only through Provider, Driver, Runner, Store, BlobStore and SecretSource. The design already has these seams.
+- All input and output behind interfaces. Core packages reach the outside only through Provider, Registry, Driver, Runner, Store, BlobStore, SecretSource and Authenticator. Local mode depends on the same seams: the local checkout takes the place of the Git host without touching the core.
 
 - Fake time from the standard library. Tests run inside a testing/synctest bubble, which gives the time package a fake clock and can wait until every goroutine is blocked (Go blog: Testing Time). The package is generally available since Go 1.25, so core code keeps using ordinary timers.
 
@@ -1698,8 +1750,9 @@ Phase | Delivers | Done when |
 5. Routing and dashboard | Edge proxy, gate ingress, hostnames, sign-in at the edge through the shared authentication service, event stream, dashboard views and actions | Every exposed service is reachable by URL and the dashboard shows per-component state | 
 6. Agent interface | Plan, run job, structured errors, MCP server, agent identities and quotas | An agent creates an environment, runs the end-to-end job, reads the result and destroys it unaided | 
 7. Hygiene and scale-out | Queueing, idle stop, orphan sweep, verified baseline, metrics and alerts. A second runner on another host, placement and drain | The target number of environments runs on one server within its memory. With a second host attached, a drained host empties without data loss | 
+8. Local mode | Up, logs and rm on a developer’s machine, building the checkout, sign-in through the shared middleware, the tools for local agents | A developer starts main plus a checkout with one command, signs in with their own account and removes everything again | 
 
-Phases 4 and 5 are independent of each other and can run in parallel once phase 3 is done. Phases 1 to 6 need only one server.
+Phases 4 and 5 are independent of each other and can run in parallel once phase 3 is done. Phases 1 to 6 need only one server. Phase 8 needs only phases 1 to 3 and a simple form of the edge proxy, plus phase 6 for local agents. It can therefore move to directly after phase 3, with the agent tools added later.
 
 Until phase 7 delivers the verified baseline, the baseline is the newest image of each component.
 
@@ -1748,6 +1801,10 @@ None of the open questions blocks phase 1. The first two decide details of phase
 -  Where do the migration files lie in the migrator’s repository, and does the tool accept migrations that arrive out of order?
 
 -  Do accounts on the Azure DevOps Server carry the same e-mail address as in Entra ID?
+
+-  Can developer machines reach the middleware, and may it return the browser to a .localhost address after the sign-in?
+
+-  Which operating systems and processor types do the developer machines have, and do the pipelines build images for them?
 
 ### Risks
 
