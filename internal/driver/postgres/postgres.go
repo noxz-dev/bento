@@ -8,7 +8,6 @@ import (
 	"net"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,12 +27,11 @@ const (
 	codeUndefinedFile    = "58P01"
 )
 
-type driver struct {
-	engine.Server
-	// guard serializes the change of the server's own databases; PostgreSQL
-	// refuses two at once with "tuple concurrently updated".
-	guard sync.Mutex
-}
+// serverLock is the advisory lock for changes to the server's own databases.
+// PostgreSQL refuses two at once with "tuple concurrently updated".
+const serverLock = 0x62656e746f // "bento"
+
+type driver struct{ engine.Server }
 
 func Open(s engine.Server) (core.Driver, error) { return &driver{Server: s}, nil }
 
@@ -216,25 +214,28 @@ func (d *driver) ensureExtensions(ctx context.Context, c *pgx.Conn) error {
 // connect to the databases that come with the server. A tenant that sits in
 // one of them could fill it, or meet another tenant there.
 func (d *driver) closeServerDatabases(ctx context.Context, c *pgx.Conn) error {
-	d.guard.Lock()
-	defer d.guard.Unlock()
-	rows, err := c.Query(ctx, `SELECT datname FROM pg_database
-		WHERE datname IN ('postgres', 'template1') AND EXISTS (
-			SELECT FROM aclexplode(coalesce(datacl, acldefault('d', datdba)))
-			WHERE grantee = 0 AND privilege_type IN ('CONNECT', 'TEMPORARY'))`)
-	if err != nil {
-		return err
-	}
-	open, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return err
-	}
-	for _, name := range open {
-		if err := exec(ctx, c, `REVOKE ALL ON DATABASE %s FROM PUBLIC`, ident(name)); err != nil {
+	return pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(serverLock)); err != nil {
 			return err
 		}
-	}
-	return nil
+		rows, err := tx.Query(ctx, `SELECT datname FROM pg_database
+			WHERE datname IN ('postgres', 'template1') AND EXISTS (
+				SELECT FROM aclexplode(coalesce(datacl, acldefault('d', datdba)))
+				WHERE grantee = 0 AND privilege_type IN ('CONNECT', 'TEMPORARY'))`)
+		if err != nil {
+			return err
+		}
+		open, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		for _, name := range open {
+			if err := exec(ctx, c, `REVOKE ALL ON DATABASE %s FROM PUBLIC`, ident(name)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (d *driver) remove(ctx context.Context, c *pgx.Conn, env core.EnvID) error {

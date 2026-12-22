@@ -3,11 +3,13 @@ package postgres_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/sync/errgroup"
 
 	"bento/internal/core"
 	"bento/internal/driver"
@@ -104,6 +106,30 @@ func TestPostgres(t *testing.T) {
 		}
 		return d.Outputs("x", a)["url"].V, d.Outputs("x", b)["url"].V
 	}
+
+	t.Run("FirstTenantsAtTheSameTime", func(t *testing.T) {
+		admin, err := connect(t, "postgres://"+s.Target().Addr(5432), drivertest.AdminUser, drivertest.AdminPass, "postgres")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer admin.Close()
+		for range 10 {
+			// As the server was when it was new.
+			if _, err := admin.Exec(t.Context(), `GRANT CONNECT, TEMPORARY ON DATABASE postgres, template1 TO PUBLIC`); err != nil {
+				t.Fatal(err)
+			}
+			var g errgroup.Group
+			for i := range 6 {
+				tenant := core.Tenant{Env: core.EnvID(fmt.Sprintf("first%d", i)), Databases: []string{"app"}, Password: "p"}
+				own := s.open(t, naming, s.Target())
+				t.Cleanup(func() { own.Remove(context.Background(), tenant.Env) })
+				g.Go(func() error { return own.Create(t.Context(), tenant) })
+			}
+			if err := g.Wait(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 
 	t.Run("RoleHasNoServerRights", func(t *testing.T) {
 		url, _ := setup(t)
