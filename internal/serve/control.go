@@ -31,9 +31,9 @@ import (
 // Control runs the control process until ctx ends.
 func Control(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("bento serve", flag.ContinueOnError)
-	path := flags.String("config", config.DefaultPath, "the config file")
-	webDir := flags.String("web-dir", "", "serve the dashboard from this folder instead of the embedded copy")
-	if err := flags.Parse(args); err != nil {
+	path := flags.String("config", config.DefaultPath, "the config `file`")
+	webDir := flags.String("web-dir", "", "serve the dashboard from this `folder` instead of the embedded copy")
+	if err := cli.ParseRole(flags, args); err != nil {
 		return err
 	}
 	files, err := openFiles(*path)
@@ -51,31 +51,11 @@ func Control(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	db := databasePath(cfg)
-	fresh, restored := !exists(db), false
-	if fresh {
-		var at time.Time
-		if restored, at, err = blob.Restore(ctx, blobs, db); err != nil {
-			return fmt.Errorf("no local database, and the snapshots cannot be read: %w", err)
-		} else if restored {
-			slog.Info("restored the newest snapshot", "taken", at)
-		}
-	}
-	// A new key would make every stored secret unreadable, so it is made only with a new database.
-	key, err := secret.LoadKey(cfg.KeyFile, fresh && !restored)
-	if err != nil {
-		return err
-	}
-	st, err := store.Open(db)
+	st, key, err := openState(ctx, cfg, blobs)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	if restored {
-		if err := hygiene.MarkRestored(ctx, st); err != nil {
-			return err
-		}
-	}
 	if err := auth.AdoptLocalRunner(ctx, cfg, st); err != nil {
 		return err
 	}
@@ -117,6 +97,16 @@ func Control(ctx context.Context, args []string) error {
 			fail(err)
 		}
 	}()
+	if cfg.MetricsListen != "" {
+		metrics, err := net.Listen("tcp", cfg.MetricsListen)
+		if err != nil {
+			return fmt.Errorf("metrics_listen: %w", err)
+		}
+		defer metrics.Close()
+		go func() {
+			_ = (&http.Server{Handler: system.Observer.Metrics(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: server.ErrorLog}).Serve(metrics)
+		}()
+	}
 	go files.watch(ctx, system.Platform.Poke)
 
 	manager := observe.SystemdFromEnv()
@@ -135,6 +125,36 @@ func Control(ctx context.Context, args []string) error {
 		server.Close()
 	}
 	return err
+}
+
+// openState opens the database with the key of its secrets. Without a database
+// it restores the newest snapshot, or begins empty when there is none.
+func openState(ctx context.Context, cfg *config.Config, blobs core.BlobStore) (*store.Store, []byte, error) {
+	db := databasePath(cfg)
+	restored, at, err := blob.Restore(ctx, blobs, db, func(path string) error {
+		// Without the key the secrets of the snapshot are lost, and only the operator has it.
+		if _, err := secret.LoadKey(cfg.KeyFile, false); err != nil {
+			return err
+		}
+		st, err := store.Open(path)
+		if err != nil {
+			return err
+		}
+		return errors.Join(hygiene.MarkRestored(ctx, st), st.Close())
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("no local database, and the newest snapshot cannot be restored: %w", err)
+	}
+	if restored {
+		slog.Info("restored the newest snapshot", "taken", at)
+	}
+	// A new key would make every stored secret unreadable, so it is made only with a new database.
+	key, err := secret.LoadKey(cfg.KeyFile, !exists(db))
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := store.Open(db)
+	return st, key, err
 }
 
 // files are the config and the central catalog, read again when they change.
@@ -156,6 +176,12 @@ func openFiles(path string) (*files, error) {
 	}
 	if errs := catalog.Validate(cat.Components, cat, cfg.Registry.URL, cfg.BaseDomain); len(errs) > 0 {
 		return nil, errs[0]
+	}
+	if cfg.Auth.Kind == "shared" {
+		// Not fatal: environments keep working, and bento admin-link still lets an admin in.
+		if err := catalog.CheckSignIn(cfg.Auth.Service, cat); err != nil {
+			slog.Error("nobody can sign in to Bento until the catalog is corrected; bento admin-link signs an admin in", "error", err)
+		}
 	}
 	f.cfg.Store(cfg)
 	f.cat.Store(&cat)
@@ -186,6 +212,7 @@ func (f *files) watch(ctx context.Context, changed func()) {
 				next.Limits = fresh.config().Limits
 				next.Quotas = fresh.config().Quotas
 				next.Egress = fresh.config().Egress
+				next.Git.TokenExpires = fresh.config().Git.TokenExpires
 				if after := *fresh.config(); !reflect.DeepEqual(next, after) {
 					slog.Warn("some changed settings are used after a restart only")
 				}

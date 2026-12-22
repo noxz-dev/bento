@@ -137,10 +137,10 @@ func (c *call) install() error {
 		return c.wrong("--role is control, runner or both")
 	}
 	if c.GOOS != "linux" {
-		return core.Errorf(core.ReasonInvalidRequest, "bento install needs a Linux server with systemd; on this machine run bento serve and bento runner yourself")
+		return advise("On this machine run bento serve and bento runner yourself.", core.Errorf(core.ReasonInvalidRequest, "bento install needs a Linux server with systemd"))
 	}
 	if !*dryRun && c.Euid != 0 {
-		return core.Errorf(core.ReasonInvalidRequest, "bento install changes system files; run it with sudo, or with --dry-run to see the changes")
+		return advise("Run it with sudo, or with --dry-run to see the changes.", core.Errorf(core.ReasonInvalidRequest, "bento install changes system files"))
 	}
 	if *binary == "" {
 		exe, err := os.Executable()
@@ -328,7 +328,7 @@ func (c *call) shareConfig(cfg *config.Config, configPath string) error {
 		}
 		info, err := os.Stat(f)
 		if err != nil {
-			return core.Wrap(core.ReasonInvalidRequest, err, "the config names %s", f)
+			return advise("Create the file, or correct its path in "+configPath+".", core.Wrap(core.ReasonInvalidRequest, err, "the config names %s", f))
 		}
 		if filepath.Dir(f) == filepath.Dir(configPath) {
 			if err := errors.Join(c.system("chgrp", controlUser, f), os.Chmod(f, info.Mode().Perm()&0o740|0o040)); err != nil {
@@ -337,7 +337,7 @@ func (c *call) shareConfig(cfg *config.Config, configPath string) error {
 			continue
 		}
 		if err := c.system("runuser", "-u", controlUser, "--", "test", "-r", f); err != nil {
-			return core.Errorf(core.ReasonInvalidRequest, "the user %s cannot read %s; give the group %s read access to it", controlUser, f, controlUser)
+			return advise("Give the group "+controlUser+" read access to it.", core.Errorf(core.ReasonInvalidRequest, "the user %s cannot read %s", controlUser, f))
 		}
 	}
 	return nil
@@ -394,7 +394,7 @@ func (c *call) checkDocker(networkPool string, userns bool) (*daemonChange, erro
 		switch {
 		case r.OK:
 		case r.Required:
-			return nil, core.Errorf(core.ReasonInvalidRequest, "%s %s", r.Message, r.Fix)
+			return nil, advise(r.Fix, core.Errorf(core.ReasonInvalidRequest, "%s", r.Message))
 		case r.Name == "userns-remap" && !userns:
 			c.warn("%s %s Or add --userns-remap.", r.Message, r.Fix)
 		case len(r.DaemonConfig) > 0:
@@ -413,7 +413,7 @@ func (c *call) checkDocker(networkPool string, userns bool) (*daemonChange, erro
 	}
 	if len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, &current); err != nil {
-			return nil, core.Wrap(core.ReasonInvalidRequest, err, "%s is not valid JSON", daemonFile)
+			return nil, advise("Correct the file first.", core.Wrap(core.ReasonInvalidRequest, err, "%s is not valid JSON", daemonFile))
 		}
 	}
 	after := maps.Clone(current)
@@ -462,9 +462,6 @@ func (c *call) adminLink() error {
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return err
-	}
-	if cfg.Auth.Kind != "admin-link" {
-		return core.Errorf(core.ReasonInvalidRequest, "this installation signs people in with auth.kind %s", cfg.Auth.Kind)
 	}
 	return c.printAdminLink(cfg)
 }

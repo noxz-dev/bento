@@ -232,8 +232,9 @@ type FileHash struct {
 type Environment struct {
 	ID        EnvID      `json:"id"`
 	Name      string     `json:"name"`
-	Version   int64      `json:"version"` // optimistic lock, bumped by the store
-	Owners    []Identity `json:"owners"`  // first is the quota owner
+	Version   int64      `json:"version"`          // optimistic lock, bumped by the store
+	Owners    []Identity `json:"owners"`           // the first is shown as the owner
+	Carrier   Identity   `json:"carrier,omitzero"` // whose quota it counts against, see CarriedBy
 	Goal      Goal       `json:"goal"`
 	State     State      `json:"state"`
 	Layers    Layers     `json:"layers"`
@@ -259,6 +260,15 @@ type Environment struct {
 	Redeploy map[string]int `json:"redeploy,omitempty"` // component, or "*" for all
 	// ResetWanted is a data epoch to reach: a reset runs while Applied.DataEpoch < ResetWanted.
 	ResetWanted int `json:"reset_wanted,omitempty"`
+}
+
+// CarriedBy is whose quota the environment counts against. It is apart from the
+// owners, because an owner can name others but not spend their quota.
+func (e *Environment) CarriedBy() Identity {
+	if e.Carrier.ID == "" && len(e.Owners) > 0 {
+		return e.Owners[0]
+	}
+	return e.Carrier
 }
 
 func (e *Environment) RoleOf(id Identity) Role {

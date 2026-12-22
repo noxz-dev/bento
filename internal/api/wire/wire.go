@@ -16,6 +16,7 @@ type Error struct {
 	Message     string        `json:"message"`
 	Component   string        `json:"component,omitempty"`
 	Missing     []string      `json:"missing,omitempty"`
+	Output      string        `json:"output,omitempty"` // see core.Error
 	Hint        string        `json:"hint"`
 	NextActions []core.Action `json:"next_actions"`
 }
@@ -32,11 +33,11 @@ func Of(err error) Error {
 		e = core.Errorf(core.ReasonInternal, "the request failed unexpectedly")
 	}
 	info := e.Reason.Info()
-	return Error{Reason: e.Reason, Message: e.Message, Component: e.Component, Missing: e.Missing, Hint: info.Hint, NextActions: info.Actions}
+	return Error{Reason: e.Reason, Message: e.Message, Component: e.Component, Missing: e.Missing, Output: e.Output, Hint: info.Hint, NextActions: info.Actions}
 }
 
 func (e Error) Core() *core.Error {
-	return &core.Error{Reason: e.Reason, Message: e.Message, Component: e.Component, Missing: e.Missing}
+	return &core.Error{Reason: e.Reason, Message: e.Message, Component: e.Component, Missing: e.Missing, Output: e.Output}
 }
 
 func WriteError(w http.ResponseWriter, err error) {

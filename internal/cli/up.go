@@ -1,11 +1,10 @@
 package cli
 
 import (
-	"net/url"
-	"path"
 	"strings"
 
 	"bento/internal/core"
+	gitcheckout "bento/internal/provider/checkout"
 )
 
 type checkout struct {
@@ -21,30 +20,19 @@ func (c *call) readCheckout() (checkout, error) {
 	var k checkout
 	var err error
 	if k.root, err = git("rev-parse", "--show-toplevel"); err != nil {
-		return k, core.Wrap(core.ReasonInvalidRequest, err, "run this inside a Git repository")
+		return k, advise("Run this inside a Git repository.", core.Wrap(core.ReasonInvalidRequest, err, "this folder belongs to no Git repository"))
 	}
 	remote, err := git("remote", "get-url", "origin")
 	if err != nil {
-		return k, core.Wrap(core.ReasonInvalidRequest, err, "the repository has no remote named origin")
+		return k, advise("Add it with git remote add origin <address>.", core.Wrap(core.ReasonInvalidRequest, err, "the repository has no remote named origin"))
 	}
-	k.repo = repoName(remote)
+	k.repo = gitcheckout.RepoName(remote)
 	if k.branch, err = git("symbolic-ref", "--short", "-q", "HEAD"); err != nil || k.branch == "" {
-		return k, core.Errorf(core.ReasonInvalidRequest, "no branch is checked out; switch to one first")
+		return k, advise("Switch to a branch first.", core.Errorf(core.ReasonInvalidRequest, "no branch is checked out"))
 	}
 	head, err := git("rev-parse", "HEAD")
 	k.head = core.Commit(head)
 	return k, err
-}
-
-// repoName is the last part of a remote address: https://host/Platform/_git/api,
-// ssh://git@host/Platform/_git/api and git@host:Platform/api.git are all "api".
-func repoName(remote string) core.RepoName {
-	remote = strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(remote), "/"), ".git")
-	name := path.Base(strings.ReplaceAll(remote, ":", "/"))
-	if plain, err := url.PathUnescape(name); err == nil {
-		name = plain
-	}
-	return core.RepoName(name)
 }
 
 func (c *call) up() error {
@@ -53,7 +41,7 @@ func (c *call) up() error {
 	modes := repoFlag{}
 	c.flags.Var(modes, "mode", "run a dependency on its own server, as `dependency=dedicated`; may be repeated")
 	lifetime := c.flags.Duration("lifetime", 0, "how long to keep a new environment")
-	f := c.changeFlags(true)
+	f := c.changeFlags()
 	args, err := c.parse(0, 1)
 	if err != nil {
 		return err
@@ -76,7 +64,7 @@ func (c *call) up() error {
 	}
 	repo, ok := knownRepository(catalog, k.repo)
 	if !ok {
-		return core.Errorf(core.ReasonInvalidRequest, "the repository %q builds no component of the platform; add a .bento folder or a catalog entry for it", k.repo)
+		return advise("Add a .bento folder with bento init, or a catalog entry.", core.Errorf(core.ReasonInvalidRequest, "the repository %q builds no component of the platform", k.repo))
 	}
 
 	req := core.CreateRequest{Overrides: map[string]core.Override{}, Repositories: map[core.RepoName]string{repo: k.branch}, Lifetime: core.Duration(*lifetime)}

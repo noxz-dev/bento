@@ -156,7 +156,7 @@ func TestValues(t *testing.T) {
 		"NO_PROXY":     {V: "api,auth,gateway,postgres,rabbitmq,worker,localhost,127.0.0.1"},
 	}
 	for name, v := range want {
-		if got := out.Values["api"][name]; got != v {
+		if got := out.Values["api"][name]; !reflect.DeepEqual(got, v) {
 			t.Errorf("%s = %q (sensitive %v), want %q (%v)", name, got.V, got.Sensitive, v.V, v.Sensitive)
 		}
 	}
@@ -167,6 +167,8 @@ func TestValues(t *testing.T) {
 	}
 	if v := out.Values["bootstrap"]["ADMIN"]; v.V != "admin@bento:bootstrapsecret" || !v.Sensitive {
 		t.Errorf("bootstrap login: %q, sensitive %v", v.V, v.Sensitive)
+	} else if !slices.Equal(v.Pieces, []string{"bootstrapsecret"}) {
+		t.Errorf("a program that prints the password alone is not redacted; pieces %q", v.Pieces)
 	}
 }
 
@@ -549,6 +551,26 @@ func TestPlatform(t *testing.T) {
 		}
 		if svcs[name]["oom_score_adj"] != nil || !reflect.DeepEqual(svcs[name]["cap_drop"], []any{"ALL"}) {
 			t.Errorf("%s: %v", name, svcs[name])
+		}
+	}
+	// Tenants run statements on the servers. The servers must not be their way out.
+	var file struct {
+		Networks map[string]struct {
+			Options map[string]string `yaml:"driver_opts"`
+		}
+	}
+	if err := yaml.Unmarshal(p.Compose, &file); err != nil {
+		t.Fatal(err)
+	}
+	if file.Networks["servers"].Options["com.docker.network.bridge.enable_ip_masquerade"] != "false" || file.Networks["platform"].Options != nil {
+		t.Errorf("networks %+v", file.Networks)
+	}
+	for name, want := range map[string]map[string]any{
+		"postgres": {"servers": map[string]any{}}, "rabbitmq": {"servers": map[string]any{}},
+		"auth": {"platform": map[string]any{}, "servers": map[string]any{}},
+	} {
+		if got := svcs[name]["networks"]; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s is on %v", name, got)
 		}
 	}
 	if svcs["rabbitmq"]["hostname"] != "rabbitmq" {

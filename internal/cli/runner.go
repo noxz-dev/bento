@@ -87,7 +87,8 @@ func (c *call) runnerJoin() error {
 	configPath := c.flags.String("config", c.path(DefaultRunnerConfig), "`file` to write")
 	dataDir := c.flags.String("data-dir", runnerDataDir, "`directory` for the host token, projects and logs")
 	networkPool := c.flags.String("network-pool", runner.DefaultNetworkPool, "address `range` for project networks, free on this host")
-	platform := c.flags.Bool("platform", false, "this host also runs the shared servers")
+	alertFile := c.flags.String("alert-webhook-file", "", "`file` with the address that gets the alerts of this host, as when the control service does not answer")
+	platform := c.flags.Bool("platform", false, "this host also runs the shared servers; its token needs --platform, too")
 	prefix := c.flags.String("prefix", "", "`prefix` of the server's config, when it sets one")
 	insecure := c.flags.Bool("insecure-http", false, "allow a server address with http, for development")
 	args, err := c.parse(1, 1)
@@ -107,18 +108,28 @@ func (c *call) runnerJoin() error {
 	if *dataDir != runnerDataDir {
 		*dataDir = c.local(*dataDir)
 	}
-	token, err := c.readSecret("Token from bento token create runner " + *host + ":")
+	if *alertFile != "" {
+		*alertFile = c.local(*alertFile)
+		if _, err := os.Stat(*alertFile); err != nil {
+			return c.wrong("--alert-webhook-file: %s", err)
+		}
+	}
+	create := "bento token create runner " + *host
+	if *platform {
+		create += " --platform"
+	}
+	token, err := c.readSecret("Token from " + create + ":")
 	if err != nil {
 		return err
 	}
 	rc := RunnerConfig{Server: server, Host: core.HostID(*host), TokenFile: *dataDir + "/token", DataDir: *dataDir, Insecure: *insecure,
-		Platform: *platform, Prefix: *prefix, NetworkPool: *networkPool,
+		Platform: *platform, Prefix: *prefix, NetworkPool: *networkPool, AlertFile: *alertFile,
 		Registry: config.Registry{URL: *registry, User: *registryUser, TokenFile: *registryToken, Insecure: *registryInsecure}}
 	tokenFile := rc.TokenFile
 	if *dataDir == runnerDataDir {
 		tokenFile = c.path(tokenFile)
 	}
-	err = runner.Join(c.ctx, runner.JoinOptions{ControlURL: server, Token: token, HostID: rc.Host, TokenFile: tokenFile, Insecure: *insecure, HTTPClient: &http.Client{Timeout: time.Minute, Transport: urls.Transport}})
+	err = runner.Join(c.ctx, runner.JoinOptions{ControlURL: server, Token: token, HostID: rc.Host, Platform: *platform, TokenFile: tokenFile, Insecure: *insecure, HTTPClient: &http.Client{Timeout: time.Minute, Transport: urls.Transport}})
 	if err != nil {
 		return err
 	}

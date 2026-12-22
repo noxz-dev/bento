@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"maps"
 	"path/filepath"
+	"slices"
 
 	"bento/internal/api/wire"
 	"bento/internal/catalog"
 	"bento/internal/core"
+	gitcheckout "bento/internal/provider/checkout"
 )
 
 // lint checks a repository's .bento folder. With a catalog, from a file or from
@@ -29,7 +32,7 @@ func (c *call) lint() error {
 	name := core.RepoName(*repo)
 	if name == "" {
 		if remote, err := c.Exec(c.ctx, root, "git", "remote", "get-url", "origin"); err == nil {
-			name = repoName(remote)
+			name = gitcheckout.RepoName(remote)
 		}
 	}
 	components, err := catalog.LoadDir(root, name)
@@ -37,7 +40,7 @@ func (c *call) lint() error {
 		return err
 	}
 	if len(components) == 0 {
-		return core.Errorf(core.ReasonNotFound, "%s has no .bento folder with descriptors; run bento init to write one", root)
+		return advise("Run bento init to write one.", core.Errorf(core.ReasonNotFound, "%s has no .bento folder with descriptors", root))
 	}
 
 	problems := catalog.Lint(components)
@@ -46,6 +49,11 @@ func (c *call) lint() error {
 		return err
 	}
 	if known {
+		for _, name := range slices.Sorted(maps.Keys(cat.Shared())) {
+			if s := cat.Components[name].Shared; s != nil && s.SignIn != "" && s.Redeem == "" && !c.json {
+				c.warn("the catalog's shared service %s has sign_in but no redeem, so nobody can sign in to Bento through it (auth.kind shared)", name)
+			}
+		}
 		merged := map[string]core.Descriptor{}
 		for n, d := range cat.Components {
 			merged[n] = d
@@ -69,9 +77,9 @@ func (c *call) lint() error {
 		c.printJSON(map[string]any{"components": len(components), "problems": out})
 	} else {
 		for _, p := range problems {
-			c.say("%s: %s", orDash(p.Component), p.Message)
+			c.say("%s", p.Message) // begins with the component
 		}
-		c.say("%d components checked, %d problems.", len(components), len(problems))
+		c.say("%s checked, %s.", counted(len(components), "component"), counted(len(problems), "problem"))
 	}
 	if len(problems) > 0 {
 		return exitError(1)

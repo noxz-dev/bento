@@ -144,6 +144,16 @@ func Wrap(r Reason, cause error, format string, a ...any) *Error {
 	return &Error{Reason: r, Message: fmt.Sprintf(format, a...), Cause: cause}
 }
 
+// OutputOf is what the program printed that failed, wherever in the chain it is.
+func OutputOf(err error) string {
+	for e, ok := errors.AsType[*Error](err); ok; e, ok = errors.AsType[*Error](e.Cause) {
+		if e.Output != "" {
+			return e.Output
+		}
+	}
+	return ""
+}
+
 // ReasonOf returns the code of err, or ReasonInternal.
 func ReasonOf(err error) Reason {
 	if e, ok := errors.AsType[*Error](err); ok {

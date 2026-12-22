@@ -35,7 +35,7 @@ func (c *call) ls() error {
 		return nil
 	}
 	if len(envs) == 0 {
-		c.say("There are no environments. Run bento up in a repository to create one.")
+		c.say("There are no environments. Run %s up in a repository to create one.", c.prog())
 		return nil
 	}
 	var rows [][]string
@@ -169,7 +169,7 @@ func (c *call) report(st core.Status, done bool) error {
 	} else {
 		c.printStatus(st)
 		if !done {
-			c.say("It is still working. Run bento wait %s to keep waiting.", st.Name)
+			c.say("It is still working. Run %s wait %s to keep waiting.", c.prog(), st.Name)
 		}
 	}
 	switch {
@@ -219,11 +219,26 @@ type changeFlags struct {
 	timeout        *time.Duration
 }
 
-func (c *call) changeFlags(dryRun bool) changeFlags {
-	f := changeFlags{noWait: c.flags.Bool("no-wait", false, "return as soon as the change is accepted"), timeout: c.flags.Duration("timeout", defaultTimeout, "how long to wait"), dryRun: new(bool)}
-	if dryRun {
-		f.dryRun = c.flags.Bool("dry-run", false, "print the plan and change nothing")
+// dryRunFlag is for changes that do not wait for a result.
+func (c *call) dryRunFlag() *bool {
+	return c.flags.Bool("dry-run", false, "print the plan and change nothing")
+}
+
+// checked prints the result of a dry run. A change that touches no container has no plan.
+func (c *call) checked(res core.ChangeResult) error {
+	switch {
+	case c.json:
+		c.printJSON(res)
+	case len(res.Plan.Actions) > 0:
+		c.printPlan(res.Plan)
+	default:
+		c.say("This would be accepted. Nothing was changed.")
 	}
+	return nil
+}
+
+func (c *call) changeFlags() changeFlags {
+	f := changeFlags{noWait: c.flags.Bool("no-wait", false, "return as soon as the change is accepted"), timeout: c.flags.Duration("timeout", defaultTimeout, "how long to wait"), dryRun: c.dryRunFlag()}
 	return f
 }
 
@@ -250,7 +265,7 @@ func (c *call) settle(res core.ChangeResult, err error, f changeFlags) error {
 func (c *call) redeploy() error {
 	refresh := c.flags.Bool("refresh", false, "also move the baseline to the newest verified main")
 	skipJobs := c.flags.Bool("skip-job-wait", false, "do not wait for running on-demand jobs")
-	f := c.changeFlags(true)
+	f := c.changeFlags()
 	args, err := c.parse(1, 2)
 	if err != nil {
 		return err
@@ -268,7 +283,7 @@ func (c *call) redeploy() error {
 }
 
 func (c *call) refresh() error {
-	f := c.changeFlags(true)
+	f := c.changeFlags()
 	args, err := c.parse(1, 1)
 	if err != nil {
 		return err
@@ -282,7 +297,8 @@ func (c *call) refresh() error {
 }
 
 func (c *call) rollback() error {
-	f := c.changeFlags(true)
+	c.confirmFlag()
+	f := c.changeFlags()
 	args, err := c.parse(2, 2)
 	if err != nil {
 		return err
@@ -295,11 +311,18 @@ func (c *call) rollback() error {
 	if err != nil {
 		return err
 	}
-	res, err := cl.Rollback(c.ctx, nobody, args[0], revision, *f.dryRun)
+	res, err := cl.Rollback(c.ctx, nobody, args[0], revision, core.ConfirmRequest{Confirm: c.yes, DryRun: *f.dryRun})
+	if core.IsReason(err, core.ReasonConfirmNeeded) {
+		if err := c.confirm("This replaces data of " + args[0] + ", because a dependency changes its mode. Roll back?"); err != nil {
+			return err
+		}
+		res, err = cl.Rollback(c.ctx, nobody, args[0], revision, core.ConfirmRequest{Confirm: true})
+	}
 	return c.settle(res, err, f)
 }
 
 func (c *call) stop() error {
+	dryRun := c.dryRunFlag()
 	args, err := c.parse(1, 1)
 	if err != nil {
 		return err
@@ -308,20 +331,23 @@ func (c *call) stop() error {
 	if err != nil {
 		return err
 	}
-	res, err := cl.Stop(c.ctx, nobody, args[0])
+	res, err := cl.Stop(c.ctx, nobody, args[0], *dryRun)
 	if err != nil {
 		return err
+	}
+	if *dryRun {
+		return c.checked(res)
 	}
 	if c.json {
 		c.printJSON(res)
 		return nil
 	}
-	c.say("%s is stopping. Its data is kept; bento start %s brings it back.", args[0], args[0])
+	c.say("%s is stopping. Its data is kept; %s start %s brings it back.", args[0], c.prog(), args[0])
 	return nil
 }
 
 func (c *call) start() error {
-	f := c.changeFlags(false)
+	f := c.changeFlags()
 	args, err := c.parse(1, 1)
 	if err != nil {
 		return err
@@ -330,13 +356,13 @@ func (c *call) start() error {
 	if err != nil {
 		return err
 	}
-	res, err := cl.Start(c.ctx, nobody, args[0])
+	res, err := cl.Start(c.ctx, nobody, args[0], *f.dryRun)
 	return c.settle(res, err, f)
 }
 
 func (c *call) resetData() error {
 	c.confirmFlag()
-	f := c.changeFlags(true)
+	f := c.changeFlags()
 	args, err := c.parse(1, 1)
 	if err != nil {
 		return err
@@ -400,6 +426,7 @@ func (c *call) rm() error {
 }
 
 func (c *call) extend() error {
+	dryRun := c.dryRunFlag()
 	args, err := c.parse(2, 2)
 	if err != nil {
 		return err
@@ -412,9 +439,12 @@ func (c *call) extend() error {
 	if err != nil {
 		return err
 	}
-	res, err := cl.Extend(c.ctx, nobody, args[0], core.Duration(by))
+	res, err := cl.Extend(c.ctx, nobody, args[0], core.Duration(by), *dryRun)
 	if err != nil {
 		return err
+	}
+	if *dryRun {
+		return c.checked(res)
 	}
 	if c.json {
 		c.printJSON(res)
@@ -430,6 +460,7 @@ func (c *call) extend() error {
 
 // owners shows or replaces the owners. The first one's quota counts the environment.
 func (c *call) owners() error {
+	dryRun := c.dryRunFlag()
 	args, err := c.parse(1, 50)
 	if err != nil {
 		return err
@@ -455,9 +486,12 @@ func (c *call) owners() error {
 			}
 			owners = append(owners, id)
 		}
-		res, err := cl.SetOwners(c.ctx, nobody, args[0], owners)
+		res, err := cl.SetOwners(c.ctx, nobody, args[0], owners, *dryRun)
 		if err != nil {
 			return err
+		}
+		if *dryRun {
+			return c.checked(res)
 		}
 		if c.json {
 			c.printJSON(res)

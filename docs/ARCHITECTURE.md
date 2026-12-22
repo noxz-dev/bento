@@ -158,6 +158,21 @@ type Control interface {
 
 - Networks get explicit subnets. The runner keeps one free /26 of `config.NetworkPool` per project network and passes it in a second Compose file, so neither Docker's default pools nor a daemon restart is needed.
 
+### Shared servers
+
+The platform project has two networks.
+
+| Network | Who is on it | Way out |
+| --- | --- | --- |
+| `platform` | managed shared services | yes, like any Docker network |
+| `servers` | managed database servers and managed shared services | none: `com.docker.network.bridge.enable_ip_masquerade: "false"` |
+
+- The rule: a database server is on `servers` only. A tenant's statement can make some servers open a connection (ClickHouse table functions, engines and dictionaries), and a server runs outside every gate. Without masquerading no answer comes back. `dns: ["127.0.0.1"]` leaves a server only the container names, which Docker answers itself. The published ports work as before, so gates and drivers notice nothing.
+- A shared service joins both, because Bento cannot see which of them use a database: their connection details come as a secret. Docker takes the default route from the first network by name, so `servers` must sort after `platform`.
+- The limits: this stops connections, not single packets. A server can still send a packet that needs no answer to the local network, and on Linux it reaches the host itself through the bridge address, so services on the host need their own firewall or sign-in. Shared services keep their way out. External servers are the operator's.
+- The drivers close the same door in the server. ClickHouse tenants get no `SOURCES` and no `CREATE DICTIONARY`, and only table engines that stay on the server. Engine grants count only when `access_control_improvements.table_engines_require_grant` is on. Bento starts its managed server with it; whoever runs an external one has to set it. Needs ClickHouse 24 or newer.
+- PostgreSQL: statements of the admin run with `search_path = pg_catalog, pg_temp`, sent as a startup parameter, because a tenant can put functions into `public` of its own database and set defaults for it.
+
 ## Gate
 
 `gate.Config` is JSON in the environment variable `BENTO_GATE_CONFIG`. It is not secret.
@@ -189,6 +204,9 @@ type Allow struct { Host string; Port int; Private bool }
 - Runner to control on the control connection: `hello`, `heartbeat` (every 10 s), `state` (on change, at most once a second, and every 30 s). On the data connection: `log_chunk`.
 - If the control connection drops during `apply` or `run_job`, the runner finishes the work. The repeated call finds it done. Job results are kept on disk for 24 hours by run ID.
 - `bento runner join` exchanges a one-time token at `POST /runner/v1/join` for a host token.
+- Whether a host may run the shared servers is decided by its join token (`bento token create runner <name> --platform`) and stored with the host token. `bento runner join --platform` has to say the same. A `hello` or heartbeat that claims another role is refused.
+- What a program printed travels in `core.Error.Output`, apart from the message. Branch code controls it. It is redacted, `Error()` leaves it out, and every surface marks it as printed by a program: MCP puts it into a frame that says it is data, the CLI and the dashboard set it apart.
+- `core.Value.Pieces` are parts of a value that are secret by themselves, such as the password in a URL. The redactor removes them like the value; pieces shorter than 8 characters are ignored.
 - Version rule: same major.minor, or the minor before. `dev` accepts anything.
 
 ## HTTP API
@@ -207,7 +225,7 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 | `GET /environments/{env}/logs` | Logs (`component, instance, revision, since, until, tail`) |
 | `GET /environments/{env}/logs/instances` | LogInstances (`component`) |
 | `GET, POST /environments/{env}/jobs`, `GET .../jobs/{id}`, `GET .../jobs/{id}/report` | JobRuns, RunJob, JobRun, JobReport |
-| `POST /environments/{env}/redeploy, refresh, rollback, stop, start, reset-data, extend, owners, join` | the operation; bodies `RedeployRequest`, `{dry_run}`, `{revision, dry_run}`, none, none, `ConfirmRequest`, `{by}`, `{owners}`, `PRKey` |
+| `POST /environments/{env}/redeploy, refresh, rollback, stop, start, reset-data, extend, owners, join` | the operation; bodies `RedeployRequest`, `{dry_run}`, `{revision, confirm, dry_run}`, `{dry_run}`, `{dry_run}`, `ConfirmRequest`, `{by, dry_run}`, `{owners, dry_run}`, `PRKey` and `{dry_run}` |
 | `GET /catalog`, `GET /capacity`, `GET /schema` | Catalog, Capacity, JSON schema of requests and descriptors |
 | `POST /hosts/{host}/drain` `{drain}`, `DELETE /hosts/{host}` | DrainHost, RemoveHost |
 | `GET /secrets`, `PUT, DELETE /secrets/{name}` | Secrets |
@@ -217,7 +235,61 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 | `POST /images` `{repository, commit, branch, succeeded}` | pipeline hint, pipeline token of that repository only |
 | `POST /webhooks/git` | triggers a poll, carries no trusted data |
 
-Outside the base path: `/healthz`, `/readyz`, `/metrics`, `/mcp`, `/auth/*`, `/runner/v1/*`, everything else is the dashboard.
+Outside the base path: `/healthz`, `/readyz`, `/metrics`, `/mcp`, `/auth/*`, `/runner/v1/*`, everything else is the dashboard. `/metrics` needs an administrator's token. For a scraper without one, `metrics_listen` in the config opens a second address that serves `/metrics` only, without sign-in; bind it to a private interface.
+
+## Edge proxy
+
+- Environments are sibling sites under one domain, so `SameSite` does not keep the page of one from sending requests to another with the visitor's cookies. A request that can change something, or that opens a WebSocket, needs an `Origin` of the same environment. Without `Origin`, `Sec-Fetch-Site` must be missing, `same-origin` or `none`. A bearer token replaces the check, because a page cannot send one to another site unasked. An environment therefore cannot accept a form or a WebSocket from a page of another site.
+- Only WebSockets become tunnels. The proxy drops every other `Upgrade` header, and a service that answers 101 anyway gives a 502.
+
+## Shared authentication service
+
+With `auth.kind: shared`, people sign in at the platform's own authentication service, the catalog entry that `auth.service` names. Other values of `auth.kind` need none of this, and neither do environments that call the service themselves. The admin link works without the service, so a broken service locks nobody out of Bento.
+
+Branch code sees the session cookies and test tokens of everybody who opens its environment. So a credential of an environment never opens Bento, and the two hostnames use two different calls. The catalog entry names their paths:
+
+```yaml
+shared:
+  port: 8080
+  sign_in: https://login.example.com/sign-in   # where browsers sign in
+  authorize: /check
+  redeem: /redeem
+```
+
+`bento serve` reports a missing field when it loads the catalog, `bento doctor` as a failed check, and `bento lint` warns when `redeem` is missing next to `sign_in`.
+
+**Who sends a request to an environment: `GET <service><authorize>`.** Bento passes on the headers of the original request, cookies and `Authorization` included, without Bento's own credentials, and adds `X-Original-Method`, `X-Original-Url`, `X-Forwarded-Host`, `X-Forwarded-Proto` and `X-Bento-Environment` (the environment's name). A positive answer is reused for 30 seconds.
+
+**Who signs in to Bento: `POST <service><redeem>`.**
+
+1. Bento sends the browser to `<sign_in>?return_to=<address>`. The address is on Bento's control hostname and has a `state` that only this browser's sign-in knows, for example `https://bento.example.com/auth/shared/callback?state=k3J…`.
+2. The service signs the person in and sends the browser to that address with `ticket=<ticket>` added to the query. It must check that `return_to` is on a hostname it serves.
+3. Bento exchanges the ticket. The request carries no cookie and no token of the browser:
+
+   ```http
+   POST /redeem
+   Content-Type: application/json
+
+   {"ticket": "…", "return_to": "https://bento.example.com/auth/shared/callback?state=k3J…"}
+   ```
+
+What the service has to guarantee for a ticket:
+
+- It works once. A second call with it is refused, also when both calls come at the same moment.
+- It expires after about a minute.
+- It is bound to the complete `return_to` it was issued for, `state` included. The service compares the string as it is.
+- Nothing else is accepted in its place: no test token, no session of an environment, no token the service gives to applications.
+- The sign-in page recognises a returning person by a session of its own hostname only. It never accepts the session cookie of an environment.
+
+Both calls have the same answers:
+
+| Status | Meaning |
+| --- | --- |
+| 200 | The person, as JSON `{"email": "ada@example.com", "name": "Ada", "roles": ["developer"]}` or as `X-Auth-Request-Email`, `X-Auth-Request-Preferred-Username` and `X-Auth-Request-Groups` (separated by commas). The e-mail address is required |
+| 401, 403 or a redirect | Nobody. For `redeem`: the ticket is unknown, used, expired or issued for another address |
+| anything else | The service is down |
+
+`examples/shop/auth` is an implementation with tests.
 
 ## Local mode
 

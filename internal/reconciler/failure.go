@@ -70,6 +70,7 @@ var retries = map[core.Reason]retry{
 
 	core.ReasonNoCapacity:          retryAlways,
 	core.ReasonRunnerUnavailable:   retryAlways,
+	core.ReasonSharedServerDown:    retryAlways,
 	core.ReasonGitUnavailable:      retryAlways,
 	core.ReasonRegistryUnavailable: retryAlways,
 }
@@ -86,7 +87,7 @@ var defaultReasons = map[plan.Key]core.Reason{
 func (f *failure) problem() core.Problem {
 	p := core.Problem{Step: f.step, Reason: core.ReasonOf(f.err), Message: f.err.Error(), Since: time.Now()}
 	if e, ok := errors.AsType[*core.Error](f.err); ok {
-		p.Message, p.Component, p.Missing = plan.Message(e), e.Component, e.Missing
+		p.Message, p.Component, p.Missing, p.Output = plan.Message(e), e.Component, e.Missing, core.OutputOf(e)
 	}
 	if d, ok := defaultReasons[f.key]; ok && p.Reason == core.ReasonInternal {
 		p.Reason = d

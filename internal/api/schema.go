@@ -18,7 +18,7 @@ var schemas = sync.OnceValues(func() (any, error) {
 		"RedeployRequest": reflect.TypeFor[core.RedeployRequest](), "RefreshRequest": reflect.TypeFor[dryRunRequest](),
 		"RollbackRequest": reflect.TypeFor[rollbackRequest](), "ConfirmRequest": reflect.TypeFor[core.ConfirmRequest](),
 		"ExtendRequest": reflect.TypeFor[extendRequest](), "OwnersRequest": reflect.TypeFor[ownersRequest](),
-		"JoinRequest": reflect.TypeFor[core.PRKey](), "WaitRequest": reflect.TypeFor[core.WaitRequest](),
+		"JoinRequest": reflect.TypeFor[joinRequest](), "StopRequest": reflect.TypeFor[dryRunRequest](), "StartRequest": reflect.TypeFor[dryRunRequest](), "WaitRequest": reflect.TypeFor[core.WaitRequest](),
 		"RunJobRequest": reflect.TypeFor[core.RunJobRequest](), "TokenRequest": reflect.TypeFor[core.TokenRequest](),
 		"SecretRequest": reflect.TypeFor[core.SecretRequest](), "EgressRequest": reflect.TypeFor[core.EgressRequest](),
 		"ImageHint": reflect.TypeFor[ImageHint](), "Descriptor": reflect.TypeFor[core.Descriptor](),

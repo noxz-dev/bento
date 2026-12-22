@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"bento/internal/config"
@@ -102,6 +103,8 @@ type Manager struct {
 	started time.Time
 	wg      sync.WaitGroup
 
+	lastPass atomic.Int64 // Unix nanoseconds, 0 before the first
+
 	mu       sync.Mutex
 	ctx      context.Context // of Run; nil before
 	open     bool            // the jobs are resumed, so environments may change
@@ -155,14 +158,27 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 	m.started = time.Now()
 	m.mu.Lock()
+	var early []core.HostID // connected before their records were read
 	for _, h := range hosts {
-		if m.hosts[h.ID] == nil {
-			h.Connected = false
-			m.hosts[h.ID] = &host{Host: h, seen: m.started}
+		if known := m.hosts[h.ID]; known != nil {
+			known.Draining, known.JoinedAt = h.Draining, h.JoinedAt
+			continue
+		}
+		h.Connected = false
+		m.hosts[h.ID] = &host{Host: h, seen: m.started}
+	}
+	for id, h := range m.hosts {
+		if h.saved.IsZero() && h.Connected {
+			early = append(early, id)
 		}
 	}
 	m.ctx = ctx
 	m.mu.Unlock()
+	for _, id := range early {
+		if err := m.saveHost(ctx, id); err != nil {
+			return err
+		}
+	}
 	defer func() {
 		m.mu.Lock() // no worker starts after this
 		m.ctx, m.open = nil, false
@@ -188,6 +204,16 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.wg.Go(func() { m.watchShared(ctx) })
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+// LastPass is when the loop over the hosts last went round, for the liveness
+// check. It takes no lock, because a lock that is never released is what the
+// check has to find.
+func (m *Manager) LastPass() time.Time {
+	if at := m.lastPass.Load(); at != 0 {
+		return time.Unix(0, at)
+	}
+	return time.Time{}
 }
 
 // Notify makes the manager look at an environment now. Before Run has resumed

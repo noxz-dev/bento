@@ -29,14 +29,20 @@ type (
 		DryRun bool `json:"dry_run,omitempty"`
 	}
 	rollbackRequest struct {
-		Revision int  `json:"revision"`
-		DryRun   bool `json:"dry_run,omitempty"`
+		Revision int `json:"revision"`
+		core.ConfirmRequest
 	}
 	extendRequest struct {
 		By core.Duration `json:"by"`
+		dryRunRequest
 	}
 	ownersRequest struct {
 		Owners []core.Identity `json:"owners"`
+		dryRunRequest
+	}
+	joinRequest struct {
+		core.PRKey
+		dryRunRequest
 	}
 	drainRequest struct {
 		Drain bool `json:"drain"`
@@ -110,6 +116,20 @@ func (s *server) routes(mux *http.ServeMux) {
 		}
 		return me, nil
 	})
+
+	if s.Local != nil {
+		s.handle(mux, "GET /local/bundle", caller, func(_ core.Identity, r *http.Request) (any, error) {
+			q := query(r, "from")
+			from := q.str("from")
+			if q.err != nil {
+				return nil, q.err
+			}
+			return result(s.Local.Bundle(r.Context(), from))
+		})
+		s.handle(mux, "POST /local/test-token", caller, func(_ core.Identity, r *http.Request) (any, error) {
+			return result(s.Local.TestToken(r.Context()))
+		})
+	}
 
 	s.handle(mux, "GET /environments", caller, func(actor core.Identity, r *http.Request) (any, error) {
 		return list(ops.List(r.Context(), actor))
@@ -213,13 +233,13 @@ func (s *server) routes(mux *http.ServeMux) {
 		if req.Revision < 1 {
 			return core.ChangeResult{}, invalid("revision is missing")
 		}
-		return ops.Rollback(r.Context(), actor, env, req.Revision, req.DryRun)
+		return ops.Rollback(r.Context(), actor, env, req.Revision, req.ConfirmRequest)
 	}))
-	s.handle(mux, "POST /environments/{env}/stop", caller, change(func(r *http.Request, actor core.Identity, env string, _ emptyRequest) (core.ChangeResult, error) {
-		return ops.Stop(r.Context(), actor, env)
+	s.handle(mux, "POST /environments/{env}/stop", caller, change(func(r *http.Request, actor core.Identity, env string, req dryRunRequest) (core.ChangeResult, error) {
+		return ops.Stop(r.Context(), actor, env, req.DryRun)
 	}))
-	s.handle(mux, "POST /environments/{env}/start", caller, change(func(r *http.Request, actor core.Identity, env string, _ emptyRequest) (core.ChangeResult, error) {
-		return ops.Start(r.Context(), actor, env)
+	s.handle(mux, "POST /environments/{env}/start", caller, change(func(r *http.Request, actor core.Identity, env string, req dryRunRequest) (core.ChangeResult, error) {
+		return ops.Start(r.Context(), actor, env, req.DryRun)
 	}))
 	s.handle(mux, "POST /environments/{env}/reset-data", caller, change(func(r *http.Request, actor core.Identity, env string, req core.ConfirmRequest) (core.ChangeResult, error) {
 		return ops.ResetData(r.Context(), actor, env, req)
@@ -228,7 +248,7 @@ func (s *server) routes(mux *http.ServeMux) {
 		if req.By <= 0 {
 			return core.ChangeResult{}, invalid("by must be a duration such as 24h")
 		}
-		return ops.Extend(r.Context(), actor, env, req.By)
+		return ops.Extend(r.Context(), actor, env, req.By, req.DryRun)
 	}))
 	s.handle(mux, "POST /environments/{env}/owners", person, change(func(r *http.Request, actor core.Identity, env string, req ownersRequest) (core.ChangeResult, error) {
 		if len(req.Owners) == 0 {
@@ -237,13 +257,13 @@ func (s *server) routes(mux *http.ServeMux) {
 		for i := range req.Owners { // a role is never something a caller can hand out
 			req.Owners[i].Admin = false
 		}
-		return ops.SetOwners(r.Context(), actor, env, req.Owners)
+		return ops.SetOwners(r.Context(), actor, env, req.Owners, req.DryRun)
 	}))
-	s.handle(mux, "POST /environments/{env}/join", caller, change(func(r *http.Request, actor core.Identity, env string, req core.PRKey) (core.ChangeResult, error) {
+	s.handle(mux, "POST /environments/{env}/join", caller, change(func(r *http.Request, actor core.Identity, env string, req joinRequest) (core.ChangeResult, error) {
 		if req.Repo == "" || req.Number < 1 {
 			return core.ChangeResult{}, invalid("repo and number are required")
 		}
-		return ops.JoinPullRequest(r.Context(), actor, env, req)
+		return ops.JoinPullRequest(r.Context(), actor, env, req.PRKey, req.DryRun)
 	}))
 
 	s.handle(mux, "GET /catalog", caller, func(actor core.Identity, r *http.Request) (any, error) {

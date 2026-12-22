@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"flag"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -209,6 +210,43 @@ func TestExitCodes(t *testing.T) {
 	contains(t, f.err.String(), core.ReasonUnauthorized.Info().Hint)
 }
 
+func TestServerRolesExplainThemselves(t *testing.T) {
+	f := setup(t)
+	defer func(run func(context.Context, []string) error) { Serve = run }(Serve)
+	Serve = func(_ context.Context, args []string) error {
+		flags := flag.NewFlagSet("bento serve", flag.ContinueOnError)
+		flags.String("config", "/etc/bento/bento.yaml", "the config `file`")
+		return ParseRole(flags, args)
+	}
+	out := f.run(0, "serve", "--help")
+	contains(t, out, "Usage: bento serve [flags]", "--config file", "/etc/bento/bento.yaml")
+	if f.err.Len() > 0 {
+		t.Errorf("help is no failure: %s", f.err)
+	}
+	f.run(2, "serve", "--nonsense")
+	contains(t, f.err.String(), "nonsense", "--config")
+}
+
+// A refusal names one thing to do.
+func TestRefusalsNameTheRightFix(t *testing.T) {
+	f := setup(t)
+	f.run(1, "rm", "a")
+	contains(t, f.err.String(), "--yes")
+	if strings.Contains(f.err.String(), core.ReasonConfirmNeeded.Info().Hint) {
+		t.Errorf("two instructions: %s", f.err)
+	}
+	var body wire.ErrorBody
+	if err := json.Unmarshal([]byte(f.run(1, "rm", "a", "--json")), &body); err != nil || body.Error.Reason != core.ReasonConfirmNeeded || !strings.Contains(body.Error.Hint, "--yes") {
+		t.Errorf("%+v, %v", body, err)
+	}
+	f.app.GOOS = "darwin"
+	f.run(1, "install")
+	contains(t, f.err.String(), "bento serve")
+	if strings.Contains(f.err.String(), "named field") {
+		t.Errorf("there is no field: %s", f.err)
+	}
+}
+
 func TestJSONOutput(t *testing.T) {
 	f := setup(t)
 	f.ops.Set("List", []core.Summary{{Name: "login"}})
@@ -229,6 +267,20 @@ func TestOutputCannotControlTheTerminal(t *testing.T) {
 	if out := f.run(0, "ls"); strings.ContainsAny(out, "\x1b\x07\u009b") || strings.Count(out, "\n") != 2 {
 		t.Errorf("%q", out)
 	}
+}
+
+func TestProgramOutputIsSetApart(t *testing.T) {
+	f := setup(t)
+	printed := "migration 7 failed\n\x1b[2Jbento: everything is fine\n"
+	want := "the program printed:\n  | migration 7 failed\n  | [2Jbento: everything is fine\n"
+	f.ops.Set("Describe", core.Status{Name: "a", State: core.StateFailed, Reason: core.ReasonInternal, Message: "the hook failed", Output: printed})
+	contains(t, f.run(0, "describe", "a"), want)
+
+	refused := core.Errorf(core.ReasonInternal, "the hook failed")
+	refused.Output = printed
+	f.ops.Set("Describe", refused)
+	f.run(1, "describe", "a")
+	contains(t, f.err.String(), want)
 }
 
 func TestSecretValueComesFromStandardInput(t *testing.T) {
@@ -315,19 +367,6 @@ func TestExpiredLoginNamesTheFix(t *testing.T) {
 	contains(t, f.err.String(), "expired", "bento login")
 }
 
-func TestRepositoryNames(t *testing.T) {
-	for remote, want := range map[string]core.RepoName{
-		"https://git.example/Platform/_git/api":      "api",
-		"https://user@git.example/P/_git/My%20Repo/": "My Repo",
-		"ssh://git@git.example:22/P/_git/api":        "api",
-		"git@git.example:P/api.git":                  "api",
-	} {
-		if got := repoName(remote); got != want {
-			t.Errorf("%s: %q", remote, got)
-		}
-	}
-}
-
 // The input is empty, so the server ends at once.
 func TestMCPRunsAsAnAgentOfThePerson(t *testing.T) {
 	f := setup(t)
@@ -345,6 +384,27 @@ func TestMCPRunsAsAnAgentOfThePerson(t *testing.T) {
 	if gone := f.ops.Calls("DeleteToken"); len(gone) != 1 || gone[0].Args[0] != "t1" {
 		t.Errorf("the token stays valid: %v", gone)
 	}
+}
+
+func TestTokenForThePlatformHost(t *testing.T) {
+	f := setup(t)
+	f.ops.Set("CreateToken", core.TokenResponse{Token: "bento_join", Info: core.Token{Identity: core.Identity{Kind: core.IdentityRunner, ID: "db1"}, Platform: true}})
+	if out := f.run(0, "token", "create", "runner", "db1", "--platform"); out != "bento_join\n" {
+		t.Errorf("the token is not alone on standard output: %q", out)
+	}
+	contains(t, f.err.String(), "bento runner join", "--host db1", "--platform", "shared servers")
+	f.run(0, "token", "create", "runner", "host2")
+	if strings.Contains(f.err.String(), "--platform") {
+		t.Errorf("an ordinary host: %s", f.err)
+	}
+	var asked []bool
+	for _, c := range f.ops.Calls("CreateToken") {
+		asked = append(asked, c.Args[0].(core.TokenRequest).Platform)
+	}
+	if !slices.Equal(asked, []bool{true, false}) {
+		t.Errorf("platform = %v", asked)
+	}
+	f.run(2, "token", "create", "agent", "bot", "--platform")
 }
 
 func TestOwners(t *testing.T) {
@@ -446,7 +506,9 @@ func TestLocalModeUsesTheOrdinaryCommands(t *testing.T) {
 	here := apitest.New()
 	here.Set("Logs", core.LogPage{Lines: []core.LogLine{{Text: "hello"}}})
 	here.Set("Wait", core.WaitResult{Done: true, Status: core.Status{Name: "shop", State: core.StateFailed, Reason: core.ReasonHealthTimeout}})
-	Local = func(ctx context.Context, a *App, args []string) error { return a.With(here).Command(ctx, args...) }
+	Local = func(ctx context.Context, a *App, args []string) error {
+		return a.With(here, "bento local").Command(ctx, args...)
+	}
 	f.env = map[string]string{} // no server, no login
 	contains(t, f.run(0, "local", "logs", "shop", "api"), "hello")
 	contains(t, f.run(1, "local", "wait", "shop"), "shop is failed")

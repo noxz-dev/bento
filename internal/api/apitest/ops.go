@@ -144,29 +144,29 @@ func (o *Ops) Redeploy(_ ctx, a ident, env string, r core.RedeployRequest) (chan
 func (o *Ops) Refresh(_ ctx, a ident, env string, dry bool) (change, error) {
 	return call[change](o, "Refresh", a, env, dry)
 }
-func (o *Ops) Rollback(_ ctx, a ident, env string, rev int, dry bool) (change, error) {
-	return call[change](o, "Rollback", a, env, rev, dry)
+func (o *Ops) Rollback(_ ctx, a ident, env string, rev int, r core.ConfirmRequest) (change, error) {
+	return call[change](o, "Rollback", a, env, rev, r)
 }
-func (o *Ops) Stop(_ ctx, a ident, env string) (change, error) {
-	return call[change](o, "Stop", a, env)
+func (o *Ops) Stop(_ ctx, a ident, env string, dry bool) (change, error) {
+	return call[change](o, "Stop", a, env, dry)
 }
-func (o *Ops) Start(_ ctx, a ident, env string) (change, error) {
-	return call[change](o, "Start", a, env)
+func (o *Ops) Start(_ ctx, a ident, env string, dry bool) (change, error) {
+	return call[change](o, "Start", a, env, dry)
 }
 func (o *Ops) ResetData(_ ctx, a ident, env string, r core.ConfirmRequest) (change, error) {
 	return call[change](o, "ResetData", a, env, r)
 }
-func (o *Ops) Extend(_ ctx, a ident, env string, by core.Duration) (change, error) {
-	return call[change](o, "Extend", a, env, by)
+func (o *Ops) Extend(_ ctx, a ident, env string, by core.Duration, dry bool) (change, error) {
+	return call[change](o, "Extend", a, env, by, dry)
 }
-func (o *Ops) SetOwners(_ ctx, a ident, env string, owners []ident) (change, error) {
-	return call[change](o, "SetOwners", a, env, owners)
+func (o *Ops) SetOwners(_ ctx, a ident, env string, owners []ident, dry bool) (change, error) {
+	return call[change](o, "SetOwners", a, env, owners, dry)
 }
 func (o *Ops) Destroy(_ ctx, a ident, env string, r core.ConfirmRequest) (change, error) {
 	return call[change](o, "Destroy", a, env, r)
 }
-func (o *Ops) JoinPullRequest(_ ctx, a ident, env string, key core.PRKey) (change, error) {
-	return call[change](o, "JoinPullRequest", a, env, key)
+func (o *Ops) JoinPullRequest(_ ctx, a ident, env string, key core.PRKey, dry bool) (change, error) {
+	return call[change](o, "JoinPullRequest", a, env, key, dry)
 }
 func (o *Ops) Catalog(_ ctx, a ident) (core.CatalogView, error) {
 	return call[core.CatalogView](o, "Catalog", a)

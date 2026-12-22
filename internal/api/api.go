@@ -16,6 +16,7 @@ import (
 	"bento/internal/api/wire"
 	"bento/internal/config"
 	"bento/internal/core"
+	"bento/internal/local/bundle"
 )
 
 const (
@@ -46,11 +47,19 @@ type Deps struct {
 	Runner  http.Handler // /runner/v1/, authenticates by itself
 	Health  http.Handler // /healthz
 	Ready   http.Handler // /readyz
-	Metrics http.Handler // /metrics
+	Metrics http.Handler // /metrics, for admins
+
+	Local Local // what a developer's machine asks for; nil: not offered
 
 	// Secure says that clients use HTTPS.
 	Secure bool
 	Log    *slog.Logger
+}
+
+// Local gives a developer's machine what it needs to run a part of the platform.
+type Local interface {
+	Bundle(ctx context.Context, from string) (bundle.Bundle, error)
+	TestToken(ctx context.Context) (core.Login, error)
 }
 
 // ImageHint is what a pipeline reports about one commit of its repository.
@@ -82,11 +91,17 @@ func New(d Deps) http.Handler {
 	}
 	for path, h := range map[string]http.Handler{
 		"/auth/": signIn, "/mcp": d.MCP, "/runner/v1/": d.Runner,
-		"/healthz": d.Health, "/readyz": d.Ready, "/metrics": d.Metrics, "/": d.Static,
+		"/healthz": d.Health, "/readyz": d.Ready, "/": d.Static,
 	} {
 		if h != nil {
 			mux.Handle(path, h)
 		}
+	}
+	if d.Metrics != nil {
+		mux.HandleFunc("GET /metrics", s.guard(admin, func(w http.ResponseWriter, r *http.Request, _ core.Identity) error {
+			d.Metrics.ServeHTTP(w, r)
+			return nil
+		}))
 	}
 	return s.secure(mux)
 }
@@ -164,7 +179,12 @@ func (s *server) handle(mux *http.ServeMux, pattern string, a access, op operati
 
 func (s *server) handleRaw(mux *http.ServeMux, pattern string, a access, h func(http.ResponseWriter, *http.Request, core.Identity) error) {
 	method, path, _ := strings.Cut(pattern, " ")
-	mux.HandleFunc(method+" "+Base+path, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(method+" "+Base+path, s.guard(a, h))
+}
+
+// guard lets only callers of kind a reach h.
+func (s *server) guard(a access, h func(http.ResponseWriter, *http.Request, core.Identity) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 		actor, err := s.authenticate(r)
 		if err == nil {
@@ -176,7 +196,7 @@ func (s *server) handleRaw(mux *http.ServeMux, pattern string, a access, h func(
 		if err != nil {
 			s.fail(w, r, err)
 		}
-	})
+	}
 }
 
 func (s *server) authenticate(r *http.Request) (core.Identity, error) {

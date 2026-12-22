@@ -175,7 +175,7 @@ func TestMalformedRequestsAreRefused(t *testing.T) {
 		{"no json", "POST", "/environments", `overrides`},
 		{"wrong type", "POST", "/environments", `{"lifetime":5}`},
 		{"too large", "POST", "/environments", big},
-		{"field on stop", "POST", "/environments/a/stop", `{"dry_run":true}`},
+		{"field on stop", "POST", "/environments/a/stop", `{"dryrun":true}`},
 		{"unknown parameter", "DELETE", "/environments/a?dryrun=true&confirm=true", ""},
 		{"bad flag", "DELETE", "/environments/a?confirm=yes!", ""},
 		{"no component", "GET", "/environments/a/logs", ""},
@@ -386,9 +386,19 @@ func TestSchemaDescribesRequests(t *testing.T) {
 	}
 }
 
+// The metrics name environments, repositories and hosts.
+func TestMetricsAreForAdmins(t *testing.T) {
+	f := setup(t)
+	for token, want := range map[string]int{"": 401, "user": 403, "agent": 403, "pipeline": 403, "admin": 200} {
+		if rec := f.do(token, "GET", "/metrics", ""); rec.Code != want || strings.Contains(rec.Body.String(), "metrics") != (want == 200) {
+			t.Errorf("%q: %d %s", token, rec.Code, rec.Body)
+		}
+	}
+}
+
 func TestEveryAnswerHasSecurityHeaders(t *testing.T) {
 	f := setup(t)
-	for path, body := range map[string]string{"/": "dashboard", "/environments/a": "dashboard", "/healthz": "health", "/readyz": "ready", "/metrics": "metrics", "/mcp": "mcp", "/runner/v1/connect": "runner", "/auth/login": "auth /auth/login"} {
+	for path, body := range map[string]string{"/": "dashboard", "/environments/a": "dashboard", "/healthz": "health", "/readyz": "ready", "/mcp": "mcp", "/runner/v1/connect": "runner", "/auth/login": "auth /auth/login"} {
 		rec := f.do("", "GET", path, "")
 		if rec.Body.String() != body {
 			t.Errorf("%s is served by %q", path, rec.Body)

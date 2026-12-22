@@ -276,11 +276,30 @@ func (h *Host) Stop(ctx context.Context, name string) error {
 }
 
 func (h *Host) Remove(ctx context.Context, name string) error {
+	// Both copies of an environment share the name of the dedicated server.
+	other := h.w.runsElsewhere(h, name)
 	return h.mutate(ctx, "remove", name, func() {
 		if p := h.projects[name]; p != nil {
-			h.w.forgetServer(string(p.env) + "/postgres")
+			if !other {
+				h.w.forgetServer(string(p.env) + "/postgres")
+			}
 			delete(h.projects, name)
 		}
+	})
+}
+
+func (w *World) runsElsewhere(self *Host, project string) bool {
+	w.mu.Lock()
+	hosts := slices.Collect(maps.Values(w.Hosts))
+	w.mu.Unlock()
+	return slices.ContainsFunc(hosts, func(h *Host) bool {
+		if h == self {
+			return false
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		p := h.projects[project]
+		return p != nil && p.containers["postgres"] != nil
 	})
 }
 

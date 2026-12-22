@@ -158,7 +158,11 @@ func (c *call) tokenList() error {
 	}
 	var rows [][]string
 	for _, t := range tokens {
-		rows = append(rows, []string{t.ID, t.Purpose, t.Identity.String(), orDash(t.Identity.Responsible), since(t.CreatedAt), until(t.ExpiresAt)})
+		purpose := t.Purpose
+		if t.Platform {
+			purpose += " (platform host)"
+		}
+		rows = append(rows, []string{t.ID, purpose, t.Identity.String(), orDash(t.Identity.Responsible), since(t.CreatedAt), until(t.ExpiresAt)})
 	}
 	c.table([]string{"ID", "PURPOSE", "IDENTITY", "RESPONSIBLE", "CREATED", "EXPIRES"}, rows)
 	return nil
@@ -167,15 +171,20 @@ func (c *call) tokenList() error {
 func (c *call) tokenCreate() error {
 	ttl := c.flags.Duration("ttl", 0, "how long it is valid; the server decides when left out")
 	responsible := c.flags.String("responsible", "", "`person` behind an agent; you when left out")
+	platform := c.flags.Bool("platform", false, "for a runner: this host also runs the shared servers")
 	args, err := c.parse(2, 2)
 	if err != nil {
 		return err
+	}
+	runner := args[0] == string(core.IdentityRunner)
+	if *platform && !runner {
+		return c.wrong("--platform is for a runner")
 	}
 	cl, err := c.client()
 	if err != nil {
 		return err
 	}
-	res, err := cl.CreateToken(c.ctx, nobody, core.TokenRequest{Kind: core.IdentityKind(args[0]), ID: args[1], Responsible: *responsible, TTL: core.Duration(*ttl)})
+	res, err := cl.CreateToken(c.ctx, nobody, core.TokenRequest{Kind: core.IdentityKind(args[0]), ID: args[1], Responsible: *responsible, TTL: core.Duration(*ttl), Platform: *platform})
 	if err != nil {
 		return err
 	}
@@ -184,6 +193,14 @@ func (c *call) tokenCreate() error {
 		return nil
 	}
 	fmt.Fprintf(c.Err, "Token for %s, valid %s. It is shown only now.\n", clean(res.Info.Identity.String()), validity(res.Info.ExpiresAt))
+	if runner {
+		role := ""
+		if *platform {
+			role = " --platform"
+			fmt.Fprintln(c.Err, "The host will run the shared servers and receive their admin passwords.")
+		}
+		fmt.Fprintf(c.Err, "On that host run bento runner join <server> --host %s%s and enter the token.\n", args[1], role)
+	}
 	c.say("%s", res.Token)
 	return nil
 }
@@ -259,15 +276,15 @@ func (c *call) secretSet() error {
 
 // readSecret never takes a value from the command line, where every process on
 // the machine and the shell history could read it.
-func (c *call) readSecret(prompt string) (string, error) {
-	if !c.Interactive {
-		raw, err := io.ReadAll(io.LimitReader(c.In, 1<<20))
+func (a *App) readSecret(prompt string) (string, error) {
+	if !a.Interactive {
+		raw, err := io.ReadAll(io.LimitReader(a.In, 1<<20))
 		return strings.TrimRight(string(raw), "\r\n"), err
 	}
 	if echo(false) == nil {
-		defer func() { _ = echo(true); fmt.Fprintln(c.Err) }()
+		defer func() { _ = echo(true); fmt.Fprintln(a.Err) }()
 	}
-	return c.ask(prompt)
+	return a.ask(prompt)
 }
 
 func (c *call) secretRemove() error {

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -24,6 +25,14 @@ func clean(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// printed shows what a program of a branch wrote. The mark on each line keeps it
+// from posing as Bento.
+func printed(w io.Writer, output string) {
+	if output = strings.TrimRight(clean(output), "\n"); output != "" {
+		fmt.Fprintf(w, "  the program printed:\n  | %s\n", strings.ReplaceAll(output, "\n", "\n  | "))
+	}
 }
 
 func (a *App) table(head []string, rows [][]string) {
@@ -101,6 +110,13 @@ func pairs(m map[string]string, sep string) string {
 	return strings.Join(out, ", ")
 }
 
+func counted(n int, what string) string {
+	if n != 1 {
+		what += "s"
+	}
+	return fmt.Sprint(n, " ", what)
+}
+
 func orDash(s string) string {
 	if s == "" {
 		return "-"
@@ -141,6 +157,7 @@ func (a *App) printStatus(st core.Status) {
 	a.say("%s", line)
 	if st.Reason != "" {
 		a.say("  %s at step %s: %s", st.Reason, st.Step, st.Message)
+		printed(a.Out, st.Output)
 		if st.Hint != "" {
 			a.say("  %s", st.Hint)
 		}

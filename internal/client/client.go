@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net"
@@ -45,10 +46,16 @@ func New(server string, token func(ctx context.Context) (string, error)) *Client
 // NewUnix returns a client for a server that listens on a Unix socket and gives
 // every request the same identity (api.Deps.Fixed). It sends no token.
 func NewUnix(socket string) *Client {
+	return NewDial(func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	})
+}
+
+// NewDial is NewUnix for a socket that has to be found, or a server that has to
+// be started, at each connection. A *core.Error from dial is returned as it is.
+func NewDial(dial func(ctx context.Context) (net.Conn, error)) *Client {
 	return &Client{base: "http://bento" + api.Base, http: &http.Client{Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-		},
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return dial(ctx) },
 	}}}
 }
 
@@ -88,6 +95,9 @@ func (c *Client) send(ctx context.Context, method, path string, q url.Values, bo
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if e, ok := errors.AsType[*core.Error](err); ok {
+			return nil, e
 		}
 		return nil, core.Wrap(core.ReasonInternal, err, "the Bento server at %s does not answer", strings.TrimSuffix(c.base, api.Base))
 	}
@@ -234,28 +244,28 @@ func (c *Client) Refresh(ctx context.Context, _ core.Identity, name string, dryR
 	return c.change(ctx, name, "refresh", object{"dry_run": dryRun})
 }
 
-func (c *Client) Rollback(ctx context.Context, _ core.Identity, name string, revision int, dryRun bool) (core.ChangeResult, error) {
-	return c.change(ctx, name, "rollback", object{"revision": revision, "dry_run": dryRun})
+func (c *Client) Rollback(ctx context.Context, _ core.Identity, name string, revision int, req core.ConfirmRequest) (core.ChangeResult, error) {
+	return c.change(ctx, name, "rollback", object{"revision": revision, "confirm": req.Confirm, "dry_run": req.DryRun})
 }
 
-func (c *Client) Stop(ctx context.Context, _ core.Identity, name string) (core.ChangeResult, error) {
-	return c.change(ctx, name, "stop", nil)
+func (c *Client) Stop(ctx context.Context, _ core.Identity, name string, dryRun bool) (core.ChangeResult, error) {
+	return c.change(ctx, name, "stop", object{"dry_run": dryRun})
 }
 
-func (c *Client) Start(ctx context.Context, _ core.Identity, name string) (core.ChangeResult, error) {
-	return c.change(ctx, name, "start", nil)
+func (c *Client) Start(ctx context.Context, _ core.Identity, name string, dryRun bool) (core.ChangeResult, error) {
+	return c.change(ctx, name, "start", object{"dry_run": dryRun})
 }
 
 func (c *Client) ResetData(ctx context.Context, _ core.Identity, name string, req core.ConfirmRequest) (core.ChangeResult, error) {
 	return c.change(ctx, name, "reset-data", req)
 }
 
-func (c *Client) Extend(ctx context.Context, _ core.Identity, name string, by core.Duration) (core.ChangeResult, error) {
-	return c.change(ctx, name, "extend", object{"by": by})
+func (c *Client) Extend(ctx context.Context, _ core.Identity, name string, by core.Duration, dryRun bool) (core.ChangeResult, error) {
+	return c.change(ctx, name, "extend", object{"by": by, "dry_run": dryRun})
 }
 
-func (c *Client) SetOwners(ctx context.Context, _ core.Identity, name string, owners []core.Identity) (core.ChangeResult, error) {
-	return c.change(ctx, name, "owners", object{"owners": owners})
+func (c *Client) SetOwners(ctx context.Context, _ core.Identity, name string, owners []core.Identity, dryRun bool) (core.ChangeResult, error) {
+	return c.change(ctx, name, "owners", object{"owners": owners, "dry_run": dryRun})
 }
 
 func (c *Client) Destroy(ctx context.Context, _ core.Identity, name string, req core.ConfirmRequest) (core.ChangeResult, error) {
@@ -263,8 +273,8 @@ func (c *Client) Destroy(ctx context.Context, _ core.Identity, name string, req 
 	return call[core.ChangeResult](ctx, c, "DELETE", env(name, ""), q, nil)
 }
 
-func (c *Client) JoinPullRequest(ctx context.Context, _ core.Identity, name string, key core.PRKey) (core.ChangeResult, error) {
-	return c.change(ctx, name, "join", key)
+func (c *Client) JoinPullRequest(ctx context.Context, _ core.Identity, name string, key core.PRKey, dryRun bool) (core.ChangeResult, error) {
+	return c.change(ctx, name, "join", object{"repo": key.Repo, "number": key.Number, "dry_run": dryRun})
 }
 
 func (c *Client) Catalog(ctx context.Context, _ core.Identity) (core.CatalogView, error) {

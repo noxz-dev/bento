@@ -177,25 +177,30 @@ func (w *worker) health(ctx context.Context, e core.Environment) (missing bool, 
 			return false, w.degrade(ctx, e, core.Problem{Reason: core.ReasonSharedServerDown, Component: t.Name, Message: fmt.Sprintf("the shared server %s does not answer", t.Name)})
 		}
 	}
-	if name := w.m.serviceDown(rev); name != "" {
+	if name := w.m.firstServiceDown(rev); name != "" {
 		return false, w.degrade(ctx, e, core.Problem{Reason: core.ReasonSharedServerDown, Component: name, Message: fmt.Sprintf("the shared service %s does not answer", name)})
 	}
 	return false, w.recovered(ctx, e, true)
 }
 
-// serviceDown names a shared service that the revision uses and that fails its check.
-func (m *Manager) serviceDown(rev core.Revision) string {
-	if m.SharedServices == nil {
-		return ""
-	}
-	checks, services := m.SharedServices(), m.Central().Shared()
+// firstServiceDown names a shared service that the revision uses and that fails its check.
+func (m *Manager) firstServiceDown(rev core.Revision) string {
 	for _, name := range slices.Sorted(maps.Keys(rev.Dependencies)) {
-		h, checked := checks[name]
-		if _, service := services[name]; service && rev.Dependencies[name] == core.ModeShared && checked && !h.OK {
+		if rev.Dependencies[name] == core.ModeShared && m.serviceDown(name) {
 			return name
 		}
 	}
 	return ""
+}
+
+// serviceDown reports whether a shared service fails its check.
+func (m *Manager) serviceDown(name string) bool {
+	if m.SharedServices == nil {
+		return false
+	}
+	h, checked := m.SharedServices()[name]
+	_, service := m.Central().Shared()[name]
+	return service && checked && !h.OK
 }
 
 func (w *worker) degrade(ctx context.Context, e core.Environment, p core.Problem) error {

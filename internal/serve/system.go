@@ -23,6 +23,7 @@ import (
 	"bento/internal/driver"
 	"bento/internal/hygiene"
 	"bento/internal/intake"
+	"bento/internal/local/bundle"
 	"bento/internal/logs"
 	"bento/internal/mcp"
 	"bento/internal/observe"
@@ -30,6 +31,7 @@ import (
 	"bento/internal/pool"
 	"bento/internal/proxy"
 	"bento/internal/reconciler"
+	"bento/internal/reconciler/plan"
 	"bento/internal/render"
 	"bento/internal/resolver"
 	"bento/internal/web"
@@ -49,6 +51,11 @@ type Parts struct {
 	Version  string
 	WebDir   string // serve the dashboard from here instead of the embedded copy
 	Log      *slog.Logger
+
+	// The rest has the server's parts as default.
+	Render      plan.Renderer
+	GateService string             // see reconciler.Deps
+	Edge        core.Authenticator // who may open environments
 }
 
 // System is a control process without its listener.
@@ -104,6 +111,9 @@ func Assemble(p Parts) (*System, error) {
 	if p.Drivers == nil {
 		p.Drivers = driver.NewFactory(cfg.Naming())
 	}
+	if p.Render == nil {
+		p.Render = render.Render
+	}
 	s := &System{Parts: p}
 	notifier, err := observe.NewNotifier(cfg, nil, p.Log)
 	if err != nil {
@@ -118,6 +128,9 @@ func Assemble(p Parts) (*System, error) {
 		Baseline: func(ctx context.Context) (hygiene.BaselineCheck, error) { return s.Hygiene.LastBaselineCheck(ctx) },
 		Sweep:    func(ctx context.Context) (core.SweepReport, error) { return s.Hygiene.LastSweep(ctx) },
 		Loops: []observe.Loop{
+			{Name: "reconciler", Last: func() time.Time { return s.Manager.LastPass() }, Max: 5 * time.Minute},
+			// A pass can be slow while the Git host is, without being hung.
+			{Name: "intake", Last: func() time.Time { return s.Intake.LastPass() }, Max: max(30*time.Minute, 5*cfg.Intake.PollEvery.D())},
 			{Name: "hygiene", Last: func() time.Time { return s.Hygiene.LastPass() }, Max: 10 * time.Minute},
 			{Name: "platform", Last: func() time.Time { return s.Platform.LastPass() }, Max: 30 * time.Minute},
 		},
@@ -136,9 +149,10 @@ func Assemble(p Parts) (*System, error) {
 	refused := &logs.Refused{}
 
 	s.Manager = reconciler.New(reconciler.Deps{
-		Store: p.Store, Resolver: s.Resolver, Render: render.Render, GateImage: render.GateImage + ":" + p.Version,
+		Store: p.Store, Resolver: s.Resolver, Render: p.Render, GateImage: render.GateImage + ":" + p.Version, GateService: p.GateService,
 		Drivers: drivers, Secrets: p.Secrets, Prober: prober{s}, Hook: shared, Blobs: p.Blobs, Config: p.Config,
 		Central: p.Central, Rand: p.Rand, Log: p.Log, Observe: s.Observer.StepDone,
+		SharedServices: func() map[string]core.SharedHealth { return s.Platform.Health() },
 	})
 	s.Pool = pool.New(p.Store, events{s.Manager, &logs.Archive{Store: p.Store, Blobs: p.Blobs, Refused: refused}, func() { s.Platform.Poke() }}, p.Version, s.Auth.Tokens.Runner)
 	s.Manager.UsePool(s.Pool)
@@ -154,7 +168,7 @@ func Assemble(p Parts) (*System, error) {
 		DataBytes: func(ctx context.Context, id core.EnvID) (map[string]int64, error) {
 			return hygiene.DataBytes(ctx, p.Store, id)
 		},
-		SharedHealth: s.Platform.Health, LastSnapshot: s.snapshot.Last,
+		SharedHealth: s.Platform.Health, LastSnapshot: s.snapshot.Last, PokePlatform: s.Platform.Poke,
 	})
 	s.Hygiene = hygiene.New(hygiene.Deps{
 		Store: p.Store, Pool: s.Pool, Control: s.Control, Reconciler: s.Manager, Resolver: s.Resolver, Drivers: drivers,
@@ -165,8 +179,12 @@ func Assemble(p Parts) (*System, error) {
 		Provider: p.Provider, Store: p.Store, Resolver: s.Resolver, Control: s.Control.Intake(), Config: cfg,
 		Central: p.Central, Identity: people,
 	})
+	edge := p.Edge
+	if edge == nil {
+		edge = s.Auth
+	}
 	s.Proxy = proxy.New(proxy.Deps{
-		Config: cfg, Store: p.Store, Pool: s.Pool, Auth: s.Auth, Start: s.Control.Start, Metrics: s.Observer.Registerer(), Log: p.Log,
+		Config: cfg, Store: p.Store, Pool: s.Pool, Auth: edge, Start: s.Control.Start, Metrics: s.Observer.Registerer(), Log: p.Log,
 		Control: api.New(api.Deps{
 			Ops: s.Control, Auth: s.Auth, Quota: cfg.Quota, ImageHint: s.imageHint, Static: web.Handler(p.WebDir),
 			Webhook: func(r *http.Request) error {
@@ -178,6 +196,10 @@ func Assemble(p Parts) (*System, error) {
 			},
 			MCP: mcp.Handler(s.Control, s.Auth, p.Version), Runner: s.Pool.Handler(),
 			Health: s.Observer.Healthz(), Ready: s.Observer.Readyz(), Metrics: s.Observer.Metrics(),
+			Local: &bundle.Source{
+				Store: p.Store, Provider: p.Provider, Registry: registry, Resolver: s.Resolver,
+				Central: p.Central, Config: p.Config, TestLogin: shared.TestLogin,
+			},
 			Secure: !cfg.InsecureTLS, Log: p.Log,
 		}),
 	})
@@ -207,18 +229,35 @@ func (s *System) imageHint(ctx context.Context, h api.ImageHint) error {
 // Run works until ctx ends, or until a part fails. The last snapshot is taken
 // after everything else has stopped.
 func (s *System) Run(ctx context.Context) error {
-	ctx, fail := context.WithCancelCause(ctx)
-	defer fail(nil)
 	snapshots, stopSnapshots := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopSnapshots()
 	last := make(chan error, 1)
 	go func() { last <- s.snapshot.Run(snapshots) }()
 
-	var wg sync.WaitGroup
-	for name, run := range map[string]func(context.Context) error{
+	err := s.run(ctx, map[string]func(context.Context) error{
 		"reconciler": s.Manager.Run, "intake": s.Intake.Run, "hygiene": s.Hygiene.Run,
 		"platform": s.Platform.Run, "alerts": s.Observer.Run, "proxy": s.Proxy.Run,
-	} {
+	})
+	stopSnapshots()
+	if err := <-last; err != nil && !errors.Is(err, context.Canceled) {
+		s.Log.Error("last snapshot", "error", err)
+	}
+	return err
+}
+
+// RunEnvironments is Run without everything that a server does by itself: it
+// polls no Git host, ends no environment, keeps no shared servers and no
+// snapshots, and alerts nobody.
+func (s *System) RunEnvironments(ctx context.Context) error {
+	return s.run(ctx, map[string]func(context.Context) error{"reconciler": s.Manager.Run, "proxy": s.Proxy.Run})
+}
+
+// run ends when ctx does or when one of the parts ends by itself.
+func (s *System) run(ctx context.Context, parts map[string]func(context.Context) error) error {
+	ctx, fail := context.WithCancelCause(ctx)
+	defer fail(nil)
+	var wg sync.WaitGroup
+	for name, run := range parts {
 		wg.Go(func() {
 			if err := run(ctx); ctx.Err() == nil {
 				s.Log.Error("a part ended", "part", name, "error", err)
@@ -227,10 +266,6 @@ func (s *System) Run(ctx context.Context) error {
 		})
 	}
 	wg.Wait()
-	stopSnapshots()
-	if err := <-last; err != nil && !errors.Is(err, context.Canceled) {
-		s.Log.Error("last snapshot", "error", err)
-	}
 	if err := context.Cause(ctx); !errors.Is(err, context.Canceled) {
 		return err
 	}

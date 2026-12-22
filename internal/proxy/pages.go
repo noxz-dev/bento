@@ -139,7 +139,7 @@ func (p *Proxy) start(w http.ResponseWriter, r *http.Request, name string) {
 	case !post:
 		http.Redirect(w, r, to, http.StatusSeeOther)
 	default:
-		if _, err := p.Start(r.Context(), id, name); err != nil {
+		if _, err := p.Start(r.Context(), id, name, false); err != nil {
 			body := wire.Of(err)
 			p.answer(w, r, body.Reason.Info().HTTP, err, auth.Page{Title: name + " was not started", Lead: body.Message, Text: body.Hint,
 				Links: []auth.Link{{Text: "Back", URL: to}, {Text: "Open in the dashboard", URL: p.dashboard(r, name, "")}}})

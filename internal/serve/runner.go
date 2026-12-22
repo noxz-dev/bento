@@ -22,7 +22,13 @@ import (
 )
 
 // Gate runs the environment gate, configured by one environment variable.
-func Gate(ctx context.Context, _ []string) error {
+func Gate(ctx context.Context, args []string) error {
+	if err := cli.ParseRole(flag.NewFlagSet("bento gate", flag.ContinueOnError), args); err != nil {
+		return err
+	}
+	if os.Getenv(gate.ConfigEnv) == "" {
+		return fmt.Errorf("%s is not set; a runner starts the gate and passes it", gate.ConfigEnv)
+	}
 	var cfg gate.Config
 	if err := json.Unmarshal([]byte(os.Getenv(gate.ConfigEnv)), &cfg); err != nil {
 		return fmt.Errorf("%s: %w", gate.ConfigEnv, err)
@@ -33,9 +39,9 @@ func Gate(ctx context.Context, _ []string) error {
 // Runner runs the runner of this Docker host until ctx ends.
 func Runner(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("bento runner", flag.ContinueOnError)
-	path := flags.String("config", cli.DefaultRunnerConfig, "the runner's config file")
+	path := flags.String("config", cli.DefaultRunnerConfig, "the runner's config `file`")
 	gateBinary := flags.String("gate-binary", os.Getenv("BENTO_GATE_BINARY"), "a Linux build of bento for the gate, when this host is not Linux")
-	if err := flags.Parse(args); err != nil {
+	if err := cli.ParseRole(flags, args); err != nil {
 		return err
 	}
 	c, err := cli.LoadRunnerConfig(*path)

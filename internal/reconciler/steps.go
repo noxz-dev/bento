@@ -22,13 +22,11 @@ func (r *run) resolve(ctx context.Context, _ plan.Item) error {
 		return r.waitForImages()
 	}
 	if r.plan.AutoReset {
-		err := r.record(ctx, func(e *core.Environment) []core.Event {
-			if e.ResetWanted != r.reset {
-				return nil // somebody asked for a reset at the same moment
-			}
+		// Not record: a newer revision may have no conflict, and then the data has to stay.
+		err := r.transition(ctx, func(e *core.Environment) ([]core.Event, error) {
 			e.ResetWanted = e.Applied.DataEpoch + 1
 			return []core.Event{{Type: "action", Actor: actor, Revision: e.Revision, Reason: core.ReasonDataResetRequired,
-				Message: "The data is reset, because the databases hold a migration that this revision does not have"}}
+				Message: "The data is reset, because the databases hold a migration that this revision does not have"}}, nil
 		})
 		if err != nil {
 			return err
@@ -211,20 +209,20 @@ func (r *run) resetData(ctx context.Context, _ plan.Item) error {
 }
 
 func (r *run) provision(ctx context.Context, _ plan.Item) error {
+	lost := false
 	for _, t := range plan.Tenants(r.rev, r.m.Central(), r.e.Applied.Provisioned) {
 		if t.Mode != core.ModeShared || t.Ready {
 			continue
 		}
-		do := core.Driver.Create
-		if t.Fresh {
-			do = core.Driver.Reset
-		}
-		if err := r.onShared(ctx, t, do); err != nil {
+		if err := r.onShared(ctx, t, r.bring(t, &lost)); err != nil {
 			return err
 		}
 		if err := r.provisioned(ctx, t); err != nil {
 			return err
 		}
+	}
+	if lost {
+		return errSuperseded // the plan counted on data that is gone; the next one runs every job
 	}
 	if !r.plan.Hooks {
 		return nil
@@ -237,6 +235,52 @@ func (r *run) provision(ctx context.Context, _ plan.Item) error {
 		return err
 	}
 	return r.record(ctx, func(e *core.Environment) []core.Event { e.Applied.HookNotified = true; return nil })
+}
+
+// bring creates a tenant, or sets its password when it exists. lost becomes
+// true when one is created that was there before, for example because the store
+// was restored from before a destroy. The jobs that filled it have to run again
+// then. That is stored first, so that a crash cannot leave an empty tenant that
+// counts as filled.
+func (r *run) bring(t plan.Tenant, lost *bool) func(core.Driver, context.Context, core.Tenant) error {
+	if t.Fresh {
+		return core.Driver.Reset
+	}
+	return func(d core.Driver, ctx context.Context, tenant core.Tenant) error {
+		if had := r.e.Applied.Provisioned[t.Name]; had != "" {
+			found, err := d.List(ctx)
+			if err != nil {
+				return err
+			}
+			if r.missing(t.Dependency, plan.DatabasesOf(had), found) {
+				err := r.record(ctx, func(e *core.Environment) []core.Event {
+					e.Applied.JobDigests, e.Applied.Migrations, e.Applied.MigratorPin = nil, nil, ""
+					return []core.Event{{Type: "action", Actor: actor, Revision: r.rev.Number, Step: core.StepProvision,
+						Message: "The data on " + t.Name + " is gone; it is created again and every job runs"}}
+				})
+				if err != nil {
+					return err
+				}
+				*lost = true
+			}
+		}
+		return d.Create(ctx, tenant)
+	}
+}
+
+// missing reports whether the server lacks the user or one of the databases
+// that the environment had.
+func (r *run) missing(dep core.Dependency, databases []string, found []core.Tenancy) bool {
+	naming := r.m.Config().Naming()
+	wanted := []string{naming.User(r.e.ID)}
+	if dep.Engine != core.EngineMongoDB { // it creates a database with the first write
+		for _, db := range databases {
+			wanted = append(wanted, naming.Database(r.e.ID, db))
+		}
+	}
+	return slices.ContainsFunc(wanted, func(name string) bool {
+		return !slices.ContainsFunc(found, func(t core.Tenancy) bool { return t.Resource == name })
+	})
 }
 
 // provisioned notes a tenant. A fresh one starts empty, so all jobs have to run
@@ -281,7 +325,12 @@ func (r *run) hook(ctx context.Context, event string) error {
 			d.Component = name
 		}
 		if err := r.m.Hook.Call(ctx, d, n); err != nil {
-			e := core.Wrap(core.ReasonSharedHookFailed, err, "%s did not accept the notice about the environment", name)
+			reason := core.ReasonSharedHookFailed
+			// A teardown gives up on a service after some attempts, a start waits for its return.
+			if event == HookCreated && r.m.serviceDown(name) {
+				reason = core.ReasonSharedServerDown
+			}
+			e := core.Wrap(reason, err, "%s did not accept the notice about the environment", name)
 			e.Component = name
 			return e
 		}
@@ -303,22 +352,29 @@ func (r *run) prepare(ctx context.Context, _ plan.Item) error {
 	}
 	tenants := plan.Tenants(r.rev, r.m.Central(), r.e.Applied.Provisioned)
 	services := append([]string{r.m.GateService}, plan.Dedicated(tenants)...)
+	if err := r.m.raise(ctx, runner, r.e, &r.out.Project); err != nil {
+		return err
+	}
 	if _, err := runner.Apply(ctx, core.ApplyRequest{Project: r.out.Project, Services: services, Values: r.out.Values}); err != nil {
 		return err
 	}
 	if err := r.waitHealthy(ctx, runner, services); err != nil {
 		return err
 	}
+	lost := false
 	for _, t := range tenants {
 		if t.Mode != core.ModeDedicated || t.Ready {
 			continue
 		}
-		if err := r.onDedicated(ctx, runner, t); err != nil {
+		if err := r.onDedicated(ctx, runner, t, r.bring(t, &lost)); err != nil {
 			return err
 		}
 		if err := r.provisioned(ctx, t); err != nil {
 			return err
 		}
+	}
+	if lost {
+		return errSuperseded // see provision
 	}
 	return nil
 }
@@ -328,7 +384,7 @@ const (
 	serverRetry = 2 * time.Second
 )
 
-func (r *run) onDedicated(ctx context.Context, runner core.Runner, t plan.Tenant) error {
+func (r *run) onDedicated(ctx context.Context, runner core.Runner, t plan.Tenant, do func(core.Driver, context.Context, core.Tenant) error) error {
 	tenant, err := r.tenant(ctx, t)
 	if err != nil {
 		return err
@@ -338,13 +394,9 @@ func (r *run) onDedicated(ctx context.Context, runner core.Runner, t plan.Tenant
 		return err
 	}
 	defer d.Close()
-	do := d.Create
-	if t.Fresh {
-		do = d.Reset
-	}
 	deadline := time.Now().Add(serverStart)
 	for {
-		err := do(ctx, tenant)
+		err := do(d, ctx, tenant)
 		if !core.IsReason(err, core.ReasonSharedServerDown) {
 			return err
 		}
@@ -380,6 +432,9 @@ func (r *run) start(ctx context.Context, _ plan.Item) error {
 	recreate = slices.Compact(recreate)
 	if r.e.Applied.StartedRev == 0 && len(handled) == 0 {
 		recreate = nil // nothing runs, so there is nothing to force
+	}
+	if err := r.m.raise(ctx, runner, r.e, &r.out.Project); err != nil {
+		return err
 	}
 	if _, err := runner.Apply(ctx, core.ApplyRequest{Project: r.out.Project, Values: r.out.Values, Recreate: recreate}); err != nil {
 		return err

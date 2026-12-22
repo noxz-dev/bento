@@ -3,7 +3,6 @@ package mcp
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
 	"fmt"
 	"maps"
 	"slices"
@@ -33,7 +32,7 @@ func (s *server) addTools(srv *sdk.Server) {
 		Description: "Lists the platform's components with their repositories, and the dependencies with the modes an environment can use. Call it to find valid component and repository names."}, s.listComponents, s)
 	add(srv, &sdk.Tool{Name: "list_environments", Annotations: hints("List environments", true, false, true),
 		Description: "Lists all environments with state, owner, branches and URLs."}, s.listEnvironments, s)
-	add(srv, &sdk.Tool{Name: "start_environment", Annotations: hints("Start an environment", false, true, true),
+	add(srv, &sdk.Tool{Name: "start_environment", Annotations: hints("Start an environment", false, false, true),
 		Description: "Creates an environment from branches, changes an existing one, or starts a stopped one, then waits up to a minute for the result. Push first: Bento reads branches from the Git host. With plan_only it returns the plan and changes nothing. Changing the mode of a dependency replaces its data and needs confirm."}, s.startEnvironment, s)
 	add(srv, &sdk.Tool{Name: "get_environment", Annotations: hints("Get an environment", true, false, true),
 		Description: "Returns state, failing step, reason, next actions, component states, URLs and the test login. With commits it waits, up to a minute, until those commits are deployed or have failed; without them wait_seconds waits for the current change."}, s.getEnvironment, s)
@@ -133,6 +132,7 @@ type statusView struct {
 	Step          core.Step                 `json:"step,omitempty"`
 	Reason        core.Reason               `json:"reason,omitempty"`
 	Message       string                    `json:"message,omitempty"`
+	Output        string                    `json:"output,omitempty"`
 	Hint          string                    `json:"hint,omitempty"`
 	NextActions   []core.Action             `json:"next_actions,omitempty"`
 	QueuePosition int                       `json:"queue_position,omitempty"`
@@ -145,7 +145,7 @@ type statusView struct {
 }
 
 func viewOf(st core.Status, done bool) statusView {
-	v := statusView{Name: st.Name, State: st.State, Settled: done, Revision: st.Revision, Step: st.Step, Reason: st.Reason, Message: st.Message,
+	v := statusView{Name: st.Name, State: st.State, Settled: done, Revision: st.Revision, Step: st.Step, Reason: st.Reason, Message: st.Message, Output: quoted(st.Output),
 		Hint: st.Hint, NextActions: st.NextActions, QueuePosition: st.QueuePosition, WaitingFor: st.WaitingFor, Behind: st.Behind,
 		URLs: st.URLs, Login: st.Login, Expires: st.ExpiresAt, Components: map[string]componentState{}}
 	for name, c := range st.Components {
@@ -256,7 +256,7 @@ func (s *server) startEnvironment(ctx context.Context, actor core.Identity, in s
 		return planOnly(res, note), nil
 	}
 	if stopped {
-		started, err := s.ops.Start(ctx, actor, in.Name)
+		started, err := s.ops.Start(ctx, actor, in.Name, false)
 		if err != nil {
 			return nil, err
 		}
@@ -317,11 +317,7 @@ func (s *server) readLogs(ctx context.Context, actor core.Identity, in logsInput
 	if cut || page.Truncated {
 		head += " Older lines are left out; use until or tail to reach them."
 	}
-	return framed(head, in.Component, text), nil
-}
-
-func framed(head, source, text string) programOutput {
-	return programOutput{head: head, source: source, text: text, boundary: "program output " + rand.Text()[:12]}
+	return programOutput{head, in.Component, text}, nil
 }
 
 // formatLines keeps the newest lines that fit.
@@ -397,13 +393,13 @@ func (s *server) runJob(ctx context.Context, actor core.Identity, in jobInput) (
 		head += fmt.Sprintf(" It took %s.", run.FinishedAt.Sub(run.StartedAt).Round(time.Second))
 	}
 	if run.ReportRef != "" {
-		if name, report, err := s.ops.JobReport(ctx, actor, in.Name, run.ID); err == nil {
+		if _, report, err := s.ops.JobReport(ctx, actor, in.Name, run.ID); err == nil {
 			text := string(report)
 			if len(text) > maxOutput {
 				text = text[:maxOutput]
 				head += " The report is cut."
 			}
-			return framed(head+" Its report "+name+" follows.", run.Component, text), nil
+			return programOutput{head + " Its report follows.", run.Component, text}, nil
 		}
 	}
 	page, err := s.ops.Logs(ctx, actor, in.Name, core.LogsRequest{Component: run.Component, Instance: run.LogRef, Tail: defaultTail})
@@ -411,7 +407,7 @@ func (s *server) runJob(ctx context.Context, actor core.Identity, in jobInput) (
 		return map[string]any{"run_id": run.ID, "state": run.State, "exit_code": run.ExitCode, "note": "The log cannot be read right now."}, nil
 	}
 	text, _ := formatLines(page.Lines)
-	return framed(head+" The end of its log follows.", run.Component, text), nil
+	return programOutput{head + " The end of its log follows.", run.Component, text}, nil
 }
 
 // ---- changes ----------------------------------------------------------------
@@ -440,7 +436,7 @@ func (s *server) extend(ctx context.Context, actor core.Identity, in extendInput
 	if in.Hours <= 0 || in.Hours > 24*365 {
 		return nil, core.Errorf(core.ReasonInvalidRequest, "hours must be a positive number")
 	}
-	if _, err := s.ops.Extend(ctx, actor, in.Name, core.Duration(in.Hours*float64(time.Hour))); err != nil {
+	if _, err := s.ops.Extend(ctx, actor, in.Name, core.Duration(in.Hours*float64(time.Hour)), false); err != nil {
 		return nil, err
 	}
 	st, err := s.ops.Describe(ctx, actor, in.Name)

@@ -51,6 +51,7 @@ type Input struct {
 	AdminLogin      *core.Login       // nil when a shared authentication service exists
 	DependencyAdmin map[string]string // dedicated dependency -> generated admin password
 	ExtraEgress     []config.AdminEgress
+	Local           *Local // nil on a server
 }
 
 type Output struct {
@@ -65,8 +66,13 @@ type Output struct {
 // Render builds the project of one environment.
 func Render(in Input) (Output, error) {
 	r := &renderer{in: in, cfg: in.Config, components: map[string]core.Descriptor{}, dependencies: map[string]core.Mode{}}
-	if errs := catalog.Validate(in.Revision.Descriptors, in.Catalog, in.Config.Registry.URL, in.Config.BaseDomain); len(errs) > 0 {
-		return Output{}, errs[0]
+	for _, err := range catalog.Validate(in.platform(), in.Catalog, in.Config.Registry.URL, in.Config.BaseDomain) {
+		if in.Local != nil && err.Component != "" {
+			if _, runs := in.Revision.Descriptors[err.Component]; !runs {
+				continue
+			}
+		}
+		return Output{}, err
 	}
 	if err := r.selectParts(); err != nil {
 		return Output{}, err
@@ -79,7 +85,12 @@ func Render(in Input) (Output, error) {
 		insideNetwork:  m{"internal": true, "driver_opts": m{"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}},
 		outsideNetwork: m{},
 	}
-	for _, step := range []func() error{r.gate, r.dedicated, r.addComponents} {
+	first := r.gate
+	if in.Local != nil {
+		r.p.networks, r.p.built = m{insideNetwork: m{}}, in.Local.Built
+		first = r.standIn
+	}
+	for _, step := range []func() error{first, r.dedicated, r.addComponents} {
 		if err := step(); err != nil {
 			return Output{}, err
 		}
@@ -356,7 +367,11 @@ func (r *renderer) dedicated() error {
 		if password == "" {
 			return core.Errorf(core.ReasonInternal, "%s: the dedicated server has no admin password", name)
 		}
-		if err := r.p.server(r.in.Catalog.Dependencies[name], password, m{insideNetwork: m{}}, nil); err != nil {
+		var open []string
+		if r.in.Local != nil {
+			open = published(serverPorts(r.in.Catalog.Dependencies[name])...)
+		}
+		if err := r.p.server(r.in.Catalog.Dependencies[name], password, m{insideNetwork: m{}}, open); err != nil {
 			return err
 		}
 	}
@@ -390,6 +405,7 @@ func (p *project) server(dep core.Dependency, password string, networks any, pub
 		writable = []string{"/data/configdb"}
 	case core.EngineClickHouse:
 		values["CLICKHOUSE_USER"], values["CLICKHOUSE_PASSWORD"], values["CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT"] = plain(AdminUser), secret, plain("1")
+		dep.Command = ClickHouseCommand(dep.Command)
 	case core.EngineRabbitMQ:
 		values["RABBITMQ_DEFAULT_USER"], values["RABBITMQ_DEFAULT_PASS"] = plain(AdminUser), secret
 		// The broker files its data under its host name, which would otherwise change with the container.
@@ -413,6 +429,17 @@ func (p *project) server(dep core.Dependency, password string, networks any, pub
 		limit: core.Limit{Reserve: memory, Memory: memory, CPUs: p.cfg.Limit(dep.Name).CPUs}, pids: cmp.Or(pids, dependencyPIDs),
 		capabilities: dep.Capabilities, writable: writable, writableRoot: dep.WritableRoot, fields: fields, values: values,
 	})
+}
+
+// ClickHouseCommand adds what keeps tenants inside the server to the command of
+// its container: a table engine needs a grant, and the driver grants only those
+// that store data here.
+func ClickHouseCommand(command []string) []string {
+	command = slices.Clone(command)
+	if !slices.Contains(command, "--") {
+		command = append(command, "--")
+	}
+	return append(command, "--access_control_improvements.table_engines_require_grant=true")
 }
 
 func serverMemory(cfg *config.Config, dep core.Dependency) (int64, error) {
@@ -446,13 +473,14 @@ func (r *renderer) addComponents() error {
 			// would also hide the real host from the gate, which has to reach it.
 			var links []string
 			for _, e := range d.Egress {
-				if link := core.GateService + ":" + strings.ToLower(e.Host); e.TCP && !slices.Contains(links, link) {
+				if link := core.GateService + ":" + strings.ToLower(e.Host); e.TCP && r.in.Local == nil && !slices.Contains(links, link) {
 					links = append(links, link)
 				}
 			}
 			if len(links) > 0 {
 				r.p.services[name].(m)["links"] = links
 			}
+			r.publish(name, d)
 			r.describe(name, d)
 		}
 	}
@@ -477,8 +505,8 @@ func (r *renderer) describe(name string, d core.Descriptor) {
 // values computes the environment of one component.
 func (r *renderer) values(name string, d core.Descriptor) (map[string]core.Value, error) {
 	out, err := fill(name, d, func(key string) (core.Value, error) { return r.lookup(name, d, key) }, r.note)
-	if err != nil {
-		return nil, err
+	if err != nil || r.in.Local != nil {
+		return out, err
 	}
 	proxy := "http://" + core.GateService + ":" + strconv.Itoa(gate.ProxyPort)
 	direct := append(r.dependencyNames(), r.shared...)
@@ -606,6 +634,9 @@ func httpURL(host string, port int) string {
 // the gate, plus the largest job.
 func (r *renderer) size() (reserve, limit int64) {
 	g := r.cfg.Limit(core.GateService)
+	if r.in.Local != nil {
+		g = core.Limit{}
+	}
 	reserve, limit = g.Reserve, g.Memory
 	var job core.Limit
 	for name, d := range r.components {

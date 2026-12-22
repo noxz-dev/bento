@@ -14,8 +14,8 @@ import (
 // nothing uses it any more.
 const Abandoned = "/abandoned"
 
-// stale marks a tenant that exists with a password that may not be the current one.
-const stale = "stale"
+// stale marks a tenant that may be gone, or have another password.
+const stale = "|stale"
 
 // Tenant is what one environment needs on one stateful server.
 type Tenant struct {
@@ -41,7 +41,17 @@ func ModeOf(fingerprint string) core.Mode {
 	return core.Mode(mode)
 }
 
-// Stale returns provisioned with every password marked as unknown.
+// DatabasesOf lists the databases that a fingerprint was written for.
+func DatabasesOf(fingerprint string) []string {
+	_, names, _ := strings.Cut(strings.TrimSuffix(fingerprint, stale), "|")
+	if names == "" {
+		return nil
+	}
+	return strings.Split(names, ",")
+}
+
+// Stale returns provisioned with every tenant marked as unknown, so that each
+// is provisioned again before anything uses it.
 func Stale(provisioned map[string]string) map[string]string {
 	out := map[string]string{}
 	for name, fp := range provisioned {
@@ -49,7 +59,7 @@ func Stale(provisioned map[string]string) map[string]string {
 			out[name] = fp
 			continue
 		}
-		out[name] = string(ModeOf(fp)) + "|" + stale
+		out[name] = strings.TrimSuffix(fp, stale) + stale
 	}
 	return out
 }
@@ -98,6 +108,17 @@ func Tenants(rev core.Revision, cat core.Catalog, provisioned map[string]string)
 func Pinned(e core.Environment) bool {
 	for _, fp := range e.Applied.Provisioned {
 		if ModeOf(fp) == core.ModeDedicated {
+			return true
+		}
+	}
+	return false
+}
+
+// StaleOnHost reports whether the environment kept data on its host, and a
+// restore made it uncertain whether the data still is there.
+func StaleOnHost(e core.Environment) bool {
+	for _, fp := range e.Applied.Provisioned {
+		if ModeOf(fp) == core.ModeDedicated && strings.HasSuffix(fp, stale) {
 			return true
 		}
 	}

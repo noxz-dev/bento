@@ -20,7 +20,8 @@ type worker struct {
 
 	mu          sync.Mutex
 	activity    Activity
-	jobs        map[string]context.CancelCauseFunc // on-demand runs
+	jobs        map[string]context.CancelCauseFunc // on-demand runs, and holds for those that start
+	holds       int                                // drawn so far; makes the keys of holds differ
 	changing    bool                               // containers or data are being changed
 	skipJobWait bool
 
@@ -79,6 +80,19 @@ func (w *worker) pass(ctx context.Context) time.Duration {
 		w.m.Log.Error("read environment", "env", w.id, "error", err)
 		return backoffMin
 	}
+	if unsettled(e) {
+		found, err := w.findData(ctx, e)
+		if err != nil {
+			w.m.log(e).Error("look for the data", "error", err)
+			return backoffMin
+		}
+		if !found {
+			return backoffMin
+		}
+		if e, err = w.m.Store.Environment(ctx, w.id); err != nil {
+			return backoffMin
+		}
+	}
 	w.placedOn(e.Host)
 	strays := w.removeStrays(ctx, e)
 	if e.State == core.StateDestroyed {
@@ -102,6 +116,31 @@ func (w *worker) pass(ctx context.Context) time.Duration {
 		return min(left, checkEvery)
 	}
 	return w.work(ctx, e, move)
+}
+
+// unsettled reports whether the store was restored from a snapshot and has yet
+// to find out on which host the data of the environment is.
+func unsettled(e core.Environment) bool {
+	return e.Goal != core.GoalDestroyed && e.Applied.StartedRev == 0 && !plan.ResetPending(e) && plan.StaleOnHost(e)
+}
+
+// findData moves the placement to the host that has the environment's project
+// when the one in the store has none: a reset since the snapshot may have moved
+// it. Otherwise the only copy of the data would be removed as a stray. It
+// reports false while a host that could have it has not reported yet.
+func (w *worker) findData(ctx context.Context, e core.Environment) (known bool, err error) {
+	at, known := w.m.whereabouts(e)
+	if !known || at == e.Host {
+		return known, nil
+	}
+	_, err = w.m.Store.UpdateEnvironment(ctx, e.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+		if !unsettled(*e) || e.Host == at {
+			return nil, nil, core.ErrNoChange
+		}
+		e.Host = at
+		return nil, []core.Event{{Type: "state", Actor: actor, State: e.State, Step: core.StepPlace, Message: "Its data was found on host " + string(at)}}, nil
+	})
+	return err == nil, err
 }
 
 // due reports whether there is work, as opposed to watching.
@@ -149,6 +188,7 @@ func (w *worker) conclude(ctx context.Context, r *run, err error) (time.Duration
 	}
 	if wait, ok := errors.AsType[*waiting](err); ok {
 		w.m.unqueue(w.id)
+		w.m.nextDraining(w.id) // others can move while this one waits
 		w.setActivity(Activity{Step: core.StepResolve, WaitingFor: wait.images, Message: wait.message})
 		return wait.every, nil
 	}
@@ -160,6 +200,7 @@ func (w *worker) conclude(ctx context.Context, r *run, err error) (time.Duration
 		w.m.unqueue(w.id)
 	}
 	if retries[f.problem().Reason] == retryAlways {
+		w.m.nextDraining(w.id)
 		return w.outage(ctx, r, f)
 	}
 	return w.fail(ctx, r, f)

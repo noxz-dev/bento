@@ -164,7 +164,7 @@ func setup(t *testing.T, change ...func(*proxy.Deps)) *fixture {
 	cfg := &config.Config{BaseDomain: "envs.example.test", ControlHost: "bento.envs.example.test", InsecureTLS: true}
 	d := proxy.Deps{Config: cfg, Store: f.store, Pool: f.pool, Auth: &apitest.Auth{Users: users}, Metrics: f.registry,
 		Control: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "control "+r.URL.Path) }),
-		Start: func(_ context.Context, actor core.Identity, env string) (core.ChangeResult, error) {
+		Start: func(_ context.Context, actor core.Identity, env string, _ bool) (core.ChangeResult, error) {
 			f.started = append(f.started, actor)
 			return core.ChangeResult{}, f.startErr
 		}}
@@ -270,6 +270,67 @@ func TestEdgeAuthentication(t *testing.T) {
 	res, _ := f.do("GET", admin+"/x?y=1", "", "Accept", html)
 	if got := res.Header.Get("Location"); got != "/challenge?return_to="+admin+"/x?y=1" {
 		t.Errorf("challenge returns to %q", got)
+	}
+}
+
+// Every environment is a sibling site of the others, so SameSite cookies do not
+// keep a page of one from writing into another as its visitor.
+func TestPagesOfOtherEnvironmentsCannotWrite(t *testing.T) {
+	f := setup(t)
+	other := "http://app-evil.envs.example.test"
+	cookie := []string{"Cookie", "session=anna"}
+	upgrade := []string{"Cookie", "session=anna", "Connection", "Upgrade", "Upgrade", "websocket"}
+	for _, c := range []struct {
+		name, method, path string
+		headers            []string
+		want               int
+	}{
+		{"another environment", "POST", "/x", append(cookie, "Origin", other, "Sec-Fetch-Site", "same-site"), 403},
+		{"the dashboard's site", "POST", "/x", append(cookie, "Origin", "http://bento.envs.example.test"), 403},
+		{"a sandboxed page", "POST", "/x", append(cookie, "Origin", "null"), 403},
+		{"the same name on another scheme", "POST", "/x", append(cookie, "Origin", "https://admin-shop.envs.example.test"), 403},
+		{"no origin but a sibling", "DELETE", "/x", append(cookie, "Sec-Fetch-Site", "same-site"), 403},
+		{"no origin but a foreign site", "PUT", "/x", append(cookie, "Sec-Fetch-Site", "cross-site"), 403},
+		{"a web socket of another environment", "GET", "/ws", append(upgrade, "Origin", other), 403},
+		{"the page itself", "POST", "/x", append(cookie, "Origin", admin, "Sec-Fetch-Site", "same-origin"), 200},
+		{"another component of the environment", "POST", "/x", append(cookie, "Origin", app, "Sec-Fetch-Site", "same-site"), 200},
+		{"a web socket of the environment", "GET", "/ws", append(upgrade, "Origin", app), 200},
+		{"a program with the cookie", "POST", "/x", cookie, 200},
+		{"typed by the person", "POST", "/x", append(cookie, "Sec-Fetch-Site", "none"), 200},
+		{"a token", "POST", "/x", []string{"Authorization", "Bearer bot", "Origin", other}, 200},
+		{"a link", "GET", "/x", append(cookie, "Sec-Fetch-Site", "same-site"), 200},
+		{"a public path", "POST", "/hook", append(cookie, "Origin", other), 200},
+	} {
+		if res, body := f.do(c.method, admin+c.path, "", c.headers...); res.StatusCode != c.want {
+			t.Errorf("%s: %d, want %d: %.100s", c.name, res.StatusCode, c.want, body)
+		}
+	}
+}
+
+func TestOnlyWebSocketsBecomeTunnels(t *testing.T) {
+	f := setup(t)
+	var asked []string
+	f.backend = func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Header.Get("Upgrade"))
+		if r.URL.Path == "/switch" {
+			w.Header().Set("Connection", "Upgrade")
+			if up := r.Header.Get("Upgrade"); up != "" {
+				w.Header().Set("Upgrade", up)
+			}
+			w.WriteHeader(http.StatusSwitchingProtocols)
+			return
+		}
+		_, _ = io.WriteString(w, "plain")
+	}
+	// Clients that can speak h2c ask for it on ordinary requests and take a plain answer.
+	if res, body := f.do("GET", app+"/", "", "Connection", "Upgrade", "Upgrade", "h2c"); res.StatusCode != 200 || body != "plain" {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+	if res, _ := f.do("GET", app+"/switch", "", "Connection", "Upgrade", "Upgrade", "raw"); res.StatusCode != http.StatusBadGateway {
+		t.Errorf("a component made a tunnel of an ordinary request: %d", res.StatusCode)
+	}
+	if strings.Join(asked, "") != "" {
+		t.Errorf("passed on: %q", asked)
 	}
 }
 

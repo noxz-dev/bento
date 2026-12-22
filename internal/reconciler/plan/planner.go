@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -301,6 +302,7 @@ func (s sketch) named(ctx context.Context, name, component string) (string, erro
 
 func (p *Planner) compose(ctx context.Context, e core.Environment, rev core.Revision, digests map[string]core.Digest, tenants []Tenant, from secrets) (render.Output, error) {
 	cfg, cat := p.Config(), p.Central()
+	rev = withSeed(rev)
 	in := render.Input{
 		Config: cfg, Env: e, Revision: rev, Catalog: cat, Digests: digests, GateImage: p.GateImage,
 		DriverOutputs: map[string]map[string]core.Value{}, DependencyAdmin: map[string]string{},
@@ -331,6 +333,32 @@ func (p *Planner) compose(ctx context.Context, e core.Environment, rev core.Revi
 		return render.Output{}, err
 	}
 	return p.Render(in)
+}
+
+// WithParam gives a job a parameter in the way that every job reads them.
+func WithParam(d core.Descriptor, name, value string) core.Descriptor {
+	name = "BENTO_PARAM_" + name
+	env := maps.Clone(d.Compose.Environment)
+	if env == nil {
+		env = map[string]string{}
+	}
+	env[name] = value
+	d.Compose.Environment = env
+	if len(d.SchemaVars) > 0 { // a schema lets only declared variables through
+		d.SchemaVars = append(slices.Clone(d.SchemaVars), core.SchemaVar{Name: name})
+	}
+	return d
+}
+
+// withSeed tells the seed jobs which seed set the environment wants.
+func withSeed(rev core.Revision) core.Revision {
+	rev.Descriptors = maps.Clone(rev.Descriptors)
+	for name, d := range rev.Descriptors {
+		if d.Kind == core.KindJob && d.Stage == core.StageSeed {
+			rev.Descriptors[name] = WithParam(d, "SEED", cmp.Or(rev.Policy.SeedSet, "none"))
+		}
+	}
+	return rev
 }
 
 func (p *Planner) egress(ctx context.Context) ([]config.AdminEgress, error) {
@@ -386,7 +414,7 @@ func Problems(err error) []core.Problem {
 		p.Step = s.Step
 	}
 	if e, ok := errors.AsType[*core.Error](err); ok {
-		p.Message, p.Component, p.Missing = Message(e), e.Component, e.Missing
+		p.Message, p.Component, p.Missing, p.Output = Message(e), e.Component, e.Missing, core.OutputOf(e)
 	}
 	return []core.Problem{p}
 }

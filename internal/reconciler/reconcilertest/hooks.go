@@ -164,14 +164,6 @@ func (s *crashing) UpdatePRRecord(ctx context.Context, key core.PRKey, fn func(*
 	return r, err
 }
 
-func (s *crashing) ClaimCommand(ctx context.Context, key core.PRKey, commentID string) (first bool, err error) {
-	err = s.counted(ctx, "store command", func() error {
-		first, err = s.Store.ClaimCommand(ctx, key, commentID)
-		return err
-	})
-	return first, err
-}
-
 func (s *crashing) SaveJobRun(ctx context.Context, j core.JobRun) error {
 	return s.counted(ctx, "store job", func() error { return s.Store.SaveJobRun(ctx, j) })
 }

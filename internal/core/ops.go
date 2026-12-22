@@ -29,15 +29,15 @@ type Operations interface {
 
 	Redeploy(ctx context.Context, actor Identity, env string, req RedeployRequest) (ChangeResult, error)
 	Refresh(ctx context.Context, actor Identity, env string, dryRun bool) (ChangeResult, error)
-	Rollback(ctx context.Context, actor Identity, env string, revision int, dryRun bool) (ChangeResult, error)
-	Stop(ctx context.Context, actor Identity, env string) (ChangeResult, error)
-	Start(ctx context.Context, actor Identity, env string) (ChangeResult, error)
+	Rollback(ctx context.Context, actor Identity, env string, revision int, req ConfirmRequest) (ChangeResult, error)
+	Stop(ctx context.Context, actor Identity, env string, dryRun bool) (ChangeResult, error)
+	Start(ctx context.Context, actor Identity, env string, dryRun bool) (ChangeResult, error)
 	ResetData(ctx context.Context, actor Identity, env string, req ConfirmRequest) (ChangeResult, error)
-	Extend(ctx context.Context, actor Identity, env string, by Duration) (ChangeResult, error)
-	SetOwners(ctx context.Context, actor Identity, env string, owners []Identity) (ChangeResult, error)
+	Extend(ctx context.Context, actor Identity, env string, by Duration, dryRun bool) (ChangeResult, error)
+	SetOwners(ctx context.Context, actor Identity, env string, owners []Identity, dryRun bool) (ChangeResult, error)
 	Destroy(ctx context.Context, actor Identity, env string, req ConfirmRequest) (ChangeResult, error)
 	// JoinPullRequest confirms a suggested join or a click in the dashboard.
-	JoinPullRequest(ctx context.Context, actor Identity, env string, key PRKey) (ChangeResult, error)
+	JoinPullRequest(ctx context.Context, actor Identity, env string, key PRKey, dryRun bool) (ChangeResult, error)
 
 	Catalog(ctx context.Context, actor Identity) (CatalogView, error)
 	Capacity(ctx context.Context, actor Identity) (CapacityView, error)

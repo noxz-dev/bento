@@ -262,6 +262,30 @@ func TestDoctorNamesAFixForEachFailure(t *testing.T) {
 	contains(t, results["dns-environments"].Fix, "*.envs.test")
 }
 
+func TestSharedSignInWithoutRedeemIsReported(t *testing.T) {
+	f := setup(t)
+	cfg := f.server(func(c *config.Config) {
+		c.Auth, c.Listen, c.ControlHost = config.Auth{Kind: "shared", Service: "auth"}, "127.0.0.1:1", "127.0.0.1"
+		c.Git.URL, c.Registry.URL, c.Registry.Insecure = "http://127.0.0.1:1/Platform", "127.0.0.1:1/platform", true
+	})
+	const incomplete = "components:\n  auth:\n    scope: shared\n    image: registry.test/platform/auth\n    shared: { port: 80, authorize: /check, sign_in: 'https://sso.test/start' }\n"
+	file := filepath.Join(filepath.Dir(cfg.Certificate.Cert), "catalog.yaml")
+	write(t, file, incomplete)
+	contains(t, f.run(1, "doctor"), "sign-in", "shared.redeem is missing", "bento admin-link")
+
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, f.run(0, "admin-link"), "/auth/admin?token=bento_")
+
+	write(t, filepath.Join(f.app.Dir, ".bento", "api.yaml"), "image: registry.test/platform/api\n")
+	f.run(0, "lint", "--catalog", file, "--registry", "registry.test/platform", "--repository", "api")
+	contains(t, f.err.String(), "auth has sign_in but no redeem")
+
+	write(t, file, strings.Replace(incomplete, "authorize:", "redeem: /redeem, authorize:", 1))
+	contains(t, f.run(1, "doctor"), "People sign in through the shared service auth")
+}
+
 func TestDoctorPassesOnAHealthyServer(t *testing.T) {
 	f := setup(t)
 	mux := http.NewServeMux()
@@ -294,6 +318,7 @@ func TestDoctorOnAPersonsMachine(t *testing.T) {
 	f := setup(t)
 	f.env = map[string]string{}
 	contains(t, f.run(1, "doctor"), "bento login")
+	contains(t, f.run(1, "doctor", "--config", "nowhere.yaml"), "nowhere.yaml", "Fix: ", "bento init")
 }
 
 func TestLint(t *testing.T) {
@@ -302,11 +327,17 @@ func TestLint(t *testing.T) {
 	f.exec = func(string) (string, error) { return "https://git.test/P/_git/api", nil }
 	f.run(1, "lint")
 	contains(t, f.err.String(), "bento init")
+	if strings.Contains(f.err.String(), "bento ls") {
+		t.Errorf("no environment is missing: %s", f.err)
+	}
 
 	file := filepath.Join(f.app.Dir, ".bento", "api.yaml")
 	write(t, file, "component: api\nkind: service\nimage: registry.test/platform/api\nneeds:\n  services: [missing]\nhealth: {http: /healthz, port: 8080}\n")
 	write(t, filepath.Join(f.app.Dir, "catalog.yaml"), "components: {}\n")
-	contains(t, f.run(1, "lint", "--catalog", filepath.Join(f.app.Dir, "catalog.yaml")), "api: ", "missing")
+	contains(t, f.run(1, "lint", "--catalog", filepath.Join(f.app.Dir, "catalog.yaml")), "api: ", "missing", "1 component checked, 1 problem.")
+	if strings.Contains(f.out.String(), "api: api: ") {
+		t.Errorf("the component is named twice: %s", f.out)
+	}
 }
 
 func TestInitWritesAServerThatLoads(t *testing.T) {
@@ -341,7 +372,11 @@ func TestInitWritesTheFolderOfARepository(t *testing.T) {
 
 func TestRunnerJoinWritesTheConfigItsUnitReads(t *testing.T) {
 	f := setup(t)
-	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var platform []bool
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Platform bool }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		platform = append(platform, req.Platform)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"token":"bento_host_x"}`)
 	}))
@@ -356,17 +391,22 @@ func TestRunnerJoinWritesTheConfigItsUnitReads(t *testing.T) {
 		t.Errorf("token file: %v, %v", info, err)
 	}
 
+	write(t, filepath.Join(f.app.Dir, "alerts"), "https://chat.test/hook\n")
 	// On a developer's machine nothing outside the named directories is touched.
 	f.app.GOOS, f.app.In = "darwin", strings.NewReader("bento_join\n")
 	out := f.run(0, "runner", "join", control.URL, "--insecure-http", "--registry", "localhost:5000", "--registry-insecure", "--platform",
-		"--network-pool", "10.90.0.0/16", "--data-dir", "runner", "--config", "runner.yaml")
+		"--network-pool", "10.90.0.0/16", "--data-dir", "runner", "--config", "runner.yaml", "--alert-webhook-file", "alerts")
 	contains(t, out, "bento runner --config")
 	rc, err = LoadRunnerConfig(filepath.Join(f.app.Dir, "runner.yaml"))
-	if err != nil || !rc.Platform || !rc.Insecure || !rc.Registry.Insecure || rc.NetworkPool != "10.90.0.0/16" || rc.TokenFile != filepath.Join(f.app.Dir, "runner", "token") {
+	if err != nil || !rc.Platform || !rc.Insecure || !rc.Registry.Insecure || rc.NetworkPool != "10.90.0.0/16" || rc.TokenFile != filepath.Join(f.app.Dir, "runner", "token") || rc.AlertFile != filepath.Join(f.app.Dir, "alerts") {
 		t.Fatalf("%+v, %v", rc, err)
 	}
 	if read(t, rc.TokenFile) != "bento_host_x\n" {
 		t.Error("the token is not in the data directory")
 	}
+	if !slices.Equal(platform, []bool{false, true}) {
+		t.Errorf("the joins claimed the platform role %v", platform)
+	}
 	f.run(2, "runner", "join", control.URL, "--registry", "r.test", "--network-pool", "10.0.0.0/28")
+	f.run(2, "runner", "join", control.URL, "--registry", "r.test", "--alert-webhook-file", "nowhere")
 }

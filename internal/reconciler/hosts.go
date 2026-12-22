@@ -210,6 +210,7 @@ func (m *Manager) watchHosts(ctx context.Context) {
 			m.Log.Warn("host lost", "host", id)
 			m.pokeHost(id)
 		}
+		m.lastPass.Store(time.Now().UnixNano())
 	}
 }
 
@@ -242,6 +243,31 @@ func (m *Manager) strays(e core.Environment) []core.HostID {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// whereabouts is the host that has the environment's project: the one in the
+// store if it can be true, else another one that reports it. known is false
+// while a host may still turn up with it, also one that joined after the snapshot.
+func (m *Manager) whereabouts(e core.Environment) (at core.HostID, known bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	silent := time.Since(m.started) < hostLost
+	var found []core.HostID
+	for id, h := range m.hosts {
+		if h.reported.IsZero() {
+			silent = silent || !h.lost()
+		} else if _, has := h.projects[e.ID]; has && !(id != e.Host && h.lost()) {
+			found = append(found, id)
+		}
+	}
+	slices.Sort(found)
+	switch home := m.hosts[e.Host]; {
+	case slices.Contains(found, e.Host):
+		return e.Host, true
+	case len(found) > 0 && (home == nil || home.lost() || !home.reported.IsZero()):
+		return found[0], true
+	}
+	return e.Host, !silent
 }
 
 func (m *Manager) removedStray(id core.HostID, env core.EnvID) {

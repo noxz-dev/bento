@@ -13,6 +13,15 @@ import (
 	"bento/internal/core"
 )
 
+// serversNetwork holds the managed servers. Tenants can make some of them connect
+// to an address in a statement, and they run outside every gate. Without
+// masquerading no answer finds its way back to them, while the ports they publish
+// keep working.
+//
+// A container on both networks leaves through the first by name, so this one has
+// to come after core.PlatformProject.
+const serversNetwork = "servers"
+
 // Platform builds the one project that every environment shares: the managed
 // database servers and the shared services.
 //
@@ -26,8 +35,7 @@ func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Dige
 		return fail(errs[0])
 	}
 	p := newProject(cfg, "", core.PlatformProject)
-	networks := m{core.PlatformProject: m{}}
-	p.networks = networks
+	p.networks = m{core.PlatformProject: m{}}
 	bind := cfg.Shared.Bind
 	if bind == "" {
 		bind = "172.17.0.1"
@@ -60,9 +68,16 @@ func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Dige
 		if err != nil {
 			return fail(err)
 		}
-		if err := p.server(dep, admin[name], networks, published); err != nil {
+		if err := p.server(dep, admin[name], m{serversNetwork: m{}}, published); err != nil {
 			return fail(err)
 		}
+		// Docker answers the names of containers, and asks nobody else.
+		p.services[name].(m)["dns"] = []string{"127.0.0.1"}
+	}
+	networks := maps.Clone(p.networks)
+	if len(p.services) > 0 {
+		networks[serversNetwork] = m{}
+		p.networks[serversNetwork] = m{"driver_opts": m{"com.docker.network.bridge.enable_ip_masquerade": "false"}}
 	}
 	shared := cat.Shared()
 	maps.DeleteFunc(shared, func(name string, d core.Descriptor) bool { return d.Shared.URL != "" || digests[name] == "" })

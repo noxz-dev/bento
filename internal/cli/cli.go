@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -91,16 +92,20 @@ type App struct {
 	Docker      runner.Docker
 	Lookup      func(ctx context.Context, host string) ([]string, error)
 
-	ops core.Operations // replaces the login, see With
+	ops     core.Operations // replaces the login, see With
+	program string          // how messages call the command that comes next
 }
 
 // With returns an App whose commands work on ops instead of the server the
-// person is signed in to.
-func (a *App) With(ops core.Operations) *App {
+// person is signed in to. program is how people call these commands, such as
+// "bento local".
+func (a *App) With(ops core.Operations, program string) *App {
 	b := *a
-	b.ops = ops
+	b.ops, b.program = ops, program
 	return &b
 }
+
+func (a *App) prog() string { return cmp.Or(a.program, "bento") }
 
 // Command runs one command line, such as "wait", "shop" or "logs", "shop", "api",
 // and prints its result or its error. The error it returns carries only the exit
@@ -235,7 +240,11 @@ func (a *App) Run(ctx context.Context, args []string) int {
 			break
 		}
 		body := map[string]func(context.Context, []string) error{"serve": Serve, "runner": Runner, "gate": Gate}[args[0]]
-		return a.finish(ctx, body(ctx, args[1:]), false)
+		err := body(ctx, args[1:])
+		if wrong, ok := errors.AsType[roleUsage](err); ok {
+			return a.explain(wrong)
+		}
+		return a.finish(ctx, err, false)
 	}
 	cmd, rest, ok := find(args)
 	if !ok {
@@ -248,6 +257,46 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	c.flags.StringVar(&c.server, "server", "", "address of the Bento server")
 	return a.finish(ctx, cmd.run(c), c.json)
 }
+
+// roleUsage is a command line of a server role that asks for help or is wrong.
+type roleUsage struct {
+	flags *flag.FlagSet
+	cause error
+}
+
+func (r roleUsage) Error() string { return r.cause.Error() }
+
+// ParseRole reads the flags of bento serve, bento runner or bento gate. The
+// role returns its error, and Run prints the usage.
+func ParseRole(flags *flag.FlagSet, args []string) error {
+	flags.SetOutput(io.Discard)
+	if err := flags.Parse(args); err != nil {
+		return roleUsage{flags, err}
+	}
+	return nil
+}
+
+func (a *App) explain(r roleUsage) int {
+	w, code := a.Out, 0
+	if !errors.Is(r.cause, flag.ErrHelp) {
+		w, code = a.Err, 2
+		fmt.Fprintf(w, "%s: %s\n\n", r.flags.Name(), r.cause)
+	}
+	fmt.Fprintf(w, "Usage: %s [flags]\n\n", r.flags.Name())
+	printFlags(w, r.flags)
+	return code
+}
+
+// advice is a refusal that knows better what to do than its reason code does.
+type advice struct {
+	cause *core.Error
+	fix   string
+}
+
+func (a advice) Error() string { return a.cause.Error() + ". " + a.fix }
+func (a advice) Unwrap() error { return a.cause }
+
+func advise(fix string, err *core.Error) error { return advice{err, fix} }
 
 func find(args []string) (command, []string, bool) {
 	for words := min(2, len(args)); words > 0; words-- {
@@ -288,8 +337,12 @@ func (a *App) finish(ctx context.Context, err error, asJSON bool) int {
 		return 130
 	}
 	e, known := errors.AsType[*core.Error](err)
+	better, advised := errors.AsType[advice](err)
 	if asJSON {
 		body := wire.Of(err)
+		if advised {
+			body.Hint = better.fix
+		}
 		if !known {
 			body.Message = err.Error()
 		}
@@ -308,10 +361,13 @@ func (a *App) finish(ctx context.Context, err error, asJSON bool) int {
 		msg += ": " + e.Cause.Error()
 	}
 	fmt.Fprintf(a.Err, "bento: %s\n", clean(msg))
+	printed(a.Err, e.Output)
 	for _, m := range e.Missing {
 		fmt.Fprintf(a.Err, "  %s\n", clean(m))
 	}
-	if e.Reason != core.ReasonInternal {
+	if advised {
+		fmt.Fprintln(a.Err, better.fix)
+	} else if e.Reason != core.ReasonInternal {
 		fmt.Fprintln(a.Err, e.Reason.Info().Hint)
 	}
 	return 1
@@ -366,7 +422,11 @@ func (c *call) wrong(format string, a ...any) error {
 
 func (c *call) help(w io.Writer) {
 	fmt.Fprintf(w, "%s.\n\nUsage: bento %s [flags]\n\n", c.cmd.summary, strings.TrimSpace(c.cmd.name+" "+c.cmd.args))
-	c.flags.VisitAll(func(f *flag.Flag) {
+	printFlags(w, c.flags)
+}
+
+func printFlags(w io.Writer, flags *flag.FlagSet) {
+	flags.VisitAll(func(f *flag.Flag) {
 		value, usage := flag.UnquoteUsage(f)
 		line := "  --" + f.Name
 		if value != "" {
@@ -387,7 +447,7 @@ func (c *call) confirm(question string) error {
 		return nil
 	}
 	if !c.Interactive || c.json {
-		return core.Errorf(core.ReasonConfirmNeeded, "%s Add --yes to do it without a question", question)
+		return advise("Add --yes to do it without a question.", core.Errorf(core.ReasonConfirmNeeded, "%s", question))
 	}
 	answer, err := c.ask(question + " [y/N]")
 	if err != nil {

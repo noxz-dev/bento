@@ -2,6 +2,7 @@ package render
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"maps"
@@ -34,6 +35,9 @@ type project struct {
 	owner    map[string]string // compose variable -> "service NAME"
 	entries  []core.ProjectEntry
 	running  map[string]bool // components that are services of this project
+	// The rest is empty on a server.
+	built   map[string]bool   // components with an image that no registry has
+	carrier map[string]string // name -> the service that answers in its place
 }
 
 func newProject(cfg *config.Config, env core.EnvID, envName string) *project {
@@ -41,6 +45,7 @@ func newProject(cfg *config.Config, env core.EnvID, envName string) *project {
 		cfg:      cfg,
 		labels:   map[string]string{"bento.prefix": prefix(cfg), "bento.env": string(env), "bento.name": envName},
 		services: m{}, volumes: m{}, networks: m{}, values: core.Values{}, owner: map[string]string{}, running: map[string]bool{},
+		carrier: map[string]string{},
 	}
 }
 
@@ -226,6 +231,9 @@ func (p *project) component(name string, d core.Descriptor, commit core.Commit, 
 		return &core.Error{Reason: core.ReasonImageTimeout, Component: name, Message: name + ": the image has not been resolved to a digest"}
 	}
 	c.image = image + "@" + string(digest)
+	if p.built[name] {
+		c.image = string(digest)
+	}
 	c.fields["networks"] = network
 	if c.job {
 		volume := "report_" + name
@@ -270,9 +278,14 @@ func (p *project) nginx(c *container, entry *core.ProjectEntry, d core.Descripto
 	c.fields["entrypoint"] = []string{}
 	c.fields["command"] = []string{"/bin/sh", "-c", prepare + run}
 
-	entry.ReloadAfter = p.behindNginx(d)
+	behind := p.behindNginx(d)
+	entry.Precheck = []string{"/bin/sh", "-c", prepare + precheck(behind)}
 	entry.Reload = []string{"nginx", "-c", nginxDir + "/nginx.conf", "-s", "reload"}
-	entry.Precheck = []string{"/bin/sh", "-c", prepare + precheck(entry.ReloadAfter)}
+	for _, name := range behind {
+		if to := cmp.Or(p.carrier[name], name); !slices.Contains(entry.ReloadAfter, to) {
+			entry.ReloadAfter = append(entry.ReloadAfter, to)
+		}
+	}
 }
 
 // precheck tests the config. nginx looks up every upstream while it reads the
@@ -299,7 +312,7 @@ func (p *project) behindNginx(d core.Descriptor) []string {
 	for _, u := range catalog.NginxUpstreams(ds) {
 		names[u.Host] = true
 	}
-	maps.DeleteFunc(names, func(n string, _ bool) bool { return !p.running[n] })
+	maps.DeleteFunc(names, func(n string, _ bool) bool { return !p.running[n] && p.carrier[n] == "" })
 	return slices.Sorted(maps.Keys(names))
 }
 

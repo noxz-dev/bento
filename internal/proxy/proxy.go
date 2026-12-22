@@ -49,7 +49,7 @@ type Deps struct {
 	// Control serves the control hostname; api.New builds it.
 	Control http.Handler
 	// Start is Operations.Start, for the button on the page of a stopped environment.
-	Start   func(ctx context.Context, actor core.Identity, env string) (core.ChangeResult, error)
+	Start   func(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error)
 	Metrics prometheus.Registerer // nil for none
 	Log     *slog.Logger
 }
@@ -83,6 +83,9 @@ func New(d Deps) *Proxy {
 		},
 		FlushInterval: -1, // server-sent events and streamed answers arrive as they are written
 		ModifyResponse: func(res *http.Response) error {
+			if res.StatusCode == http.StatusSwitchingProtocols && !isWebSocket(res.Request) {
+				return errors.New("the component switched protocols without being asked")
+			}
 			auth.StripSetCookies(res.Header)
 			p.count(res.Request.Context().Value(targetKey{}).(target).env.Name, res.StatusCode)
 			return nil
@@ -212,10 +215,17 @@ func (p *Proxy) environment(w http.ResponseWriter, r *http.Request, expose, name
 		if _, ok := p.identify(w, r, p.sites.URL(r, auth.Hostname(r), r.URL.RequestURI())); !ok {
 			return
 		}
+		if !p.sentBy(r, name) {
+			p.refuse(w, r, core.Errorf(core.ReasonForbidden, "a page outside this environment sent this request"))
+			return
+		}
 	}
 	if !s.forwards() {
 		p.status(w, r, s)
 		return
+	}
+	if !isWebSocket(r) {
+		r.Header.Del("Upgrade") // HTTP lets a server ignore it
 	}
 	p.touch(s.env.ID)
 	// The deadlines of the server protect the API. An environment may stream for hours.
@@ -242,6 +252,36 @@ func (p *Proxy) identify(w http.ResponseWriter, r *http.Request, returnTo string
 		return id, true
 	}
 	return core.Identity{}, false
+}
+
+// sentBy tells whether a request that a session cookie may have signed in was
+// made for the environment. Environments are sibling sites, so SameSite cookies
+// do not keep the page of one from writing into another as its visitor. A page
+// cannot send a bearer token without asking the other site first.
+func (p *Proxy) sentBy(r *http.Request, env string) bool {
+	if _, bearer := auth.BearerToken(r); bearer {
+		return true
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		if !isWebSocket(r) {
+			return true
+		}
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, ok := p.sites.ReturnTo(r, origin)
+		if !ok {
+			return false
+		}
+		_, from, ok := p.sites.Environment(u.Hostname())
+		return ok && from == env
+	}
+	site := r.Header.Get("Sec-Fetch-Site")
+	return site == "" || site == "same-origin" || site == "none"
+}
+
+func isWebSocket(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 }
 
 type (

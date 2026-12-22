@@ -92,11 +92,15 @@ func serverURL(raw string) (string, error) {
 // connection returns the server and a token source. The source reads the
 // credentials file each time, so a long-running command follows a new login.
 func (c *call) connection() (string, func(context.Context) (string, error), error) {
-	creds, err := c.credentials()
+	return c.App.connection(c.server)
+}
+
+func (a *App) connection(wanted string) (string, func(context.Context) (string, error), error) {
+	creds, err := a.credentials()
 	if err != nil {
 		return "", nil, err
 	}
-	raw := cmp.Or(c.server, c.Getenv("BENTO_SERVER"), creds.Current)
+	raw := cmp.Or(wanted, a.Getenv("BENTO_SERVER"), creds.Current)
 	if raw == "" {
 		return "", nil, core.Errorf(core.ReasonUnauthorized, "no Bento server is known")
 	}
@@ -104,11 +108,11 @@ func (c *call) connection() (string, func(context.Context) (string, error), erro
 	if err != nil {
 		return "", nil, err
 	}
-	if token := c.Getenv("BENTO_TOKEN"); token != "" {
+	if token := a.Getenv("BENTO_TOKEN"); token != "" {
 		return server, client.Static(token), nil
 	}
 	return server, func(context.Context) (string, error) {
-		creds, err := c.credentials()
+		creds, err := a.credentials()
 		if err != nil {
 			return "", err
 		}

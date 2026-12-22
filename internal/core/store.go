@@ -40,8 +40,6 @@ type Store interface {
 	// intake and the operations both write it. fn must not use the store.
 	UpdatePRRecord(ctx context.Context, key PRKey, fn func(*PRRecord)) (PRRecord, error)
 	PRRecords(ctx context.Context) ([]PRRecord, error)
-	// ClaimCommand records a one-time comment command. first is false if already seen.
-	ClaimCommand(ctx context.Context, key PRKey, commentID string) (first bool, err error)
 
 	// Image index: a cache of the registry's answers plus the newest main image.
 	Image(ctx context.Context, image string, commit Commit) (Digest, bool, error)
@@ -83,7 +81,8 @@ type Store interface {
 	SetKV(ctx context.Context, key string, v []byte) error
 	KV(ctx context.Context, key string) ([]byte, bool, error)
 
-	// PruneHistory removes destroyed environments, events, runs older than the cutoff.
+	// PruneHistory removes what ended before the cutoff and nothing needs any more:
+	// destroyed environments, events, runs, revisions, closed pull requests.
 	PruneHistory(ctx context.Context, before time.Time) error
 	// Backup writes a consistent copy of the database to path while it is in use.
 	Backup(ctx context.Context, path string) error
@@ -118,6 +117,8 @@ type PRRecord struct {
 	LastReport    string   `json:"last_report,omitempty"`   // hash of the last report posted
 	LastCommentAt string   `json:"last_comment,omitempty"`  // newest comment ID already read
 	Left          bool     `json:"left,omitempty"`          // last command was leave
+	// ClosedAt is when intake first missed it among the open ones; zero while it is open.
+	ClosedAt time.Time `json:"closed_at,omitzero"`
 }
 
 type Token struct {

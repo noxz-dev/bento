@@ -66,7 +66,7 @@ func (c *call) doctor() error {
 	} else if rc, rerr := LoadRunnerConfig(c.path(DefaultRunnerConfig)); rerr == nil {
 		checks = append(c.checkHost(rc.NetworkPool), c.checkControl(rc.Server))
 	} else if *configPath != c.path(config.DefaultPath) {
-		return err
+		checks = []check{failed("config", err.Error(), "Name the config of the control service with --config, or run bento init to create one.")}
 	} else {
 		checks = c.checkClient()
 	}
@@ -265,6 +265,13 @@ func (c *call) checkShared(cfg *config.Config) []check {
 		return []check{failed("catalog", err.Error(), "Correct "+cfg.Catalog+", or run bento init to draft one.")}
 	}
 	out := []check{passed("catalog", "%d components and %d dependencies.", len(cat.Components), len(cat.Dependencies))}
+	if cfg.Auth.Kind == "shared" {
+		if err := catalog.CheckSignIn(cfg.Auth.Service, cat); err != nil {
+			out = append(out, failed("sign-in", "Nobody can sign in to Bento: "+errMessage(err), "Complete the shared service in "+cfg.Catalog+". Until then bento admin-link signs an admin in."))
+		} else {
+			out = append(out, passed("sign-in", "People sign in through the shared service %s.", cfg.Auth.Service))
+		}
+	}
 	bind := cfg.Shared.Bind
 	if bind == "" {
 		bind = "172.17.0.1"

@@ -43,6 +43,31 @@ func (m *Manager) render(ctx context.Context, e core.Environment, rev core.Revis
 	return out, err
 }
 
+// raise lifts the project's revision number to the one its host has seen. After
+// a restore from a snapshot the store counts from an older number, and the
+// runner would refuse everything until the count has caught up.
+func (m *Manager) raise(ctx context.Context, runner core.Runner, e core.Environment, project *core.Project) error {
+	m.mu.Lock()
+	h := m.hosts[e.Host]
+	reported := h != nil && !h.reported.IsZero()
+	var seen core.ProjectState
+	if reported {
+		seen = h.projects[e.ID]
+	}
+	m.mu.Unlock()
+	if !reported {
+		projects, err := runner.Projects(ctx)
+		if err != nil {
+			return err
+		}
+		if i := slices.IndexFunc(projects, func(p core.ProjectState) bool { return p.Env == e.ID }); i >= 0 {
+			seen = projects[i]
+		}
+	}
+	project.Revision = max(project.Revision, seen.Revision)
+	return nil
+}
+
 func (m *Manager) openRuns(ctx context.Context, id core.EnvID) ([]core.JobRun, error) {
 	runs, err := m.Store.JobRuns(ctx, id, runsKept)
 	return slices.DeleteFunc(runs, func(j core.JobRun) bool { return j.State != JobRunning }), err
@@ -102,7 +127,10 @@ func (m *Manager) attach(ctx context.Context, e core.Environment, out render.Out
 	if timeout <= 0 {
 		timeout = core.Duration(defaultJobTimeout)
 	}
-	res, err := runner.RunJob(ctx, core.JobRequest{RunID: j.ID, Project: out.Project, Component: j.Component, Values: out.Values, Timeout: timeout})
+	var res core.JobResult
+	if err = m.raise(ctx, runner, e, &out.Project); err == nil {
+		res, err = runner.RunJob(ctx, core.JobRequest{RunID: j.ID, Project: out.Project, Component: j.Component, Values: out.Values, Timeout: timeout})
+	}
 	if err != nil {
 		if ctx.Err() != nil || core.IsReason(err, core.ReasonRunnerUnavailable) {
 			return err
@@ -318,11 +346,10 @@ func (m *Manager) RunJob(ctx context.Context, id core.EnvID, req core.RunJobRequ
 		err = m.Store.SetKV(ctx, requestKey(j.ID), raw)
 	}
 	if err != nil {
-		run.cancel(err)
-		w.jobEnded("")
+		w.jobEnded(run.key)
 		return core.JobRun{}, err
 	}
-	w.jobStarted(j.ID, run.cancel)
+	w.jobStarted(j.ID, run)
 	m.follow(run.ctx, w, j, req)
 	return j, nil
 }
@@ -346,20 +373,12 @@ func (m *Manager) jobRevision(ctx context.Context, e core.Environment, req core.
 		pin.Commit = req.Commit
 		rev.Components[req.Component] = pin
 	}
-	env := map[string]string{}
-	maps.Copy(env, d.Compose.Environment)
-	d.SchemaVars = slices.Clone(d.SchemaVars)
 	for name, value := range req.Params {
 		if !paramRE.MatchString(name) {
 			return rev, core.Errorf(core.ReasonInvalidRequest, "parameter name %q may hold only letters, digits and underscores", name)
 		}
-		name = "BENTO_PARAM_" + name
-		env[name] = value
-		if len(d.SchemaVars) > 0 { // a schema lets only declared variables through
-			d.SchemaVars = append(d.SchemaVars, core.SchemaVar{Name: name})
-		}
+		d = plan.WithParam(d, name, value)
 	}
-	d.Compose.Environment = env
 	rev.Descriptors[req.Component] = d
 	return rev, nil
 }
@@ -457,20 +476,23 @@ func (m *Manager) resumeJobs(ctx context.Context, e core.Environment) {
 		if w == nil {
 			return
 		}
-		run, _ := w.holdForJob(m)
-		w.jobStarted(j.ID, run.cancel)
+		run, ok := w.holdForJob(m)
+		if !ok {
+			return // the process stops again
+		}
+		w.jobStarted(j.ID, run)
 		m.follow(run.ctx, w, j, req)
 	}
 }
 
 // ---- jobs against changes ----------------------------------------------------
 
+// jobHold keeps updates away for a job whose run is not stored yet.
 type jobHold struct {
+	key    string // in worker.jobs, until the run has an ID
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 }
-
-const starting = "" // key of a job whose run is not stored yet
 
 // holdForJob keeps updates away, unless one is in progress.
 func (w *worker) holdForJob(m *Manager) (jobHold, bool) {
@@ -483,15 +505,17 @@ func (w *worker) holdForJob(m *Manager) (jobHold, bool) {
 		return jobHold{}, false
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	w.jobs[starting] = cancel
-	return jobHold{ctx, cancel}, true
+	w.holds++
+	h := jobHold{fmt.Sprint("starting ", w.holds), ctx, cancel}
+	w.jobs[h.key] = cancel
+	return h, true
 }
 
-func (w *worker) jobStarted(id string, cancel context.CancelCauseFunc) {
+func (w *worker) jobStarted(id string, h jobHold) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	delete(w.jobs, starting)
-	w.jobs[id] = cancel
+	delete(w.jobs, h.key)
+	w.jobs[id] = h.cancel
 }
 
 func (w *worker) jobEnded(id string) {
