@@ -33,6 +33,7 @@ export function useResource<T>(
   const loading = ref(false)
   const at = ref(0)
   let run = 0
+  let shown = 0 // answers up to this run are out of date
   let timer: ReturnType<typeof setTimeout> | undefined
 
   async function refresh() {
@@ -41,14 +42,16 @@ export function useResource<T>(
     loading.value = true
     try {
       const result = await read()
-      if (mine !== run) return
+      if (mine <= shown) return
+      shown = mine
       data.value = result
       error.value = undefined
       at.value = Date.now()
     } catch (e) {
-      if (mine !== run) return
+      if (mine !== run || mine <= shown) return
       error.value = asApiError(e)
     }
+    if (mine !== run) return
     loading.value = false
     schedule()
   }
@@ -59,11 +62,12 @@ export function useResource<T>(
   const onShow = () => { if (!document.hidden && opts.every) void refresh() }
   document.addEventListener('visibilitychange', onShow)
   onScopeDispose(() => {
-    run++
+    shown = ++run
     clearTimeout(timer)
     document.removeEventListener('visibilitychange', onShow)
   })
   watch(opts.key ?? (() => 0), () => {
+    shown = run
     data.value = undefined
     error.value = undefined
     void refresh()
