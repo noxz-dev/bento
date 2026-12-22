@@ -8,6 +8,7 @@ import { listen } from '../live.ts'
 import { me } from '../session.ts'
 import { now, openDialog, useDebounced, useResource } from '../ui.ts'
 import AppIcon from '../components/AppIcon.vue'
+import AppPanel from '../components/AppPanel.vue'
 import EmptyState from '../components/EmptyState.vue'
 import LoadState from '../components/LoadState.vue'
 import ReportDialog from '../components/ReportDialog.vue'
@@ -29,39 +30,30 @@ const stages = { migrate: 'Migrate step', bootstrap: 'Bootstrap step', seed: 'Se
 </script>
 
 <template>
-  <div class="box adapt">
-    <section class="cell flush">
-      <div class="cell-head">
-        <h2>Job runs</h2>
-        <p v-if="reason" id="job-why" class="secondary">{{ reason }}</p>
-        <button v-if="env.role !== 'reader'" type="button" class="btn primary push" :disabled="!!reason || !catalog" aria-describedby="job-why" @click="run"><AppIcon name="play" />Run a job</button>
-      </div>
-      <LoadState :of="runs" what="job runs" inset v-slot="{ data }">
-        <EmptyState v-if="!data.length" title="No job has run here yet">Migrations and other jobs of this environment show up here with their logs and reports.</EmptyState>
-        <table v-else class="table folds">
-          <caption class="sr-only">Job runs</caption>
-          <thead><tr><th>Job</th><th>Result</th><th>Revision</th><th>Commit</th><th>Started</th><th class="end">Took</th><th>By</th><th><span class="sr-only">Log and report</span></th></tr></thead>
-          <tbody>
-            <tr v-for="r in data" :key="r.id">
-              <td class="whole"><b>{{ r.component }}</b><p class="small secondary">{{ stages[r.stage] ?? r.stage }}</p></td>
-              <td data-label="Result"><StateMark :state="r.state" /><p v-if="r.exit_code" class="small secondary">Exit code {{ r.exit_code }}</p></td>
-              <td data-label="Revision" class="num">{{ r.revision }}</td>
-              <td data-label="Commit"><code :title="r.commit">{{ short(r.commit) }}</code></td>
-              <td data-label="Started" class="num" :title="exact(r.started_at)">{{ ago(r.started_at, now) }}</td>
-              <td data-label="Took" class="end num">{{ jobDuration(r, now) }}</td>
-              <td data-label="By" class="wrap-any whole">{{ actor(r.actor).id }}</td>
-              <td class="end nowrap buttons">
-                <RouterLink v-if="r.log_ref" class="btn quiet" :to="{ name: 'logs', params: { env: env.name }, query: { component: r.component, instance: r.log_ref } }">Log<span class="sr-only"> of {{ r.component }}, {{ ago(r.started_at, now) }}</span></RouterLink>
-                <button v-if="r.report_ref" type="button" class="btn quiet" @click="openDialog(ReportDialog, { env: env.name, job: r })">Report<span class="sr-only"> of {{ r.component }}, {{ ago(r.started_at, now) }}</span></button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </LoadState>
-    </section>
-  </div>
+  <AppPanel title="Job runs">
+    <template #head><p v-if="reason" id="job-why" class="hint">{{ reason }}</p></template>
+    <template v-if="env.role !== 'reader'" #actions><button type="button" class="main-button-small" :disabled="!!reason || !catalog" aria-describedby="job-why" @click="run"><AppIcon name="play" small />Run a job</button></template>
+    <LoadState :of="runs" what="job runs" v-slot="{ data }">
+      <EmptyState v-if="!data.length" title="No job has run here yet">Migrations and other jobs of this environment show up here with their logs and reports.</EmptyState>
+      <table v-else class="table folds">
+        <caption class="sr-only">Job runs</caption>
+        <thead><tr><th>Job</th><th>Result</th><th class="end">Revision</th><th>Commit</th><th>By</th><th class="end">Started</th><th class="end">Took</th><th><span class="sr-only">Log and report</span></th></tr></thead>
+        <tbody>
+          <tr v-for="r in data" :key="r.id">
+            <td class="whole"><span class="font-medium">{{ r.component }}</span><p class="hint">{{ stages[r.stage] ?? r.stage }}</p></td>
+            <td data-label="Result"><StateMark :state="r.state" /><p v-if="r.exit_code" class="hint">Exit code {{ r.exit_code }}</p></td>
+            <td data-label="Revision" class="end tabular-nums">{{ r.revision }}</td>
+            <td data-label="Commit"><code class="code" :title="r.commit">{{ short(r.commit) }}</code></td>
+            <td data-label="By" class="whole wrap-anywhere">{{ actor(r.actor).id }}</td>
+            <td data-label="Started" class="end whitespace-nowrap tabular-nums" :title="exact(r.started_at)">{{ ago(r.started_at, now) }}</td>
+            <td data-label="Took" class="end whitespace-nowrap tabular-nums">{{ jobDuration(r, now) }}</td>
+            <td class="buttons"><span class="inline-flex">
+              <button v-if="r.report_ref" type="button" class="quiet-button" @click="openDialog(ReportDialog, { env: env.name, job: r })">Report<span class="sr-only"> of {{ r.component }}, {{ ago(r.started_at, now) }}</span></button>
+              <RouterLink v-if="r.log_ref" class="quiet-button" :to="{ name: 'logs', params: { env: env.name }, query: { component: r.component, instance: r.log_ref } }">Log<span class="sr-only"> of {{ r.component }}, {{ ago(r.started_at, now) }}</span></RouterLink>
+            </span></td>
+          </tr>
+        </tbody>
+      </table>
+    </LoadState>
+  </AppPanel>
 </template>
-
-<style scoped>
-b { font-weight: 650; }
-</style>

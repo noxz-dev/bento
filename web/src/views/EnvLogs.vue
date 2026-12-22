@@ -4,11 +4,12 @@ import { useRoute, useRouter } from 'vue-router'
 import { api, type ApiError, type LogInstance } from '../api.ts'
 import { useEnv } from '../env.ts'
 import { ago, clockTime, exact } from '../format.ts'
-import { appendPage, emptyLog, matches, type LogRow } from '../logs.ts'
-import { asApiError, now, useResource } from '../ui.ts'
+import { appendPage, emptyLog, matches, prependPage, type LogRow } from '../logs.ts'
+import { asApiError, now, useResource, useTask } from '../ui.ts'
 import AppIcon from '../components/AppIcon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
+import ToggleSwitch from '../components/ToggleSwitch.vue'
 
 const { env } = useEnv()
 const route = useRoute()
@@ -62,6 +63,19 @@ async function read(mine: number) {
   }
   if (follow.value && (!instance.value || (chosen.value && !chosen.value.ended_at))) timer = setTimeout(() => void read(mine), 2000)
 }
+const older = useTask()
+async function readOlder() {
+  const first = log.value.rows[0]!
+  const key = watched()
+  const page = await older.run(() => api.logs(env.value.name, { component: component.value, instance: first.instance, until: first.at, tail: 1000 }))
+  if (!page || key !== watched()) return
+  const p = pane.value!
+  const fromEnd = p.scrollHeight - p.scrollTop
+  log.value = prependPage(log.value, page)
+  await nextTick()
+  p.scrollTop = p.scrollHeight - fromEnd // the line that was at the top stays there
+}
+const watched = () => [env.value.id, component.value, instance.value].join()
 function restart(clear: boolean) {
   clearTimeout(timer)
   if (clear) {
@@ -71,7 +85,7 @@ function restart(clear: boolean) {
   }
   void read(++run)
 }
-watch(() => [env.value.id, component.value, instance.value].join(), () => restart(true), { immediate: true })
+watch(watched, () => restart(true), { immediate: true })
 watch(follow, (on) => { if (on) restart(false); else { run++; clearTimeout(timer) } })
 // A new container of the followed component belongs in the picker.
 watch(() => log.value.instance?.id, (id) => { if (id && instances.data.value && !instances.data.value.some((i) => i.id === id)) void instances.refresh() })
@@ -92,66 +106,56 @@ function download() {
 </script>
 
 <template>
-  <div class="box">
-    <section class="cell controls">
-      <h2 class="sr-only">Logs</h2>
-      <div class="field"><label for="component">Component</label>
-        <select id="component" v-model="component" class="input"><option v-for="n in names" :key="n">{{ n }}</option></select></div>
-      <div class="field"><label for="instance">Container</label>
-        <select id="instance" v-model="instance" class="input">
-          <option value="">Current</option>
-          <option v-for="i in instances.data.value" :key="i.id" :value="i.id">{{ label(i) }}</option>
-        </select></div>
-      <div class="field grow"><label for="filter">Filter</label>
-        <input id="filter" v-model="filter" type="search" class="input" autocomplete="off" spellcheck="false" placeholder="Text in a line" /></div>
-      <label class="check"><input v-model="errorsOnly" type="checkbox" />Only stderr</label>
-      <label class="check"><input v-model="follow" type="checkbox" :disabled="!!chosen?.ended_at" />Follow</label>
-      <button type="button" class="btn" :disabled="!rows.length" @click="download"><AppIcon name="download" />Download</button>
-    </section>
-    <section class="cell flush">
-      <div class="cell-head">
-        <p v-if="log.instance" class="secondary small">
-          Container <code>{{ log.instance.id }}</code> on {{ log.instance.host }}, revision {{ log.instance.revision }}, started <span :title="exact(log.instance.started_at)">{{ ago(log.instance.started_at, now) }}</span><template v-if="log.instance.ended_at">, ended <span :title="exact(log.instance.ended_at)">{{ ago(log.instance.ended_at, now) }}</span></template>
-        </p>
-        <p v-if="log.dropped" class="secondary small">Showing the newest {{ log.rows.length }} lines</p>
+  <section class="flex flex-col gap-3" aria-label="Logs">
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+      <label class="sr-only" for="component">Component</label>
+      <select id="component" v-model="component" class="select-field field-small w-auto min-w-36 max-sm:flex-1"><option v-for="n in names" :key="n">{{ n }}</option></select>
+      <label class="sr-only" for="instance">Container</label>
+      <select id="instance" v-model="instance" class="select-field field-small w-auto max-w-72 min-w-36 max-sm:flex-1">
+        <option value="">Current container</option>
+        <option v-for="i in instances.data.value" :key="i.id" :value="i.id">{{ label(i) }}</option>
+      </select>
+      <div class="search-box w-full sm:w-64">
+        <AppIcon name="search" small />
+        <input v-model="filter" type="search" aria-label="Filter lines" autocomplete="off" spellcheck="false" placeholder="Filter lines">
+        <button v-if="filter" type="button" class="icon-button size-6" aria-label="Clear" title="Clear" @click="filter = ''"><AppIcon name="close" small /></button>
       </div>
-      <div v-if="error" class="inset"><ErrorNotice :error="error" :retry="() => restart(false)" /></div>
-      <p v-if="!loaded" class="inset secondary" role="status">Loading the log…</p>
+      <ToggleSwitch v-model="errorsOnly">Only stderr</ToggleSwitch>
+      <ToggleSwitch v-model="follow" :disabled="!!chosen?.ended_at">Follow</ToggleSwitch>
+      <button type="button" class="outline-button ml-auto" :disabled="!rows.length" @click="download"><AppIcon name="download" small />Download</button>
+    </div>
+    <div class="card relative overflow-clip">
+      <p v-if="log.instance?.id" class="hint border-b border-zinc-200 px-3.5 py-2 dark:border-zinc-700/70">
+        Container <code class="code">{{ log.instance.id }}</code> on {{ log.instance.host }}, revision {{ log.instance.revision }}, started <span :title="exact(log.instance.started_at)">{{ ago(log.instance.started_at, now) }}</span><template v-if="log.instance.ended_at">, ended <span :title="exact(log.instance.ended_at)">{{ ago(log.instance.ended_at, now) }}</span></template>
+      </p>
+      <div v-if="error" class="p-3"><ErrorNotice :error="error" :retry="() => restart(false)" /></div>
+      <div v-if="!loaded" class="grid place-content-center py-16" role="status"><div class="after-a-moment grid justify-items-center gap-3"><p class="quiet text-sm">Reading the log…</p><div class="loading-bar" aria-hidden="true" /></div></div>
       <EmptyState v-else-if="!log.rows.length && !error" :title="`${component} has written nothing yet`">New lines appear here by themselves while Follow is on.</EmptyState>
       <EmptyState v-else-if="!rows.length && !error" title="No line matches">
         {{ log.rows.length }} lines are hidden by the filter.
-        <template #action><button type="button" class="btn" @click="filter = ''; errorsOnly = false">Clear the filter</button></template>
+        <template #action><button type="button" class="outline-button" @click="filter = ''; errorsOnly = false">Clear the filter</button></template>
       </EmptyState>
-      <div v-show="rows.length" ref="pane" class="pane" tabindex="0" role="region" :aria-label="`Log of ${component}`" @scroll.passive="onScroll">
+      <div v-show="rows.length" ref="pane" class="pane focus-ring focus-visible:ring-inset" tabindex="0" role="region" :aria-label="`Log of ${component}`" @scroll.passive="onScroll">
+        <p v-if="log.dropped" class="px-3.5 pb-1.5 font-sans"><button type="button" class="quiet-button -ml-1.5" :disabled="older.busy.value" @click="readOlder"><AppIcon name="up" small />Show older lines</button></p>
+        <div v-if="older.error.value" class="px-3 pb-2 font-sans"><ErrorNotice :error="older.error.value" /></div>
         <template v-for="(r, i) in rows" :key="i">
-          <p v-if="startsInstance(r, i)" class="cut">New container <code>{{ r.instance }}</code></p>
-          <div class="line" :class="r.stream"><time :datetime="r.at" :title="r.at">{{ clockTime(r.at) }}</time><span class="stream">{{ r.stream === 'stderr' ? 'err' : '' }}</span><span class="text">{{ r.text }}</span></div>
+          <p v-if="startsInstance(r, i)" class="quiet my-2 border-y border-zinc-200 px-3.5 py-1 font-sans dark:border-zinc-700/70">New container <code class="code">{{ r.instance }}</code></p>
+          <div class="line" :class="r.stream === 'stderr' && 'bg-warn-tint'"><time :datetime="r.at" :title="r.at">{{ clockTime(r.at) }}</time><span class="font-medium text-warn-ink">{{ r.stream === 'stderr' ? 'err' : '' }}</span><span class="wrap-anywhere whitespace-pre-wrap">{{ r.text }}</span></div>
         </template>
       </div>
-      <button v-if="!atEnd && rows.length" type="button" class="btn newest" @click="toEnd"><AppIcon name="down" />Newest lines</button>
-    </section>
-  </div>
+      <button v-if="!atEnd && rows.length" type="button" class="outline-button absolute right-4 bottom-4 bg-white shadow-float dark:bg-zinc-800" @click="toEnd"><AppIcon name="down" small />Newest lines</button>
+    </div>
+  </section>
 </template>
 
 <style scoped>
-.controls { display: flex; flex-wrap: wrap; align-items: end; gap: 0.6rem 1rem; }
-.field { min-width: 10rem; }
-.grow { flex: 1 1 12rem; max-width: 24rem; }
-.check { min-height: var(--control); align-items: center; }
-.inset { padding: 0.5rem 1rem 1rem; }
-.flush { position: relative; }
-.pane { height: max(18rem, 100dvh - 24rem); overflow: auto; overscroll-behavior: contain; padding: 0.5rem 0; background: var(--color-bg-sunken); font: 400 0.8125rem / 1.5 var(--font-code); }
-.pane:focus-visible { outline-offset: -2px; }
-.line { display: grid; grid-template-columns: 4.6rem 2rem minmax(0, 1fr); padding: 0 1rem; content-visibility: auto; contain-intrinsic-height: auto 1.22rem; }
-.line time { color: var(--color-text-tertiary); }
-.stream { color: var(--color-warn-text); font-weight: 650; }
-.text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.cut { margin: 0.5rem 1rem; padding: 0.25rem 0; border-block: 1px solid var(--color-separator); color: var(--color-text-secondary); }
-.newest { position: absolute; bottom: 1rem; inset-inline-end: 1.5rem; box-shadow: var(--shadow-raised); }
+@reference '../style.css';
+.pane { @apply overflow-auto overscroll-contain bg-zinc-50 py-2 font-mono text-xs leading-5 dark:bg-zinc-950/40; height: max(18rem, 100dvh - 17.5rem); }
+.line { @apply grid grid-cols-[4.5rem_2rem_minmax(0,1fr)] px-3.5; }
+.line > time { @apply quiet; }
 @media (max-width: 40rem) {
-  .field { flex: 1 1 8rem; min-width: 0; }
-  .grow { flex-basis: 100%; max-width: none; }
-  .line { display: block; padding: 0 0.75rem; }
-  .line time, .stream:not(:empty) { margin-inline-end: 0.5rem; }
+  .line { display: block; }
+  .line > :is(time, span:not(:last-child, :empty)) { margin-inline-end: 0.5rem; }
+  .pane { height: max(18rem, 100dvh - 26rem); }
 }
 </style>

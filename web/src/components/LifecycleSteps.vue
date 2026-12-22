@@ -15,28 +15,31 @@ const does: Record<string, string> = {
   start: 'Starts services and checks health', seed: 'Loads the seed set', expose: 'Opens the addresses', report: 'Posts to the pull requests',
 }
 const said: Record<StepMark, string> = { done: 'done', current: 'in progress', failed: 'stopped here', waiting: 'not started' }
+const text: Record<StepMark, string> = {
+  done: 'text-zinc-600 dark:text-zinc-300', current: 'font-medium', failed: 'font-medium text-bad-ink', waiting: 'quiet',
+}
+const bar: Record<StepMark, string> = { done: 'bg-ok', current: 'bg-info', failed: 'bg-bad', waiting: 'bg-zinc-200 dark:bg-zinc-700' }
+const mark: Record<StepMark, string> = { done: 'text-ok', current: 'text-info', failed: 'text-bad', waiting: '' }
 </script>
 
 <template>
-  <ol v-if="steps" class="steps" aria-label="Lifecycle">
-    <li v-for="s in steps" :key="s.step" :class="s.mark" :title="does[s.step]" :aria-current="s.mark === 'current' ? 'step' : undefined">
-      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path v-if="s.mark === 'done'" d="M2.5 7.5l3 3 6-7" />
-        <path v-else-if="s.mark === 'failed'" d="M3 3l8 8M11 3l-8 8" stroke-width="2.5" />
-        <circle v-else-if="s.mark === 'current'" cx="7" cy="7" r="4" fill="currentColor" />
-        <circle v-else cx="7" cy="7" r="4" />
-      </svg>
-      {{ names[s.step] }}<span class="sr-only">, {{ said[s.mark] }}</span>
+  <ol v-if="steps" class="steps grid grid-cols-10 gap-1" aria-label="Lifecycle">
+    <li v-for="s in steps" :key="s.step" class="min-w-0 text-xs" :class="text[s.mark]" :title="does[s.step]" :aria-current="s.mark === 'current' ? 'step' : undefined">
+      <span class="mb-1.5 block h-1 rounded-full" :class="bar[s.mark]" />
+      <span class="flex items-center gap-1">
+        <svg class="size-3 shrink-0" :class="mark[s.mark]" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path v-if="s.mark === 'done'" d="M2.5 7.5l3 3 6-7" />
+          <path v-else-if="s.mark === 'failed'" d="M3 3l8 8M11 3l-8 8" stroke-width="2.5" />
+          <circle v-else-if="s.mark === 'current'" cx="7" cy="7" r="4" fill="currentColor" />
+          <circle v-else cx="7" cy="7" r="4" />
+        </svg>
+        <span class="truncate">{{ names[s.step] }}</span><span class="sr-only">, {{ said[s.mark] }}</span>
+      </span>
     </li>
   </ol>
 </template>
 
 <style scoped>
-.steps { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 2px; }
-li { display: flex; flex-direction: column; gap: 0.3rem; padding-top: 0.45rem; border-top: 3px solid var(--color-cell-base); font-size: var(--text-small); color: var(--color-text-tertiary); }
-.done { border-color: var(--color-ok-text); color: var(--color-text-secondary); }
-.done svg { color: var(--color-ok-text); }
-.current { border-color: var(--color-cell-own); color: var(--color-text-primary); font-weight: 650; }
-.failed { border-color: var(--color-bad-text); color: var(--color-bad-text); font-weight: 650; }
-@container (max-width: 40rem) { .steps { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.6rem 2px; } }
+@container (max-width: 50rem) { .steps { grid-template-columns: repeat(5, minmax(0, 1fr)); row-gap: 0.75rem; } }
+@container (max-width: 26rem) { .steps { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 </style>

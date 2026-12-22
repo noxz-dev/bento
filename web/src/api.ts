@@ -37,6 +37,7 @@ export interface Quota {
   lifetime?: Duration
   max_lifetime?: Duration
   idle_stop?: Duration
+  changes_per_minute?: number
 }
 export interface Me { identity: Identity; quota: Quota; environments: number }
 
@@ -130,6 +131,7 @@ export interface Status extends Summary {
   data_bytes: Record<string, number>
 }
 
+/** `source` is set by the server. */
 export interface Override { ref?: string; commit?: string; pinned?: boolean }
 export interface PolicyPatch {
   auto_update?: boolean
@@ -145,6 +147,8 @@ export interface CreateRequest {
   policy?: PolicyPatch
   lifetime?: Duration
   dry_run?: boolean
+  /** Add to an environment of that name instead of requiring the same branches. */
+  join?: boolean
 }
 export interface UpdateRequest {
   set?: Record<string, Override>
@@ -189,6 +193,8 @@ export interface Revision {
   created_at: Time
   baseline: Baseline
   components: Record<string, Pin>
+  /** As read at the pinned commits. */
+  descriptors: Record<string, Descriptor>
   dependencies: Record<string, Mode>
   policy: Policy
   rollback_of?: number
@@ -220,7 +226,7 @@ export interface LogInstance {
 }
 export interface LogLine { at: Time; stream: 'stdout' | 'stderr'; text: string }
 export interface LogPage { instance: LogInstance; lines: LogLine[]; truncated: boolean }
-export interface LogsQuery { component: string; instance?: string; since?: Time; until?: Time; tail?: number }
+export interface LogsQuery { component: string; instance?: string; revision?: number; since?: Time; until?: Time; tail?: number }
 
 export interface JobRun {
   id: string
@@ -246,16 +252,34 @@ export interface Descriptor {
   repository: string
   image?: string
   nginx?: string
+  compose: {
+    command?: string[]
+    entrypoint?: string[]
+    working_dir?: string
+    user?: string
+    stop_grace_period?: Duration
+    environment?: Record<string, string>
+  }
   needs: { dependencies?: Record<string, { databases?: string[] }>; services?: string[]; shared?: string[] }
+  config?: Record<string, string>
   health?: { http?: string; port: number; timeout?: Duration }
   expose?: { name: string; port: number; auth: 'edge' | 'self'; public_paths?: string[] }
   egress?: { host: string; port?: number; tcp?: boolean }[]
   scope?: 'environment' | 'shared'
+  writable?: string[]
   writable_root?: boolean
   capabilities?: string[]
+  /** For local mode. The server ignores it. */
+  build?: { dockerfile: string; context?: string; target?: string; args?: Record<string, string> }
   stage?: Stage
+  /** "on-image-change" when absent. */
+  rerun?: string
   timeout?: Duration
+  migrations?: string[]
+  shared?: { url?: string; port?: number; authorize?: string; sign_in?: string; test_token?: string; env_hook?: string }
   origin?: 'branch' | 'main' | 'central'
+  nginx_conf?: string
+  schema_vars?: { name: string; required: boolean; sensitive: boolean; type?: string; default?: string }[]
 }
 export interface Dependency {
   name: string
@@ -263,8 +287,14 @@ export interface Dependency {
   image: string
   modes: Mode[]
   ports: number[]
+  extensions?: string[]
+  /** Absent when Bento runs the server itself. */
   server?: { host: string; tls?: boolean }
   memory?: string
+  command?: string[]
+  data_path?: string
+  capabilities?: string[]
+  writable_root?: boolean
 }
 export interface Limit { reserve_bytes: number; memory_bytes: number; cpus: number }
 export interface CatalogView {
@@ -330,6 +360,7 @@ export class ApiError extends Error {
     message: string,
     readonly hint = '',
     readonly missing: string[] = [],
+    readonly component = '',
   ) {
     super(message)
   }
@@ -375,6 +406,7 @@ export async function send(method: string, path: string, body?: unknown, init: R
     err?.message ?? `The server answered with status ${res.status}.`,
     err?.hint ?? 'Try again. If it fails again, ask an admin to read the control service log.',
     err?.missing ?? [],
+    err?.component,
   )
 }
 
@@ -414,7 +446,7 @@ const change = (c: ChangeResult): ChangeResult => ({
     memory_bytes: c.plan?.memory_bytes ?? 0,
   },
 })
-const revision = (r: Revision): Revision => ({ ...r, components: map(r.components), dependencies: map(r.dependencies) })
+const revision = (r: Revision): Revision => ({ ...r, components: map(r.components), descriptors: map(r.descriptors), dependencies: map(r.dependencies) })
 const capacity = (c: CapacityView): CapacityView => ({
   ...c,
   hosts: list(c.hosts).map((h) => ({ ...h, environments: list(h.environments) })),
@@ -464,6 +496,7 @@ export const api = {
   report: (env: string, id: string) => send('GET', envPath(env, `/jobs/${enc(id)}/report`)).then((r) => r.text()),
 
   catalog: () => get<CatalogView>('/catalog').then(catalog),
+  schemaUrl: base + '/schema',
   capacity: () => get<CapacityView>('/capacity').then(capacity),
   drainHost: (host: string, drain: boolean) => call<void>('POST', `/hosts/${enc(host)}/drain`, { drain }),
   removeHost: (host: string) => call<void>('DELETE', `/hosts/${enc(host)}`),

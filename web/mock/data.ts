@@ -54,7 +54,7 @@ const inOwnFolder = new Set(['api', 'worker', 'scheduler', 'billing'])
 export const catalog: CatalogView = {
   base_domain: 'envs.example.internal',
   components: Object.fromEntries(rows.map(([component, repository, , , extra]) => [component, {
-    component, kind: 'service', repository, image: `registry.internal/platform/${component}`, needs: {},
+    component, kind: 'service', repository, image: `registry.internal/platform/${component}`, compose: {}, needs: {},
     origin: inOwnFolder.has(component) ? 'main' : 'central', ...extra,
   } satisfies Descriptor])),
   limits: Object.fromEntries(rows.map(([n, , r, l]) => [n, { reserve_bytes: r * MB, memory_bytes: l * MB, cpus: n === 'worker' || n === 'e2e' ? 2 : 1 }])),
@@ -165,7 +165,7 @@ export function revisionsOf(e: Status): Revision[] {
     const number = e.revision - i
     const [actor, intent] = number === 1 ? [`${e.owner.kind}:${e.owner.id}`, 'created'] : causes[i]!
     return {
-      env: e.id, revision: number, created_at: ago(8 + i * 190), cause: { actor, intent }, baseline: e.baseline, policy: e.policy,
+      env: e.id, revision: number, descriptors: {}, created_at: ago(8 + i * 190), cause: { actor, intent }, baseline: e.baseline, policy: e.policy,
       dependencies: i > 3 ? {} : e.dependencies,
       components: Object.fromEntries(own.map(([c, s], n): [string, Pin] => {
         const moved = (s.override && (n + i) % 3 === 0) || (i > 2 && n % 4 === 0)

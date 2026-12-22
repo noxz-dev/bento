@@ -1,269 +1,395 @@
-@import '@fontsource-variable/atkinson-hyperlegible-next/wght.css';
-@import '@fontsource-variable/atkinson-hyperlegible-mono/wght.css';
+@import 'tailwindcss';
 
-/* Primitives. Celadon-tinted neutrals, one indigo, three status hues. */
-:root {
-  --stone-0: oklch(0.995 0.002 190);
-  --stone-50: oklch(0.967 0.005 190);
-  --stone-100: oklch(0.94 0.007 190);
-  --stone-200: oklch(0.895 0.009 195);
-  --stone-300: oklch(0.83 0.012 200);
-  --stone-400: oklch(0.67 0.016 205);
-  --stone-500: oklch(0.53 0.019 210);
-  --stone-600: oklch(0.44 0.02 215);
-  --stone-700: oklch(0.38 0.02 220);
-  --stone-750: oklch(0.325 0.018 222);
-  --stone-800: oklch(0.28 0.016 224);
-  --stone-850: oklch(0.24 0.015 226);
-  --stone-900: oklch(0.205 0.014 228);
-  --stone-950: oklch(0.175 0.013 230);
-  --indigo-100: oklch(0.93 0.03 268);
-  --indigo-200: oklch(0.86 0.06 268);
-  --indigo-300: oklch(0.79 0.095 268);
-  --indigo-500: oklch(0.5 0.15 268);
-  --indigo-600: oklch(0.43 0.145 268);
-  --indigo-900: oklch(0.31 0.07 268);
-  --green-100: oklch(0.94 0.04 158);
-  --green-300: oklch(0.8 0.13 158);
-  --green-600: oklch(0.47 0.11 158);
-  --green-900: oklch(0.3 0.045 158);
-  --amber-100: oklch(0.945 0.055 85);
-  --amber-300: oklch(0.83 0.125 80);
-  --amber-600: oklch(0.49 0.105 68);
-  --amber-900: oklch(0.32 0.05 75);
-  --red-100: oklch(0.945 0.03 25);
-  --red-300: oklch(0.77 0.125 25);
-  --red-600: oklch(0.51 0.18 27);
-  --red-700: oklch(0.45 0.165 27);
-  --red-900: oklch(0.31 0.065 25);
+/* The design system of the Nox Docs desktop app, ported. docs/design-system.md says what each part is for. */
+
+/* Dark follows the setting (display.ts), which defaults to the system's. */
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
+
+@theme {
+  /* The accent: lime. Bright steps (300-500) carry dark text; text on white uses 700 or darker. */
+  --color-accent-50: var(--color-lime-50);
+  --color-accent-100: var(--color-lime-100);
+  --color-accent-200: var(--color-lime-200);
+  --color-accent-300: var(--color-lime-300);
+  --color-accent-400: var(--color-lime-400);
+  --color-accent-500: var(--color-lime-500);
+  --color-accent-600: var(--color-lime-600);
+  --color-accent-700: var(--color-lime-700);
+  --color-accent-800: var(--color-lime-800);
+  --color-accent-900: var(--color-lime-900);
+  --color-accent-950: var(--color-lime-950);
+
+  /* Status, Bento's own. The plain name draws a mark, -ink is for words, -tint lies behind them. */
+  --color-ok: light-dark(var(--color-emerald-600), var(--color-emerald-400));
+  --color-ok-ink: light-dark(var(--color-emerald-800), var(--color-emerald-300));
+  --color-ok-tint: light-dark(var(--color-emerald-100), color-mix(in oklab, var(--color-emerald-400) 15%, transparent));
+  --color-warn: light-dark(var(--color-amber-600), var(--color-amber-400));
+  --color-warn-ink: light-dark(var(--color-amber-800), var(--color-amber-300));
+  --color-warn-tint: light-dark(var(--color-amber-50), color-mix(in oklab, var(--color-amber-400) 10%, transparent));
+  --color-bad: light-dark(var(--color-rose-600), var(--color-rose-400));
+  --color-bad-ink: light-dark(var(--color-rose-700), var(--color-rose-400));
+  --color-bad-tint: light-dark(var(--color-rose-50), color-mix(in oklab, var(--color-rose-400) 10%, transparent));
+  --color-info: light-dark(var(--color-sky-600), var(--color-sky-400));
+
+  /* The two sizes the docs app writes out by hand, between Tailwind's text-xs and text-sm, and below text-xs. */
+  --text-ui: 0.8125rem;
+  --text-ui--line-height: 1.25rem;
+  --text-tiny: 0.6875rem;
+  --text-tiny--line-height: 1rem;
+
+  /* What floats above the page: menus, the account, toasts. */
+  --shadow-float: 0 0 0 1px light-dark(oklch(0 0 0 / 0.06), oklch(1 0 0 / 0.08)), 0 2px 4px -1px light-dark(oklch(0 0 0 / 0.06), transparent),
+    0 8px 24px -4px light-dark(oklch(0 0 0 / 0.14), oklch(0 0 0 / 0.5));
 }
 
-/* Roles. Components use only these. */
-:root {
-  color-scheme: light dark;
-  --color-bg-page: light-dark(var(--stone-100), var(--stone-950));
-  --color-bg-surface: light-dark(var(--stone-0), var(--stone-850));
-  --color-bg-surface-hover: light-dark(var(--stone-50), var(--stone-800));
-  --color-bg-raised: light-dark(var(--stone-0), var(--stone-800));
-  --color-bg-sunken: light-dark(var(--stone-50), var(--stone-900));
-  --color-bg-control: light-dark(var(--stone-0), var(--stone-800));
-  --color-bg-control-hover: light-dark(var(--stone-100), var(--stone-750));
-  --color-bg-wall: light-dark(var(--stone-300), var(--stone-700));
-  --color-bg-scrim: light-dark(oklch(0.25 0.02 225 / 0.45), oklch(0.08 0.01 230 / 0.65));
-  --color-text-primary: light-dark(var(--stone-850), var(--stone-100));
-  --color-text-secondary: light-dark(var(--stone-600), var(--stone-300));
-  --color-text-tertiary: light-dark(var(--stone-500), var(--stone-400));
-  --color-text-on-solid: light-dark(var(--stone-0), var(--stone-950));
-  --color-separator: light-dark(var(--stone-200), var(--stone-750));
-  --color-border: light-dark(var(--stone-300), var(--stone-700));
-  --color-border-strong: light-dark(var(--stone-400), var(--stone-500));
-  --color-focus: light-dark(var(--indigo-500), var(--indigo-300));
-  --color-accent-solid: light-dark(var(--indigo-500), var(--indigo-300));
-  --color-accent-solid-hover: light-dark(var(--indigo-600), var(--indigo-200));
-  --color-accent-text: light-dark(var(--indigo-500), var(--indigo-300));
-  --color-accent-bg: light-dark(var(--indigo-100), var(--indigo-900));
-  --color-ok-text: light-dark(var(--green-600), var(--green-300));
-  --color-ok-bg: light-dark(var(--green-100), var(--green-900));
-  --color-warn-text: light-dark(var(--amber-600), var(--amber-300));
-  --color-warn-bg: light-dark(var(--amber-100), var(--amber-900));
-  --color-bad-text: light-dark(var(--red-600), var(--red-300));
-  --color-bad-bg: light-dark(var(--red-100), var(--red-900));
-  --color-bad-solid: light-dark(var(--red-600), var(--red-300));
-  --color-bad-solid-hover: light-dark(var(--red-700), oklch(0.83 0.1 25));
-  /* A compartment holding something of its own, against one holding the baseline. */
-  --color-cell-own: light-dark(var(--stone-700), var(--stone-200));
-  --color-cell-base: light-dark(var(--stone-200), var(--stone-750));
+@layer base {
+  /*
+   * The text size of the settings scales the rem, so all text grows, and the spacing is divided by it
+   * again, so the room around the text stays. Compact takes a fifth of that room away. See display.ts.
+   */
+  :root {
+    color-scheme: light dark;
+    font-size: calc(100% * var(--text-scale, 1));
+    --spacing: calc(0.25rem / var(--text-scale, 1) * var(--density, 1));
+    scrollbar-gutter: stable;
+  }
 
-  --font-text: 'Atkinson Hyperlegible Next Variable', system-ui, sans-serif;
-  --font-code: 'Atkinson Hyperlegible Mono Variable', ui-monospace, monospace;
-  --text-title: 1.375rem;
-  --text-heading: 1rem;
-  --text-body: 0.875rem;
-  --text-small: 0.8125rem;
-  --text-tiny: 0.75rem;
+  body {
+    @apply min-h-dvh bg-white text-zinc-900 antialiased dark:bg-zinc-900 dark:text-zinc-100;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  }
 
-  --radius-box: 10px;
-  --radius-cell: 7px; /* box minus its 3px wall */
-  --radius-control: 6px;
-  --shadow-raised: 0 0 0 1px light-dark(oklch(0.2 0.02 225 / 0.1), oklch(1 0 0 / 0.1)), 0 4px 10px oklch(0.15 0.02 225 / 0.1), 0 16px 32px oklch(0.15 0.02 225 / 0.14);
-  --control: 2rem;
-  --margin: clamp(0.75rem, 2.2vw, 2rem);
-}
-:root[data-theme='light'] { color-scheme: light; }
-:root[data-theme='dark'] { color-scheme: dark; }
+  ::selection {
+    @apply bg-accent-500/25;
+  }
 
-*, *::before, *::after { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; }
-body {
-  margin: 0;
-  min-height: 100dvh;
-  background: var(--color-bg-page);
-  color: var(--color-text-primary);
-  font: 400 var(--text-body) / 1.45 var(--font-text);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  text-underline-position: from-font;
-}
-h1, h2, h3, p, ul, ol, dl, dd, figure { margin: 0; padding: 0; }
-ul, ol { list-style: none; }
-h1 { font-size: var(--text-title); font-weight: 650; line-height: 1.2; letter-spacing: -0.01em; overflow-wrap: anywhere; }
-h2 { font-size: var(--text-heading); font-weight: 650; line-height: 1.3; }
-h3 { font-size: var(--text-body); font-weight: 650; line-height: 1.35; }
-p { text-wrap: pretty; }
-code, pre, .code { font-family: var(--font-code); font-size: 0.95em; }
-a { color: var(--color-accent-text); text-decoration-thickness: from-font; text-underline-offset: 0.15em; }
-@media (hover: hover) { a:not(.btn, .plain):hover { color: var(--color-accent-solid-hover); } }
-.plain { color: inherit; text-decoration: none; }
-:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; border-radius: 3px; }
-svg { flex: none; }
-[hidden] { display: none !important; }
+  button:not(:disabled, [aria-disabled='true']),
+  summary,
+  select {
+    cursor: pointer;
+  }
 
-.sr-only {
-  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
-  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
-}
-.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.secondary { color: var(--color-text-secondary); }
-.tertiary { color: var(--color-text-tertiary); }
-.small { font-size: var(--text-small); }
-.strong { font-weight: 650; }
-.nowrap { white-space: nowrap; }
-.wrap-any { overflow-wrap: anywhere; }
-.clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.bad { color: var(--color-bad-text); }
-.warn { color: var(--color-warn-text); }
-.ok { color: var(--color-ok-text); }
-
-/* Flow helpers: the only two layouts used inside a compartment. */
-.row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
-.stack { display: grid; gap: 0.75rem; align-content: start; }
-.tight { gap: 0.25rem; }
-.push { margin-inline-start: auto; }
-
-/* ---- controls ---- */
-.btn {
-  position: relative;
-  display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem;
-  min-height: var(--control); padding: 0.25rem 0.7rem;
-  border: 1px solid var(--color-border); border-radius: var(--radius-control);
-  background: var(--color-bg-control); color: var(--color-text-primary);
-  font: 550 var(--text-body) / 1.2 var(--font-text);
-  text-decoration: none; white-space: nowrap; cursor: pointer;
-  transition-property: background-color, border-color, scale; transition-duration: 120ms;
-}
-.btn.primary { background: var(--color-accent-solid); border-color: transparent; color: var(--color-text-on-solid); }
-.btn.danger { background: var(--color-bad-solid); border-color: transparent; color: var(--color-text-on-solid); }
-.btn.quiet { background: transparent; border-color: transparent; }
-/* Without a frame, the interactive colour is what says that it can be pressed. */
-.btn.quiet:not(.icon, .user, :disabled) { color: var(--color-accent-text); }
-.btn.icon { width: var(--control); padding: 0; }
-.btn:active:not([aria-disabled='true'], :disabled) { scale: 0.96; }
-@media (hover: hover) {
-  .btn:hover { background: var(--color-bg-control-hover); }
-  .btn.primary:hover { background: var(--color-accent-solid-hover); }
-  .btn.danger:hover { background: var(--color-bad-solid-hover); }
-}
-.btn:disabled, .btn[aria-disabled='true'] {
-  background: transparent; border-color: var(--color-separator);
-  color: var(--color-text-tertiary); cursor: not-allowed;
+  /* The rings are shadows, which this mode removes. */
+  @media (forced-colors: active) {
+    :focus-visible {
+      outline: 2px solid !important;
+    }
+  }
 }
 
-.input {
-  min-height: var(--control); width: 100%; padding: 0.3rem 0.55rem;
-  border: 1px solid var(--color-border-strong); border-radius: var(--radius-control);
-  background: var(--color-bg-control); color: inherit;
-  font: 400 var(--text-body) / 1.3 var(--font-text);
-}
-.input::placeholder { color: var(--color-text-tertiary); opacity: 1; }
-.input[aria-invalid='true'] { border-color: var(--color-bad-text); }
-textarea.input { resize: vertical; }
-.field { display: grid; gap: 0.25rem; align-content: start; min-width: 0; }
-.field > label, .label { font-size: var(--text-small); font-weight: 600; }
-.hint { font-size: var(--text-small); color: var(--color-text-secondary); text-wrap: pretty; }
-.error { font-size: var(--text-small); color: var(--color-bad-text); }
-.check { display: inline-flex; align-items: baseline; gap: 0.45rem; min-height: 1.5rem; cursor: pointer; }
-.check input { accent-color: var(--color-accent-solid); translate: 0 0.1em; }
-details > summary { cursor: pointer; font-weight: 600; min-height: 1.5rem; }
+/* ---- controls, as the docs app has them ----
+   A finger gets 40px or more. The docs app has no touch, so that part is Bento's. */
 
-/* A choice among a few, shown side by side. */
-.segments { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px; border-radius: 8px; background: var(--color-bg-wall); }
-.segments button, .segments a {
-  display: inline-flex; align-items: center; gap: 0.35rem; min-height: 1.75rem; padding: 0.15rem 0.65rem;
-  border: 0; border-radius: 6px; background: transparent; color: var(--color-text-primary);
-  font: 500 var(--text-body) / 1.2 var(--font-text); text-decoration: none; cursor: pointer; white-space: nowrap;
-}
-.segments [aria-pressed='true'], .segments [aria-current='page'] { background: var(--color-bg-surface); font-weight: 650; }
-
-/* ---- the box ----
-   Panels are compartments of one box: they share walls instead of floating as cards. */
-.box { display: grid; gap: 3px; padding: 3px; border-radius: var(--radius-box); background: var(--color-bg-wall); }
-.cell { min-width: 0; padding: 0.85rem 1rem; border-radius: var(--radius-cell); background: var(--color-bg-surface); }
-.cell.flush { padding: 0; overflow: clip; }
-.cell-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.75rem; min-height: 2rem; margin-bottom: 0.5rem; }
-.flush > .cell-head { margin: 0; padding: 0.65rem 1rem 0.4rem; }
-
-.table { width: 100%; border-collapse: collapse; }
-.table th {
-  padding: 0.45rem 0.6rem; text-align: start; vertical-align: bottom;
-  font-size: var(--text-small); font-weight: 500; color: var(--color-text-secondary); white-space: nowrap;
-}
-.table td { padding: 0.5rem 0.6rem; vertical-align: top; border-top: 1px solid var(--color-separator); }
-.table :is(th, td):first-child { padding-inline-start: 1rem; }
-.table :is(th, td):last-child { padding-inline-end: 1rem; }
-.table .end { text-align: end; }
-.table td.buttons { padding-block: 0.25rem; vertical-align: middle; }
-.table th button {
-  display: inline-flex; align-items: center; gap: 0.2rem; min-height: 1.5rem; margin: -0.15rem 0; padding: 0;
-  border: 0; background: none; color: inherit; font: inherit; cursor: pointer;
-}
-.table th[aria-sort] { color: var(--color-text-primary); font-weight: 650; }
-.scroll-x { overflow-x: auto; overscroll-behavior-x: contain; }
-
-/* A table too wide for its place turns each row into a labelled block. */
-.adapt { container-type: inline-size; }
-@container (max-width: 44rem) {
-  .table.folds, .folds tbody { display: block; }
-  .folds thead { display: none; }
-  .folds tr { display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--fold, 8rem), 1fr)); gap: 0.5rem 1rem; padding: 0.75rem 1rem; border-top: 1px solid var(--color-separator); }
-  .folds td, .folds td:first-child, .folds td:last-child { display: block; padding: 0; border: 0; min-width: 0; text-align: start; }
-  .folds td.end { text-align: start; }
-  .folds tr { position: relative; }
-  .folds td.buttons:last-child { position: absolute; top: 0.4rem; inset-inline-end: 0.5rem; }
-  .folds td[data-label]::before { content: attr(data-label); display: block; font-size: var(--text-tiny); color: var(--color-text-secondary); }
-  .folds td.whole { grid-column: 1 / -1; }
-  .folds td:empty, .folds td.idle { display: none; }
+@utility focus-ring {
+  @apply outline-none focus-visible:ring-2 focus-visible:ring-accent-600 dark:focus-visible:ring-accent-400/70;
 }
 
-.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.35rem 1rem; }
-.facts dt { color: var(--color-text-secondary); }
-.facts dd { overflow-wrap: anywhere; }
-
-.tag {
-  display: inline-flex; align-items: center; gap: 0.25rem; padding: 0.05rem 0.4rem; border-radius: 4px;
-  background: var(--color-bg-control-hover); font-size: var(--text-tiny); font-weight: 550; white-space: nowrap;
+@utility icon-button {
+  @apply focus-ring grid shrink-0 place-items-center rounded-md text-zinc-500 transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-800 disabled:pointer-events-none disabled:opacity-35 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200 pointer-coarse:min-h-10 pointer-coarse:min-w-10;
 }
-.tag.warn { background: var(--color-warn-bg); }
-.tag.bad { background: var(--color-bad-bg); }
-.tag.ok { background: var(--color-ok-bg); }
 
-.notice { display: flex; gap: 0.6rem; padding: 0.65rem 0.8rem; border-radius: var(--radius-control); background: var(--color-bg-sunken); }
-.notice.warn { background: var(--color-warn-bg); color: var(--color-text-primary); }
-.notice.bad { background: var(--color-bad-bg); color: var(--color-text-primary); }
-.notice.ok { background: var(--color-ok-bg); color: var(--color-text-primary); }
-.notice > svg { margin-top: 0.15rem; }
-.notice.warn > svg { color: var(--color-warn-text); }
-.notice.bad > svg { color: var(--color-bad-text); }
-.notice.ok > svg { color: var(--color-ok-text); }
-
-.page { display: grid; gap: 1rem; padding: 1.25rem var(--margin) 3rem; grid-template-columns: minmax(0, 1fr); }
-.page-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; min-height: var(--control); }
-
-/* Touch: full-size targets, and no zoom when an input takes focus. */
-@media (pointer: coarse), (max-width: 40rem) {
-  :root { --control: 2.75rem; }
-  .input { font-size: 1rem; }
-  .segments button, .segments a { min-height: 2.5rem; }
-  .check, details > summary { min-height: 2.5rem; align-items: center; }
-  .check input { width: 1.15rem; height: 1.15rem; translate: none; }
+@utility quiet-button {
+  @apply focus-ring inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-xs whitespace-nowrap text-zinc-500 transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-800 disabled:pointer-events-none disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200 pointer-coarse:h-10;
 }
-.no-transitions, .no-transitions *, .no-transitions *::before, .no-transitions *::after { transition: none !important; }
+
+@utility outline-button {
+  @apply focus-ring inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-zinc-300 px-2.5 text-xs font-medium whitespace-nowrap text-zinc-700 transition-[background-color,border-color,scale] duration-150 hover:border-zinc-400 hover:bg-zinc-50 active:scale-[0.96] disabled:pointer-events-none disabled:opacity-50 dark:border-zinc-600 dark:text-zinc-200 dark:hover:border-zinc-500 dark:hover:bg-zinc-700/60 pointer-coarse:h-10;
+}
+
+/* The one beside a main button, in dialogs and empty states. */
+@utility outline-button-large {
+  @apply outline-button h-8 px-3.5 text-sm pointer-coarse:h-10;
+}
+
+@utility main-button {
+  @apply focus-ring inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent-500 px-3.5 py-1.5 text-sm font-medium whitespace-nowrap text-accent-950 transition-[background-color,scale] duration-150 hover:bg-accent-400 focus-visible:ring-offset-2 active:scale-[0.96] disabled:pointer-events-none disabled:opacity-50 dark:ring-offset-zinc-900 pointer-coarse:min-h-10;
+}
+
+/* The main button of a toolbar, as high as the outline buttons beside it. */
+@utility main-button-small {
+  @apply main-button h-7 px-2.5 py-0 text-xs;
+}
+
+/* The docs app paints its outline button rose where something is deleted. */
+@utility danger-button {
+  @apply focus-ring inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-rose-700 px-3.5 py-1.5 text-sm font-medium whitespace-nowrap text-white transition-[background-color,scale] duration-150 hover:bg-rose-600 focus-visible:ring-offset-2 active:scale-[0.96] disabled:pointer-events-none disabled:opacity-50 dark:ring-offset-zinc-800 pointer-coarse:min-h-10;
+}
+
+@utility field {
+  @apply w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm outline-none transition-colors duration-150 select-text placeholder:text-zinc-400 focus:border-zinc-400 aria-invalid:border-bad dark:border-zinc-700 dark:bg-zinc-900 dark:placeholder:text-zinc-500 dark:focus:border-zinc-500 aria-invalid:dark:border-bad pointer-coarse:text-base;
+}
+
+/* A choice from a list, drawn like a field. */
+@utility select-field {
+  @apply field appearance-none truncate bg-no-repeat pr-8;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2371717a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-position: right 0.625rem center;
+  background-size: 0.875rem;
+}
+
+/* A field in a toolbar. */
+@utility field-small {
+  &:is(input, select) {
+    @apply h-8 py-0 pl-2.5 text-ui pointer-coarse:h-10 pointer-coarse:text-base;
+  }
+}
+
+/* The search field of the manual: a tinted box with an icon, and the hint of its key. */
+@utility search-box {
+  @apply flex h-8 min-w-0 items-center gap-2 rounded-lg border border-zinc-200 bg-zinc-50 pr-1.5 pl-2.5 transition-colors duration-150 focus-within:border-zinc-400 dark:border-zinc-700/80 dark:bg-zinc-800/60 dark:focus-within:border-zinc-500 pointer-coarse:h-10;
+  & > svg {
+    @apply text-zinc-400 dark:text-zinc-500;
+  }
+  & > input {
+    @apply h-full min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-zinc-500 dark:placeholder:text-zinc-400 pointer-coarse:text-base [&::-webkit-search-cancel-button]:hidden;
+  }
+}
+
+@utility check {
+  @apply inline-flex min-h-7 cursor-pointer items-center gap-2 text-ui pointer-coarse:min-h-10;
+  & > input {
+    @apply size-3.5 shrink-0 rounded accent-accent-600 dark:accent-accent-400;
+  }
+}
+
+/* A word in the text that leads somewhere. */
+@utility link {
+  @apply focus-ring rounded font-medium text-accent-700 underline decoration-accent-700/30 underline-offset-2 hover:decoration-current dark:text-accent-400 dark:decoration-accent-400/30;
+}
+
+/* ---- text ---- */
+
+@utility quiet {
+  @apply text-zinc-500 dark:text-zinc-400;
+}
+/* A line that explains, below or beside what it explains. */
+@utility hint {
+  @apply text-xs text-pretty text-zinc-500 dark:text-zinc-400;
+}
+/* The name of a field or a value. */
+@utility label {
+  @apply text-xs font-medium text-zinc-600 dark:text-zinc-300;
+}
+@utility mistake {
+  @apply text-xs text-pretty text-bad-ink;
+}
+@utility code {
+  @apply font-mono text-[0.92em];
+}
+
+/* ---- pages ---- */
+
+/* Tables want the width of the window, up to where a line is hard to follow. */
+@utility page {
+  @apply mx-auto w-full max-w-[100rem] space-y-5 px-4 pt-4 pb-10 lg:px-6;
+}
+@utility page-title {
+  @apply text-lg leading-snug font-semibold tracking-tight wrap-anywhere;
+}
+
+/* ---- surfaces ---- */
+
+@utility card {
+  @apply rounded-xl border border-zinc-200 dark:border-zinc-700/70;
+}
+/* A line between the rows of a card. */
+@utility divided {
+  @apply divide-y divide-zinc-200 dark:divide-zinc-700/70;
+}
+@utility float {
+  @apply rounded-xl border-0 bg-white text-zinc-900 shadow-float dark:bg-zinc-800 dark:text-zinc-100;
+}
+
+@utility tag {
+  @apply inline-flex h-4.5 items-center gap-1 rounded-md bg-zinc-100 px-1.5 align-[0.08em] text-tiny font-medium whitespace-nowrap text-zinc-600 dark:bg-zinc-700/60 dark:text-zinc-300;
+}
+
+@utility notice {
+  @apply flex gap-2.5 rounded-xl bg-zinc-100 px-3.5 py-2.5 text-ui dark:bg-zinc-800;
+  & > svg {
+    @apply mt-0.5 text-zinc-500 dark:text-zinc-400;
+  }
+}
+@utility notice-warn {
+  @apply bg-warn-tint dark:bg-warn-tint;
+  & > svg {
+    @apply text-warn dark:text-warn;
+  }
+}
+@utility notice-bad {
+  @apply bg-bad-tint dark:bg-bad-tint;
+  & > svg {
+    @apply text-bad dark:text-bad;
+  }
+}
+
+/* A key to press, in a hint. */
+.key {
+  @apply inline-grid h-4 min-w-4 place-items-center rounded border border-zinc-200 bg-white px-1 font-sans text-[10px] leading-none font-medium text-zinc-500 not-first:ml-0.5 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400;
+}
+
+/* ---- tables ----
+   The docs app has only small ones inside an answer, so these are Bento's: the list rows of its cards, with columns. */
+
+@layer components {
+  .table {
+    @apply w-full border-collapse text-ui;
+    & th {
+      @apply px-2.5 py-1.5 text-left align-bottom text-xs font-medium whitespace-nowrap text-zinc-500 dark:text-zinc-400;
+    }
+    & td {
+      @apply border-t border-zinc-200 px-2.5 py-2 align-top dark:border-zinc-700/70;
+    }
+    & :is(th, td):first-child {
+      @apply pl-3.5;
+    }
+    & :is(th, td):last-child {
+      @apply pr-3.5;
+    }
+    & :is(th, td).end {
+      @apply text-right;
+    }
+    & tbody tr {
+      @apply transition-colors duration-150 hover:bg-zinc-50 dark:hover:bg-zinc-800/60;
+    }
+    & th button {
+      @apply focus-ring -my-1 inline-flex min-h-6 min-w-6 items-center gap-1 rounded hover:text-zinc-800 dark:hover:text-zinc-200;
+    }
+    & th[aria-sort] {
+      @apply text-zinc-800 dark:text-zinc-200;
+    }
+    /* Buttons are higher than the text they stand beside. */
+    & td.buttons {
+      @apply py-1 text-right whitespace-nowrap;
+    }
+  }
+
+  /* A table too wide for its place turns each row into a labelled block. */
+  .adapt {
+    @apply relative;
+    container-type: inline-size;
+  }
+  @container (max-width: 46rem) {
+    .table.folds,
+    .folds tbody {
+      display: block;
+    }
+    .folds thead {
+      display: none;
+    }
+    .folds tr {
+      @apply relative grid gap-x-4 gap-y-2 border-t border-zinc-200 px-3.5 py-3 dark:border-zinc-700/70;
+      grid-template-columns: repeat(auto-fit, minmax(var(--fold, 7.5rem), 1fr));
+    }
+    .folds tbody tr:first-child {
+      border-top: 0;
+    }
+    .folds :is(td, td:first-child, td:last-child) {
+      @apply block min-w-0 border-0 p-0 text-left;
+    }
+    .folds td[data-label]::before {
+      content: attr(data-label);
+      @apply block text-tiny text-zinc-500 dark:text-zinc-400;
+    }
+    .folds td.whole {
+      grid-column: 1 / -1;
+    }
+    .folds td:empty,
+    .folds td.none {
+      display: none;
+    }
+    .folds td.buttons:last-child {
+      @apply absolute top-2 right-2;
+    }
+  }
+}
+
+/* ---- waiting ---- */
+
+/* Shown only once a wait is long enough to notice. */
+.after-a-moment {
+  animation: after-a-moment 0s 400ms backwards;
+}
+@keyframes after-a-moment {
+  from {
+    visibility: hidden;
+  }
+}
+
+.loading-bar {
+  @apply relative h-1 w-32 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800;
+  &::after {
+    content: '';
+    @apply absolute inset-y-0 left-0 w-1/3 rounded-full bg-accent-600;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .loading-bar::after {
+    animation: loading 1.4s ease-in-out infinite;
+  }
+  @keyframes loading {
+    from {
+      translate: -100% 0;
+    }
+    to {
+      translate: 300% 0;
+    }
+  }
+}
+
+/* What opens over the page fades in, and leaves at once. */
+@media (prefers-reduced-motion: no-preference) {
+  .fades {
+    transition: opacity 150ms ease-out;
+    @starting-style {
+      opacity: 0;
+    }
+  }
+}
+
+/* An icon that changes to say that something worked. Both stay in place and cross-fade. */
+.swap {
+  @apply grid;
+  & > svg {
+    grid-area: 1 / 1;
+    transition-property: opacity, filter, scale;
+    transition-duration: 300ms;
+    transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+    @media (prefers-reduced-motion: reduce) {
+      transition-property: opacity;
+    }
+  }
+  & > :last-child,
+  &[data-on] > :first-child {
+    opacity: 0;
+    scale: 0.25;
+    filter: blur(4px);
+  }
+  &[data-on] > :last-child {
+    opacity: 1;
+    scale: 1;
+    filter: blur(0);
+  }
+}
+
+/* A theme change alters nearly every colour at once. With their transitions running it would smear instead of snap. */
+.no-transitions,
+.no-transitions *,
+.no-transitions *::before,
+.no-transitions *::after {
+  transition: none !important;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  @apply rounded-full bg-zinc-300 dark:bg-zinc-700;
+}

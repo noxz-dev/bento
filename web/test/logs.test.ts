@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { LogLine, LogPage } from '../src/api.ts'
-import { appendPage, emptyLog, matches } from '../src/logs.ts'
+import { appendPage, emptyLog, matches, prependPage } from '../src/logs.ts'
 
 const line = (at: string, text: string, stream: LogLine['stream'] = 'stdout'): LogLine => ({ at: `2026-01-01T00:00:${at}Z`, stream, text })
 const page = (id: string, ...lines: LogLine[]): LogPage => ({
@@ -39,4 +39,11 @@ it('filters by text and stream', () => {
   expect(matches(row, 'refused', 'stderr')).toBe(true)
   expect(matches(row, 'accepted', '')).toBe(false)
   expect(matches({ ...row, stream: 'stdout' }, '', 'stderr')).toBe(false)
+})
+it('puts older lines in front and keeps them while new ones arrive', () => {
+  const shown = appendPage(emptyLog, { ...page('a', line('05', 'x'), line('06', 'y')), truncated: true })
+  const older = prependPage(shown, page('a', line('03', 'v'), line('05', 'w'), line('05', 'x')))
+  expect(texts(older)).toEqual(['v', 'w', 'x', 'y'])
+  expect(older.dropped).toBe(false)
+  expect(texts(appendPage(older, page('a', line('06', 'y'), line('07', 'z'))))).toEqual(['v', 'w', 'x', 'y', 'z'])
 })

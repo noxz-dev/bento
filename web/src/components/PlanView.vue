@@ -4,11 +4,11 @@ import type { ChangeResult } from '../api.ts'
 import { bytes, sentence } from '../format.ts'
 import AppIcon from './AppIcon.vue'
 
-const props = defineProps<{ result: ChangeResult; lost?: string[] }>()
+const props = defineProps<{ result: ChangeResult; lost?: string[]; belowForm?: boolean }>()
 const plan = computed(() => props.result.plan)
-// The plan opens below a form that can fill the dialog.
+// A form can fill the dialog, so the plan it opens comes into view.
 const el = useTemplateRef('el')
-onMounted(() => el.value!.scrollIntoView({ block: 'nearest' }))
+onMounted(() => { if (props.belowForm) el.value!.scrollIntoView({ block: 'nearest' }) })
 const nothing = computed(() => !props.result.changed && !plan.value.actions.length)
 const stepNames: Record<string, string> = {
   resolve: 'Resolve', place: 'Place', provision: 'Provision', render: 'Render', migrate: 'Migrate',
@@ -17,46 +17,38 @@ const stepNames: Record<string, string> = {
 </script>
 
 <template>
-  <div ref="el" class="stack">
-    <div v-if="plan.data_effect || lost?.length" class="notice bad">
+  <div ref="el" class="space-y-3 text-ui">
+    <div v-if="plan.data_effect || lost?.length" class="notice notice-bad">
       <AppIcon name="alert" />
-      <div class="stack tight wrap-any">
-        <p class="strong">{{ plan.data_effect || 'This is lost' }}</p>
-        <ul v-if="lost?.length" class="lost"><li v-for="l in lost" :key="l">{{ l }}</li></ul>
+      <div class="min-w-0 space-y-1 wrap-anywhere">
+        <p class="font-medium">{{ plan.data_effect || 'This is lost' }}</p>
+        <ul v-if="lost?.length" class="list-disc pl-4"><li v-for="l in lost" :key="l">{{ l }}</li></ul>
       </div>
     </div>
-    <div v-for="p in plan.problems" :key="p.reason + p.component" class="notice warn">
+    <div v-for="p in plan.problems" :key="p.reason + p.component" class="notice notice-warn">
       <AppIcon name="alert" />
-      <div class="wrap-any">
-        <p><span class="strong">{{ p.component ? `${p.component}: ` : '' }}</span>{{ p.component ? p.message : sentence(p.message) }}</p>
-        <ul v-if="p.missing?.length"><li v-for="m in p.missing" :key="m"><code>{{ m }}</code></li></ul>
+      <div class="min-w-0 wrap-anywhere">
+        <p><span class="font-medium">{{ p.component ? `${p.component}: ` : '' }}</span>{{ p.component ? p.message : sentence(p.message) }}</p>
+        <ul v-if="p.missing?.length"><li v-for="m in p.missing" :key="m"><code class="code">{{ m }}</code></li></ul>
       </div>
     </div>
-    <p v-if="nothing">Nothing to change. The environment already looks like this.</p>
+    <p v-if="nothing" class="notice">Nothing to change. The environment already looks like this.</p>
     <div v-else>
-      <h3>Plan</h3>
-      <ol class="actions">
-        <li v-for="(a, i) in plan.actions" :key="i">
-          <span class="secondary">{{ stepNames[a.step] ?? a.step }}</span>
-          <span class="wrap-any"><b v-if="a.component">{{ a.component }}</b> {{ a.description }} <span v-if="a.destructive" class="tag bad">Deletes data</span></span>
+      <h3 class="label mb-1.5">Plan</h3>
+      <ol class="card divided">
+        <li v-for="(a, i) in plan.actions" :key="i" class="grid grid-cols-[5.5rem_minmax(0,1fr)] gap-2 px-3 py-1.5">
+          <span class="quiet">{{ stepNames[a.step] ?? a.step }}</span>
+          <span class="wrap-anywhere"><span v-if="a.component" class="font-medium">{{ a.component }}</span> {{ a.description }} <span v-if="a.destructive" class="tag bg-bad-tint text-bad-ink dark:bg-bad-tint dark:text-bad-ink">Deletes data</span></span>
         </li>
       </ol>
     </div>
-    <dl v-if="!nothing" class="facts">
-      <template v-if="plan.recreates.length"><dt>Recreates</dt><dd>{{ plan.recreates.join(', ') }}</dd></template>
-      <template v-if="plan.memory_bytes"><dt>Memory after</dt><dd>{{ bytes(plan.memory_bytes) }} reserved</dd></template>
+    <dl v-if="!nothing" class="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1 px-3">
+      <template v-if="plan.recreates.length"><dt class="quiet">Recreates</dt><dd class="wrap-anywhere">{{ plan.recreates.join(', ') }}</dd></template>
+      <template v-if="plan.memory_bytes"><dt class="quiet">Memory after</dt><dd>{{ bytes(plan.memory_bytes) }} reserved</dd></template>
     </dl>
-    <details v-if="plan.notes.length">
-      <summary>{{ plan.notes.length === 1 ? '1 note' : `${plan.notes.length} notes` }} on access and limits</summary>
-      <ul class="notes"><li v-for="n in plan.notes" :key="n">{{ n }}</li></ul>
+    <details v-if="plan.notes.length" class="px-3">
+      <summary class="focus-ring rounded font-medium">{{ plan.notes.length === 1 ? '1 note' : `${plan.notes.length} notes` }} on access and limits</summary>
+      <ul class="mt-1.5 list-disc space-y-0.5 pl-4"><li v-for="n in plan.notes" :key="n">{{ n }}</li></ul>
     </details>
   </div>
 </template>
-
-<style scoped>
-.actions { margin-top: 0.35rem; border-radius: var(--radius-control); background: var(--color-bg-sunken); padding: 0.35rem 0.75rem; }
-.actions li { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); gap: 0.5rem; padding: 0.25rem 0; }
-b { font-weight: 650; }
-.lost, .notes { list-style: disc; padding-inline-start: 1.1rem; }
-.notes { margin-top: 0.35rem; }
-</style>

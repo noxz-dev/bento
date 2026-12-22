@@ -1,3 +1,4 @@
+import tailwindcss from '@tailwindcss/vite'
 import vue from '@vitejs/plugin-vue'
 import { defineConfig, type Plugin } from 'vite'
 
@@ -17,13 +18,15 @@ function mockApi(): Plugin {
 }
 
 export default defineConfig(({ mode }) => ({
-  plugins: [vue(), ...(mode === 'mock' ? [mockApi()] : [])],
+  plugins: [vue(), tailwindcss(), ...(mode === 'mock' ? [mockApi()] : [])],
   build: {
     outDir: '../internal/web/dist',
     // Clears old hashed assets. public/.gitkeep is copied back, so Go's embed always finds a file.
     emptyOutDir: true,
-    // The page's content policy allows no data: fonts or scripts.
+    // The page's content policy allows no data: scripts.
     assetsInlineLimit: 0,
+    // The first with light-dark() and @starting-style. A rewritten light-dark() would not follow the theme setting.
+    cssTarget: ['chrome123', 'firefox129', 'safari17.5'],
   },
   server: {
     port: 5173,

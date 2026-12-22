@@ -5,7 +5,7 @@ import { api } from './api.ts'
 import { person } from './format.ts'
 import { connection, follow } from './live.ts'
 import { hasSession, loadMe, me, signedOut, signInUrl, signOut } from './session.ts'
-import { asApiError, closeDialog, dialog, notifyError, theme, type Theme } from './ui.ts'
+import { asApiError, closeDialog, dialog, notifyError } from './ui.ts'
 import type { ApiError } from './api.ts'
 import AppIcon, { type IconName } from './components/AppIcon.vue'
 import ErrorNotice from './components/ErrorNotice.vue'
@@ -42,52 +42,57 @@ const nav = computed<{ to: string; label: string; icon: IconName }[]>(() => [
   { to: '/audit', label: 'Audit', icon: 'history' },
   { to: '/settings', label: 'Settings', icon: 'sliders' },
 ])
-const themes: { value: Theme; label: string }[] = [
-  { value: 'system', label: 'System' }, { value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' },
-]
-const live = { connecting: 'Connecting', live: 'Live', offline: 'Reconnecting' }
+const live = {
+  connecting: { label: 'Connecting', dot: 'bg-zinc-400', title: 'Opening the event stream' },
+  live: { label: 'Live', dot: 'bg-ok', title: 'Changes appear by themselves' },
+  offline: { label: 'Reconnecting', dot: 'bg-warn', title: 'Changes may be missing until the connection is back' },
+}
 const leave = () => signOut().catch(notifyError)
 </script>
 
 <template>
-  <a class="skip btn" href="#main">Skip to content</a>
-  <header class="bar">
-    <RouterLink to="/environments" class="brand plain">
-      <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><path fill="currentColor" d="M5 1h7v11H1V5a4 4 0 0 1 4-4zM14 1h3a4 4 0 0 1 4 4v7h-7zM1 14h20v3a4 4 0 0 1-4 4H5a4 4 0 0 1-4-4z" /></svg>
+  <a class="outline-button fixed top-2 left-2 z-50 bg-white not-focus:-translate-y-16 dark:bg-zinc-900" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-20 flex h-11 items-center gap-1 border-b border-zinc-200/80 bg-white pr-[max(--spacing(2),env(safe-area-inset-right))] pl-[max(--spacing(3.5),env(safe-area-inset-left))] lg:pl-6 lg:pr-4 dark:border-zinc-800 dark:bg-zinc-900">
+    <RouterLink to="/environments" class="focus-ring mr-3 flex h-7 items-center gap-1.5 rounded text-ui font-semibold">
+      <svg class="size-4" viewBox="0 0 24 24" aria-hidden="true">
+        <g class="fill-zinc-600 dark:fill-zinc-400"><rect x="2" y="3" width="12" height="10" rx="2" /><rect x="16" y="3" width="6" height="10" rx="2" /></g>
+        <rect class="fill-accent-600 dark:fill-accent-400" x="2" y="15" width="20" height="6" rx="2" />
+      </svg>
       Bento
     </RouterLink>
     <template v-if="hasSession">
-      <nav aria-label="Main">
-        <RouterLink v-for="n in nav" :key="n.to" :to="n.to" class="plain"><AppIcon :name="n.icon" :size="17" /><span>{{ n.label }}</span></RouterLink>
+      <!-- On a phone the sections move to the bottom, within reach of a thumb. -->
+      <nav aria-label="Main" class="fixed inset-x-0 bottom-0 z-20 flex justify-around border-t border-zinc-200/80 bg-white pb-[env(safe-area-inset-bottom)] md:static md:gap-0.5 md:border-0 md:pb-0 dark:border-zinc-800 dark:bg-zinc-900">
+        <RouterLink
+          v-for="n in nav" :key="n.to" :to="n.to"
+          class="focus-ring quiet flex h-13 flex-1 flex-col items-center justify-center gap-0.5 rounded-md text-tiny transition-colors duration-150 hover:text-zinc-800 md:h-7 md:flex-none md:flex-row md:px-2 md:text-xs md:hover:bg-zinc-100 dark:hover:text-zinc-200 md:dark:hover:bg-zinc-800"
+          :class="route.path.startsWith(n.to) && 'here'" :aria-current="route.path === n.to ? 'page' : route.path.startsWith(n.to) || undefined"
+        ><AppIcon :name="n.icon" class="md:hidden" />{{ n.label }}</RouterLink>
       </nav>
-      <p class="live" :data-state="connection" role="status" :title="connection === 'live' ? 'Changes appear by themselves' : 'Changes may be missing until the connection is back'">
-        <i aria-hidden="true" /><span>{{ live[connection] }}</span>
+      <p class="ml-auto flex items-center gap-1.5 px-2 text-xs" :class="connection === 'offline' ? 'text-warn-ink font-medium' : 'quiet'" role="status" :title="live[connection].title">
+        <i aria-hidden="true" class="size-1.5 rounded-full" :class="live[connection].dot" />{{ live[connection].label }}
       </p>
-      <button type="button" class="btn quiet user" popovertarget="account" :aria-label="`Account of ${person(me.identity)}`"><AppIcon name="user" /><span class="who">{{ person(me.identity) }}</span></button>
-      <div id="account" popover class="account">
-        <p class="strong wrap-any">{{ person(me.identity) }}</p>
-        <p class="secondary wrap-any">{{ me.identity.id }}</p>
-        <p v-if="me.identity.admin"><span class="tag">Admin</span></p>
-        <p v-if="me.quota.environments" class="secondary">Owns {{ me.environments }} of {{ me.quota.environments }} environments</p>
-        <fieldset>
-          <legend class="label">Appearance</legend>
-          <div class="segments"><button v-for="t in themes" :key="t.value" type="button" :aria-pressed="theme === t.value" @click="theme = t.value">{{ t.label }}</button></div>
-        </fieldset>
-        <button type="button" class="btn" @click="leave">Sign out</button>
-        <p v-if="version" class="tertiary small">Runner {{ version }}</p>
+      <button type="button" class="quiet-button" popovertarget="account" :aria-label="`Account of ${person(me.identity)}`"><AppIcon name="user" /><span class="hidden max-w-44 truncate sm:inline">{{ person(me.identity) }}</span></button>
+      <div id="account" popover class="fades float fixed inset-auto top-12 right-2 m-0 w-68 p-3.5 text-ui open:grid open:gap-3 lg:right-4">
+        <div>
+          <p class="font-medium wrap-anywhere">{{ person(me.identity) }} <span v-if="me.identity.admin" class="tag">Admin</span></p>
+          <p class="hint wrap-anywhere">{{ me.identity.id }}</p>
+        </div>
+        <p v-if="me.quota.environments" class="hint">Owns {{ me.environments }} of {{ me.quota.environments }} environments<template v-if="version"><br>Runner {{ version }}</template></p>
+        <button type="button" class="outline-button" @click="leave">Sign out</button>
       </div>
     </template>
   </header>
 
-  <main id="main" tabindex="-1">
-    <section v-if="signedOut" class="gate">
-      <h1>Sign in to Bento</h1>
-      <p>Feature environments for this platform: what runs, where, and with which branches.</p>
-      <div class="row"><a class="btn primary" :href="signInUrl()">Sign in</a></div>
-      <p class="hint">No sign-in connected yet? Run <code>bento admin-link</code> on the server and open the link it prints.</p>
+  <main id="main" tabindex="-1" class="outline-none max-md:pb-[calc(3.5rem+env(safe-area-inset-bottom))]">
+    <section v-if="signedOut" class="mx-auto mt-[18vh] max-w-sm px-6 text-center">
+      <h1 class="text-xl leading-tight font-semibold tracking-tight">Sign in to Bento</h1>
+      <p class="quiet mt-1.5 text-sm text-pretty">Feature environments for this platform: what runs, where, and with which branches.</p>
+      <a class="main-button mt-5" :href="signInUrl()">Sign in</a>
+      <p class="hint mt-6">No sign-in connected yet? Run <code class="code">bento admin-link</code> on the server and open the link it prints.</p>
     </section>
-    <section v-else-if="failed" class="gate"><h1>Bento cannot be reached</h1><ErrorNotice :error="failed" :retry="begin" /></section>
-    <p v-else-if="!hasSession" class="gate secondary" role="status">Opening Bento…</p>
+    <section v-else-if="failed" class="mx-auto mt-[18vh] max-w-lg space-y-3 px-4"><h1 class="text-xl font-semibold tracking-tight">Bento cannot be reached</h1><ErrorNotice :error="failed" :retry="begin" /></section>
+    <div v-else-if="!hasSession" class="after-a-moment mt-[24vh] grid justify-items-center gap-3" role="status"><p class="quiet text-sm">Opening Bento…</p><div class="loading-bar" aria-hidden="true" /></div>
     <RouterView v-else />
   </main>
 
@@ -96,42 +101,12 @@ const leave = () => signOut().catch(notifyError)
 </template>
 
 <style scoped>
-.skip { position: fixed; top: 0.5rem; left: 0.5rem; z-index: 3; }
-.skip:not(:focus) { translate: 0 -4rem; }
-.bar {
-  position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 0.25rem;
-  min-height: 3rem; padding: 0.25rem max(var(--margin), env(safe-area-inset-right)) 0.25rem max(var(--margin), env(safe-area-inset-left));
-  background: var(--color-bg-surface); border-bottom: 1px solid var(--color-separator);
-}
-.brand { display: inline-flex; align-items: center; gap: 0.5rem; margin-inline-end: 1.25rem; font-size: 1.0625rem; font-weight: 700; letter-spacing: -0.01em; }
-nav { display: flex; gap: 0.15rem; }
-nav a { display: inline-flex; align-items: center; gap: 0.4rem; min-height: 2.25rem; padding: 0 0.65rem; border-radius: var(--radius-control); color: var(--color-text-secondary); font-weight: 500; }
-nav a.router-link-active { color: var(--color-text-primary); font-weight: 650; background: var(--color-bg-control-hover); }
-@media (hover: hover) { nav a:hover { color: var(--color-text-primary); } }
-.live { margin-inline-start: auto; display: inline-flex; align-items: center; gap: 0.4rem; padding-inline: 0.5rem; color: var(--color-text-secondary); font-size: var(--text-small); }
-.live i { width: 0.5rem; height: 0.5rem; border: 1.5px solid currentColor; border-radius: 50%; }
-.live[data-state="live"] i { border-color: var(--color-ok-text); background: var(--color-ok-text); }
-.live[data-state="offline"] { color: var(--color-warn-text); font-weight: 600; }
-.account {
-  position: fixed; inset: auto; top: 3rem; right: var(--margin); margin: 0; width: 17rem; padding: 1rem;
-  border: 0; border-radius: 10px; background: var(--color-bg-raised); color: inherit; box-shadow: var(--shadow-raised);
-}
-.account:popover-open { display: grid; gap: 0.5rem; }
-.account fieldset { margin: 0.25rem 0; padding: 0; border: 0; }
-.account legend { padding: 0; margin-bottom: 0.25rem; }
-main { outline: none; }
-.gate { display: grid; gap: 1rem; max-width: 34rem; margin: 12vh auto 0; padding: 0 var(--margin); }
-
-/* On a phone the sections move to the bottom, within reach of a thumb. */
-@media (max-width: 50rem) {
-  nav {
-    position: fixed; inset: auto 0 0; z-index: 2; justify-content: space-around; gap: 0;
-    padding: 0.25rem max(0.25rem, env(safe-area-inset-left)) calc(0.25rem + env(safe-area-inset-bottom));
-    background: var(--color-bg-surface); border-top: 1px solid var(--color-separator);
+@reference './style.css';
+/* The section shown: tinted like a pressed icon button, or with the bar of the outline on a phone. */
+.here {
+  @apply font-medium text-zinc-800 dark:text-zinc-200 md:bg-zinc-100 md:dark:bg-zinc-800;
+  @variant max-md {
+    box-shadow: inset 0 2px var(--color-accent-500);
   }
-  nav a { flex: 1; flex-direction: column; justify-content: center; gap: 0.1rem; min-height: 3rem; padding: 0; font-size: var(--text-tiny); }
-  nav a.router-link-active { background: none; }
-  .who { display: none; }
-  main { padding-bottom: calc(3.5rem + env(safe-area-inset-bottom)); }
 }
 </style>

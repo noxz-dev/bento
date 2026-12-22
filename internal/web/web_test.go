@@ -17,7 +17,6 @@ func built(t *testing.T) string {
 		"favicon.svg":          "<svg/>",
 		".gitkeep":             "",
 		"assets/app-abc123.js": "app()",
-		"assets/a-123.woff2":   "font",
 	} {
 		p := filepath.Join(dir, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -51,7 +50,7 @@ func TestHandler(t *testing.T) {
 		{"GET", "/", 200, "no-cache", "Bento"},
 		{"GET", "/index.html", 200, "no-cache", "Bento"},
 		{"GET", "/environments/checkout-v2/logs?component=api", 200, "no-cache", "Bento"},
-		{"GET", "/join?env=a&repo=b&pr=1", 200, "no-cache", "Bento"},
+		{"GET", "/join?env=a&repo=b&number=1", 200, "no-cache", "Bento"},
 		{"GET", "/favicon.svg", 200, "no-cache", "<svg/>"},
 		{"GET", "/assets/app-abc123.js", 200, immutable, "app()"},
 		{"HEAD", "/assets/app-abc123.js", 200, immutable, ""},
@@ -92,12 +91,6 @@ func TestPageAllowsOnlyItsOwnScripts(t *testing.T) {
 	csp := get(Handler(built(t)), "GET", "/").Header().Get("Content-Security-Policy")
 	if !strings.Contains(csp, "default-src 'self'") || strings.Contains(csp, "unsafe") {
 		t.Errorf("Content-Security-Policy = %q", csp)
-	}
-}
-
-func TestFontType(t *testing.T) {
-	if got := get(Handler(built(t)), "GET", "/assets/a-123.woff2").Header().Get("Content-Type"); got != "font/woff2" {
-		t.Errorf("Content-Type = %q", got)
 	}
 }
 

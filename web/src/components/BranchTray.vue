@@ -19,20 +19,13 @@ const groups = computed(() => {
 </script>
 
 <template>
-  <div class="branches">
-    <div v-if="cells.length" class="tray" aria-hidden="true"><i v-for="c in cells" :key="c.name" :class="{ own: c.name in branches }" :title="`${c.name}: ${branches[c.name] ?? 'baseline'}`" /></div>
+  <div class="min-w-0 space-y-1">
+    <div v-if="cells.length" class="flex flex-wrap gap-[3px]" aria-hidden="true"><i v-for="c in cells" :key="c.name" class="size-2.5 rounded-[3px]" :class="c.name in branches ? 'bg-accent-500 dark:bg-accent-400' : 'bg-zinc-200 dark:bg-zinc-700'" :title="`${c.name}: ${branches[c.name] ?? 'baseline'}`" /></div>
     <ul>
-      <li v-for="[ref, components] in groups" :key="ref" class="clip" :title="`${ref || 'Pinned commit'}: ${components.join(', ')}`">
-        <span>{{ ref || 'Pinned commit' }}</span> <span class="secondary">{{ components.join(', ') }}</span>
+      <li v-for="[ref, components] in groups" :key="ref" class="truncate" :title="`${ref || 'Pinned commit'}: ${components.join(', ')}`">
+        {{ ref || 'Pinned commit' }} <span class="quiet text-xs">{{ components.join(', ') }}</span>
       </li>
-      <li v-if="!groups.length" class="secondary">Baseline only</li>
+      <li v-if="!groups.length" class="quiet">Baseline only</li>
     </ul>
   </div>
 </template>
-
-<style scoped>
-.branches { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.3rem; }
-.tray { display: flex; flex-wrap: wrap; gap: 2px; }
-.tray i { width: 11px; height: 11px; border-radius: 2.5px; background: var(--color-cell-base); }
-.tray i.own { background: var(--color-cell-own); }
-</style>

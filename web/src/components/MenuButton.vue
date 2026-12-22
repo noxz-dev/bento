@@ -44,37 +44,21 @@ function pick(item: MenuItem) {
 
 <template>
   <button
-    ref="button" type="button" class="btn" :class="{ icon: iconOnly, quiet: iconOnly }" :popovertarget="id"
-    :aria-label="iconOnly ? label : undefined" aria-haspopup="menu" :aria-expanded="open"
+    ref="button" type="button" :class="iconOnly ? 'icon-button size-7' : 'outline-button'" class="aria-expanded:bg-zinc-100 dark:aria-expanded:bg-zinc-800" :popovertarget="id"
+    :aria-label="iconOnly ? label : undefined" aria-haspopup="menu" :aria-expanded="open" @keydown.down.prevent="menu!.showPopover()"
   >
     <AppIcon v-if="iconOnly" name="more" />
-    <template v-else>{{ label }}<AppIcon name="down" :size="14" /></template>
+    <template v-else>{{ label }}<AppIcon name="down" small /></template>
   </button>
-  <div :id="id" ref="menu" popover role="menu" :aria-label="label" @toggle="onToggle" @keydown="onKey">
+  <div :id="id" ref="menu" popover role="menu" :aria-label="label" class="fades float fixed inset-auto m-0 max-w-76 min-w-52 p-1 text-ui" @toggle="onToggle" @keydown="onKey">
     <button
       v-for="item in items" :key="item.label" type="button" role="menuitem" tabindex="-1"
-      :class="{ danger: item.danger }" :aria-disabled="!!item.blocked" @click="pick(item)"
+      class="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-1.5 text-left outline-none focus-visible:bg-zinc-100 dark:focus-visible:bg-zinc-700/60 pointer-coarse:py-2.5"
+      :class="item.blocked ? 'quiet cursor-not-allowed' : ['hover:bg-zinc-100 dark:hover:bg-zinc-700/60', item.danger && 'text-bad-ink']"
+      :aria-disabled="!!item.blocked" @click="pick(item)"
     >
-      <AppIcon v-if="item.icon" :name="item.icon" />
-      <span>{{ item.label }}<small v-if="item.blocked">{{ item.blocked }}</small></span>
+      <AppIcon v-if="item.icon" :name="item.icon" class="mt-0.5" :class="!item.danger && 'quiet'" />
+      <span>{{ item.label }}<small v-if="item.blocked" class="block text-tiny">{{ item.blocked }}</small></span>
     </button>
   </div>
 </template>
-
-<style scoped>
-[popover] {
-  position: fixed; inset: auto; margin: 0; padding: 4px; min-width: 13rem; max-width: 19rem;
-  border: 0; border-radius: 10px; background: var(--color-bg-raised); color: inherit; box-shadow: var(--shadow-raised);
-}
-[role='menuitem'] {
-  display: flex; align-items: baseline; gap: 0.6rem; width: 100%; min-height: 2rem; padding: 0.35rem 0.6rem;
-  border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; text-align: start; cursor: pointer;
-}
-[role='menuitem'] svg { translate: 0 0.15em; }
-[role='menuitem']:focus-visible { outline-offset: -2px; }
-.danger { color: var(--color-bad-text); }
-[aria-disabled='true'] { color: var(--color-text-tertiary); cursor: not-allowed; }
-small { display: block; font-size: var(--text-tiny); }
-@media (hover: hover) { [role='menuitem']:not([aria-disabled='true']):hover { background: var(--color-bg-control-hover); } }
-@media (pointer: coarse) { [role='menuitem'] { min-height: 2.75rem; align-items: center; } }
-</style>

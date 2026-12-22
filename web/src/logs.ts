@@ -1,6 +1,7 @@
 import type { LogInstance, LogLine, LogPage } from './api.ts'
 
 export type LogRow = LogLine & { instance: string }
+/** `dropped` says that there are older lines than the first one shown. */
 export interface LogView { rows: LogRow[]; instance?: LogInstance; dropped: boolean }
 
 export const emptyLog: LogView = { rows: [], dropped: false }
@@ -33,11 +34,26 @@ export function appendPage(view: LogView, page: LogPage): LogView {
   })
   if (sameInstance && !fresh.length) return view
   const rows = view.rows.concat(fresh.map((l) => ({ ...l, instance: id })))
+  // Older lines that were asked for stay.
+  const most = Math.max(keep, view.rows.length)
   return {
     instance: page.instance,
-    rows: rows.slice(-keep),
-    dropped: view.dropped || page.truncated || rows.length > keep,
+    rows: rows.slice(-most),
+    dropped: view.dropped || page.truncated || rows.length > most,
   }
+}
+
+/** Puts a page of older lines, read up to the first line shown, before the others. */
+export function prependPage(view: LogView, page: LogPage): LogView {
+  const first = view.rows[0]
+  if (!first) return appendPage(view, page)
+  const id = page.instance?.id ?? ''
+  const here = view.rows.filter((r) => r.at === first.at).length
+  const older = page.lines.filter((l) => Date.parse(l.at) < Date.parse(first.at))
+  // The page can end within the first instant. Its lines are shown already, except those before them.
+  const same = page.lines.filter((l) => l.at === first.at)
+  const rows = [...older, ...same.slice(0, Math.max(0, same.length - here))].map((l) => ({ ...l, instance: id }))
+  return { ...view, rows: [...rows, ...view.rows], dropped: page.truncated }
 }
 
 export function matches(row: LogRow, text: string, stream: '' | 'stderr'): boolean {

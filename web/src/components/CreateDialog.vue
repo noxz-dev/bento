@@ -6,11 +6,14 @@ import { duration, goDuration } from '../format.ts'
 import { loadMe, me } from '../session.ts'
 import { newTarget, readTargets } from '../targets.ts'
 import { closeDialog, notify, useResource, useTask } from '../ui.ts'
+import { defaultPolicy, policyPatch } from '../policy.ts'
 import AppDialog from './AppDialog.vue'
+import AppIcon from './AppIcon.vue'
 import ErrorNotice from './ErrorNotice.vue'
 import LoadState from './LoadState.vue'
 import ModeRows from './ModeRows.vue'
 import PlanView from './PlanView.vue'
+import PolicyFields from './PolicyFields.vue'
 import TargetRows from './TargetRows.vue'
 
 const router = useRouter()
@@ -20,20 +23,21 @@ const rows = ref([newTarget()])
 const name = ref('')
 const hours = ref(0)
 const modes = ref<Record<string, Mode>>({})
-const autoUpdate = ref(true)
-const resetOnConflict = ref(false)
+const usual = defaultPolicy(me.value.identity, me.value.quota)
+const policy = ref({ ...usual })
 const errors = ref<Record<number, string>>({})
 const plan = shallowRef<ChangeResult>()
 const task = useTask()
 
 const lifetime = computed(() => goDuration(me.value.quota.lifetime))
-const lifetimes = [8, 24, 72, 168]
-const nameOk = computed(() => !name.value || (/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(name.value) && name.value.length <= 30))
+const longest = computed(() => goDuration(me.value.quota.max_lifetime) || Infinity)
+const lifetimes = [8, 24, 72, 168, 336].filter((h) => h * 3_600_000 <= longest.value)
+const nameOk = computed(() => !name.value || (/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(name.value) && name.value.length <= 30 && name.value !== 'main'))
 const nameError = ref(false)
 const atLimit = computed(() => !!me.value.quota.environments && me.value.environments >= me.value.quota.environments)
 
 // A plan belongs to the form it was made from.
-watch([rows, name, hours, modes, autoUpdate, resetOnConflict], () => { plan.value = undefined }, { deep: true })
+watch([rows, name, hours, modes, policy], () => { plan.value = undefined }, { deep: true })
 
 function request(): CreateRequest | undefined {
   const read = readTargets(rows.value)
@@ -53,20 +57,21 @@ function request(): CreateRequest | undefined {
     name: name.value || undefined,
     lifetime: hours.value ? `${hours.value}h` : undefined,
     dependencies: Object.keys(dedicated).length ? dedicated : undefined,
-    policy: autoUpdate.value && !resetOnConflict.value ? undefined
-      : { auto_update: autoUpdate.value, on_schema_conflict: resetOnConflict.value ? 'reset' : 'ask' },
+    policy: policyPatch(usual, policy.value),
   }
 }
 async function preview() {
   const req = request()
   if (req) plan.value = await task.run(() => api.create({ ...req, dry_run: true }))
 }
-async function create() {
+/** Set when the wanted name belongs to an environment with other branches. */
+const taken = computed(() => (task.error.value?.reason === 'conflict' ? name.value : ''))
+async function create(join = false) {
   const req = request()
-  const made = req && (await task.run(() => api.create(req)))
+  const made = req && (await task.run(() => api.create({ ...req, join: join || undefined })))
   if (!made) return
   closeDialog()
-  notify(made.changed ? `Creating ${made.name}.` : `${made.name} already exists with these branches.`)
+  notify(join ? `Added the branches to ${made.name}.` : made.changed ? `Creating ${made.name}.` : `${made.name} already exists with these branches.`)
   void router.push(`/environments/${made.name}`)
 }
 </script>
@@ -74,44 +79,40 @@ async function create() {
 <template>
   <AppDialog title="Create an environment" wide>
     <LoadState :of="catalog" what="the catalog" v-slot="{ data }">
-      <form id="create" class="stack form" novalidate @submit.prevent="plan ? create() : preview()">
-        <p v-if="atLimit" class="notice warn">You own {{ me.environments }} of {{ me.quota.environments }} environments. Destroy one before you create another.</p>
-        <TargetRows v-model="rows" :catalog="data" :errors="errors" />
-        <p class="hint">Everything else runs from the verified baseline of main. Only pushed commits count.</p>
-        <div class="field name">
-          <label for="env-name">Name, optional</label>
-          <input id="env-name" v-model.trim="name" class="input" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="checkout-v2" :aria-invalid="nameError && !nameOk" aria-describedby="env-name-hint" />
-          <p id="env-name-hint" :class="nameError && !nameOk ? 'error' : 'hint'">Lowercase letters, digits and hyphens, up to 30. Left empty, it follows the branch name.</p>
+      <form id="create" class="space-y-4" novalidate @submit.prevent="plan ? create() : preview()">
+        <p v-if="atLimit" class="notice notice-warn"><AppIcon name="alert" />You own {{ me.environments }} of {{ me.quota.environments }} environments. Destroy one before you create another.</p>
+        <div>
+          <TargetRows v-model="rows" :catalog="data" :errors="errors" />
+          <p class="hint mt-1">Everything else runs from the verified baseline of main. Only pushed commits count.</p>
         </div>
-        <details>
-          <summary>Lifetime, databases and updates</summary>
-          <div class="stack form">
-            <div class="field name">
-              <label for="env-life">Lifetime</label>
-              <select id="env-life" v-model.number="hours" class="input">
+        <div class="max-w-sm space-y-1">
+          <label for="env-name" class="label">Name, optional</label>
+          <input id="env-name" v-model.trim="name" class="field" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="checkout-v2" :aria-invalid="nameError && !nameOk" aria-describedby="env-name-hint">
+          <p id="env-name-hint" :class="nameError && !nameOk ? 'mistake' : 'hint'">{{ name === 'main' ? 'main is reserved for the baseline. Choose another name.' : 'Lowercase letters, digits and hyphens, up to 30. Left empty, it follows the branch name.' }}</p>
+        </div>
+        <details class="group">
+          <summary class="quiet-button -ml-1.5 list-none [&::-webkit-details-marker]:hidden"><AppIcon name="down" small class="-rotate-90 transition-[rotate] duration-150 ease-out group-open:rotate-0" />Lifetime, databases and updates</summary>
+          <div class="mt-3 space-y-4">
+            <div class="max-w-sm space-y-1">
+              <label for="env-life" class="label">Lifetime</label>
+              <select id="env-life" v-model.number="hours" class="select-field">
                 <option :value="0">Default{{ lifetime ? `, ${duration(lifetime)}` : '' }}</option>
                 <option v-for="h in lifetimes" :key="h" :value="h">{{ duration(h * 3_600_000) }}</option>
               </select>
             </div>
             <ModeRows v-model="modes" :catalog="data" />
-            <label class="check"><input v-model="autoUpdate" type="checkbox" />Follow new commits on the branches</label>
-            <label class="check"><input v-model="resetOnConflict" type="checkbox" />Reset the data without asking when migrations no longer match</label>
+            <PolicyFields v-model="policy" :catalog="data" />
           </div>
         </details>
       </form>
     </LoadState>
-    <PlanView v-if="plan" :result="plan" />
+    <PlanView v-if="plan" :result="plan" below-form />
     <ErrorNotice v-if="task.error.value" :error="task.error.value" />
+    <p v-if="taken" class="notice"><span class="flex-1">You can add these branches to the environment that has this name instead.</span><button type="button" class="outline-button" :disabled="task.busy.value" @click="create(true)">Add to {{ taken }}</button></p>
     <template #footer>
-      <button type="button" class="btn" @click="closeDialog">Cancel</button>
-      <button v-if="!plan" type="button" class="btn" :disabled="!catalog.data.value || task.busy.value" @click="preview">Preview plan</button>
-      <button type="button" class="btn primary" :disabled="!catalog.data.value || task.busy.value" @click="create">Create{{ plan ? ` ${plan.name}` : ' environment' }}</button>
+      <button type="button" class="outline-button-large" @click="closeDialog">Cancel</button>
+      <button v-if="!plan" type="button" class="outline-button-large" :disabled="!catalog.data.value || task.busy.value" @click="preview">Preview plan</button>
+      <button type="button" class="main-button" :disabled="!catalog.data.value || task.busy.value" @click="create()">Create{{ plan ? ` ${plan.name}` : ' environment' }}</button>
     </template>
   </AppDialog>
 </template>
-
-<style scoped>
-.form { gap: 1rem; }
-details .form { margin-top: 0.75rem; }
-.name { max-width: 24rem; }
-</style>

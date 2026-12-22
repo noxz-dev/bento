@@ -1,7 +1,13 @@
+<script setup lang="ts">
+import EmptyState from '../components/EmptyState.vue'
+</script>
+
 <template>
-  <div class="page">
-    <h1>Page not found</h1>
-    <p>This address does not lead anywhere in Bento.</p>
-    <div class="row"><RouterLink to="/environments" class="btn primary">Show environments</RouterLink></div>
+  <div class="mt-[12vh]">
+    <h1 class="sr-only">Page not found</h1>
+    <EmptyState title="Page not found">
+      This address does not lead anywhere in Bento.
+      <template #action><RouterLink to="/environments" class="main-button">Show environments</RouterLink></template>
+    </EmptyState>
   </div>
 </template>

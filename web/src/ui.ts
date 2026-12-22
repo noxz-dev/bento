@@ -131,24 +131,3 @@ export function openDialog(component: Component, props: Record<string, unknown> 
   dialog.value = { component, props }
 }
 export function closeDialog() { dialog.value = undefined }
-
-// ---- theme -----------------------------------------------------------------
-
-export type Theme = 'system' | 'light' | 'dark'
-const stored = localStorage.getItem('bento-theme')
-export const theme = ref<Theme>(stored === 'light' || stored === 'dark' ? stored : 'system')
-
-watch(theme, (t) => {
-  const root = document.documentElement
-  // Without this every colour transition runs at once and the switch smears.
-  root.classList.add('no-transitions')
-  if (t === 'system') {
-    delete root.dataset.theme
-    localStorage.removeItem('bento-theme')
-  } else {
-    root.dataset.theme = t
-    localStorage.setItem('bento-theme', t)
-  }
-  void root.offsetHeight
-  requestAnimationFrame(() => root.classList.remove('no-transitions'))
-}, { immediate: true, flush: 'sync' })

@@ -2,7 +2,7 @@ import { api, type ChangeResult, type Status, type Summary } from './api.ts'
 import { bytes } from './format.ts'
 import { me } from './session.ts'
 import { notify, notifyError, openDialog } from './ui.ts'
-import { canOwn, httpUrl, type EnvAction } from './access.ts'
+import { blocked, canOwn, httpUrl, type EnvAction } from './access.ts'
 import ExtendDialog from './components/ExtendDialog.vue'
 import OwnersDialog from './components/OwnersDialog.vue'
 import PlanDialog from './components/PlanDialog.vue'
@@ -13,8 +13,10 @@ export interface Change {
   intro?: string
   verb: string
   danger?: boolean
-  preview: () => Promise<ChangeResult>
-  apply: () => Promise<ChangeResult>
+  /** Switches that alter the plan. */
+  options?: { key: string; label: string }[]
+  preview: (on: Record<string, boolean>) => Promise<ChangeResult>
+  apply: (on: Record<string, boolean>) => Promise<ChangeResult>
   /** What the caller loses, beyond what the plan says. */
   lost?: () => Promise<string[]>
   done: string
@@ -40,8 +42,7 @@ export async function lostWith(name: string): Promise<string[]> {
   } catch {
     return [] // the plan still says what is lost
   }
-  const data = Object.entries(env.data_bytes).map(([d, n]) => `${d} data, ${bytes(n)}`)
-  return data
+  return Object.entries(env.data_bytes).map(([d, n]) => `${d} data, ${bytes(n)}`)
 }
 
 /** Starts an action. Plans are shown first wherever the API offers one. */
@@ -64,8 +65,12 @@ export function act(
           ? 'Its container is recreated on the current revision. It is briefly unavailable. The data stays.'
           : 'Every container is recreated on the current revision. The environment is briefly unavailable. The data stays.',
         verb: component ? `Redeploy ${component}` : 'Redeploy all',
-        preview: () => api.redeploy(name, { component, dry_run: true }),
-        apply: () => api.redeploy(name, { component }),
+        options: [
+          ...(blocked('refresh', env, me.value.identity) ? [] : [{ key: 'refresh_baseline', label: 'Refresh the baseline as well' }]),
+          { key: 'skip_job_wait', label: 'Go ahead while a job is still running' },
+        ],
+        preview: (on) => api.redeploy(name, { component, ...on, dry_run: true }),
+        apply: (on) => api.redeploy(name, { component, ...on }),
         done: `Redeploying ${component ?? name}.`, after,
       })
     case 'refresh':

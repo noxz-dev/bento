@@ -36,33 +36,26 @@ async function save() {
 
 <template>
   <AppDialog :title="`Owners of ${env.name}`">
-    <p class="hint">Owners control the environment fully. It counts against the limit of the first one.</p>
-    <ul class="list">
-      <li v-for="(o, i) in owners" :key="o.kind + o.id">
-        <span class="wrap-any">{{ person(o) }} <span v-if="o.name" class="secondary">{{ o.id }}</span> <span v-if="i === 0" class="tag">Counts for the limit</span></span>
-        <span class="row tight">
-          <button v-if="i" type="button" class="btn quiet" @click="owners.unshift(...owners.splice(i, 1))">Make first</button>
-          <button v-if="owners.length > 1" type="button" class="btn quiet icon" :aria-label="`Remove ${person(o)}`" @click="owners.splice(i, 1)"><AppIcon name="close" /></button>
-        </span>
+    <p class="text-pretty">Owners control the environment fully. It counts against the limit of the first one.</p>
+    <ul class="card divided">
+      <li v-for="(o, i) in owners" :key="o.kind + o.id" class="flex min-h-11 items-center gap-2 py-1 pr-1.5 pl-3.5">
+        <span class="min-w-0 flex-1 text-ui wrap-anywhere">{{ person(o) }} <span v-if="o.name" class="quiet text-xs">{{ o.id }}</span> <span v-if="i === 0" class="tag">Counts for the limit</span></span>
+        <button v-if="i" type="button" class="quiet-button" @click="owners.unshift(...owners.splice(i, 1))">Make first</button>
+        <button v-if="owners.length > 1" type="button" class="icon-button size-7" :aria-label="`Remove ${person(o)}`" title="Remove" @click="owners.splice(i, 1)"><AppIcon name="close" small /></button>
       </li>
     </ul>
-    <form class="field" @submit.prevent="add">
-      <label :for="id">Add an owner by e-mail</label>
-      <div class="add">
-        <input :id="id" v-model="added" class="input" type="email" inputmode="email" autocomplete="off" placeholder="anna@example.com" :aria-invalid="!!wrong" :aria-describedby="`${id}-e`" />
-        <button class="btn">Add</button>
+    <form class="space-y-1" novalidate @submit.prevent="add">
+      <label :for="id" class="label">Add an owner by e-mail</label>
+      <div class="flex gap-2">
+        <input :id="id" v-model="added" class="field" type="email" inputmode="email" autocomplete="off" placeholder="anna@example.com" :aria-invalid="!!wrong" :aria-describedby="`${id}-e`">
+        <button class="outline-button h-auto px-3.5">Add</button>
       </div>
-      <p :id="`${id}-e`" class="error">{{ wrong }}</p>
+      <p :id="`${id}-e`" class="mistake">{{ wrong }}</p>
     </form>
     <ErrorNotice v-if="task.error.value" :error="task.error.value" />
     <template #footer>
-      <button type="button" class="btn" @click="closeDialog">Cancel</button>
-      <button type="button" class="btn primary" :disabled="task.busy.value" @click="save">Save owners</button>
+      <button type="button" class="outline-button-large" @click="closeDialog">Cancel</button>
+      <button type="button" class="main-button" :disabled="task.busy.value" @click="save">Save owners</button>
     </template>
   </AppDialog>
 </template>
-
-<style scoped>
-.list li { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.35rem 0; border-top: 1px solid var(--color-separator); }
-.add { display: flex; gap: 0.5rem; }
-</style>

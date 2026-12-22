@@ -20,11 +20,11 @@ async function go() {
 
 <template>
   <AppDialog :title="title">
-    <p>{{ text }}</p>
+    <p class="text-pretty">{{ text }}</p>
     <ErrorNotice v-if="task.error.value" :error="task.error.value" />
     <template #footer>
-      <button type="button" class="btn" @click="closeDialog">Cancel</button>
-      <button type="button" class="btn" :class="danger ? 'danger' : 'primary'" :disabled="task.busy.value" @click="go">{{ verb }}</button>
+      <button type="button" class="outline-button-large" @click="closeDialog">Cancel</button>
+      <button type="button" :class="danger ? 'danger-button' : 'main-button'" :disabled="task.busy.value" @click="go">{{ verb }}</button>
     </template>
   </AppDialog>
 </template>

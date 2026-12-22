@@ -151,7 +151,9 @@ function create(req: CreateRequest, who: Identity): ChangeResult {
   for (const [c, d] of Object.entries(data.catalog.components)) if (req.repositories?.[d.repository] && d.scope !== 'shared') own[c] = req.repositories[d.repository]!
   for (const [c, o] of Object.entries(req.overrides)) own[c] = o.ref ?? ''
   const name = req.name ?? ref.split('/').at(-1)!.toLowerCase().replace(/[^a-z0-9]+/g, '-')
-  if (environments.some((e) => e.name === name)) throw new Refused(409, 'conflict', `an environment named ${name} exists with other branches`, 'Read the current state and repeat the request.')
+  const there = environments.find((e) => e.name === name)
+  if (there && req.join) return change(there, 'update', { set: Object.fromEntries(Object.entries(own).map(([c, ref]) => [c, { ref }])), dry_run: req.dry_run }, who)
+  if (there) throw new Refused(409, 'conflict', `an environment named ${name} exists with other branches`, 'Read the current state and repeat the request.')
   const e = data.build({ id: data.sha(name).replace(/^\d/, 'a').slice(0, 6), name, state: 'requested', owner: { ...who, admin: undefined }, age: 0, revision: 1, own, expires: 72 * 60, used: 0 })
   const result = answer(e, {
     actions: [{ step: 'place', description: 'reserves 4.6 GB on host-2' }, { step: 'provision', description: 'creates 6 databases and a vhost' }, { step: 'migrate', component: 'migrator', description: 'runs all migrations' }, ...redo(Object.keys(own))],
@@ -187,7 +189,8 @@ function logs(e: Status, q: URLSearchParams) {
   const failed = component === 'migrator' && (data.jobs[e.id] ?? []).some((j) => j.log_ref === instance.id && j.state === 'failed')
   const lines = component === 'migrator' ? [...data.logLines(component, from, 4, 400), ...(failed ? data.migrationFailure(from + 2000) : [])] : data.logLines(component, from, Math.max(1, Math.floor((to - from) / step)), step)
   const since = q.get('since')
-  const window = since ? lines.filter((l) => l.at >= since) : lines
+  const until = q.get('until')
+  const window = lines.filter((l) => (!since || l.at >= since) && (!until || l.at <= until))
   const tail = Number(q.get('tail') ?? 200)
   return { instance, lines: window.slice(-tail), truncated: window.length > tail }
 }
@@ -220,7 +223,7 @@ function route(method: string, path: string, q: URLSearchParams, body: any, who:
     if (method === 'POST') return change(e, p[2]!, body, who)
   }
   switch (key) {
-    case 'GET /me': return { identity: who, quota: { environments: 3, lifetime: '72h0m0s', max_lifetime: '336h0m0s', idle_stop: '4h0m0s' }, environments: environments.filter((e) => e.owner.id === who.id).length }
+    case 'GET /me': return { identity: who, quota: { environments: 3, lifetime: '72h0m0s', max_lifetime: '336h0m0s', idle_stop: '4h0m0s', changes_per_minute: 30 }, environments: environments.filter((e) => e.owner.id === who.id).length }
     case 'GET /environments': return mode === 'empty' ? null : environments.map((e) => summary(e, who))
     case 'POST /environments': return create(body, who)
     case 'GET /audit': {
@@ -228,6 +231,7 @@ function route(method: string, path: string, q: URLSearchParams, body: any, who:
       const list = events.filter((e) => e.seq < before && (!q.get('env') || e.env_name === q.get('env')) && (!q.get('actor') || e.actor === q.get('actor')) && (!q.get('type') || e.type === q.get('type')))
       return mode === 'empty' ? [] : list.slice(0, Number(q.get('limit') ?? 100))
     }
+    case 'GET /schema': return { note: 'the server answers with the JSON schema here' }
     case 'GET /catalog': return mode === 'empty' ? { components: null, dependencies: null, limits: null, base_domain: data.catalog.base_domain } : data.catalog
     case 'GET /capacity': return mode === 'empty' ? { hosts: null, queue: null, components: null, shared: null, max_environments: 0 } : { ...data.capacity(), queue: environments.filter((e) => e.queue_position).map((e) => summary(e, who)) }
     case 'GET /egress': return mode === 'empty' ? [] : data.refused

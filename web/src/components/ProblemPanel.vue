@@ -24,38 +24,32 @@ const previous = computed(() => logLink(env.previous_logs))
 </script>
 
 <template>
-  <section class="problem" :class="env.state === 'failed' ? 'bad' : 'warn'" aria-labelledby="problem">
-    <AppIcon name="alert" :size="20" />
-    <div class="stack tight">
-      <h2 id="problem" class="wrap-any">{{ sentence(env.message || env.problem?.message || '') }}</h2>
-      <p v-if="env.hint">{{ env.hint }}</p>
-      <ul v-if="env.problem?.missing?.length" class="missing" aria-label="Migrations"><li v-for="m in env.problem.missing" :key="m"><code class="wrap-any">{{ m }}</code></li></ul>
-      <p class="small secondary">
-        <template v-if="component">{{ component }} at <code>{{ short(env.components[component]?.commit) }}</code>, </template>
-        <code>{{ env.reason || env.problem?.reason }}</code><template v-if="env.problem?.since">, <span :title="exact(env.problem.since)">{{ ago(env.problem.since, now) }}</span></template><template v-if="(env.problem?.attempts ?? 0) > 1">, {{ env.problem!.attempts }} attempts</template>
+  <section class="notice py-3" :class="env.state === 'failed' ? 'notice-bad' : 'notice-warn'" aria-labelledby="problem">
+    <AppIcon name="alert" />
+    <div class="min-w-0 flex-1 space-y-1">
+      <h2 id="problem" class="text-sm font-semibold wrap-anywhere">{{ sentence(env.message || env.problem?.message || '') }}</h2>
+      <p v-if="env.hint" class="text-pretty">{{ env.hint }}</p>
+      <ul v-if="env.problem?.missing?.length" class="list-disc pl-4" aria-label="Migrations"><li v-for="m in env.problem.missing" :key="m"><code class="code wrap-anywhere">{{ m }}</code></li></ul>
+      <p class="text-xs text-zinc-600 dark:text-zinc-300">
+        <template v-if="component">{{ component }} at <code class="code">{{ short(env.components[component]?.commit) }}</code>, </template>
+        <code class="code">{{ env.reason || env.problem?.reason }}</code><template v-if="env.problem?.since">, <span :title="exact(env.problem.since)">{{ ago(env.problem.since, now) }}</span></template><template v-if="(env.problem?.attempts ?? 0) > 1">, {{ env.problem!.attempts }} attempts</template>
       </p>
-      <div class="row next">
+      <p v-for="n in notes" :key="n" class="text-xs">{{ n }}</p>
+      <div class="flex flex-wrap gap-1.5 pt-1.5 empty:hidden">
         <template v-for="(s, i) in buttons" :key="i">
-          <RouterLink v-if="s.kind === 'logs'" class="btn" :to="logLink(env.logs) ?? { name: 'logs', params: { env: env.name }, query: { component: s.component } }">{{ s.label }}</RouterLink>
-          <a v-else-if="s.kind === 'link'" class="btn" :href="s.href" target="_blank" rel="noopener">{{ s.label }}<AppIcon name="external" :size="14" /></a>
-          <RouterLink v-else-if="s.kind === 'mine'" class="btn" to="/environments?show=mine">{{ s.label }}</RouterLink>
-          <button v-else-if="s.kind === 'do' && !s.blocked" type="button" class="btn" @click="act(s.action, env, { after: refresh })">{{ s.label }}</button>
+          <RouterLink v-if="s.kind === 'logs'" class="next" :to="logLink(env.logs) ?? { name: 'logs', params: { env: env.name }, query: { component: s.component } }">{{ s.label }}</RouterLink>
+          <a v-else-if="s.kind === 'link'" class="next" :href="s.href" target="_blank" rel="noopener">{{ s.label }}<AppIcon name="external" small /></a>
+          <RouterLink v-else-if="s.kind === 'mine'" class="next" to="/environments?show=mine">{{ s.label }}</RouterLink>
+          <button v-else-if="s.kind === 'do' && !s.blocked" type="button" class="next" @click="act(s.action, env, { after: refresh })">{{ s.label }}</button>
         </template>
-        <RouterLink v-if="previous" class="btn quiet" :to="previous">Read the log it replaced</RouterLink>
+        <RouterLink v-if="previous" class="next" :to="previous">Read the log it replaced</RouterLink>
       </div>
-      <p v-for="n in notes" :key="n" class="small">{{ n }}</p>
     </div>
   </section>
 </template>
 
 <style scoped>
-.problem { display: flex; gap: 0.75rem; padding: 0.9rem 1rem; border-radius: var(--radius-cell); color: var(--color-text-primary); }
-.problem.bad { background: var(--color-bad-bg); }
-.problem.warn { background: var(--color-warn-bg); }
-.bad > svg { color: var(--color-bad-text); }
-.warn > svg { color: var(--color-warn-text); }
-.stack { min-width: 0; }
-.missing { list-style: disc; padding-inline-start: 1.1rem; }
-.next { margin-top: 0.35rem; }
-.next:empty { display: none; }
+@reference '../style.css';
+/* On a tint the outline needs its own ground. */
+.next { @apply outline-button bg-white dark:bg-zinc-900; }
 </style>

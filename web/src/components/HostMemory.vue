@@ -15,59 +15,45 @@ const parts = computed(() => {
 </script>
 
 <template>
-  <div class="memory">
-    <span class="key">Reserved</span>
-    <div class="track"><i class="lane" :style="{ width: pct(host.memory_total) }" />
-      <div class="tray">
-        <RouterLink v-for="e in parts.known" :key="e.id" :to="`/environments/${e.name}`" class="part plain" :style="{ width: pct(e.reserved_bytes) }" :title="`${e.name}, ${bytes(e.reserved_bytes)}`">
-          <span aria-hidden="true" class="clip">{{ e.name }}</span><span class="sr-only">{{ e.name }} reserves {{ bytes(e.reserved_bytes) }}</span>
+  <div class="memory grid grid-cols-[4.5rem_minmax(0,1fr)_9.5rem] items-center gap-x-4 gap-y-2 text-xs">
+    <span class="quiet">Reserved</span>
+    <div class="track h-7">
+      <i class="lane" :style="{ width: pct(host.memory_total) }" />
+      <div class="absolute inset-0 flex">
+        <RouterLink v-for="e in parts.known" :key="e.id" :to="`/environments/${e.name}`" class="part focus-ring focus-visible:ring-inset hover:bg-accent-300 dark:hover:bg-accent-800" :style="{ width: pct(e.reserved_bytes) }" :title="`${e.name}, ${bytes(e.reserved_bytes)}`">
+          <span aria-hidden="true" class="truncate">{{ e.name }}</span><span class="sr-only">{{ e.name }} reserves {{ bytes(e.reserved_bytes) }}</span>
         </RouterLink>
-        <span v-if="parts.rest" class="part" :style="{ width: pct(parts.rest) }" title="Other" />
+        <span v-if="parts.rest" class="part bg-zinc-300 dark:bg-zinc-600" :style="{ width: pct(parts.rest) }" title="Other" />
       </div>
       <i class="mark" :style="{ insetInlineStart: pct(host.capacity_bytes) }" />
     </div>
-    <span class="value num">{{ bytes(host.reserved_bytes) }} <span class="secondary">of {{ bytes(host.capacity_bytes) }}</span></span>
+    <span class="value tabular-nums">{{ bytes(host.reserved_bytes) }} <span class="quiet">of {{ bytes(host.capacity_bytes) }}</span></span>
 
-    <p v-if="parts.known.length" class="names" aria-hidden="true">{{ parts.known.map((e) => e.name).join(', ') }}</p>
+    <p v-if="parts.known.length" class="names quiet" aria-hidden="true">{{ parts.known.map((e) => e.name).join(', ') }}</p>
 
-    <span class="key">Used now</span>
-    <div class="track thin"><i class="lane" :style="{ width: pct(host.memory_total) }" /><i class="fill" :class="{ high: host.memory_used > host.memory_total * 0.9 }" :style="{ width: pct(host.memory_used) }" /><i class="mark" :style="{ insetInlineStart: pct(host.capacity_bytes) }" /></div>
-    <span class="value num">{{ bytes(host.memory_used) }} <span class="secondary">of {{ bytes(host.memory_total) }}</span></span>
+    <span class="quiet">Used now</span>
+    <div class="track h-3"><i class="lane" :style="{ width: pct(host.memory_total) }" /><i class="relative h-1.5 rounded-full" :class="host.memory_used > host.memory_total * 0.9 ? 'bg-warn' : 'bg-zinc-400 dark:bg-zinc-500'" :style="{ width: pct(host.memory_used) }" /><i class="mark" :style="{ insetInlineStart: pct(host.capacity_bytes) }" /></div>
+    <span class="value tabular-nums">{{ bytes(host.memory_used) }} <span class="quiet">of {{ bytes(host.memory_total) }}</span></span>
 
-    <span class="key">Limits</span>
-    <div class="track thin"><i class="lane" :style="{ width: pct(host.memory_total) }" /><i v-if="host.limit_bytes" class="outline" :style="{ width: pct(host.limit_bytes) }" /><i class="mark" :style="{ insetInlineStart: pct(host.capacity_bytes) }" /></div>
-    <span class="value num">{{ bytes(host.limit_bytes) }} <span class="secondary">{{ host.capacity_bytes && host.limit_bytes ? `${(host.limit_bytes / host.capacity_bytes).toFixed(1)}× capacity` : '' }}</span></span>
+    <span class="quiet">Limits</span>
+    <div class="track h-3"><i class="lane" :style="{ width: pct(host.memory_total) }" /><i v-if="host.limit_bytes" class="relative h-1.5 rounded-full border border-zinc-400 dark:border-zinc-500" :style="{ width: pct(host.limit_bytes) }" /><i class="mark" :style="{ insetInlineStart: pct(host.capacity_bytes) }" /></div>
+    <span class="value tabular-nums">{{ bytes(host.limit_bytes) }} <span class="quiet">{{ host.capacity_bytes && host.limit_bytes ? `${(host.limit_bytes / host.capacity_bytes).toFixed(1)}× capacity` : '' }}</span></span>
   </div>
 </template>
 
 <style scoped>
-.memory { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr) 9.5rem; align-items: center; gap: 0.45rem 0.9rem; }
-.names { display: none; color: var(--color-text-secondary); font-size: var(--text-small); }
-.key { color: var(--color-text-secondary); font-size: var(--text-small); }
-.track { position: relative; height: 2rem; display: flex; align-items: center; }
-.track.thin { height: 0.9rem; }
-.lane { position: absolute; inset: 0 auto 0 0; border-radius: 5px; background: var(--color-bg-page); }
-.tray { position: absolute; inset: 0; display: flex; padding: 3px 0; }
-.part {
-  position: relative; display: flex; align-items: center; min-width: 4px; padding-inline: 0.4rem; overflow: hidden;
-  border-radius: 4px; border-inline-end: 2px solid var(--color-bg-surface); background: var(--color-cell-own); background-clip: padding-box;
-  color: var(--color-text-on-solid); font-size: var(--text-tiny); font-weight: 600; white-space: nowrap;
-}
-.part:focus-visible { outline-offset: -3px; outline-color: var(--color-text-on-solid); }
-@media (hover: hover) { a.part:hover { text-decoration: underline; } }
-.fill { position: relative; height: 0.5rem; border-radius: 3px; background: var(--color-border-strong); }
-.fill.high { background: var(--color-warn-text); }
-.outline { position: relative; height: 0.5rem; border-radius: 3px; border: 1.5px solid var(--color-border-strong); }
-.mark { position: absolute; top: -0.25rem; bottom: -0.25rem; width: 2px; margin-inline-start: -1px; background: var(--color-text-primary); }
-@media (max-width: 40rem) {
-  .memory { grid-template-columns: 1fr max-content; gap: 0.2rem 1rem; }
-  .track { grid-row: auto; grid-column: 1 / -1; order: 0; }
-  .value { grid-column: 2; }
-  .key { grid-column: 1; }
-  .track { margin-bottom: 0.4rem; }
-  /* The compartments are too narrow for names here, so the names follow in the same order. */
-  .part .clip { visibility: hidden; }
-  .names { display: block; grid-column: 1 / -1; margin-bottom: 0.4rem; }
-  .memory { grid-auto-flow: dense; }
+@reference '../style.css';
+.track { @apply relative flex items-center; }
+.lane { @apply absolute inset-y-0 left-0 rounded-md bg-zinc-100 dark:bg-zinc-800; }
+.part { @apply relative flex min-w-1 items-center overflow-hidden rounded-md border-r-2 border-white bg-accent-200 bg-clip-padding px-2 text-tiny font-medium whitespace-nowrap text-accent-950 transition-colors duration-150 dark:border-zinc-900 dark:bg-accent-900 dark:text-accent-100; }
+.mark { @apply absolute -inset-y-0.5 -ml-px w-0.5 rounded-full bg-zinc-800 dark:bg-zinc-100; }
+.names { display: none; }
+@container (max-width: 40rem) {
+  .memory { grid-template-columns: 1fr max-content; grid-auto-flow: dense; @apply gap-y-1; }
+  .track { grid-column: 1 / -1; @apply mb-1.5; }
+  .value { grid-column: 2; justify-self: end; }
+  /* The blocks are too narrow for names here, so the names follow in the same order. */
+  .part > .truncate { visibility: hidden; }
+  .names { display: block; grid-column: 1 / -1; @apply mb-1.5; }
 }
 </style>

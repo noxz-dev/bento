@@ -83,9 +83,6 @@ func hidden(name string) bool {
 }
 
 func serve(w http.ResponseWriter, r *http.Request, name string, content []byte) {
-	if path.Ext(name) == ".woff2" { // not in Go's built-in table
-		w.Header().Set("Content-Type", "font/woff2")
-	}
 	sum := sha256.Sum256(content)
 	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:8])+`"`)
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(content))

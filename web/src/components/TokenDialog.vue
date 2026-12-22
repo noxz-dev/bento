@@ -6,12 +6,13 @@ import { closeDialog, useTask } from '../ui.ts'
 import AppDialog from './AppDialog.vue'
 import ErrorNotice from './ErrorNotice.vue'
 import SecretText from './SecretText.vue'
+import SegmentedControl from './SegmentedControl.vue'
 
 const { after } = defineProps<{ after?: () => void }>()
 const kinds: { value: TokenRequest['kind']; label: string; id: string; example: string; text: string }[] = [
   { value: 'agent', label: 'Agent', id: 'Agent name', example: 'review-bot', text: 'Creates and controls environments of its own, within the agent limits. You can manage them too.' },
   { value: 'pipeline', label: 'Pipeline', id: 'Repository', example: 'api', text: 'Reports finished image builds of one repository. It can do nothing else.' },
-  { value: 'runner', label: 'Host', id: 'Host name', example: 'host-2', text: 'Joins one new host, once. Use it with bento runner join on that server.' },
+  { value: 'runner', label: 'Host', id: 'Host name', example: 'host-2', text: 'Joins one new host, once.' },
 ]
 const admin = me.value.identity.admin
 const kind = ref<TokenRequest['kind']>('agent')
@@ -40,34 +41,30 @@ async function create() {
 <template>
   <AppDialog :title="token ? `Token for ${name}` : 'Create a token'">
     <template v-if="token">
-      <p class="strong">Copy it now. It is not shown again.</p>
-      <SecretText :value="token" what="the token" />
-      <p class="hint">{{ about.text }}</p>
+      <p class="font-medium">Copy it now. It is not shown again.</p>
+      <div class="card py-1.5 pr-1.5 pl-3.5"><SecretText :value="token" what="the token" /></div>
+      <p v-if="kind === 'runner'" class="hint">On the new server, run <code class="code">bento runner join</code> with it. The token works once.</p>
+      <p v-else class="hint">{{ about.text }}</p>
     </template>
-    <form v-else id="token" class="stack" novalidate @submit.prevent="create">
-      <fieldset v-if="admin">
-        <legend class="label">For</legend>
-        <div class="segments"><button v-for="k in kinds" :key="k.value" type="button" :aria-pressed="kind === k.value" @click="kind = k.value">{{ k.label }}</button></div>
-      </fieldset>
+    <form v-else id="token" class="space-y-4" novalidate @submit.prevent="create">
+      <div v-if="admin" class="space-y-1.5"><p class="label">For</p><SegmentedControl v-model="kind" label="For" :choices="kinds" /></div>
       <p class="hint">{{ about.text }}</p>
-      <div class="field">
-        <label for="t-name">{{ about.id }}</label>
-        <input id="t-name" v-model.trim="name" class="input" autocomplete="off" autocapitalize="none" spellcheck="false" :placeholder="about.example" :aria-invalid="!!wrong" aria-describedby="t-name-e" />
-        <p id="t-name-e" class="error">{{ wrong }}</p>
+      <div class="space-y-1">
+        <label for="t-name" class="label">{{ about.id }}</label>
+        <input id="t-name" v-model.trim="name" class="field" autocomplete="off" autocapitalize="none" spellcheck="false" :placeholder="about.example" :aria-invalid="!!wrong" aria-describedby="t-name-e">
+        <p id="t-name-e" class="mistake">{{ wrong }}</p>
       </div>
-      <div v-if="admin && kind === 'agent'" class="field"><label for="t-resp">Responsible person</label><input id="t-resp" v-model.trim="responsible" class="input" type="email" autocomplete="off" /></div>
-      <div v-if="kind !== 'runner'" class="field"><label for="t-days">Valid for</label>
-        <select id="t-days" v-model.number="days" class="input"><option :value="1">1 day</option><option :value="30">30 days</option><option :value="90">90 days</option><option :value="365">1 year</option></select></div>
+      <div v-if="admin && kind === 'agent'" class="space-y-1"><label for="t-resp" class="label">Responsible person</label><input id="t-resp" v-model.trim="responsible" class="field" type="email" autocomplete="off"></div>
+      <div v-if="kind !== 'runner'" class="space-y-1"><label for="t-days" class="label">Valid for</label>
+        <select id="t-days" v-model.number="days" class="select-field"><option :value="1">1 day</option><option :value="30">30 days</option><option :value="90">90 days</option><option :value="365">1 year</option></select></div>
     </form>
     <ErrorNotice v-if="task.error.value" :error="task.error.value" />
     <template #footer>
-      <button type="button" class="btn" @click="closeDialog">{{ token ? 'Done' : 'Cancel' }}</button>
-      <button v-if="!token" form="token" class="btn primary" :disabled="task.busy.value">Create token</button>
+      <button v-if="token" type="button" class="main-button" @click="closeDialog">Done</button>
+      <template v-else>
+        <button type="button" class="outline-button-large" @click="closeDialog">Cancel</button>
+        <button form="token" class="main-button" :disabled="task.busy.value">Create token</button>
+      </template>
     </template>
   </AppDialog>
 </template>
-
-<style scoped>
-fieldset { margin: 0; padding: 0; border: 0; }
-legend { padding: 0; margin-bottom: 0.35rem; }
-</style>
