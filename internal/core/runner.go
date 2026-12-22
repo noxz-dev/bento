@@ -13,6 +13,9 @@ type Values map[string]map[string]Value
 type Value struct {
 	V         string `json:"v"`
 	Sensitive bool   `json:"s,omitempty"`
+	// Pieces are the secrets inside V, as plain text, when V also holds other
+	// text. A program may print one of them alone.
+	Pieces []string `json:"p,omitempty"`
 }
 
 func (v Value) String() string {

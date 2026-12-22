@@ -122,7 +122,10 @@ type Error struct {
 	Component string `json:"component,omitempty"`
 	// Missing lists migrations for the two schema reasons.
 	Missing []string `json:"missing,omitempty"`
-	Cause   error    `json:"-"`
+	// Output is what a program printed, without secrets. A branch controls it,
+	// so it is shown as program output and never as words of Bento.
+	Output string `json:"output,omitempty"`
+	Cause  error  `json:"-"`
 }
 
 func (e *Error) Error() string {

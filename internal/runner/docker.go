@@ -88,7 +88,7 @@ type tailBuffer struct {
 }
 
 func (t *tailBuffer) Write(p []byte) (int, error) {
-	t.b.Write(p)
+	t.b.Write(p[max(0, len(p)-t.max):])
 	if over := t.b.Len() - t.max; over > 0 {
 		t.b.Next(over)
 	}

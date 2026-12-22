@@ -34,6 +34,37 @@ type record struct {
 	Reload []string `json:"reload,omitempty"`
 	// Sensitive names the variables whose values are redacted, never the values.
 	Sensitive map[string][]string `json:"sensitive"`
+	// Pieces says where the secrets are inside a composed value, by service and variable.
+	Pieces map[string]map[string][]layout `json:"pieces,omitempty"`
+}
+
+// layout holds for the values of one length: a container that still has an
+// older value is not cut at the wrong places.
+type layout struct {
+	Length int      `json:"length"`
+	Pieces [][2]int `json:"pieces"` // start and end
+}
+
+// layouts are enough for the containers of an update that is under way.
+const maxLayouts = 8
+
+func layoutOf(v core.Value) layout {
+	l := layout{Length: len(v.V)}
+	for _, p := range v.Pieces {
+		if at := strings.Index(v.V, p); at >= 0 && p != "" {
+			l.Pieces = append(l.Pieces, [2]int{at, at + len(p)})
+		}
+	}
+	return l
+}
+
+func (l layout) cut(value string) (pieces []string) {
+	for _, p := range l.Pieces {
+		if len(value) == l.Length && 0 <= p[0] && p[0] <= p[1] && p[1] <= len(value) {
+			pieces = append(pieces, value[p[0]:p[1]])
+		}
+	}
+	return pieces
 }
 
 // composeFile is a parsed Compose project, as far as the runner cares.
@@ -250,12 +281,28 @@ func (p *projects) save(project core.Project, file composeFile, fileName string,
 	}
 	// Names are only added: a container from before may still hold a value under an older name.
 	maps.Copy(r.Sensitive, old.Sensitive)
+	r.Pieces = maps.Clone(old.Pieces)
 	for service, vars := range values {
 		names := slices.Clone(r.Sensitive[service])
+		pieces := maps.Clone(r.Pieces[service])
 		for name, v := range vars {
 			if v.Sensitive && !slices.Contains(names, name) {
 				names = append(names, name)
 			}
+			if l := layoutOf(v); v.Sensitive && len(l.Pieces) > 0 {
+				same := func(o layout) bool { return o.Length == l.Length && slices.Equal(o.Pieces, l.Pieces) }
+				list := append(slices.DeleteFunc(slices.Clone(pieces[name]), same), l)
+				if pieces == nil {
+					pieces = map[string][]layout{}
+				}
+				pieces[name] = list[max(0, len(list)-maxLayouts):]
+			}
+		}
+		if len(pieces) > 0 {
+			if r.Pieces == nil {
+				r.Pieces = map[string]map[string][]layout{}
+			}
+			r.Pieces[service] = pieces
 		}
 		slices.Sort(names)
 		r.Sensitive[service] = names
@@ -426,7 +473,7 @@ func (s *secrets) addValues(project string, values core.Values) {
 	for _, vars := range values {
 		for _, v := range vars {
 			if v.Sensitive {
-				list = append(list, v.V)
+				list = append(append(list, v.V), v.Pieces...)
 			}
 		}
 	}
@@ -453,12 +500,15 @@ var notSecret = regexp.MustCompile(`(?i)^(PATH|HOME|HOSTNAME|TERM|LANG|LC_.*|.*_
 // Without a record it is not known which are sensitive, so all are.
 func (s *secrets) recover(r record, known bool, list []container) {
 	for _, c := range list {
-		names := r.Sensitive[c.label(labelService)]
+		names, pieces := r.Sensitive[c.label(labelService)], r.Pieces[c.label(labelService)]
 		var values []string
 		for _, kv := range c.Config.Env {
 			name, value, _ := strings.Cut(kv, "=")
 			if slices.Contains(names, name) || (!known && !notSecret.MatchString(name)) {
 				values = append(values, value)
+			}
+			for _, l := range pieces[name] {
+				values = append(values, l.cut(value)...)
 			}
 		}
 		s.add(c.label(labelProject), values...)

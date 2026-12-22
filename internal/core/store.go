@@ -121,11 +121,13 @@ type PRRecord struct {
 }
 
 type Token struct {
-	ID        string     `json:"id"`
-	Hash      string     `json:"-"`
-	Identity  Identity   `json:"identity"`
-	Purpose   string     `json:"purpose"` // "login", "agent", "pipeline", "runner", "join", "admin-link", "session"
-	OneTime   bool       `json:"one_time,omitempty"`
+	ID       string   `json:"id"`
+	Hash     string   `json:"-"`
+	Identity Identity `json:"identity"`
+	Purpose  string   `json:"purpose"` // "login", "agent", "pipeline", "runner", "join", "admin-link", "session"
+	OneTime  bool     `json:"one_time,omitempty"`
+	// Platform lets a join or runner token register the host that runs the shared servers. Nothing else decides that role.
+	Platform  bool       `json:"platform,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }

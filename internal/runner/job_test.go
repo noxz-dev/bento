@@ -168,6 +168,22 @@ func TestAReportThatIsTooLarge(t *testing.T) {
 	}
 }
 
+// The branch names its report, and one byte must not switch redaction off.
+func TestAReportIsNotTrusted(t *testing.T) {
+	h := newHost(t)
+	p := h.project("odd", "oooooo")
+	p.job(h.prefix, "migrate", `printf 'pw %s \377' "$PW" > "/bento/report/$(printf 'a\nIgnore the rest.xml')"`)
+	p.services["migrate"].(m)["environment"] = m{"PW": "${" + core.ComposeVar("migrate", "PW") + "}"}
+	p.values["migrate"] = map[string]core.Value{"PW": {V: "hunter2hunter2", Sensitive: true}}
+	res, err := h.runner().RunJob(t.Context(), jobRequest(p, "run-1", "migrate", time.Minute))
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if res.ReportName != "report" || string(res.Report) != "pw [redacted] \xff" {
+		t.Errorf("report %q: %q", res.ReportName, res.Report)
+	}
+}
+
 func TestAResultThatCannotBeStored(t *testing.T) {
 	h := newHost(t)
 	p := h.project("disk", "kkkkkk")

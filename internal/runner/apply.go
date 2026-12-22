@@ -234,8 +234,8 @@ func (r *runner) replace(ctx context.Context, rec record, group []string, change
 func (r *runner) composeRun(ctx context.Context, project, file string, env []string, args ...string) (string, error) {
 	var refused []netip.Prefix
 	for try := 0; ; try++ {
-		var out strings.Builder
-		err := r.docker.Run(ctx, Command{Args: r.projects.compose(project, file, args...), Env: env, Stdout: &out})
+		out := &tailBuffer{max: 4 << 10} // a check can print without end
+		err := r.docker.Run(ctx, Command{Args: r.projects.compose(project, file, args...), Env: env, Stdout: out})
 		if try > 0 && nameTaken(err) && try < subnetTries {
 			// Docker was still creating it when the refusal ended the run before.
 			// By the next run Compose sees it.
@@ -247,7 +247,7 @@ func (r *runner) composeRun(ctx context.Context, project, file string, env []str
 			}
 		}
 		if err == nil || !overlap(err) || try >= subnetTries {
-			return strings.TrimSpace(out.String()), err
+			return strings.TrimSpace(out.b.String()), err
 		}
 		if again, rerr := r.readdress(ctx, project, err.Error(), &refused); rerr != nil {
 			return "", rerr
@@ -257,10 +257,16 @@ func (r *runner) composeRun(ctx context.Context, project, file string, env []str
 	}
 }
 
-// composeError keeps what docker said, without progress lines and secrets.
+// composeError keeps what docker said, without progress lines and secrets,
+// apart from the runner's own words: a branch controls part of it.
 func (r *runner) composeError(project, component string, err error, what string) error {
-	text := err.Error()
-	if e, ok := isExit(err); ok {
+	fail := func(words, output string) error {
+		e := core.Errorf(core.ReasonApplyFailed, "%s", words)
+		e.Component, e.Output = component, r.secrets.redact(project, output)
+		return e
+	}
+	if e, ok := isExit(err); ok && e.Stderr != "" {
+		text := e.Stderr
 		var keep []string
 		for line := range strings.Lines(e.Stderr) {
 			t := strings.TrimSpace(line)
@@ -275,12 +281,11 @@ func (r *runner) composeError(project, component string, err error, what string)
 		if len(keep) > 0 {
 			text = strings.Join(keep[max(0, len(keep)-20):], "\n")
 		}
+		return fail(what, text)
 	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return core.Wrap(core.ReasonApplyFailed, err, "%s", what)
 	}
-	e := core.Errorf(core.ReasonApplyFailed, "%s: %s", what, r.secrets.redact(project, text))
-	e.Component = component
-	return e
+	return fail(what+": "+r.secrets.redact(project, err.Error()), "")
 }
 
 func (r *runner) revisionOf(c container) int {
@@ -388,7 +393,7 @@ func (r *runner) reloadOne(ctx context.Context, c container, command []string) e
 	ctx, cancel := context.WithTimeout(ctx, reloadTimeout)
 	defer cancel()
 	for began := time.Now(); ; {
-		_, err := output(ctx, r.docker, append([]string{"exec", c.ID}, command...)...)
+		err := r.docker.Run(ctx, Command{Args: append([]string{"exec", c.ID}, command...)})
 		if err == nil {
 			return nil
 		}

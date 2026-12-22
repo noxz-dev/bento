@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -13,12 +14,14 @@ import (
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/protocol"
 )
 
 const (
 	flushEvery   = 100 * time.Millisecond
 	maxLineBytes = 1 << 20
 	drainTimeout = time.Minute
+	sendRetry    = 2 * time.Second
 )
 
 // capture follows the output of every container from its first line, redacts
@@ -49,6 +52,8 @@ type instance struct {
 	stop      context.CancelFunc
 
 	reading sync.Mutex // one docker logs at a time
+
+	notBefore time.Time // of the next attempt after a failed one; for upload only
 }
 
 func (c *capture) open() error {
@@ -252,15 +257,17 @@ func (c *capture) store(inst *instance, lines <-chan core.LogLine) {
 	project := inst.info().Project
 	for first := range lines {
 		batch := []core.LogLine{first}
+		size := len(first.Text)
 		timer := time.NewTimer(flushEvery)
 	collect:
-		for len(batch) < chunkLines {
+		for len(batch) < chunkLines && size < chunkBytes {
 			select {
 			case l, ok := <-lines:
 				if !ok {
 					break collect
 				}
 				batch = append(batch, l)
+				size += len(l.Text)
 			case <-timer.C:
 				break collect
 			}
@@ -406,7 +413,7 @@ func (c *capture) upload(ctx context.Context) {
 func (c *capture) uploadRound(ctx context.Context) (more bool) {
 	for _, inst := range c.instances() {
 		m := inst.info()
-		if m.Closed {
+		if m.Closed || time.Now().Before(inst.notBefore) {
 			continue
 		}
 		inst.mu.Lock()
@@ -425,8 +432,13 @@ func (c *capture) uploadRound(ctx context.Context) (more bool) {
 		err = c.send(sendCtx, m.LogInstance, m.SentLines, lines)
 		cancel()
 		if err != nil {
-			slog.Debug("log chunk not delivered", "instance", m.ID, "error", err)
-			return false
+			if errors.Is(err, protocol.ErrNoData) || ctx.Err() != nil {
+				return false
+			}
+			// What control does not take from one container must not hold up the others.
+			slog.Warn("log lines not delivered yet", "instance", m.ID, "error", err)
+			inst.notBefore = time.Now().Add(sendRetry)
+			continue
 		}
 		inst.update(func(m *logMeta) {
 			m.SentSegment, m.SentOffset = segment, offset

@@ -212,6 +212,7 @@ type Status struct {
 	Step          Step                       `json:"step,omitempty"`
 	Reason        Reason                     `json:"reason,omitempty"`
 	Message       string                     `json:"message,omitempty"`
+	Output        string                     `json:"output,omitempty"` // see Error.Output
 	Hint          string                     `json:"hint,omitempty"`
 	NextActions   []Action                   `json:"next_actions,omitempty"`
 	Components    map[string]ComponentStatus `json:"components"`
@@ -282,6 +283,7 @@ type TokenRequest struct {
 	ID          string       `json:"id"`
 	Responsible string       `json:"responsible,omitempty"`
 	TTL         Duration     `json:"ttl,omitempty"`
+	Platform    bool         `json:"platform,omitempty"` // kind runner: the host also runs the shared servers
 }
 
 type TokenResponse struct {

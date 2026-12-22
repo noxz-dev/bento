@@ -206,6 +206,7 @@ type Problem struct {
 	Missing   []string  `json:"missing,omitempty"`
 	Since     time.Time `json:"since"`
 	Attempts  int       `json:"attempts,omitempty"`
+	Output    string    `json:"output,omitempty"` // see Error.Output
 }
 
 // Applied is what the reconciler knows to be true about data and containers.

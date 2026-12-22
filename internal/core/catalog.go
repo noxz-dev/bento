@@ -174,6 +174,7 @@ type SharedSpec struct {
 	Port      int    `yaml:"port,omitempty" json:"port,omitempty"`             // port under its fixed name
 	Authorize string `yaml:"authorize,omitempty" json:"authorize,omitempty"`   // path the edge calls to authenticate a request
 	SignIn    string `yaml:"sign_in,omitempty" json:"sign_in,omitempty"`       // fixed public sign-in URL
+	Redeem    string `yaml:"redeem,omitempty" json:"redeem,omitempty"`         // path where Bento exchanges the one-time ticket of its own sign-in
 	TestToken string `yaml:"test_token,omitempty" json:"test_token,omitempty"` // path returning a token for the test identity
 	EnvHook   string `yaml:"env_hook,omitempty" json:"env_hook,omitempty"`     // path called on create and destroy
 }

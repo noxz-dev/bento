@@ -299,7 +299,10 @@ type tokenStore struct {
 	core.Store
 	mu     sync.Mutex
 	tokens map[string]core.Token // by ID
+	hosts  []core.Host
 }
+
+func (s *tokenStore) Hosts(context.Context) ([]core.Host, error) { return s.hosts, nil }
 
 func (s *tokenStore) TokenByHash(_ context.Context, hash string) (core.Token, error) {
 	s.mu.Lock()
@@ -334,11 +337,14 @@ func (s *tokenStore) DeleteToken(_ context.Context, id string) error {
 
 func TestJoinAndConnectOverHTTP(t *testing.T) {
 	past := time.Now().Add(-time.Minute)
-	st := &tokenStore{tokens: map[string]core.Token{
-		"j1":  {ID: "j1", Hash: pool.HashToken("join-1"), Purpose: "join", OneTime: true},
+	h1 := core.Identity{Kind: core.IdentityRunner, ID: "h1"}
+	st := &tokenStore{hosts: []core.Host{{HostInfo: core.HostInfo{ID: "known"}}}, tokens: map[string]core.Token{
+		"j0":  {ID: "j0", Hash: pool.HashToken("join-0"), Purpose: "join", OneTime: true, Identity: core.Identity{Kind: core.IdentityRunner}},
+		"j4":  {ID: "j4", Hash: pool.HashToken("join-4"), Purpose: "join", OneTime: true, Platform: true, Identity: core.Identity{Kind: core.IdentityRunner, ID: "p1"}},
+		"j1":  {ID: "j1", Hash: pool.HashToken("join-1"), Purpose: "join", OneTime: true, Identity: h1},
 		"j2":  {ID: "j2", Hash: pool.HashToken("join-2"), Purpose: "join", ExpiresAt: &past},
 		"j3":  {ID: "j3", Hash: pool.HashToken("join-3"), Purpose: "join", Identity: core.Identity{Kind: core.IdentityRunner, ID: "other"}},
-		"old": {ID: "old", Hash: pool.HashToken("old"), Purpose: "runner", Identity: core.Identity{Kind: core.IdentityRunner, ID: "h1"}},
+		"old": {ID: "old", Hash: pool.HashToken("old"), Purpose: "runner", Identity: h1},
 		"usr": {ID: "usr", Hash: pool.HashToken("user"), Purpose: "login", Identity: core.Identity{Kind: core.IdentityUser, ID: "h1"}},
 	}}
 	ev := newEvents()
@@ -356,8 +362,8 @@ func TestJoinAndConnectOverHTTP(t *testing.T) {
 	defer srv.Close()
 	defer cancel()
 
-	join := func(token string, host core.HostID) (int, string) {
-		b, _ := json.Marshal(protocol.JoinRequest{Token: token, Host: host})
+	join := func(token string, host core.HostID, platform ...bool) (int, string) {
+		b, _ := json.Marshal(protocol.JoinRequest{Token: token, Host: host, Platform: len(platform) > 0})
 		resp, err := http.Post(srv.URL+protocol.JoinPath, "application/json", bytes.NewReader(b))
 		if err != nil {
 			t.Fatal(err)
@@ -373,10 +379,23 @@ func TestJoinAndConnectOverHTTP(t *testing.T) {
 		code  int
 	}{
 		{"join-1", "../etc", 422}, {"nonsense", "h1", 401}, {"join-2", "h1", 401}, {"old", "h1", 401}, {"join-3", "h1", 403},
+		{"join-0", "h1", 403}, {"join-0", "known", 403}, // names that are taken
+		{"join-4", "p1", 403}, // the operator did not ask for the token's role
 	} {
 		if code, tok := join(tc.token, tc.host); code != tc.code || tok != "" {
 			t.Errorf("join with %s as %s: status %d, want %d", tc.token, tc.host, code, tc.code)
 		}
+	}
+	if code, _ := join("join-1", "h1", true); code != 403 {
+		t.Errorf("an ordinary token for the platform host: status %d", code)
+	}
+	// None of the refusals above spent a token.
+	if code, _ := join("join-0", "new"); code != 200 {
+		t.Errorf("an open token for a new name: status %d", code)
+	}
+	code, platform := join("join-4", "p1", true)
+	if code != 200 {
+		t.Fatalf("join as the platform host: status %d", code)
 	}
 	code, token := join("join-1", "h1")
 	if code != 200 || token == "" {
@@ -404,6 +423,31 @@ func TestJoinAndConnectOverHTTP(t *testing.T) {
 		if resp.Body.Close(); resp.StatusCode != tc.code {
 			t.Errorf("%s: status %d, want %d", name, resp.StatusCode, tc.code)
 		}
+	}
+
+	// The role is the token's; what the runner says about it is only compared.
+	for _, tc := range []struct {
+		host  core.HostID
+		token string
+		says  bool
+		ok    bool
+	}{{"h1", token, true, false}, {"p1", platform, false, false}, {"p1", platform, true, true}} {
+		conn, err := protocol.WebSocketDialer(srv.URL, "1.0.0", func() (string, error) { return tc.token, nil }, nil)(ctx, protocol.KindControl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := protocol.Server(conn)
+		info := core.HostInfo{ID: tc.host, Version: "1.0.0", Platform: tc.says}
+		if err := s.Call(ctx, protocol.MethodHello, protocol.Hello{Info: info}, nil); (err == nil) != tc.ok || err != nil && !core.IsReason(err, core.ReasonForbidden) {
+			t.Errorf("hello of %s with platform %v: %v", tc.host, tc.says, err)
+		}
+		if tc.ok {
+			info.Platform = false
+			if err := s.Call(ctx, protocol.MethodHeartbeat, info, nil); !core.IsReason(err, core.ReasonForbidden) {
+				t.Errorf("a heartbeat with another role: %v", err)
+			}
+		}
+		s.Close()
 	}
 
 	r := &fakeRunner{projects: []core.ProjectState{{Env: "k3f9q2"}}}

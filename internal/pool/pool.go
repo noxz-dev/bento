@@ -42,6 +42,8 @@ func New(st core.Store, ev core.RunnerEvents, version string, tokens func(ctx co
 type link struct {
 	*protocol.Session
 	process string // Hello.Session of the runner process
+	// platform is the role that the host's token gives it.
+	platform *bool // nil inside the control process, which needs no token
 }
 
 type host struct {
@@ -102,10 +104,16 @@ func (p *Pool) Disconnect(id core.HostID) {
 	}
 }
 
-// Serve runs one authenticated connection of a host until it or ctx ends.
+// Serve runs a connection that was made inside this process until it or ctx
+// ends. The caller vouches for the host and its role; Handler takes both from
+// the host's token.
 func (p *Pool) Serve(ctx context.Context, id core.HostID, kind string, conn net.Conn) error {
+	return p.serve(ctx, id, nil, kind, conn)
+}
+
+func (p *Pool) serve(ctx context.Context, id core.HostID, platform *bool, kind string, conn net.Conn) error {
 	h := p.host(id)
-	s := &link{Session: protocol.Client(conn)}
+	s := &link{Session: protocol.Client(conn), platform: platform}
 	var handlers map[string]protocol.Handler
 	switch kind {
 	case protocol.KindControl:
@@ -121,8 +129,8 @@ func (p *Pool) Serve(ctx context.Context, id core.HostID, kind string, conn net.
 	return s.Serve(ctx, handlers)
 }
 
-func (p *Pool) accept(h *host, hello protocol.Hello) error {
-	if err := h.owns(hello.Info.ID); err != nil {
+func (p *Pool) accept(h *host, s *link, hello protocol.Hello) error {
+	if err := s.vouches(h, hello.Info); err != nil {
 		return err
 	}
 	return protocol.CheckVersion(p.version, hello.Info.Version)
@@ -136,10 +144,26 @@ func (h *host) owns(id core.HostID) error {
 	return nil
 }
 
+// vouches refuses a runner that claims to be another host, or to have another
+// role, than its token says. The platform host is given the admin passwords of
+// the shared servers, so its own word is not enough.
+func (s *link) vouches(h *host, info core.HostInfo) error {
+	if err := h.owns(info.ID); err != nil {
+		return err
+	}
+	if s.platform == nil || *s.platform == info.Platform {
+		return nil
+	}
+	if info.Platform {
+		return core.Errorf(core.ReasonForbidden, "the token of host %q does not make it the platform host; join again with a token that an admin created with --platform", h.id)
+	}
+	return core.Errorf(core.ReasonForbidden, "the token of host %q is for the platform host; join again with --platform or with another token", h.id)
+}
+
 func (p *Pool) controlHandlers(h *host, s *link) map[string]protocol.Handler {
 	return map[string]protocol.Handler{
 		protocol.MethodHello: protocol.Unary(func(_ context.Context, hello protocol.Hello) (protocol.Welcome, error) {
-			if err := p.accept(h, hello); err != nil {
+			if err := p.accept(h, s, hello); err != nil {
 				return protocol.Welcome{}, err
 			}
 			h.eventMu.Lock()
@@ -154,6 +178,9 @@ func (p *Pool) controlHandlers(h *host, s *link) map[string]protocol.Handler {
 			return protocol.Welcome{Version: p.version}, nil
 		}),
 		protocol.MethodHeartbeat: protocol.Unary(func(_ context.Context, info core.HostInfo) (struct{}, error) {
+			if err := s.vouches(h, info); err != nil {
+				return struct{}{}, err
+			}
 			return struct{}{}, h.current(s, info.ID, func() { p.events.HostHeartbeat(info) })
 		}),
 		protocol.MethodState: protocol.Unary(func(_ context.Context, r core.StateReport) (struct{}, error) {
@@ -192,7 +219,7 @@ func (h *host) current(s *link, reported core.HostID, f func()) error {
 func (p *Pool) dataHandlers(h *host, s *link) map[string]protocol.Handler {
 	return map[string]protocol.Handler{
 		protocol.MethodHello: protocol.Unary(func(_ context.Context, hello protocol.Hello) (protocol.Welcome, error) {
-			if err := p.accept(h, hello); err != nil {
+			if err := p.accept(h, s, hello); err != nil {
 				return protocol.Welcome{}, err
 			}
 			if old := h.install(&h.data, s, hello.Session); old != nil {

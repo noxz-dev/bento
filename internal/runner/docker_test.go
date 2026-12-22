@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -56,6 +57,7 @@ type archive struct {
 	hosts     []core.HostInfo
 	news      chan struct{}
 	refuse    bool
+	refuseOf  string // one instance
 }
 
 func newArchive() *archive {
@@ -79,7 +81,7 @@ func (a *archive) StateReported(r core.StateReport) {
 }
 func (a *archive) LogChunk(_ context.Context, _ core.HostID, i core.LogInstance, l []core.LogLine) error {
 	a.mu.Lock()
-	refuse := a.refuse
+	refuse := a.refuse || i.ID == a.refuseOf
 	a.mu.Unlock()
 	if refuse {
 		return core.Errorf(core.ReasonInternal, "the archive is down")
@@ -114,6 +116,14 @@ func (a *archive) text(instance string) []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return texts(a.lines[instance])
+}
+
+// printed is what a program said about its failure.
+func printed(err error) string {
+	if e, ok := errors.AsType[*core.Error](err); ok {
+		return e.Output
+	}
+	return ""
 }
 
 func texts(lines []core.LogLine) []string {
@@ -558,7 +568,7 @@ func TestApplyChangesOnlyWhatDiffers(t *testing.T) {
 	front.Precheck = []string{"sh", "-c", "echo bad config >&2; exit 1"}
 	was := id("front")
 	_, err = h.runner().Apply(t.Context(), p.request())
-	if !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(err.Error(), "bad config") {
+	if !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(printed(err), "bad config") {
 		t.Errorf("failing check: %v", err)
 	}
 	if id("front") != was || mustDocker(t, "inspect", "--format", "{{.State.Running}}", p.container("front")) != "true" {

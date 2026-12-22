@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,6 +43,11 @@ func (p *Pool) connect(w http.ResponseWriter, r *http.Request) {
 		writeError(w, core.Errorf(core.ReasonForbidden, "the token is not a host token"))
 		return
 	}
+	stored, err := p.store.TokenByHash(r.Context(), HashToken(token))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	if err := protocol.CheckVersion(p.version, r.Header.Get(protocol.VersionHeader)); err != nil {
 		writeError(w, err)
 		return
@@ -53,7 +59,7 @@ func (p *Pool) connect(w http.ResponseWriter, r *http.Request) {
 	c.SetReadLimit(-1)
 	kind := r.URL.Query().Get("kind")
 	// NetConn's context closes the socket, which ends the session.
-	err = p.Serve(r.Context(), core.HostID(id.ID), kind, websocket.NetConn(r.Context(), c, websocket.MessageBinary))
+	err = p.serve(r.Context(), core.HostID(id.ID), &stored.Platform, kind, websocket.NetConn(r.Context(), c, websocket.MessageBinary))
 	slog.Info("runner connection ended", "host", id.ID, "kind", kind, "error", err)
 }
 
@@ -99,12 +105,29 @@ func (p *Pool) exchange(ctx context.Context, req protocol.JoinRequest) (protocol
 	if t.Purpose != "join" || (t.ExpiresAt != nil && now.After(*t.ExpiresAt)) {
 		return none, refused
 	}
-	if t.Identity.Kind == core.IdentityRunner && t.Identity.ID != "" && t.Identity.ID != string(req.Host) {
+	if t.Identity.ID != "" && t.Identity.ID != string(req.Host) {
 		return none, core.Errorf(core.ReasonForbidden, "the join token is for host %q", t.Identity.ID)
+	}
+	if req.Platform && !t.Platform {
+		return none, core.Errorf(core.ReasonForbidden, "the join token is not for the platform host; an admin has to create one with --platform")
+	} else if !req.Platform && t.Platform {
+		return none, core.Errorf(core.ReasonForbidden, "the join token is for the platform host; join with --platform")
 	}
 	all, err := p.store.Tokens(ctx)
 	if err != nil {
 		return none, err
+	}
+	identity := core.Identity{Kind: core.IdentityRunner, ID: string(req.Host)}
+	mine := func(old core.Token) bool { return old.Purpose == "runner" && old.Identity.Same(identity) }
+	if t.Identity.ID == "" {
+		// Whoever holds such a token could otherwise take over any host.
+		hosts, err := p.store.Hosts(ctx)
+		if err != nil {
+			return none, err
+		}
+		if slices.ContainsFunc(all, mine) || slices.ContainsFunc(hosts, func(h core.Host) bool { return h.ID == req.Host }) {
+			return none, core.Errorf(core.ReasonForbidden, "host %q exists already; to join it again, an admin has to create a join token for that name", req.Host)
+		}
 	}
 	raw := make([]byte, 40)
 	if _, err := io.ReadFull(p.Rand, raw); err != nil {
@@ -115,16 +138,15 @@ func (p *Pool) exchange(ctx context.Context, req protocol.JoinRequest) (protocol
 	if err := p.store.DeleteToken(ctx, t.ID); err != nil {
 		return none, err
 	}
-	identity := core.Identity{Kind: core.IdentityRunner, ID: string(req.Host)}
 	for _, old := range all {
-		if old.Purpose == "runner" && old.Identity.Same(identity) {
+		if mine(old) {
 			if err := p.store.DeleteToken(ctx, old.ID); err != nil {
 				return none, err
 			}
 		}
 	}
 	err = p.store.SaveToken(ctx, core.Token{
-		ID: "host-" + hex.EncodeToString(raw[:8]), Hash: HashToken(token), Identity: identity, Purpose: "runner", CreatedAt: now,
+		ID: "host-" + hex.EncodeToString(raw[:8]), Hash: HashToken(token), Identity: identity, Purpose: "runner", Platform: t.Platform, CreatedAt: now,
 	})
 	if err != nil {
 		return none, err

@@ -19,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"bento/internal/core"
 )
@@ -427,6 +426,9 @@ func (r *runner) supervise(ctx context.Context, run, id string) (core.JobResult,
 	return res, nil
 }
 
+// reportNameRE is what a job may call its report: the name is shown to people and agents.
+var reportNameRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+
 // jobReport reads what the job left in its report directory: one file as it
 // is, several as a tar archive. In place of one that is too large it returns a
 // text that says so.
@@ -468,12 +470,13 @@ func (r *runner) jobReport(ctx context.Context, c container) (name string, conte
 		if len(body) > maxReport {
 			return tooLarge()
 		}
-		if utf8.Valid(body) {
-			body = []byte(r.secrets.redact(c.label(labelProject), string(body)))
-		}
+		body = []byte(r.secrets.redact(c.label(labelProject), string(body)))
 		_, inner, _ := strings.Cut(path.Clean(h.Name), "/") // docker puts the directory's name in front
 		if files++; files == 1 {
-			name, first = path.Base(inner), body
+			name, first = "report", body
+			if base := path.Base(inner); reportNameRE.MatchString(base) {
+				name = base
+			}
 		}
 		if err := out.WriteHeader(&tar.Header{Name: inner, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
 			return "", nil, err

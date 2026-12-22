@@ -338,6 +338,9 @@ func splitTarget(target string, defaultPort int) (string, int, error) {
 	if err != nil {
 		host, portText = strings.Trim(target, "[]"), strconv.Itoa(defaultPort)
 	}
+	if len(host) > 253 { // longer than DNS allows; a refused name is logged
+		return "", 0, fmt.Errorf("a host name of %d bytes cannot exist", len(host))
+	}
 	port, err := strconv.ParseUint(portText, 10, 16)
 	if err != nil || host == "" || port == 0 {
 		return "", 0, fmt.Errorf("%q is not host:port", target)

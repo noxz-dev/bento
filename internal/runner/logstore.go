@@ -17,17 +17,34 @@ import (
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/protocol"
 )
 
 const (
 	segmentSize   = 8 << 20
 	chunkLines    = 1000
-	chunkBytes    = 1 << 20
+	chunkBytes    = 1 << 20 // as sent; one longer line goes alone
 	defaultTail   = 200
 	maxTail       = 5000
-	maxLogReply   = 6 << 20
+	maxLogReply   = 7 << 20 // as sent
 	segmentSuffix = ".log"
 )
+
+// These do not compile when a single line, all of it escaped, would not fit
+// into a reply, or a reply not into a message.
+const (
+	_ = uint(maxLogReply - escaped*(maxLineBytes+1024))
+	_ = uint(protocol.MaxFrame - maxLogReply - 64<<10)
+)
+
+// escaped is how many bytes one byte of text can take in JSON: \u001b.
+const escaped = 6
+
+// wireSize is what a line takes in a message.
+func wireSize(l core.LogLine) int {
+	raw, _ := json.Marshal(l) // strings and a time
+	return len(raw) + len(",")
+}
 
 // position is how far the lines of one stream were stored: the time of the
 // newest line and how many lines carry that time. Docker can only resume by time.
@@ -255,10 +272,12 @@ func (f *logFile) chunk() (lines []core.LogLine, segment int, offset int64, err 
 			segment, offset = n, 0
 		}
 		err = f.scan(n, offset, func(l core.LogLine, end int64) bool {
+			if size += wireSize(l); size > chunkBytes && len(lines) > 0 {
+				return false
+			}
 			lines = append(lines, l)
 			offset = end
-			size += len(l.Text)
-			return len(lines) < chunkLines && size < chunkBytes
+			return len(lines) < chunkLines
 		})
 		if err != nil || len(lines) > 0 {
 			break
@@ -280,16 +299,21 @@ func (f *logFile) tail(q core.LogQuery) ([]core.LogLine, bool, error) {
 		return nil, false, err
 	}
 	var all []core.LogLine
+	var stored, before int64 // a line is never smaller in a message than on disk
 	for _, n := range slices.Backward(segments) {
 		var part []core.LogLine
 		older := false
-		err := f.scan(n, 0, func(l core.LogLine, _ int64) bool {
+		before = 0
+		err := f.scan(n, 0, func(l core.LogLine, end int64) bool {
+			length := end - before
+			before = end
 			switch {
 			case !q.Since.IsZero() && l.At.Before(q.Since):
 				older = true
 			case !q.Until.IsZero() && l.At.After(q.Until):
 			default:
 				part = append(part, l)
+				stored += length
 			}
 			return true
 		})
@@ -297,7 +321,7 @@ func (f *logFile) tail(q core.LogQuery) ([]core.LogLine, bool, error) {
 			return nil, false, err
 		}
 		all = append(part, all...)
-		if older || len(all) > limit {
+		if older || len(all) > limit || stored > maxLogReply {
 			break
 		}
 	}
@@ -306,7 +330,7 @@ func (f *logFile) tail(q core.LogQuery) ([]core.LogLine, bool, error) {
 	cut := max(0, len(all)-limit)
 	size := 0
 	for i := len(all) - 1; i >= cut; i-- {
-		if size += len(all[i].Text) + 100; size > maxLogReply {
+		if size += wireSize(all[i]); size > maxLogReply {
 			cut = i + 1
 		}
 	}

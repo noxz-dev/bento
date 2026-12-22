@@ -343,6 +343,28 @@ func TestProxyIsNotAWebServer(t *testing.T) {
 	}
 }
 
+// Each refused name becomes a log line and a record at control.
+func TestAHostNameThatCannotExist(t *testing.T) {
+	w := start(t, Config{}, nil, nil)
+	for _, host := range []string{strings.Repeat("a", 254), strings.Repeat("a", 100_000)} {
+		c := w.conn(ProxyPort)
+		fmt.Fprintf(c, "GET http://%s/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", host)
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		if resp.Body.Close(); resp.StatusCode != http.StatusBadRequest || len(body) > 1000 {
+			t.Errorf("a name of %d bytes: status %d with %d bytes", len(host), resp.StatusCode, len(body))
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.out.Len() > 0 {
+		t.Errorf("%d bytes were logged", w.out.Len())
+	}
+}
+
 func TestSharedServices(t *testing.T) {
 	answer := func(name string) *httptest.Server {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

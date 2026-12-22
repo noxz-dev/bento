@@ -35,6 +35,7 @@ const (
 	probeStarting    = 2 * time.Second
 	probeHealthy     = 10 * time.Second
 	probeTimeout     = 5 * time.Second
+	maxHealthAnswer  = 1 << 20
 	unhealthyAfter   = 3 // failed probes in a row, once a service was healthy
 	defaultStartTime = time.Minute
 	gateDialTimeout  = 10 * time.Second
@@ -399,7 +400,7 @@ func (r *runner) probeOne(ctx context.Context, c container, h *core.Health) bool
 	if req.Write(conn) != nil {
 		return false
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(conn, maxHealthAnswer)), req) // headers can go on for ever
 	if err != nil {
 		return false
 	}

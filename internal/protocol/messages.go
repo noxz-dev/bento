@@ -59,6 +59,8 @@ type LogChunk struct {
 type JoinRequest struct {
 	Token string      `json:"token"`
 	Host  core.HostID `json:"host"`
+	// Platform is the role the host is set up for. It has to be the token's.
+	Platform bool `json:"platform,omitempty"`
 }
 
 type JoinResponse struct {

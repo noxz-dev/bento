@@ -19,6 +19,7 @@ type JoinOptions struct {
 	ControlURL string
 	Token      string // one-time
 	HostID     core.HostID
+	Platform   bool   // the host is set up to run the shared servers
 	TokenFile  string // the host token is written here
 	Insecure   bool
 	HTTPClient *http.Client
@@ -43,7 +44,7 @@ func Join(ctx context.Context, o JoinOptions) error {
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(protocol.JoinRequest{Token: o.Token, Host: o.HostID})
+	body, err := json.Marshal(protocol.JoinRequest{Token: o.Token, Host: o.HostID, Platform: o.Platform})
 	if err != nil {
 		return err
 	}

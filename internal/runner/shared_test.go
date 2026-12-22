@@ -308,7 +308,7 @@ components:
 	}
 
 	_, err := h.runner().Apply(t.Context(), request("second", `server { listen 8080; location / { proxy_pass http://api:3000; no_such_directive on; } }`))
-	if !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(err.Error(), "no_such_directive") {
+	if !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(printed(err), "no_such_directive") {
 		t.Errorf("a broken config: %v", err)
 	}
 	if got := h.get("gggggg", "gateway", 8080); got != "second" {
@@ -391,7 +391,7 @@ func TestReloadOfAServiceThatJustStarted(t *testing.T) {
 	i := slices.IndexFunc(p.Services, func(e core.ProjectEntry) bool { return e.Service == "front" })
 	p.Services[i].Reload = []string{"sh", "-c", "echo bad config >&2; exit 1"}
 	p.values["back"]["V"] = core.Value{V: "3"}
-	if _, err := h.runner().Apply(t.Context(), p.request()); !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(err.Error(), "bad config") {
+	if _, err := h.runner().Apply(t.Context(), p.request()); !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(printed(err), "bad config") {
 		t.Errorf("a reload that never works: %v", err)
 	}
 	// The repeated apply replaces nothing, and still owes the reload.

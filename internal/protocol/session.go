@@ -31,6 +31,15 @@ const (
 // MaxFrame bounds one JSON message.
 const MaxFrame = 8 << 20
 
+// A runner may be in the wrong hands. Until control has accepted its hello it
+// can send only small messages, and it never has many streams at once. The
+// runner end trusts control, which opens a stream for each connection of a browser.
+const (
+	helloFrame     = 64 << 10
+	controlStreams = 32
+	runnerStreams  = 1 << 14
+)
+
 type request struct {
 	Method string          `json:"method"`
 	Body   json.RawMessage `json:"body,omitempty"`
@@ -42,13 +51,21 @@ type reply struct {
 }
 
 // Session is one multiplexed connection. Both ends can call the other.
-type Session struct{ mux *yamux.Session }
+type Session struct {
+	mux     *yamux.Session
+	request atomic.Uint32 // the largest request it accepts
+	streams chan struct{} // a slot for each stream it serves
+}
 
 // Client wraps the control end of a connection, Server the runner end.
-func Client(conn net.Conn) *Session { return newSession(conn, yamux.Client) }
-func Server(conn net.Conn) *Session { return newSession(conn, yamux.Server) }
+func Client(conn net.Conn) *Session {
+	return newSession(conn, yamux.Client, helloFrame, controlStreams)
+}
+func Server(conn net.Conn) *Session {
+	return newSession(conn, yamux.Server, MaxFrame, runnerStreams)
+}
 
-func newSession(conn net.Conn, wrap func(io.ReadWriteCloser, *yamux.Config) (*yamux.Session, error)) *Session {
+func newSession(conn net.Conn, wrap func(io.ReadWriteCloser, *yamux.Config) (*yamux.Session, error), request uint32, streams int) *Session {
 	cfg := yamux.DefaultConfig()
 	cfg.KeepAliveInterval = 10 * time.Second
 	cfg.ConnectionWriteTimeout = 20 * time.Second
@@ -61,7 +78,9 @@ func newSession(conn net.Conn, wrap func(io.ReadWriteCloser, *yamux.Config) (*ya
 	if err != nil {
 		panic(err) // only an invalid configuration, which is the constant one above
 	}
-	return &Session{mux}
+	s := &Session{mux: mux, streams: make(chan struct{}, streams)}
+	s.request.Store(request)
+	return s
 }
 
 type debugLogger struct{}
@@ -111,6 +130,11 @@ func (s *Session) exchange(ctx context.Context, method string, in any) (*Conn, j
 	if err != nil {
 		return nil, nil, core.Wrap(core.ReasonInternal, err, "encode %s", method)
 	}
+	// Checked here, because the caller of a lost connection tries again.
+	message, err := frame(request{method, body})
+	if err != nil {
+		return nil, nil, core.Wrap(core.ReasonInternal, err, "send %s", method)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, lost(err)
 	}
@@ -119,13 +143,13 @@ func (s *Session) exchange(ctx context.Context, method string, in any) (*Conn, j
 		return nil, nil, lost(err)
 	}
 	stop := context.AfterFunc(ctx, func() { c.Close() })
-	if err := writeFrame(c, request{method, body}); err != nil {
+	if _, err := c.Write(message); err != nil {
 		stop()
 		c.Close()
 		return nil, nil, lost(err)
 	}
 	var r reply
-	err = readFrame(c, &r)
+	err = readFrame(c, &r, MaxFrame)
 	if !stop() && err == nil {
 		err = ctx.Err()
 	}
@@ -225,15 +249,25 @@ func (s *Session) Serve(ctx context.Context, handlers map[string]Handler) error 
 			}
 			return err
 		}
-		wg.Go(func() { serveStream(ctx, &Conn{Stream: st}, handlers) })
+		select {
+		case s.streams <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.Done():
+			return net.ErrClosed
+		}
+		wg.Go(func() {
+			defer func() { <-s.streams }()
+			s.serveStream(ctx, &Conn{Stream: st}, handlers)
+		})
 	}
 }
 
-func serveStream(ctx context.Context, c *Conn, handlers map[string]Handler) {
+func (s *Session) serveStream(ctx context.Context, c *Conn, handlers map[string]Handler) {
 	defer c.CloseWrite()
 	c.SetReadDeadline(time.Now().Add(time.Minute))
 	var req request
-	if err := readFrame(c, &req); err != nil {
+	if err := readFrame(c, &req, s.request.Load()); err != nil {
 		return
 	}
 	c.SetReadDeadline(time.Time{})
@@ -258,12 +292,19 @@ func serveStream(ctx context.Context, c *Conn, handlers map[string]Handler) {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		// The caller sends nothing after its request, so a finished read means it is gone.
+		gone := make(chan struct{})
 		go func() {
+			defer close(gone)
 			io.Copy(io.Discard, c)
 			cancel()
 		}()
 		out, err := h.unary(ctx, req.Body)
+		if err == nil && req.Method == MethodHello {
+			s.request.Store(MaxFrame)
+		}
 		writeReply(c, out, err)
+		c.CloseWrite()
+		<-gone // until then the stream counts
 	}
 }
 
@@ -295,30 +336,43 @@ func wireError(err error) *core.Error {
 	return &c
 }
 
-func writeFrame(w io.Writer, v any) error {
+// frame encodes one message with its length in front.
+func frame(v any) ([]byte, error) {
 	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > MaxFrame {
+		return nil, fmt.Errorf("a message of %d bytes is over the limit of %d", len(raw), MaxFrame)
+	}
+	return append(binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(raw)), uint32(len(raw))), raw...), nil
+}
+
+func writeFrame(w io.Writer, v any) error {
+	message, err := frame(v)
 	if err != nil {
 		return err
 	}
-	if len(raw) > MaxFrame {
-		return fmt.Errorf("a message of %d bytes is over the limit of %d", len(raw), MaxFrame)
-	}
-	_, err = w.Write(append(binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(raw)), uint32(len(raw))), raw...))
+	_, err = w.Write(message)
 	return err
 }
 
-func readFrame(r io.Reader, v any) error {
+func readFrame(r io.Reader, v any, limit uint32) error {
 	var size [4]byte
 	if _, err := io.ReadFull(r, size[:]); err != nil {
 		return err
 	}
 	n := binary.BigEndian.Uint32(size[:])
-	if n > MaxFrame {
-		return fmt.Errorf("a message of %d bytes is over the limit of %d", n, MaxFrame)
+	if n > limit {
+		return fmt.Errorf("a message of %d bytes is over the limit of %d", n, limit)
 	}
-	raw := make([]byte, n)
-	if _, err := io.ReadFull(r, raw); err != nil {
+	// The buffer grows with what arrives: a length alone reserves nothing.
+	raw, err := io.ReadAll(io.LimitReader(r, int64(n)))
+	if err != nil {
 		return err
+	}
+	if len(raw) < int(n) {
+		return io.ErrUnexpectedEOF
 	}
 	return json.Unmarshal(raw, v)
 }

@@ -2,17 +2,21 @@ package protocol_test
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"bento/internal/core"
 	"bento/internal/protocol"
+	"bento/internal/protocol/internal/yamux"
 )
 
 type echoed struct{ Text string }
@@ -63,6 +67,109 @@ func TestCall(t *testing.T) {
 			t.Errorf("%s: %v, want reason %s", method, err, reason)
 		}
 	}
+
+	// A message that is too large is not a lost connection, or the caller would
+	// repeat it for ever.
+	if err := client.Call(t.Context(), "echo", echoed{strings.Repeat("\x01", protocol.MaxFrame/6)}, &got); !core.IsReason(err, core.ReasonInternal) {
+		t.Errorf("a request over the limit: %v", err)
+	}
+	if err := client.Call(t.Context(), "echo", echoed{"still here"}, &got); err != nil || got.Text != "still here" {
+		t.Errorf("after it: %v %v", got, err)
+	}
+}
+
+// control serves handlers at the control end and returns the runner end.
+func control(ctx context.Context, wg *sync.WaitGroup, handlers map[string]protocol.Handler) net.Conn {
+	a, b := net.Pipe()
+	s := protocol.Client(b)
+	wg.Go(func() { s.Serve(ctx, handlers) })
+	return a
+}
+
+// A runner may be in the wrong hands, and a frame is announced before it is sent.
+func TestAnnouncedFramesCostNothing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	conn := control(ctx, &wg, map[string]protocol.Handler{
+		protocol.MethodHello: protocol.Unary(func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil }),
+	})
+	mux, err := yamux.Server(conn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mux.Close()
+	send := func(size uint32, body string) *yamux.Stream {
+		s, err := mux.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Write(append(binary.BigEndian.AppendUint32(nil, size), body...)); err != nil {
+			t.Fatal(err)
+		}
+		s.SetReadDeadline(time.Now().Add(5 * time.Second))
+		return s
+	}
+	hello := func() {
+		const text = `{"method":"hello","body":{}}`
+		s := send(uint32(len(text)), text)
+		defer s.Close()
+		if n, err := io.ReadFull(s, make([]byte, 4)); err != nil {
+			t.Fatalf("hello got %d bytes: %v", n, err)
+		}
+	}
+
+	if _, err := io.ReadAll(send(protocol.MaxFrame, "{")); err != nil {
+		t.Errorf("a large frame before the hello was not refused: %v", err)
+	}
+	hello()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range 20 {
+		send(protocol.MaxFrame, "{")
+	}
+	hello() // the streams before it were accepted
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; used > protocol.MaxFrame {
+		t.Errorf("20 frames that never came cost %d MiB", used>>20)
+	}
+}
+
+func TestStreamsAreLimited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var wg sync.WaitGroup
+		release := make(chan struct{})
+		var running, done atomic.Int32
+		runner := protocol.Server(control(ctx, &wg, map[string]protocol.Handler{
+			"wait": protocol.Unary(func(context.Context, struct{}) (struct{}, error) {
+				running.Add(1)
+				<-release
+				return struct{}{}, nil
+			}),
+		}))
+		for range 100 {
+			wg.Go(func() {
+				if err := runner.Call(ctx, "wait", struct{}{}, nil); err != nil {
+					t.Error(err)
+				}
+				done.Add(1)
+			})
+		}
+		synctest.Wait()
+		if n := running.Load(); n == 0 || n > 40 {
+			t.Errorf("%d calls of one runner run at once", n)
+		}
+		close(release)
+		synctest.Wait()
+		if n := done.Load(); n != 100 {
+			t.Errorf("%d of 100 calls were answered", n)
+		}
+		runner.Close()
+		cancel()
+		wg.Wait()
+	})
 }
 
 func TestCallEndsWithItsContext(t *testing.T) {

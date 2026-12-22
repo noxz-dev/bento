@@ -92,7 +92,11 @@ func noRoutes(context.Context) ([]netip.Prefix, error) { return nil, nil }
 // connect runs a runner on a fake docker and returns control's view of it.
 func connect(t *testing.T, opts runner.Options) core.Runner {
 	t.Helper()
-	a := newArchive()
+	return connectTo(t, newArchive(), opts)
+}
+
+func connectTo(t *testing.T, a *archive, opts runner.Options) core.Runner {
+	t.Helper()
 	p := pool.New(nil, a, protocol.DevVersion, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
@@ -285,11 +289,14 @@ func TestApplyRefuses(t *testing.T) {
 		{"what compose refuses", "env-up-k3f9q2", string(compose("a")), nil, ok, core.ReasonApplyFailed, "bad token [redacted]"},
 	} {
 		_, err := r.Apply(t.Context(), core.ApplyRequest{Project: core.Project{Name: tc.project, Compose: []byte(tc.compose)}, Services: tc.services, Values: tc.values})
-		if !core.IsReason(err, tc.reason) || !strings.Contains(err.Error(), tc.says) {
+		if !core.IsReason(err, tc.reason) || !strings.Contains(err.Error()+printed(err), tc.says) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
-		if err != nil && strings.Contains(err.Error(), "Creating") {
-			t.Errorf("%s: progress lines are in the error: %v", tc.name, err)
+		if strings.Contains(printed(err), "Creating") {
+			t.Errorf("%s: progress lines are in the error: %q", tc.name, printed(err))
+		}
+		if err != nil && strings.Contains(err.Error(), "bad token") {
+			t.Errorf("%s: what a program printed is in Bento's own words: %v", tc.name, err)
 		}
 	}
 	if err := r.Remove(t.Context(), "shop"); !core.IsReason(err, core.ReasonInvalidRequest) {
