@@ -175,7 +175,7 @@ func (p *pass) report(pl *pull, st *core.Status) (r core.PRReport, ok bool) {
 			}
 		}
 	case g == nil:
-		if pl.State != core.PROpen || pl.rec.LastReport == "" {
+		if pl.State != core.PROpen || !reported(pl) {
 			return r, false // bento never wrote here, so it stays silent
 		}
 		r.State, r.Summary = core.StatusSucceeded, "No environment"
@@ -214,6 +214,13 @@ func (p *pass) report(pl *pull, st *core.Status) (r core.PRReport, ok bool) {
 	r.Comment = reportText(b.String())
 	r.Summary = oneLine(r.Summary)
 	return r, true
+}
+
+// reported tells whether bento wrote a report on the pull request. A store
+// that was lost or restored may be younger than a report, so the comments
+// count as well whenever the pass has read them.
+func reported(pl *pull) bool {
+	return pl.rec.LastReport != "" || slices.ContainsFunc(pl.comments, func(c core.PRComment) bool { return lastLine(c.Text) == reportSignature })
 }
 
 // results is a line about the newest run of every on-demand job.

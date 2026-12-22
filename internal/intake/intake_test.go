@@ -1634,6 +1634,31 @@ func TestReportsAreWrittenAgainAfterARestore(t *testing.T) {
 	})
 }
 
+// The new store does not know that bento wrote on the pull request. The pull
+// request itself does.
+func TestAReportIsTakenBackAfterTheStoreWasLost(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		api := w.open("api", "a", "[env:x]", anna)
+		quiet := w.open("web", "b", "Web", ben)
+		w.poll()
+		w.says("the comment", w.report(api), "`x`")
+		w.retitle(api, "Api")
+		w.newStore()
+		w.poll()
+		statuses := w.pr(api).Statuses
+		if last := statuses[len(statuses)-1]; last.Description != "No environment" {
+			t.Errorf("the pull request is in no environment, and its status says %q", last.Description)
+		}
+		w.says("the comment", w.report(api), "in no environment")
+		if w.report(quiet) != "" || w.state(quiet) != "" {
+			t.Error("bento wrote on a pull request that never asked for anything")
+		}
+		if w.poll(); len(w.pr(api).Statuses) != len(statuses) {
+			t.Error("an unchanged report was posted again")
+		}
+	})
+}
+
 // ---- the loop ----------------------------------------------------------------------------------
 
 func TestLoop(t *testing.T) {

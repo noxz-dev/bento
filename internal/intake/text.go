@@ -27,9 +27,13 @@ func reportText(text string) string { return text + "\n\n" + reportSignature }
 // own recognises bento's comments by their last line, not by their author:
 // the owner of the token may use commands too.
 func own(text string) bool {
-	text = strings.TrimSpace(text)
-	last := strings.TrimSpace(text[strings.LastIndex(text, "\n")+1:])
+	last := lastLine(text)
 	return last == signature || last == reportSignature
+}
+
+func lastLine(text string) string {
+	text = strings.TrimSpace(text)
+	return strings.TrimSpace(text[strings.LastIndex(text, "\n")+1:])
 }
 
 var unsafeRE = regexp.MustCompile("[`|\r\n]+")
