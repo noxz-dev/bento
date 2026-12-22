@@ -15,6 +15,7 @@ import (
 
 	"bento/internal/config"
 	"bento/internal/core"
+	"bento/internal/hygiene"
 	"bento/internal/intake"
 	"bento/internal/provider/azuredevops"
 	"bento/internal/provider/fakehost"
@@ -1594,6 +1595,41 @@ func TestReports(t *testing.T) {
 		w.poll()
 		if counts() != before+2 || w.state(api) != "pending" {
 			t.Errorf("%d new statuses, state %s", counts()-before, w.state(api))
+		}
+	})
+}
+
+// The store came back from a snapshot that is older than the last report. The
+// report on the Git host is wrong then, and the stored hash says it is right.
+func TestReportsAreWrittenAgainAfterARestore(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		api := w.open("api", "a", "[env:x]", anna)
+		quiet := w.open("web", "b", "Web", ben)
+		w.poll()
+		copied := filepath.Join(t.TempDir(), "snapshot.db")
+		w.check(w.st.Backup(w.ctx, copied))
+		w.change("x", func(e *core.Environment) { e.State = core.StateDegraded })
+		if w.poll(); w.state(api) != "failed" {
+			t.Fatalf("the state is %q", w.state(api))
+		}
+
+		w.st.Close()
+		st, err := store.Open(copied)
+		w.check(err)
+		w.st, w.ctl = st, &control{st: st}
+		w.check(hygiene.MarkRestored(w.ctx, w.st))
+		w.restart()
+		w.change("x", func(e *core.Environment) { e.State = core.StateReady })
+		if w.poll(); w.state(api) != "succeeded" {
+			t.Errorf("the environment is ready, and the pull request says %q", w.state(api))
+		}
+		w.says("the comment", w.report(api), "**ready**")
+		if w.report(quiet) != "" || w.state(quiet) != "" {
+			t.Error("bento wrote on a pull request that never asked for anything")
+		}
+		before := len(w.pr(api).Statuses)
+		if w.poll(); len(w.pr(api).Statuses) != before {
+			t.Error("an unchanged report was posted again")
 		}
 	})
 }

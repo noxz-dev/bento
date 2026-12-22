@@ -33,6 +33,9 @@ const (
 	sweepLimit = 3
 
 	sweepKey = "sweep"
+
+	// reportUnknown stands for the hash of a report and equals none.
+	reportUnknown = "unknown"
 )
 
 type sweepState struct {
@@ -78,6 +81,8 @@ type orphan struct {
 //   - Every living environment is applied once more, because its data may have
 //     been reset, moved or dropped since, and its passwords replaced. Data that
 //     exists is kept; see run.bring in package reconciler.
+//   - Every report on a pull request is written once more, because the Git host
+//     may show a newer one that is wrong now.
 func MarkRestored(ctx context.Context, s core.Store) error {
 	st, _, err := load[sweepState](ctx, s, sweepKey)
 	if err != nil {
@@ -104,6 +109,18 @@ func MarkRestored(ctx context.Context, s core.Store) error {
 			return nil, []core.Event{{Type: "action", Actor: actor, State: e.State, Revision: e.Revision, Message: "The control service was restored from a snapshot; the environment is checked against it"}}, nil
 		})
 		if err != nil {
+			return err
+		}
+	}
+	records, err := s.PRRecords(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		if r.LastReport == "" {
+			continue // bento never wrote there and stays silent
+		}
+		if _, err := s.UpdatePRRecord(ctx, r.PRKey, func(r *core.PRRecord) { r.LastReport = reportUnknown }); err != nil {
 			return err
 		}
 	}
