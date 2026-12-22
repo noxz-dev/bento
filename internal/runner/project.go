@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -28,6 +29,7 @@ type record struct {
 	EnvName  string                       `json:"env_name"`
 	Revision int                          `json:"revision"` // of the last apply
 	Services map[string]core.ProjectEntry `json:"services"`
+	Subnets  map[string]netip.Prefix      `json:"subnets,omitempty"` // by network
 	// Sensitive names the variables whose values are redacted, never the values.
 	Sensitive map[string][]string `json:"sensitive"`
 }
@@ -36,6 +38,8 @@ type record struct {
 type composeFile struct {
 	raw      []byte
 	services map[string]composeService
+	networks []string
+	volumes  []string
 }
 
 type composeService struct {
@@ -43,6 +47,7 @@ type composeService struct {
 	job    bool
 	labels map[string]string
 	vars   []string // host-side variables it refers to
+	report string   // name of the volume at reportDir
 }
 
 // variableRE also matches $$, which Compose turns into a plain $.
@@ -54,16 +59,22 @@ func parseCompose(raw []byte) (composeFile, error) {
 	}
 	var doc struct {
 		Services map[string]yaml.Node `yaml:"services"`
+		Networks map[string]yaml.Node `yaml:"networks"`
+		Volumes  map[string]yaml.Node `yaml:"volumes"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return invalid(err)
 	}
-	f := composeFile{raw: raw, services: map[string]composeService{}}
+	f := composeFile{
+		raw: raw, services: map[string]composeService{},
+		networks: slices.Sorted(maps.Keys(doc.Networks)), volumes: slices.Sorted(maps.Keys(doc.Volumes)),
+	}
 	for name, node := range doc.Services {
 		var s struct {
 			Image    string            `yaml:"image"`
 			Profiles []string          `yaml:"profiles"`
 			Labels   map[string]string `yaml:"labels"`
+			Volumes  []yaml.Node       `yaml:"volumes"`
 		}
 		if err := node.Decode(&s); err != nil {
 			return invalid(fmt.Errorf("service %s: %w", name, err))
@@ -73,6 +84,12 @@ func parseCompose(raw []byte) (composeFile, error) {
 			return invalid(err)
 		}
 		cs := composeService{image: s.Image, job: len(s.Profiles) > 0, labels: s.Labels}
+		for _, node := range s.Volumes {
+			var v struct{ Type, Source, Target string }
+			if node.Kind == yaml.MappingNode && node.Decode(&v) == nil && v.Type == "volume" && v.Target == reportDir {
+				cs.report = v.Source
+			}
+		}
 		for _, m := range variableRE.FindAllStringSubmatch(string(text), -1) {
 			if m[1] != "" && !slices.Contains(cs.vars, m[1]) {
 				cs.vars = append(cs.vars, m[1])
@@ -140,6 +157,8 @@ func environ(values core.Values) []string {
 // projects keeps the records and directories of all projects on the host.
 type projects struct {
 	dir     string
+	host    core.HostID
+	prefix  string
 	runtime string // sandbox runtime for every container but the gate
 
 	mu      sync.Mutex
@@ -200,7 +219,7 @@ func (p *projects) save(project core.Project, file composeFile, fileName string,
 	}
 	r := record{
 		Name: project.Name, Env: project.Env, EnvName: project.EnvName, Revision: project.Revision,
-		Services: map[string]core.ProjectEntry{}, Sensitive: map[string][]string{},
+		Services: map[string]core.ProjectEntry{}, Subnets: old.Subnets, Sensitive: map[string][]string{},
 	}
 	if !applied {
 		r.Revision = old.Revision
@@ -225,46 +244,88 @@ func (p *projects) save(project core.Project, file composeFile, fileName string,
 		slices.Sort(names)
 		r.Sensitive[service] = names
 	}
-	raw, err := json.Marshal(r)
-	if err != nil {
-		return r, err
-	}
 	if err := os.MkdirAll(filepath.Join(p.dir, r.Name), 0o700); err != nil {
 		return r, err
 	}
 	if err := writeFile(p.path(r.Name, fileName), file.raw); err != nil {
 		return r, err
 	}
-	if p.runtime != "" {
-		if err := writeFile(p.path(r.Name, runtimeName(fileName)), p.runtimeOverride(file)); err != nil {
-			return r, err
-		}
-	}
-	if err := writeFile(p.path(r.Name, "project.json"), raw); err != nil {
+	if err := writeFile(p.path(r.Name, hostName(fileName)), p.hostPart(file)); err != nil {
 		return r, err
 	}
-	p.records[r.Name] = r
-	return r, nil
+	return r, p.store(r)
 }
 
-func runtimeName(file string) string { return strings.TrimSuffix(file, ".yaml") + ".runtime.yaml" }
+// store needs p.mu.
+func (p *projects) store(r record) error {
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if err := writeFile(p.path(r.Name, "project.json"), raw); err != nil {
+		return err
+	}
+	p.records[r.Name] = r
+	return nil
+}
 
-func (p *projects) runtimeOverride(file composeFile) []byte {
-	services := map[string]map[string]string{}
-	for name := range file.services {
-		if name != core.GateService {
-			services[name] = map[string]string{"runtime": p.runtime}
+type object = map[string]any
+
+// setSubnets fixes the addresses of the project's networks in a Compose file
+// that is passed after the project's own.
+func (p *projects) setSubnets(name string, subnets map[string]netip.Prefix) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r, ok := p.records[name]
+	if !ok {
+		return fmt.Errorf("project %s is not stored", name)
+	}
+	list := object{}
+	for network, subnet := range subnets {
+		list[network] = object{
+			"labels": object{labelHost: string(p.host)},
+			"ipam":   object{"config": []object{{"subnet": subnet.String()}}},
 		}
 	}
-	raw, _ := yaml.Marshal(map[string]any{"services": services})
+	raw, err := yaml.Marshal(object{"networks": list})
+	if err != nil {
+		return err
+	}
+	if err := writeFile(p.path(name, networksName), raw); err != nil {
+		return err
+	}
+	r.Subnets = subnets
+	return p.store(r)
+}
+
+const networksName = "networks.yaml"
+
+func hostName(file string) string { return strings.TrimSuffix(file, ".yaml") + ".host.yaml" }
+
+// hostPart is the Compose file with what this host adds to the services: its
+// mark, by which it finds them again, and the sandbox runtime.
+func (p *projects) hostPart(file composeFile) []byte {
+	services, volumes := object{}, object{}
+	for name := range file.services {
+		s := object{"labels": object{labelHost: string(p.host)}}
+		if p.runtime != "" && name != core.GateService {
+			s["runtime"] = p.runtime
+		}
+		services[name] = s
+	}
+	for _, name := range file.volumes {
+		// Without the host: Compose offers to replace a volume whose labels changed.
+		volumes[name] = object{"labels": object{labelPrefix: p.prefix}}
+	}
+	raw, _ := yaml.Marshal(object{"services": services, "volumes": volumes})
 	return raw
 }
 
 // compose builds a docker compose command for a stored file.
 func (p *projects) compose(name, file string, args ...string) []string {
-	base := []string{"compose", "--project-name", name, "--progress", "plain", "--file", p.path(name, file)}
-	if p.runtime != "" {
-		base = append(base, "--file", p.path(name, runtimeName(file)))
+	base := []string{"compose", "--project-name", name, "--progress", "plain", "--file", p.path(name, file), "--file", p.path(name, hostName(file))}
+	if r, _ := p.get(name); len(r.Subnets) > 0 {
+		base = append(base, "--file", p.path(name, networksName))
 	}
 	return append(base, args...)
 }

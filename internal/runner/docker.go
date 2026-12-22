@@ -139,16 +139,19 @@ type container struct {
 
 const (
 	labelPrefix    = "bento.prefix"
+	labelHost      = "bento.host" // the runner that applied it; several can share one daemon
 	labelEnv       = "bento.env"
 	labelComponent = "bento.component"
 	labelCommit    = "bento.commit"
 	labelRun       = "bento.run"      // job containers: JobRequest.RunID
 	labelTimeout   = "bento.timeout"  // job containers: seconds
 	labelRevision  = "bento.revision" // job containers only; on a service it would recreate it with each revision
-	labelPrecheck  = "bento.precheck"
+	labelHelper    = "bento.helper"   // throwaway containers, which are not reported
 
 	labelProject = "com.docker.compose.project"
 	labelService = "com.docker.compose.service"
+	labelNetwork = "com.docker.compose.network"
+	labelVolume  = "com.docker.compose.volume"
 	labelHash    = "com.docker.compose.config-hash"
 	labelOneoff  = "com.docker.compose.oneoff"
 	labelImage   = "com.docker.compose.image"

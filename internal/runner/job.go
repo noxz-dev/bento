@@ -187,6 +187,12 @@ func (r *runner) launch(ctx context.Context, req core.JobRequest) (container, er
 		return container{}, err
 	}
 	defer release()
+	if err := r.address(ctx, name, file.networks, nil); err != nil {
+		return container{}, err
+	}
+	if err := r.freshReport(ctx, name, req.Component, file); err != nil {
+		return container{}, err
+	}
 	timeout := cmp.Or(req.Timeout.D(), defaultJobTimeout)
 	id, err := r.composeRun(ctx, name, fileName, environ(req.Values),
 		"run", "--detach", "--no-deps", "--no-TTY",
@@ -208,6 +214,55 @@ func (r *runner) launch(ctx context.Context, req core.JobRequest) (container, er
 	slog.Info("job started", "env", req.Project.Env, "revision", req.Project.Revision, "job", req.Component, "run", req.RunID)
 	_, err = r.capture.Track(r.ctx, list[0], req.Project.Revision)
 	return list[0], err
+}
+
+// freshReport creates an empty volume for the job's report that any user may
+// write to. A new volume belongs to root, and a job may run as someone else.
+// Copying into a container that never starts sets the mode without running
+// anything and without more rights for the job.
+func (r *runner) freshReport(ctx context.Context, project, component string, file composeFile) error {
+	service := file.services[component]
+	if service.report == "" {
+		return nil
+	}
+	fail := func(err error) error {
+		e := core.Wrap(core.ReasonApplyFailed, err, "prepare the report directory of %s", component)
+		e.Component = component
+		return e
+	}
+	volume, helper := project+"_"+service.report, project+"-"+component+"-report"
+	for _, old := range [][]string{{"rm", "--force", "--volumes", helper}, {"volume", "rm", volume}} { // left by a crash
+		if _, err := output(ctx, r.docker, old...); err != nil && !missing(err) {
+			return fail(err)
+		}
+	}
+	labels := func(more ...string) (args []string) {
+		for _, l := range append(more, labelProject+"="+project, labelPrefix+"="+r.opts.Prefix) {
+			args = append(args, "--label", l)
+		}
+		return args
+	}
+	if _, err := output(ctx, r.docker, slices.Concat([]string{"volume", "create"}, labels(labelVolume+"="+service.report), []string{volume})...); err != nil {
+		return fail(err)
+	}
+	_, err := output(ctx, r.docker, slices.Concat([]string{"create", "--name", helper, "--pull", "never", "--network", "none", "--volume", volume + ":" + reportDir},
+		labels(labelHost+"="+string(r.opts.HostID), labelOneoff+"=True", labelHelper+"=true"), []string{service.image, "none"})...)
+	if err != nil {
+		return fail(err)
+	}
+	var dir bytes.Buffer
+	t := tar.NewWriter(&dir)
+	if err := errors.Join(t.WriteHeader(&tar.Header{Name: path.Base(reportDir) + "/", Mode: 0o1777, ModTime: time.Now(), Typeflag: tar.TypeDir}), t.Close()); err != nil {
+		return fail(err)
+	}
+	err = r.docker.Run(ctx, Command{Args: []string{"cp", "-", helper + ":" + path.Dir(reportDir)}, Stdin: &dir})
+	if _, rerr := output(context.WithoutCancel(ctx), r.docker, "rm", "--force", "--volumes", helper); err == nil && rerr != nil {
+		err = rerr
+	}
+	if err != nil {
+		return fail(err)
+	}
+	return nil
 }
 
 func lastLine(s string) string { return s[strings.LastIndexByte(s, '\n')+1:] }

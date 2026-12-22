@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,6 +37,10 @@ type Options struct {
 	Registry      config.Registry
 	RegistryToken func() (string, error) // default: Registry's file or variable
 	AlertWebhook  string
+	// NetworkPool is the range project networks get their addresses from, one /26
+	// each. Default DefaultNetworkPool.
+	NetworkPool string
+	HostRoutes  Routes // default: the routing table of this machine
 	// SandboxRuntime runs every container except the gates, e.g. runsc.
 	SandboxRuntime string
 	Insecure       bool // allow a plain http ControlURL
@@ -95,6 +100,12 @@ func (o *Options) defaults() error {
 		reg := o.Registry
 		o.RegistryToken = func() (string, error) { return config.Secret(reg.TokenFile, reg.TokenEnv) }
 	}
+	if o.NetworkPool == "" {
+		o.NetworkPool = DefaultNetworkPool
+	}
+	if o.HostRoutes == nil {
+		o.HostRoutes = hostRoutes
+	}
 	if o.Alive == nil {
 		o.Alive = func() {}
 	}
@@ -131,6 +142,7 @@ type runner struct {
 	secrets  *secrets
 	capture  *capture
 	locks    keyLocks
+	subnets  *subnets
 	images   images
 	jobs     jobs
 	observer *observer
@@ -142,6 +154,10 @@ func Run(ctx context.Context, opts Options) error {
 	if err := opts.defaults(); err != nil {
 		return err
 	}
+	pool, err := parsePool(opts.NetworkPool)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
 		return err
 	}
@@ -151,7 +167,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	defer unlock()
 	if !opts.SkipChecks {
-		if err := failedCheck(Check(ctx, opts.Docker, CheckOptions{})); err != nil {
+		if err := failedCheck(Check(ctx, opts.Docker, CheckOptions{NetworkPool: opts.NetworkPool, HostRoutes: opts.HostRoutes})); err != nil {
 			return err
 		}
 	}
@@ -161,7 +177,8 @@ func Run(ctx context.Context, opts Options) error {
 	defer cancel()
 
 	r := &runner{opts: opts, docker: opts.Docker, ctx: ctx, wg: &wg, started: time.Now()}
-	r.projects = &projects{dir: filepath.Join(opts.DataDir, "projects"), runtime: opts.SandboxRuntime}
+	r.projects = &projects{dir: filepath.Join(opts.DataDir, "projects"), host: opts.HostID, prefix: opts.Prefix, runtime: opts.SandboxRuntime}
+	r.subnets = &subnets{docker: opts.Docker, pool: pool, routes: opts.HostRoutes}
 	r.secrets = &secrets{build: opts.NewRedactor, projects: map[string]*projectSecrets{}}
 	r.images = images{docker: opts.Docker, registry: opts.Registry, token: opts.RegistryToken, version: opts.Version, gateBinary: opts.GateBinary}
 	r.jobs = jobs{dir: filepath.Join(opts.DataDir, "jobs"), active: map[string]*job{}}
@@ -200,7 +217,7 @@ func Run(ctx context.Context, opts Options) error {
 // recover picks up what was running before this process started: secret
 // values come back first, so that no log line is stored without them.
 func (r *runner) recover(ctx context.Context) error {
-	list, err := containers(ctx, r.docker, labelPrefix+"="+r.opts.Prefix)
+	list, err := r.ownContainers(ctx)
 	if err != nil {
 		return err
 	}
@@ -216,6 +233,16 @@ func (r *runner) recover(ctx context.Context) error {
 	return r.refresh(ctx)
 }
 
+// ownContainers lists what this runner applied. Other runners on the same
+// daemon answer for theirs.
+func (r *runner) ownContainers(ctx context.Context, labels ...string) ([]container, error) {
+	return containers(ctx, r.docker, slices.Concat([]string{labelPrefix + "=" + r.opts.Prefix, labelHost + "=" + string(r.opts.HostID)}, labels)...)
+}
+
+func (r *runner) own(c container) bool {
+	return c.label(labelPrefix) == r.opts.Prefix && c.label(labelHost) == string(r.opts.HostID)
+}
+
 // lockDir keeps a second runner away from the same data directory.
 func lockDir(dir string) (func(), error) {
 	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
@@ -226,7 +253,12 @@ func lockDir(dir string) (func(), error) {
 		f.Close()
 		return nil, fmt.Errorf("another runner uses %s: %w", dir, err)
 	}
-	return func() { f.Close() }, nil
+	return func() {
+		// Closing is not enough: a process that another goroutine is starting may
+		// hold a copy of the file for a moment.
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+	}, nil
 }
 
 // keyLocks serialises work per name.

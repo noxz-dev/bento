@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
-	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +31,18 @@ import (
 
 func TestMain(m *testing.M) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
-	os.Exit(m.Run())
+	code := m.Run()
+	if gateDir != "" {
+		// Two runners that built the same tag leave one image without a name.
+		if raw, err := os.ReadFile(filepath.Join(gateDir, "gate")); err == nil {
+			ids, _ := docker("image", "ls", "-q", "--no-trunc", "--filter", "dangling=true", "--filter", fmt.Sprintf("label=bento.sha256=%x", sha256.Sum256(raw)))
+			for _, id := range strings.Fields(ids) {
+				docker("image", "rm", id)
+			}
+		}
+		os.RemoveAll(gateDir)
+	}
+	os.Exit(code)
 }
 
 func newRedactor(values []string) runner.Redactor { return secret.NewRedactor(values) }
@@ -136,16 +148,17 @@ func mustDocker(t *testing.T, args ...string) string {
 	return out
 }
 
+var gateDir string
+
 var gateBinary = sync.OnceValues(func() (string, error) {
 	arch, err := docker("version", "--format", "{{.Server.Arch}}")
 	if err != nil {
 		return "", err
 	}
-	dir, err := os.MkdirTemp("", "bento-gate-test-*")
-	if err != nil {
+	if gateDir, err = os.MkdirTemp("", "bento-gate-test-*"); err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, "gate")
+	path := filepath.Join(gateDir, "gate")
 	cmd := exec.Command("go", "build", "-o", path, "./testdata/gate")
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -154,7 +167,7 @@ var gateBinary = sync.OnceValues(func() (string, error) {
 	return path, nil
 })
 
-func newHost(t *testing.T) *host {
+func newHost(t *testing.T, change ...func(*runner.Options)) *host {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("needs docker")
@@ -167,6 +180,7 @@ func newHost(t *testing.T) *host {
 			t.Skipf("image %s is not on this machine, and tests do not pull", image)
 		}
 	}
+	t.Parallel() // each test has a prefix of its own
 	binary, err := gateBinary()
 	if err != nil {
 		t.Fatal(err)
@@ -175,6 +189,9 @@ func newHost(t *testing.T) *host {
 	h.opts = runner.Options{
 		DataDir: t.TempDir(), HostID: "h1", Version: "test-" + h.prefix, Prefix: h.prefix,
 		NewRedactor: newRedactor, GateBinary: binary, SkipChecks: true,
+	}
+	for _, c := range change {
+		c(&h.opts)
 	}
 	h.pool = pool.New(nil, h.archive, protocol.DevVersion, nil)
 	h.start()
@@ -191,11 +208,17 @@ func (h *host) start() {
 		serving.Go(func() { h.pool.Serve(ctx, h.opts.HostID, kind, b) })
 		return a, nil
 	}
-	done := make(chan error, 1)
-	go func() { done <- runner.Run(ctx, h.opts) }()
 	h.archive.mu.Lock()
 	seen := len(h.archive.hosts)
 	h.archive.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		err := runner.Run(ctx, h.opts)
+		if ctx.Err() == nil {
+			h.t.Errorf("the runner ended: %v", err)
+		}
+		done <- err
+	}()
 	h.stop = sync.OnceFunc(func() {
 		cancel()
 		select {
@@ -206,6 +229,17 @@ func (h *host) start() {
 		serving.Wait()
 	})
 	h.archive.eventually(h.t, "the runner to connect", func() bool { return len(h.archive.hosts) > seen })
+}
+
+// second is another runner on the same daemon, of the same installation.
+func (h *host) second(id core.HostID) *host {
+	h.t.Helper()
+	o := &host{t: h.t, prefix: h.prefix, archive: newArchive(), opts: h.opts}
+	o.opts.HostID, o.opts.DataDir = id, h.t.TempDir()
+	o.pool = pool.New(nil, o.archive, protocol.DevVersion, nil)
+	o.start()
+	h.t.Cleanup(func() { o.stop() })
+	return o
 }
 
 // cleanup removes what this test created, found by its random prefix.
@@ -230,7 +264,7 @@ func (h *host) cleanup() {
 
 func (h *host) runner() core.Runner {
 	h.t.Helper()
-	r, ok := h.pool.Runner("h1")
+	r, ok := h.pool.Runner(h.opts.HostID)
 	if !ok {
 		h.t.Fatal("the runner is not connected")
 	}
@@ -239,24 +273,20 @@ func (h *host) runner() core.Runner {
 
 type m = map[string]any
 
-// project renders a project the way the renderer does, on subnets of its own
-// so that the machine's address pools are not touched.
+// project writes a project the way the renderer does.
 type project struct {
 	core.Project
 	values   core.Values
 	services m
 	volumes  m
-	subnet   int64
+	networks m
 }
 
 func (h *host) project(name string, env core.EnvID) *project {
-	n, err := rand.Int(rand.Reader, big.NewInt(8192))
-	if err != nil {
-		h.t.Fatal(err)
-	}
 	return &project{
 		Project: core.Project{Name: h.prefix + "-" + name + "-" + string(env), Env: env, EnvName: name, Revision: 1},
-		values:  core.Values{}, services: m{}, volumes: m{}, subnet: n.Int64(),
+		values:  core.Values{}, services: m{}, volumes: m{},
+		networks: m{"inside": m{"internal": true, "driver_opts": m{"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}}, "outside": m{}},
 	}
 }
 
@@ -291,17 +321,7 @@ func (p *project) gate(prefix string, cfg gate.Config) {
 }
 
 func (p *project) request() core.ApplyRequest {
-	subnet := func(i int64) m {
-		n := p.subnet*2 + i
-		return m{"config": []m{{"subnet": fmt.Sprintf("10.%d.%d.%d/28", 208+n/4096, n/16%256, n%16*16)}}}
-	}
-	raw, err := json.Marshal(m{
-		"name": p.Name, "services": p.services, "volumes": p.volumes,
-		"networks": m{
-			"inside":  m{"internal": true, "driver_opts": m{"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}, "ipam": subnet(0)},
-			"outside": m{"ipam": subnet(1)},
-		},
-	})
+	raw, err := json.Marshal(m{"name": p.Name, "services": p.services, "volumes": p.volumes, "networks": p.networks})
 	if err != nil {
 		panic(err)
 	}
@@ -316,6 +336,18 @@ func (h *host) apply(p *project) core.ApplyResult {
 		h.t.Fatalf("apply: %v", err)
 	}
 	return res
+}
+
+// subnets are the address ranges of the project's networks as Docker has them.
+func (p *project) subnets(t *testing.T) map[string]netip.Prefix {
+	t.Helper()
+	out := map[string]netip.Prefix{}
+	ids := strings.Fields(mustDocker(t, "network", "ls", "-q", "--filter", "label=com.docker.compose.project="+p.Name))
+	for _, id := range ids {
+		name, subnet, _ := strings.Cut(mustDocker(t, "network", "inspect", id, "--format", `{{index .Labels "com.docker.compose.network"}} {{(index .IPAM.Config 0).Subnet}}`), " ")
+		out[name] = netip.MustParsePrefix(subnet)
+	}
+	return out
 }
 
 func (p *project) container(service string) string { return p.Name + "-" + service + "-1" }
@@ -342,6 +374,7 @@ func TestSandbox(t *testing.T) {
 		web.Health = &core.Health{HTTP: "/", Port: 3000, Timeout: core.Duration(30 * time.Second)}
 		p.add(h.prefix, "box", shell("sleep 1000"), nil)
 		p.gate(h.prefix, gate.Config{Env: name, Ingress: []gate.Target{{Service: "web", Port: 3000}, {Service: "box", Port: 9}},
+			Egress:   []gate.Allow{{Host: "host.docker.internal", Port: port, Private: true}},
 			Forwards: []gate.Forward{{Name: "server", Port: 7000, Upstream: fmt.Sprint("host.docker.internal:", port), Private: true}}})
 		return p
 	}
@@ -356,12 +389,7 @@ func TestSandbox(t *testing.T) {
 	}
 	hostIP := mustDocker(t, "run", "--rm", "--label", "bento.prefix="+h.prefix, "--add-host", "host.docker.internal:host-gateway", "alpine:3",
 		"sh", "-c", "getent hosts host.docker.internal | cut -d' ' -f1")
-	subnetGateway := func() string {
-		ip := strings.Split(address(a.container("web"), a.Name+"_inside"), ".")
-		last := 0
-		fmt.Sscan(ip[3], &last)
-		return strings.Join(ip[:3], ".") + "." + fmt.Sprint(last/16*16+1)
-	}()
+	subnetGateway := a.subnets(t)["inside"].Addr().Next().String()
 	daemonPort := strings.TrimPrefix(mustDocker(t, "port", b.container("gate"), "19000/tcp"), "127.0.0.1:")
 
 	reach := func(container, ip string, port any) bool {
@@ -374,7 +402,13 @@ func TestSandbox(t *testing.T) {
 	if out, err := docker("exec", a.container("box"), "wget", "-qO-", "http://gate:7000/"); err != nil || out != "host" {
 		t.Errorf("the forward of the gate answered %q, %v", out, err)
 	}
-	if out, err := docker("exec", "-e", "http_proxy=http://gate:3128", a.container("box"), "wget", "-qO-", "http://example.com/"); err == nil {
+	proxied := func(url string) (string, error) {
+		return docker("exec", "-e", "http_proxy=http://gate:3128", a.container("box"), "wget", "-qO-", url)
+	}
+	if out, err := proxied(fmt.Sprintf("http://host.docker.internal:%d/", port)); err != nil || out != "host" {
+		t.Errorf("an allowed call through the proxy answered %q, %v", out, err)
+	}
+	if out, err := proxied("http://example.com/"); err == nil {
 		t.Errorf("the proxy let a call out that nobody allowed: %q", out)
 	}
 	h.archive.eventually(t, "the refused call in the gate's log", func() bool {
@@ -586,6 +620,8 @@ func TestJobs(t *testing.T) {
 	job("migrate", `echo "start $(date +%s%N)"; echo "url is $URL" >&2; echo "pw $URL" > /bento/report/junit.xml; exit 3`,
 		map[string]core.Value{"URL": {V: "postgres://u:hunter2hunter2@db/app", Sensitive: true}})
 	job("slow", `echo working; sleep 600`, nil)
+	job("user", `id -u; ls -A /bento/report; echo ok > /bento/report/result.txt`, nil)
+	p.services["user"].(m)["user"] = "1000:1000"
 	job("many", `echo a > /bento/report/a; echo b > /bento/report/b`, nil)
 	h.apply(p)
 
@@ -616,6 +652,17 @@ func TestJobs(t *testing.T) {
 	}
 	if many, err := h.runner().RunJob(t.Context(), jobRequest(p, "run-3", "many", time.Minute)); err != nil || many.ReportName != "report.tar" || many.ExitCode != 0 {
 		t.Errorf("several report files: %+v %v", many.ReportName, err)
+	}
+
+	for _, run := range []string{"run-u1", "run-u2"} {
+		user, err := h.runner().RunJob(t.Context(), jobRequest(p, run, "user", time.Minute))
+		if err != nil || user.ExitCode != 0 || user.ReportName != "result.txt" || string(user.Report) != "ok\n" {
+			t.Errorf("a job without root: %+v %v", user, err)
+		}
+		h.archive.eventually(t, "the job's log", func() bool { return h.archive.instances[user.Instance].EndedAt != nil })
+		if got := h.archive.text(user.Instance); !slices.Equal(got, []string{"1000"}) {
+			t.Errorf("the job ran as another user or found an old report: %q", got)
+		}
 	}
 
 	start := time.Now()
@@ -756,12 +803,12 @@ func TestHostChecks(t *testing.T) {
 	if _, err := docker("version"); err != nil || testing.Short() {
 		t.Skip("needs docker")
 	}
-	for _, c := range runner.Check(t.Context(), runner.CLI{}, runner.CheckOptions{Environments: 1}) {
+	for _, c := range runner.Check(t.Context(), runner.CLI{}, runner.CheckOptions{}) {
 		t.Logf("%s ok=%v required=%v: %s", c.Name, c.OK, c.Required, c.Message)
 		if !c.OK && c.Fix == "" {
 			t.Errorf("%s fails without a fix", c.Name)
 		}
-		if c.Name == "docker-version" && !c.OK {
+		if c.Name != "userns-remap" && !c.OK {
 			t.Error("this docker is too old for the other tests to mean anything")
 		}
 	}

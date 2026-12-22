@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -81,10 +82,12 @@ func fails(stderr string) func(runner.Command) (string, error) {
 
 func fakeOptions(t *testing.T, d *fakeDocker) runner.Options {
 	return runner.Options{
-		DataDir: t.TempDir(), HostID: "h1", Version: "1.0.0", Docker: d, SkipChecks: true, NewRedactor: newRedactor,
+		DataDir: t.TempDir(), HostID: "h1", Version: "1.0.0", Docker: d, SkipChecks: true, NewRedactor: newRedactor, HostRoutes: noRoutes,
 		Dial: func(context.Context, string) (net.Conn, error) { return nil, errors.New("no route to control") },
 	}
 }
+
+func noRoutes(context.Context) ([]netip.Prefix, error) { return nil, nil }
 
 // connect runs a runner on a fake docker and returns control's view of it.
 func connect(t *testing.T, opts runner.Options) core.Runner {
@@ -231,6 +234,36 @@ func TestPullUsesALoginOfItsOwn(t *testing.T) {
 	}
 }
 
+func TestImagesWithoutARegistryLogin(t *testing.T) {
+	var pulled []runner.Command
+	d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
+		"image inspect": func(c runner.Command) (string, error) {
+			if len(pulled) > 0 {
+				return "sha256:id", nil
+			}
+			return "", &runner.ExitError{Code: 1, Stderr: "Error: No such image"}
+		},
+		"pull": func(c runner.Command) (string, error) { pulled = append(pulled, c); return "", nil },
+	}}
+	opts := fakeOptions(t, d)
+	opts.Registry = config.Registry{URL: "registry.internal/platform"}
+	r := connect(t, opts)
+	req := core.ApplyRequest{
+		Project: core.Project{Name: "env-local-k3f9q2", Env: "k3f9q2", Compose: compose("sha256:0a1b")},
+		Values:  core.Values{"api": {"TOKEN": {V: "value-of-token", Sensitive: true}}},
+	}
+	if _, err := r.Apply(t.Context(), req); !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(err.Error(), "sha256:0a1b") || len(pulled) != 0 {
+		t.Errorf("a local image that is gone: %v, pulls %v", err, pulled)
+	}
+	req.Project.Compose = compose("registry.internal/platform/api@sha256:aaaa")
+	if _, err := r.Apply(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(pulled) != 1 || len(pulled[0].Env) != 0 {
+		t.Errorf("without a token the person's own login has to be used: %+v", pulled)
+	}
+}
+
 func TestApplyRefuses(t *testing.T) {
 	d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
 		"compose --project-name env-up-k3f9q2": fails(" Container env-up-k3f9q2-api-1  Creating\nError response from daemon: bad token value-of-token"),
@@ -299,7 +332,7 @@ func TestImagePruning(t *testing.T) {
 				return "f00", nil
 			},
 			"container inspect": says(`[{"Id":"f00","Image":"sha256:running"}]`),
-			"image rm":          says(""),
+			"image ls --quiet --no-trunc --filter dangling=true --filter label=bento.sha256": says("sha256:oldgate"),
 		}}
 		opts := fakeOptions(t, d)
 		opts.Registry.URL = strings.TrimSuffix(reg, "/")
@@ -317,7 +350,7 @@ func TestImagePruning(t *testing.T) {
 		for _, c := range d.called("image rm") {
 			removed = append(removed, c.Args[2:]...)
 		}
-		if !slices.Equal(removed, []string{reg + "api@sha256:d3"}) {
+		if !slices.Equal(removed, []string{"sha256:oldgate", reg + "api@sha256:d3"}) {
 			t.Errorf("removed %v", removed)
 		}
 	})
@@ -357,36 +390,44 @@ func TestChecks(t *testing.T) {
 		"compose version":             says("2.35.0"),
 		"network create":              says("n1"),
 		"network rm":                  says("n1"),
-		"network ls":                  says("a\nb\nc"),
-		"info --format {{json .Def":   says("null"),
 		"info --format {{json .Secur": says(`["name=seccomp,profile=builtin","name=userns"]`),
 	}}
-	result := func() map[string]runner.CheckResult {
+	result := func(routes ...string) map[string]runner.CheckResult {
 		out := map[string]runner.CheckResult{}
-		for _, c := range runner.Check(t.Context(), d, runner.CheckOptions{}) {
+		o := runner.CheckOptions{NetworkPool: "10.9.0.0/16", HostRoutes: func(context.Context) (list []netip.Prefix, _ error) {
+			for _, r := range routes {
+				list = append(list, netip.MustParsePrefix(r))
+			}
+			return list, nil
+		}}
+		for _, c := range runner.Check(t.Context(), d, o) {
 			out[c.Name] = c
 		}
 		return out
 	}
-	got := result()
-	for _, name := range []string{"docker-version", "docker-compose", "isolated-networks", "userns-remap"} {
+	got := result("192.168.2.0/24")
+	for _, name := range []string{"docker-version", "docker-compose", "isolated-networks", "address-pools", "userns-remap"} {
 		if !got[name].OK {
 			t.Errorf("%s: %+v", name, got[name])
 		}
 	}
-	if c := got["address-pools"]; c.OK || c.Required || c.DaemonConfig == nil {
-		t.Errorf("the built-in pools do not hold 25 environments: %+v", c)
+	for route, required := range map[string]bool{"10.9.128.0/24": false, "10.0.0.0/8": true} {
+		if c := result(route)["address-pools"]; c.OK || c.Required != required || !strings.Contains(c.Message, route) || c.Fix == "" || c.DaemonConfig != nil {
+			t.Errorf("a route to %s: %+v", route, c)
+		}
 	}
-	if created, removed := d.called("network create"), d.called("network rm"); len(created) != 1 || len(removed) != 1 || removed[0].Args[2] != created[0].Args[len(created[0].Args)-1] {
+	if created, removed := d.called("network create"), d.called("network rm"); len(created) != 3 || len(removed) != 3 || !strings.HasPrefix(created[0].Args[3], "10.9.") || removed[0].Args[2] != created[0].Args[len(created[0].Args)-1] {
 		t.Error("the test network was not removed")
 	}
 
-	d.answers["info --format {{json .Def"] = says(`[{"Base":"10.201.0.0/16","Size":24}]`)
+	// On linux the networks of this very runner have routes.
+	d.answers["network ls"] = says("n1")
+	d.answers["network inspect"] = says(`[{"Id":"n1","IPAM":{"Config":[{"Subnet":"10.9.0.64/26"}]}}]`)
 	d.answers["network create"] = fails(`unknown gateway mode isolated`)
 	d.answers["info --format {{json .Secur"] = says(`["name=seccomp"]`)
-	got = result()
+	got = result("10.9.0.64/26", "10.9.0.127/32")
 	if c := got["address-pools"]; !c.OK {
-		t.Errorf("large pools: %+v", c)
+		t.Errorf("the route of a docker network: %+v", c)
 	}
 	if c := got["isolated-networks"]; c.OK || !c.Required {
 		t.Errorf("no isolation: %+v", c)

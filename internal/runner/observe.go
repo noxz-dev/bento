@@ -6,6 +6,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -36,6 +38,7 @@ const (
 	unhealthyAfter   = 3 // failed probes in a row, once a service was healthy
 	defaultStartTime = time.Minute
 	gateDialTimeout  = 10 * time.Second
+	publishedWait    = 300 * time.Millisecond
 )
 
 const (
@@ -55,10 +58,9 @@ type observer struct {
 
 	mu         sync.Mutex
 	containers []container
-	gates      map[core.EnvID]string // address of the gate on this host
-	health     map[string]*probed    // by container ID
-	memory     map[string]int64      // by container ID, 12 characters
-	last       []byte                // report without memory numbers, to notice a change
+	health     map[string]*probed // by container ID
+	memory     map[string]int64   // by container ID, 12 characters
+	last       []byte             // report without memory numbers, to notice a change
 	host       core.HostInfo
 	hostAt     time.Time
 	dockerRoot string
@@ -74,7 +76,7 @@ type probed struct {
 func newObserver() *observer {
 	return &observer{
 		changed: make(chan struct{}, 1), poke: make(chan struct{}, 1), ready: make(chan struct{}),
-		gates: map[core.EnvID]string{}, health: map[string]*probed{}, memory: map[string]int64{},
+		health: map[string]*probed{}, memory: map[string]int64{},
 	}
 }
 
@@ -90,7 +92,8 @@ func signal(ch chan struct{}) {
 func (r *runner) watchEvents(ctx context.Context) {
 	for ctx.Err() == nil {
 		err := r.docker.Run(ctx, Command{Args: []string{
-			"events", "--filter", "type=container", "--filter", "label=" + labelPrefix + "=" + r.opts.Prefix, "--format", "{{.Action}}",
+			"events", "--filter", "type=container", "--filter", "label=" + labelPrefix + "=" + r.opts.Prefix,
+			"--filter", "label=" + labelHost + "=" + string(r.opts.HostID), "--format", "{{.Action}}",
 		}, Stdout: lineFunc(func(action string) {
 			if !strings.HasPrefix(action, "exec_") {
 				signal(r.observer.poke)
@@ -157,22 +160,18 @@ func (r *runner) refresh(ctx context.Context) error {
 	o.refreshing.Lock()
 	defer o.refreshing.Unlock()
 	open := r.capture.Open()
-	list, err := containers(ctx, r.docker, labelPrefix+"="+r.opts.Prefix)
+	list, err := r.ownContainers(ctx)
 	if err != nil {
 		return err
 	}
-	list = slices.DeleteFunc(list, func(c container) bool { return c.label(labelPrecheck) != "" })
+	list = slices.DeleteFunc(list, func(c container) bool { return c.label(labelHelper) != "" })
 	present := map[string]bool{}
-	gates := map[core.EnvID]string{}
 	for _, c := range list {
 		present[c.short()] = true
 		if !c.State.StartedAt.IsZero() {
 			if _, err := r.capture.Track(r.ctx, c, r.revisionOf(c)); err != nil {
 				slog.Error("a log cannot be stored", "instance", c.short(), "error", err)
 			}
-		}
-		if addr := c.published(gate.IngressPort); addr != "" && c.State.Running && c.label(labelService) == core.GateService {
-			gates[core.EnvID(c.label(labelEnv))] = addr
 		}
 	}
 	for _, id := range open {
@@ -181,7 +180,7 @@ func (r *runner) refresh(ctx context.Context) error {
 		}
 	}
 	o.mu.Lock()
-	o.containers, o.gates = list, gates
+	o.containers = list
 	for id := range o.health {
 		if !slices.ContainsFunc(list, func(c container) bool { return c.ID == id }) {
 			delete(o.health, id)
@@ -365,7 +364,9 @@ func (p *probed) update(ok bool, now time.Time, start time.Duration) {
 }
 
 // probeOne reports whether a running container is healthy. Without a health
-// entry, running is healthy unless the image brings a check of its own.
+// entry, running is healthy unless the image brings a check of its own. A
+// project without a gate, such as the platform's, is probed on its published
+// ports.
 func (r *runner) probeOne(ctx context.Context, c container, h *core.Health) bool {
 	image := c.State.Health == nil || c.State.Health.Status == healthy || c.State.Health.Status == "none"
 	if h == nil {
@@ -374,22 +375,18 @@ func (r *runner) probeOne(ctx context.Context, c container, h *core.Health) bool
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	service := c.label(labelService)
-	var conn net.Conn
-	var err error
 	env := core.EnvID(c.label(labelEnv))
-	if env != "" {
-		conn, err = r.throughGate(ctx, env, service, h.Port)
-	} else if addr := c.published(h.Port); addr != "" { // the platform project has no gate
-		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-	} else {
+	addr, gated := r.route(env, service, h.Port)
+	if !gated && addr == "" {
 		return image
 	}
+	conn, _, err := r.connect(ctx, env, service, h.Port)
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
 	if h.HTTP == "" {
-		return true
+		return gated || stays(conn)
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
@@ -410,31 +407,53 @@ func (r *runner) probeOne(ctx context.Context, c container, h *core.Health) bool
 	return resp.StatusCode < 400
 }
 
-// OpenStream connects to a service inside an environment through its gate.
+// stays reports whether a connection to a published port is kept. Docker's own
+// proxy accepts before it knows whether the service does, and closes when not.
+func stays(conn net.Conn) bool {
+	conn.SetReadDeadline(time.Now().Add(publishedWait))
+	_, err := conn.Read(make([]byte, 1))
+	return err == nil || errors.Is(err, os.ErrDeadlineExceeded)
+}
+
+// OpenStream connects to a service of an environment, through its gate or, in
+// a project without one, to the port that Docker published for it.
 func (r *runner) OpenStream(ctx context.Context, env core.EnvID, service string, port int) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, gateDialTimeout)
 	defer cancel()
-	conn, err := r.throughGate(ctx, env, service, port)
-	if core.IsReason(err, core.ReasonGateDown) {
-		// The gate may have been replaced a moment ago.
+	conn, refused, err := r.connect(ctx, env, service, port)
+	if err != nil && !refused {
+		// A container may have been replaced a moment ago, and with it the port.
 		if rerr := r.refresh(ctx); rerr == nil {
-			conn, err = r.throughGate(ctx, env, service, port)
+			conn, _, err = r.connect(ctx, env, service, port)
 		}
 	}
 	return conn, err
 }
 
-func (r *runner) throughGate(ctx context.Context, env core.EnvID, service string, port int) (net.Conn, error) {
-	o := r.observer
-	o.mu.Lock()
-	addr := o.gates[env]
-	o.mu.Unlock()
-	if addr == "" {
-		return nil, core.Errorf(core.ReasonGateDown, "environment %s has no running gate on this host", env)
+// connect opens one connection. refused means that the gate answered, so a new
+// look at the containers would not help.
+func (r *runner) connect(ctx context.Context, env core.EnvID, service string, port int) (conn net.Conn, refused bool, err error) {
+	addr, gated := r.route(env, service, port)
+	unhealthy := func(format string, a ...any) error {
+		e := core.Errorf(core.ReasonServiceUnhealthy, "%s does not accept connections: %s", service, fmt.Sprintf(format, a...))
+		e.Component = service
+		return e
 	}
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if addr == "" {
+		if gated {
+			return nil, false, core.Errorf(core.ReasonGateDown, "environment %s has no running gate on this host", env)
+		}
+		return nil, false, unhealthy("it does not run, or port %d is not published", port)
+	}
+	conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, core.Wrap(core.ReasonGateDown, err, "the gate does not answer")
+		if gated {
+			return nil, false, core.Wrap(core.ReasonGateDown, err, "the gate does not answer")
+		}
+		return nil, false, unhealthy("%v", err)
+	}
+	if !gated {
+		return conn, false, nil
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	err = gate.Connect(conn, service, port)
@@ -442,15 +461,44 @@ func (r *runner) throughGate(ctx context.Context, env core.EnvID, service string
 		err = ctx.Err()
 	}
 	if err == nil {
-		return conn, nil
+		return conn, false, nil
 	}
 	conn.Close()
 	if refusal, ok := asRefusal(err); ok {
-		e := core.Errorf(core.ReasonServiceUnhealthy, "%s does not accept connections: %s", service, refusal)
-		e.Component = service
-		return nil, e
+		return nil, true, unhealthy("%s", refusal)
 	}
-	return nil, core.Wrap(core.ReasonGateDown, err, "the gate does not answer")
+	return nil, false, core.Wrap(core.ReasonGateDown, err, "the gate does not answer")
+}
+
+// route finds the loopback address that leads to a service: the gate's, or the
+// service's own when the project has no gate. An environment that is not here
+// counts as gated.
+func (r *runner) route(env core.EnvID, service string, port int) (addr string, gated bool) {
+	o := r.observer
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	here := false
+	for _, c := range o.containers {
+		if c.label(labelEnv) != string(env) {
+			continue
+		}
+		here = true
+		if c.label(labelService) == core.GateService {
+			gated = true
+			if a := c.published(gate.IngressPort); a != "" && c.State.Running {
+				return a, true
+			}
+		} else if rec, _ := r.projects.get(c.label(labelProject)); rec.Services[core.GateService].Service != "" {
+			gated = true // someone removed its container
+		}
+		if c.label(labelService) == service && c.label(labelRun) == "" && c.State.Running {
+			addr = cmp.Or(addr, c.published(port))
+		}
+	}
+	if gated || !here {
+		return "", true
+	}
+	return addr, false
 }
 
 // Logs answers from this host's disk.

@@ -1,12 +1,11 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math/bits"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -24,21 +23,20 @@ type CheckResult struct {
 }
 
 type CheckOptions struct {
-	Environments int // how many the host should hold; default 25
+	NetworkPool string // default DefaultNetworkPool
+	HostRoutes  Routes // default: the routing table of this machine
 }
 
-const (
-	minDocker           = 28
-	networksPerEnv      = 2
-	defaultEnvironments = 25
-	// defaultPools is how many bridge networks fit into Docker's built-in pools.
-	defaultPools = 31
-)
+const minDocker = 28
 
 // Check looks at the settings a host needs. It creates and removes one empty network.
 func Check(ctx context.Context, d Docker, opts CheckOptions) []CheckResult {
-	if opts.Environments == 0 {
-		opts.Environments = defaultEnvironments
+	if opts.HostRoutes == nil {
+		opts.HostRoutes = hostRoutes
+	}
+	pool, err := parsePool(cmp.Or(opts.NetworkPool, DefaultNetworkPool))
+	if err != nil {
+		return []CheckResult{{Name: "address-pools", Required: true, Message: err.Error() + ".", Fix: "Correct network_pool in the config."}}
 	}
 	version, err := output(ctx, d, "version", "--format", "{{.Server.Version}}")
 	if err != nil {
@@ -48,8 +46,8 @@ func Check(ctx context.Context, d Docker, opts CheckOptions) []CheckResult {
 	return []CheckResult{
 		checkVersion(version),
 		checkCompose(ctx, d),
-		checkIsolation(ctx, d),
-		checkPools(ctx, d, opts.Environments),
+		checkPool(ctx, d, pool, opts.HostRoutes), // before a network comes and goes in the pool
+		checkIsolation(ctx, d, pool),
 		checkUserns(ctx, d),
 	}
 }
@@ -86,55 +84,19 @@ func checkCompose(ctx context.Context, d Docker) CheckResult {
 	return c
 }
 
-func checkIsolation(ctx context.Context, d Docker) CheckResult {
+func checkIsolation(ctx context.Context, d Docker, pool netip.Prefix) CheckResult {
 	c := CheckResult{Name: "isolated-networks", Required: true}
 	name := "bento-check-" + strings.ToLower(rand.Text()[:10])
-	_, err := output(ctx, d, "network", "create", "--internal", "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated", name)
+	err := freeNetwork(ctx, d, pool, name, "--internal", "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated")
 	if err == nil {
 		_, err = output(context.WithoutCancel(ctx), d, "network", "rm", name)
 	}
 	if err != nil {
 		c.Message = "A network in isolated gateway mode cannot be created: " + err.Error()
-		c.Fix = "Install Docker 28 or newer. If the address pools are used up, add larger ones and restart Docker."
+		c.Fix = "Install Docker 28 or newer. If the network pool is used up, set network_pool to a larger range."
 		return c
 	}
 	c.OK, c.Message = true, "Networks in isolated gateway mode work."
-	return c
-}
-
-func checkPools(ctx context.Context, d Docker, environments int) CheckResult {
-	c := CheckResult{Name: "address-pools"}
-	raw, err := output(ctx, d, "info", "--format", "{{json .DefaultAddressPools}}")
-	if err != nil {
-		c.Message = "Docker does not describe its address pools: " + err.Error()
-		return c
-	}
-	var pools []struct {
-		Base string
-		Size int
-	}
-	_ = json.Unmarshal([]byte(raw), &pools)
-	total := 0
-	for _, p := range pools {
-		if base, err := netip.ParsePrefix(p.Base); err == nil && base.Addr().Is4() && p.Size >= base.Bits() {
-			total += 1 << min(p.Size-base.Bits(), bits.UintSize-2)
-		}
-	}
-	if len(pools) == 0 {
-		total = defaultPools
-	}
-	networks, err := output(ctx, d, "network", "ls", "--quiet", "--filter", "driver=bridge")
-	if err != nil {
-		c.Message = "Docker does not list its networks: " + err.Error()
-		return c
-	}
-	used := len(strings.Fields(networks))
-	c.Message = fmt.Sprintf("Docker has room for %d networks, %d exist, and %d environments need %d.", total, used, environments, environments*networksPerEnv)
-	if c.OK = total >= environments*networksPerEnv+used; !c.OK {
-		// A host that is only short of networks still serves fewer environments.
-		c.Fix = "Add larger address pools to /etc/docker/daemon.json and restart Docker. Pick a range your company network does not use."
-		c.DaemonConfig = map[string]any{"default-address-pools": []map[string]any{{"base": "10.201.0.0/16", "size": 24}}}
-	}
 	return c
 }
 

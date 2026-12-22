@@ -46,7 +46,12 @@ type images struct {
 	use sync.RWMutex
 
 	gateMu sync.Mutex
-	gateID string
+	gate   gateImage
+}
+
+type gateImage struct {
+	id  string
+	sum string // of the binary in it
 }
 
 func repository(image string) string {
@@ -75,12 +80,15 @@ func (m *images) ensure(ctx context.Context, file composeFile, services []string
 	for image := range need {
 		g.Go(func() error {
 			if repository(image) == gateRepository {
-				return m.gate(ctx, image)
+				return m.ensureGate(ctx, image)
 			}
 			if _, err := output(ctx, m.docker, "image", "inspect", "--format", "{{.Id}}", image); err == nil {
 				return nil
 			} else if !missing(err) {
 				return core.Wrap(core.ReasonApplyFailed, err, "look for image %s", image)
+			}
+			if strings.HasPrefix(image, "sha256:") { // the ID of an image that was built here
+				return core.Errorf(core.ReasonApplyFailed, "the local image %s does not exist any more; build it again", image)
 			}
 			return m.pull(ctx, image)
 		})
@@ -148,63 +156,68 @@ func (m *images) login() (dir string, err error) {
 	return dir, nil
 }
 
-// gate makes ref point to an image of this runner's own binary. ref names the
+// ensureGate makes ref point to an image of this runner's own binary. ref names the
 // control process's version, which may be one minor ahead of the runner's.
-func (m *images) gate(ctx context.Context, ref string) error {
+func (m *images) ensureGate(ctx context.Context, ref string) error {
 	m.gateMu.Lock()
 	defer m.gateMu.Unlock()
-	if m.gateID == "" {
-		id, err := m.buildGate(ctx)
+	if m.gate.id == "" {
+		built, err := m.buildGate(ctx)
 		if err != nil {
 			return core.Wrap(core.ReasonApplyFailed, err, "build the gate image")
 		}
-		m.gateID = id
+		m.gate = built
 	}
-	have, err := output(ctx, m.docker, "image", "inspect", "--format", "{{.Id}}", ref)
-	if err == nil && have == m.gateID {
+	// Another runner on this daemon may have built the same one.
+	if have, err := m.gateAt(ctx, ref); err == nil && have.sum == m.gate.sum {
 		return nil
 	}
-	if _, err := output(ctx, m.docker, "tag", m.gateID, ref); err != nil {
-		m.gateID = "" // someone removed it; the next call builds it again
+	if _, err := output(ctx, m.docker, "tag", m.gate.id, ref); err != nil {
+		m.gate = gateImage{} // someone removed it; the next call builds it again
 		return core.Wrap(core.ReasonApplyFailed, err, "tag the gate image")
 	}
 	return nil
 }
 
+func (m *images) gateAt(ctx context.Context, ref string) (gateImage, error) {
+	have, err := output(ctx, m.docker, "image", "inspect", "--format", `{{.Id}} {{index .Config.Labels "`+labelGateHash+`"}}`, ref)
+	id, sum, _ := strings.Cut(have, " ")
+	return gateImage{id, sum}, err
+}
+
 var caBundles = []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"}
 
-func (m *images) buildGate(ctx context.Context) (id string, err error) {
+func (m *images) buildGate(ctx context.Context) (built gateImage, err error) {
 	path := m.gateBinary
 	if path == "" {
 		if runtime.GOOS != "linux" {
-			return "", errors.New("the gate runs on linux and this runner does not; set GateBinary to a linux build of bento")
+			return built, errors.New("the gate runs on linux and this runner does not; set GateBinary to a linux build of bento")
 		}
 		if path, err = os.Executable(); err != nil {
-			return "", err
+			return built, err
 		}
 	}
 	binary, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return built, err
 	}
 	defer binary.Close()
 	h := sha256.New()
 	size, err := io.Copy(h, binary)
 	if err != nil {
-		return "", err
+		return built, err
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	tag := gateRepository + ":" + strings.NewReplacer("+", "_", "/", "_").Replace(m.version)
-	have, err := output(ctx, m.docker, "image", "inspect", "--format", `{{.Id}} {{index .Config.Labels "`+labelGateHash+`"}}`, tag)
-	if f := strings.Fields(have); err == nil && len(f) == 2 && f[1] == sum {
-		return f[0], nil
+	if have, err := m.gateAt(ctx, tag); err == nil && have.sum == sum {
+		return have, nil
 	}
 	arch, err := output(ctx, m.docker, "version", "--format", "{{.Server.Arch}}")
 	if err != nil {
-		return "", err
+		return built, err
 	}
 	if _, err := binary.Seek(0, io.SeekStart); err != nil {
-		return "", err
+		return built, err
 	}
 	// docker import needs no builder and no base image.
 	r, w := io.Pipe()
@@ -216,10 +229,10 @@ func (m *images) buildGate(ctx context.Context) (id string, err error) {
 		"--change", "LABEL " + labelGateHash + "=" + sum, "-", tag,
 	}, Stdin: r, Stdout: io.Discard})
 	if err != nil {
-		return "", err
+		return built, err
 	}
 	slog.Info("gate image built", "image", tag)
-	return output(ctx, m.docker, "image", "inspect", "--format", "{{.Id}}", tag)
+	return m.gateAt(ctx, tag)
 }
 
 func gateFiles(w io.Writer, binary io.Reader, size int64) error {
@@ -245,13 +258,34 @@ func gateFiles(w io.Writer, binary io.Reader, size int64) error {
 	return t.Close()
 }
 
-// prune deletes images of the configured registry that no container and no
+// pruneGates deletes gate images that lost their name to a newer build. Docker
+// keeps those that a container still uses.
+func (m *images) pruneGates(ctx context.Context) error {
+	ids, err := output(ctx, m.docker, "image", "ls", "--quiet", "--no-trunc", "--filter", "dangling=true", "--filter", "label="+labelGateHash)
+	if err != nil {
+		return err
+	}
+	for _, id := range strings.Fields(ids) {
+		if _, err := output(ctx, m.docker, "image", "rm", id); err != nil {
+			slog.Debug("gate image not removed", "image", id, "error", err)
+		}
+	}
+	return nil
+}
+
+// prune deletes unnamed gate images and images of the configured registry that no container and no
 // stored project refers to. Others on the machine are none of bento's business.
 func (m *images) prune(ctx context.Context, wanted map[string]bool) error {
-	if m.registry.URL == "" || !m.use.TryLock() {
+	if !m.use.TryLock() {
 		return nil // a pull is running; the next round prunes
 	}
 	defer m.use.Unlock()
+	if err := m.pruneGates(ctx); err != nil {
+		return err
+	}
+	if m.registry.URL == "" {
+		return nil
+	}
 	raw, err := output(ctx, m.docker, "image", "ls", "--no-trunc", "--digests", "--format", "{{.Repository}}\t{{.Tag}}\t{{.Digest}}\t{{.ID}}")
 	if err != nil {
 		return err

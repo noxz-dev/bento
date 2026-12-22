@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -60,12 +61,14 @@ func (r *runner) apply(ctx context.Context, req core.ApplyRequest) (core.ApplyRe
 		return res, err
 	}
 	defer release()
-
-	env := environ(req.Values)
-	before, err := r.projectContainers(ctx, name)
+	before, err := r.takeOver(ctx, name)
 	if err != nil {
 		return res, err
 	}
+	if err := r.address(ctx, name, file.networks, nil); err != nil {
+		return res, err
+	}
+	env := environ(req.Values)
 	changed, err := r.changed(ctx, name, env, file, services, before)
 	if err != nil {
 		return res, err
@@ -104,7 +107,7 @@ func (r *runner) apply(ctx context.Context, req core.ApplyRequest) (core.ApplyRe
 	if len(req.Services) == 0 {
 		var left []container
 		for _, c := range before {
-			if _, wanted := file.services[c.label(labelService)]; !wanted {
+			if !slices.Contains(services, c.label(labelService)) {
 				left = append(left, c)
 			}
 		}
@@ -205,10 +208,31 @@ func (r *runner) replace(ctx context.Context, rec record, group []string, change
 	return nil
 }
 
+// composeRun runs Compose, again with other subnets when Docker refuses one.
 func (r *runner) composeRun(ctx context.Context, project, file string, env []string, args ...string) (string, error) {
-	var out strings.Builder
-	err := r.docker.Run(ctx, Command{Args: r.projects.compose(project, file, args...), Env: env, Stdout: &out})
-	return strings.TrimSpace(out.String()), err
+	var refused []netip.Prefix
+	for try := 0; ; try++ {
+		var out strings.Builder
+		err := r.docker.Run(ctx, Command{Args: r.projects.compose(project, file, args...), Env: env, Stdout: &out})
+		if try > 0 && nameTaken(err) && try < subnetTries {
+			// Docker was still creating it when the refusal ended the run before.
+			// By the next run Compose sees it.
+			select {
+			case <-time.After(200 * time.Millisecond):
+				continue
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		if err == nil || !overlap(err) || try >= subnetTries {
+			return strings.TrimSpace(out.String()), err
+		}
+		if again, rerr := r.readdress(ctx, project, err.Error(), &refused); rerr != nil {
+			return "", rerr
+		} else if !again {
+			return "", err
+		}
+	}
 }
 
 // composeError keeps what docker said, without progress lines and secrets.
@@ -303,7 +327,7 @@ func (r *runner) precheck(ctx context.Context, rec record, service string, env [
 	if _, err := output(ctx, r.docker, "rm", "--force", container); err != nil && !missing(err) { // left by a crash
 		return core.Wrap(core.ReasonApplyFailed, err, "remove the previous check")
 	}
-	args := []string{"run", "--rm", "--no-deps", "--no-TTY", "--label", labelPrecheck + "=true", "--name", container, service}
+	args := []string{"run", "--rm", "--no-deps", "--no-TTY", "--label", labelHelper + "=true", "--name", container, service}
 	args = append(args, rec.Services[service].Precheck...)
 	if _, err := r.composeRun(ctx, rec.Name, composeName, env, args...); err != nil {
 		return r.composeError(rec.Name, service, err, fmt.Sprintf("the check of %s failed; the running one was kept", service))
@@ -337,7 +361,7 @@ func (r *runner) reload(ctx context.Context, rec record, list []container, recre
 // Stop stops a project's containers and keeps them, with networks and volumes.
 func (r *runner) Stop(ctx context.Context, project string) error {
 	_, err := locked(ctx, r, project, func(ctx context.Context) (struct{}, error) {
-		list, err := containers(ctx, r.docker, labelProject+"="+project, labelPrefix+"="+r.opts.Prefix)
+		list, err := r.ownContainers(ctx, labelProject+"="+project)
 		if err != nil {
 			return struct{}{}, err
 		}
@@ -349,43 +373,118 @@ func (r *runner) Stop(ctx context.Context, project string) error {
 	return err
 }
 
-// Remove deletes everything of a project. It finds it by Compose's labels, so
-// it also works when the project's directory is lost.
+// Remove deletes everything of a project that this runner applied. It finds it
+// by its labels, so it also works when the project's directory is lost. What
+// another runner on the same daemon applied stays.
 func (r *runner) Remove(ctx context.Context, project string) error {
 	_, err := locked(ctx, r, project, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, r.remove(ctx, project)
+		if err := r.remove(ctx, project); err != nil {
+			return struct{}{}, err
+		}
+		return struct{}{}, r.refresh(ctx)
 	})
 	return err
 }
 
-func (r *runner) remove(ctx context.Context, project string) error {
+// parts are the containers and networks of a project by the runner they belong to.
+type parts struct {
+	mine, others                 []container
+	mineNetworks, othersNetworks []string
+}
+
+func (r *runner) parts(ctx context.Context, project string) (parts, error) {
+	var p parts
 	list, err := containers(ctx, r.docker, labelProject+"="+project)
+	if err != nil {
+		return p, err
+	}
+	for _, c := range list {
+		switch {
+		case r.own(c):
+			p.mine = append(p.mine, c)
+		case c.label(labelPrefix) == r.opts.Prefix && c.label(labelHost) != "":
+			p.others = append(p.others, c)
+		default:
+			return p, core.Errorf(core.ReasonConflict, "project %s has container %s, which this installation did not create; nothing was changed", project, c.Name)
+		}
+	}
+	nets, err := networks(ctx, r.docker, labelProject+"="+project)
+	if err != nil {
+		return p, err
+	}
+	for _, n := range nets {
+		switch n.Labels[labelHost] {
+		case string(r.opts.HostID):
+			p.mineNetworks = append(p.mineNetworks, n.ID)
+		case "": // not bento's
+		default:
+			p.othersNetworks = append(p.othersNetworks, n.ID)
+		}
+	}
+	return p, nil
+}
+
+func (r *runner) removeObjects(ctx context.Context, project, kind string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := output(ctx, r.docker, append([]string{kind, "rm"}, ids...)...); err != nil && !missing(err) {
+		return core.Wrap(core.ReasonApplyFailed, err, "remove %ss of %s", kind, project)
+	}
+	return nil
+}
+
+func (r *runner) remove(ctx context.Context, project string) error {
+	p, err := r.parts(ctx, project)
 	if err != nil {
 		return err
 	}
-	for _, c := range list {
-		if c.label(labelPrefix) != r.opts.Prefix {
-			return core.Errorf(core.ReasonConflict, "project %s has container %s, which this installation did not create; nothing was removed", project, c.Name)
-		}
-	}
-	if err := r.discard(ctx, list, "-t", "5"); err != nil {
+	if err := r.discard(ctx, p.mine, "-t", "5"); err != nil {
 		return err
 	}
-	for _, kind := range []string{"network", "volume"} {
-		ids, err := output(ctx, r.docker, kind, "ls", "--quiet", "--filter", "label="+labelProject+"="+project)
+	if err := r.removeObjects(ctx, project, "network", p.mineNetworks); err != nil {
+		return err
+	}
+	if len(p.others)+len(p.othersNetworks) > 0 {
+		slog.Info("the project moved to another runner on this daemon and stays there", "project", project)
+	} else {
+		ids, err := output(ctx, r.docker, "volume", "ls", "--quiet", "--filter", "label="+labelProject+"="+project, "--filter", "label="+labelPrefix+"="+r.opts.Prefix)
 		if err != nil {
-			return core.Wrap(core.ReasonApplyFailed, err, "list %ss", kind)
+			return core.Wrap(core.ReasonApplyFailed, err, "list volumes")
 		}
-		if ids == "" {
-			continue
-		}
-		if _, err := output(ctx, r.docker, append([]string{kind, "rm"}, strings.Fields(ids)...)...); err != nil && !missing(err) {
-			return core.Wrap(core.ReasonApplyFailed, err, "remove %ss of %s", kind, project)
+		if err := r.removeObjects(ctx, project, "volume", strings.Fields(ids)); err != nil {
+			return err
 		}
 	}
 	if err := r.projects.remove(project); err != nil {
 		return err
 	}
-	slog.Info("project removed", "project", project, "containers", len(list))
-	return r.refresh(ctx)
+	slog.Info("project removed", "project", project, "containers", len(p.mine))
+	return nil
+}
+
+// takeOver ends the copy that another runner on the same daemon applied before
+// the environment was placed here. The names of its containers are the same, and
+// only one copy may run. Volumes stay. It returns this runner's own containers
+// of the project, without job runs.
+func (r *runner) takeOver(ctx context.Context, project string) ([]container, error) {
+	p, err := r.parts(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	mine := slices.DeleteFunc(p.mine, func(c container) bool { return c.label(labelOneoff) == "True" })
+	if len(p.others)+len(p.othersNetworks) == 0 {
+		return mine, nil
+	}
+	slog.Warn("the project ran under another runner on this daemon and is replaced", "project", project, "containers", len(p.others))
+	if len(p.others) > 0 {
+		args := []string{"rm", "--force", "--volumes"}
+		for _, c := range p.others {
+			args = append(args, c.ID)
+		}
+		if _, err := output(ctx, r.docker, args...); err != nil && !missing(err) {
+			return nil, core.Wrap(core.ReasonApplyFailed, err, "remove the previous containers")
+		}
+	}
+	return mine, r.removeObjects(ctx, project, "network", p.othersNetworks)
 }
