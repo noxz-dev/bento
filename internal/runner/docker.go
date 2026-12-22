@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -96,14 +97,13 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 
 func isExit(err error) (*ExitError, bool) { return errors.AsType[*ExitError](err) }
 
-// missing reports whether docker said that the object does not exist.
+var missingRE = regexp.MustCompile(`(?i)no such (container|image|volume|network|object)|not found`)
+
+// missing reports whether docker said that the object does not exist. A daemon
+// that is away says "no such file", about its socket.
 func missing(err error) bool {
 	e, ok := isExit(err)
-	if !ok {
-		return false
-	}
-	s := strings.ToLower(e.Stderr)
-	return strings.Contains(s, "no such") || strings.Contains(s, "not found")
+	return ok && missingRE.MatchString(e.Stderr)
 }
 
 // docker runs a command and returns its output.

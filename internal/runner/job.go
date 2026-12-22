@@ -29,6 +29,7 @@ const (
 	maxReport         = 4 << 20
 	resultKeep        = 24 * time.Hour
 	defaultJobTimeout = 30 * time.Minute
+	dockerRetry       = 2 * time.Second
 )
 
 var runIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -84,8 +85,10 @@ func (r *runner) RunJob(ctx context.Context, req core.JobRequest) (core.JobResul
 	if j := r.jobs.get(req.RunID); j != nil {
 		return j.wait(ctx)
 	}
-	// Two runs of one job would share the volume for reports.
-	releaseJob, err := r.locks.acquire(ctx, jobLock(req.Project.Name, req.Component))
+	if err := r.checkProject(req.Project.Name); err != nil {
+		return core.JobResult{}, err
+	}
+	releaseJob, err := r.jobTurn(ctx, req)
 	if err != nil {
 		return core.JobResult{}, err
 	}
@@ -98,32 +101,90 @@ func (r *runner) RunJob(ctx context.Context, req core.JobRequest) (core.JobResul
 		releaseJob()
 		return core.JobResult{}, err
 	}
+	j, fresh := r.jobs.start(req.RunID)
+	if !fresh { // housekeeping has just taken it over
+		releaseProject()
+		releaseJob()
+		return j.wait(ctx)
+	}
 	// From here on the run belongs to the runner, not to this call.
-	j := r.jobs.start(req.RunID)
 	r.wg.Go(func() {
 		defer releaseJob()
-		c, err := r.launch(r.ctx, req)
+		id, err := r.launch(r.ctx, req)
 		releaseProject()
 		var res core.JobResult
 		if err == nil {
-			res, err = r.supervise(r.ctx, req.RunID, c)
+			res, err = r.supervise(r.ctx, req.RunID, id)
 		}
 		r.jobs.finish(req.RunID, j, res, err)
 	})
 	return j.wait(ctx)
 }
 
+// jobTurn waits until no other run of the job is left, and holds the job until
+// release. Two runs at once would work on the same data and share the volume
+// for reports. A container that nobody watches is taken over first.
+func (r *runner) jobTurn(ctx context.Context, req core.JobRequest) (release func(), err error) {
+	project, component := req.Project.Name, req.Component
+	for try := 0; ; try++ {
+		release, err := r.locks.acquire(ctx, jobLock(project, component))
+		if err != nil {
+			return nil, err
+		}
+		before, err := r.earlierRuns(ctx, req)
+		if err == nil && len(before) == 0 {
+			return release, nil
+		}
+		release()
+		if err != nil {
+			return nil, err
+		}
+		if try == 2 {
+			e := core.Errorf(core.ReasonApplyFailed, "run %s of %s left a container whose result this host cannot store, so no new run starts; check the free disk space", before[0].label(labelRun), component)
+			e.Component = component
+			return nil, e
+		}
+		for _, c := range before {
+			slog.Warn("a new run of a job waits for the one before", "project", project, "job", component, "run", req.RunID, "before", c.label(labelRun))
+			if _, err := r.resume(c).wait(ctx); ctx.Err() != nil {
+				return nil, ctx.Err()
+			} else if err != nil {
+				slog.Warn("the run before ended without a result", "run", c.label(labelRun), "error", err)
+			}
+		}
+	}
+}
+
+// earlierRuns lists the containers of other runs of the job, and removes those
+// that never started. It needs the job's lock.
+func (r *runner) earlierRuns(ctx context.Context, req core.JobRequest) (started []container, err error) {
+	list, err := r.ownContainers(ctx, labelRun, labelProject+"="+req.Project.Name, labelService+"="+req.Component)
+	if err != nil {
+		return nil, core.Wrap(core.ReasonApplyFailed, err, "look for earlier runs of %s", req.Component)
+	}
+	var dead []container
+	for _, c := range list {
+		if c.State.StartedAt.IsZero() {
+			dead = append(dead, c)
+		} else if c.label(labelRun) != req.RunID {
+			started = append(started, c)
+		}
+	}
+	return started, r.discard(ctx, dead)
+}
+
 func jobLock(project, component string) string { return "job/" + project + "/" + component }
 
-func (j *jobs) start(run string) *job {
+// start registers a run. fresh is false when someone watches it already.
+func (j *jobs) start(run string) (running *job, fresh bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.active == nil {
-		j.active = map[string]*job{}
+	if running := j.active[run]; running != nil {
+		return running, false
 	}
-	running := &job{done: make(chan struct{})}
+	running = &job{done: make(chan struct{})}
 	j.active[run] = running
-	return running
+	return running, true
 }
 
 func (j *jobs) store(run string, res core.JobResult) error {
@@ -153,48 +214,41 @@ func (j *job) wait(ctx context.Context) (core.JobResult, error) {
 	}
 }
 
-// launch creates the job's container, or finds the one an earlier process created.
-func (r *runner) launch(ctx context.Context, req core.JobRequest) (container, error) {
+// launch starts the job's container, or finds the one that an earlier call
+// started, and returns its ID. An error means that no container runs, so a new
+// run is safe.
+func (r *runner) launch(ctx context.Context, req core.JobRequest) (id string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, workLimit)
 	defer cancel()
 	name := req.Project.Name
-	existing, err := containers(ctx, r.docker, labelRun+"="+req.RunID, labelProject+"="+name)
-	if err != nil {
-		return container{}, err
-	}
-	for _, c := range existing {
-		if !c.State.StartedAt.IsZero() {
-			return c, nil
-		}
-	}
-	if err := r.discard(ctx, existing); err != nil {
-		return container{}, err
+	if id, err := r.startedRun(ctx, req); err != nil || id != "" {
+		return id, err
 	}
 	file, err := parseCompose(req.Project.Compose)
 	if err != nil {
-		return container{}, err
+		return "", err
 	}
 	if err := file.check(r.opts.Prefix, []string{req.Component}, req.Values); err != nil {
-		return container{}, err
+		return "", err
 	}
 	fileName := "job-" + req.Component + ".yaml"
 	if _, err := r.projects.save(req.Project, file, fileName, req.Values, []string{req.Component}, false); err != nil {
-		return container{}, err
+		return "", err
 	}
 	r.secrets.addValues(name, req.Values)
 	release, err := r.images.ensure(ctx, file, []string{req.Component})
 	if err != nil {
-		return container{}, err
+		return "", err
 	}
 	defer release()
 	if err := r.address(ctx, name, file.networks, nil); err != nil {
-		return container{}, err
+		return "", err
 	}
 	if err := r.freshReport(ctx, name, req.Component, file); err != nil {
-		return container{}, err
+		return "", err
 	}
 	timeout := cmp.Or(req.Timeout.D(), defaultJobTimeout)
-	id, err := r.composeRun(ctx, name, fileName, environ(req.Values),
+	out, err := r.composeRun(ctx, name, fileName, environ(req.Values),
 		"run", "--detach", "--no-deps", "--no-TTY",
 		"--name", name+"-"+req.Component+"-"+req.RunID,
 		"--label", labelRun+"="+req.RunID,
@@ -202,18 +256,48 @@ func (r *runner) launch(ctx context.Context, req core.JobRequest) (container, er
 		"--label", labelTimeout+"="+strconv.Itoa(max(1, int(timeout.Seconds()))),
 		req.Component)
 	if err != nil {
-		return container{}, r.composeError(name, req.Component, err, "the job "+req.Component+" could not be started")
-	}
-	list, err := inspect(ctx, r.docker, lastLine(id))
-	if err != nil {
-		return container{}, err
-	}
-	if len(list) == 0 {
-		return container{}, core.Errorf(core.ReasonApplyFailed, "the container of job %s disappeared", req.Component)
+		failure := r.composeError(name, req.Component, err, "the job "+req.Component+" could not be started")
+		// Compose can fail after Docker has started the container.
+		for {
+			id, err := r.startedRun(r.ctx, req)
+			if err == nil && id == "" {
+				return "", failure
+			}
+			if err == nil {
+				slog.Warn("the job runs although its start reported an error", "run", req.RunID, "error", failure)
+				return id, nil
+			}
+			slog.Warn("it is not known yet whether the job runs", "run", req.RunID, "error", err)
+			if !pause(r.ctx, dockerRetry) {
+				return "", r.ctx.Err()
+			}
+		}
 	}
 	slog.Info("job started", "env", req.Project.Env, "revision", req.Project.Revision, "job", req.Component, "run", req.RunID)
-	_, err = r.capture.Track(r.ctx, list[0], req.Project.Revision)
-	return list[0], err
+	return lastLine(out), nil
+}
+
+// startedRun returns the ID of the run's container if it was ever started.
+func (r *runner) startedRun(ctx context.Context, req core.JobRequest) (string, error) {
+	list, err := r.ownContainers(ctx, labelRun+"="+req.RunID, labelProject+"="+req.Project.Name)
+	if err != nil {
+		return "", err
+	}
+	for _, c := range list {
+		if !c.State.StartedAt.IsZero() {
+			return c.ID, nil
+		}
+	}
+	return "", nil
+}
+
+func pause(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-time.After(d):
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // freshReport creates an empty volume for the job's report that any user may
@@ -271,39 +355,49 @@ func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
 
 // supervise waits for a job container, reads its log and report, stores the
 // result, and only then removes the container: a crash in between repeats the
-// reading, not the job.
-func (r *runner) supervise(ctx context.Context, run string, c container) (core.JobResult, error) {
-	res := core.JobResult{StartedAt: c.State.StartedAt, Instance: c.short()}
-	deadline := c.State.StartedAt.Add(time.Duration(atoi(c.label(labelTimeout))) * time.Second)
-	for {
-		list, err := inspect(ctx, r.docker, c.ID)
+// reading, not the job. It gives up only when the container is gone or the
+// runner stops.
+func (r *runner) supervise(ctx context.Context, run, id string) (core.JobResult, error) {
+	var res core.JobResult
+	var c container
+	var deadline time.Time
+	for tracked := false; ; {
+		list, err := inspect(ctx, r.docker, id)
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
 		if err == nil && len(list) == 0 {
-			return res, core.Errorf(core.ReasonApplyFailed, "the container of job %s was removed while it ran", c.component())
+			return res, core.Errorf(core.ReasonApplyFailed, "the container of run %s was removed while it ran", run)
 		}
-		if err == nil && !list[0].active() {
+		if err == nil {
 			c = list[0]
-			break
-		}
-		if left := time.Until(deadline); left > 0 {
-			waitCtx, cancel := context.WithTimeout(ctx, left)
-			_, err = output(waitCtx, r.docker, "wait", c.ID)
-			cancel()
-		} else {
-			res.TimedOut = true
-			_, err = output(ctx, r.docker, "stop", "-t", "10", c.ID)
-		}
-		if err != nil && !errors.Is(err, context.DeadlineExceeded) && !missing(err) {
-			slog.Warn("waiting for a job failed", "instance", c.short(), "error", err)
-			select {
-			case <-time.After(2 * time.Second):
-			case <-ctx.Done():
+			deadline = c.State.StartedAt.Add(time.Duration(atoi(c.label(labelTimeout))) * time.Second)
+			if !tracked {
+				tracked = true
+				if _, err := r.capture.Track(r.ctx, c, r.revisionOf(c)); err != nil {
+					slog.Warn("the log of a job cannot be stored", "instance", c.short(), "error", err)
+				}
+			}
+			if !c.active() {
+				break
+			}
+			if left := time.Until(deadline); left > 0 {
+				waitCtx, cancel := context.WithTimeout(ctx, left)
+				_, err = output(waitCtx, r.docker, "wait", id)
+				cancel()
+			} else {
+				res.TimedOut = true
+				_, err = output(ctx, r.docker, "stop", "-t", "10", id)
 			}
 		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) && !missing(err) {
+			slog.Warn("watching a job failed for now", "run", run, "error", err)
+			pause(ctx, dockerRetry)
+		}
 	}
-	res.ExitCode, res.FinishedAt = c.State.ExitCode, c.State.FinishedAt
+	res.StartedAt, res.FinishedAt, res.ExitCode, res.Instance = c.State.StartedAt, c.State.FinishedAt, c.State.ExitCode, c.short()
+	// An earlier watch may have stopped it.
+	res.TimedOut = res.TimedOut || !res.FinishedAt.Before(deadline)
 	if err := r.capture.Finish(ctx, c, r.revisionOf(c)); err != nil {
 		slog.Warn("a job log could not be read to its end", "instance", c.short(), "error", err)
 	}
@@ -315,7 +409,9 @@ func (r *runner) supervise(ctx context.Context, run string, c container) (core.J
 		return res, ctx.Err()
 	}
 	if err := r.jobs.store(run, res); err != nil {
-		slog.Error("job result not stored", "run", run, "error", err)
+		// Without the container a repeated call would start the job again.
+		slog.Error("job result not stored; its container is kept", "run", run, "error", err)
+		return res, nil
 	}
 	if _, err := output(ctx, r.docker, "rm", "--force", "--volumes", c.ID); err != nil && !missing(err) {
 		slog.Warn("job container not removed", "instance", c.short(), "error", err)
@@ -332,7 +428,8 @@ func (r *runner) supervise(ctx context.Context, run string, c container) (core.J
 }
 
 // jobReport reads what the job left in its report directory: one file as it
-// is, several as a tar archive.
+// is, several as a tar archive. In place of one that is too large it returns a
+// text that says so.
 func (r *runner) jobReport(ctx context.Context, c container) (name string, content []byte, err error) {
 	if !slices.ContainsFunc(c.Mounts, func(m struct{ Type, Name, Destination string }) bool { return m.Destination == reportDir }) {
 		return "", nil, nil
@@ -347,12 +444,13 @@ func (r *runner) jobReport(ctx context.Context, c container) (name string, conte
 		pw.CloseWithError(err)
 		done <- err
 	}()
-	type file struct {
-		name string
-		body []byte
+	tooLarge := func() (string, []byte, error) {
+		return "report-not-kept.txt", fmt.Appendf(nil, "The report was not kept: it is larger than %d bytes. Several files count as the tar archive they are sent in.\n", maxReport), nil
 	}
-	var files []file
-	total := 0
+	var first []byte // the only file, unless there are more
+	files := 0
+	var archive bytes.Buffer
+	out := tar.NewWriter(&archive)
 	for t := tar.NewReader(pr); ; {
 		h, err := t.Next()
 		if err == io.EOF {
@@ -367,56 +465,65 @@ func (r *runner) jobReport(ctx context.Context, c container) (name string, conte
 		if err != nil {
 			return "", nil, err
 		}
-		if total += len(body); total > maxReport {
-			return "", nil, fmt.Errorf("the report is larger than %d bytes", maxReport)
+		if len(body) > maxReport {
+			return tooLarge()
 		}
 		if utf8.Valid(body) {
 			body = []byte(r.secrets.redact(c.label(labelProject), string(body)))
 		}
 		_, inner, _ := strings.Cut(path.Clean(h.Name), "/") // docker puts the directory's name in front
-		files = append(files, file{inner, body})
+		if files++; files == 1 {
+			name, first = path.Base(inner), body
+		}
+		if err := out.WriteHeader(&tar.Header{Name: inner, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+			return "", nil, err
+		}
+		if _, err := out.Write(body); err != nil {
+			return "", nil, err
+		}
+		if files > 1 && archive.Len() > maxReport {
+			return tooLarge()
+		}
 	}
 	pr.Close()
 	<-done
-	switch len(files) {
-	case 0:
-		return "", nil, nil
-	case 1:
-		return path.Base(files[0].name), files[0].body, nil
+	if files < 2 {
+		return name, first, nil
 	}
-	var buf bytes.Buffer
-	t := tar.NewWriter(&buf)
-	for _, f := range files {
-		if err := t.WriteHeader(&tar.Header{Name: f.name, Mode: 0o644, Size: int64(len(f.body)), Typeflag: tar.TypeReg}); err != nil {
-			return "", nil, err
-		}
-		if _, err := t.Write(f.body); err != nil {
-			return "", nil, err
-		}
-	}
-	if err := t.Close(); err != nil {
+	if err := out.Close(); err != nil {
 		return "", nil, err
 	}
-	return "report.tar", buf.Bytes(), nil
+	if archive.Len() > maxReport {
+		return tooLarge()
+	}
+	return "report.tar", archive.Bytes(), nil
 }
 
-// resumeJobs takes over the runs an earlier process started, so that their
-// timeout holds and their result is there when control asks again.
-func (r *runner) resumeJobs(ctx context.Context, list []container) {
+// resumeJobs takes over the runs that nobody watches: those an earlier process
+// started, so that their timeout holds and their result is there when control
+// asks again, and those whose result could not be stored.
+func (r *runner) resumeJobs(list []container) {
 	for _, c := range list {
-		run := c.label(labelRun)
-		if !runIDRE.MatchString(run) || c.State.StartedAt.IsZero() {
-			continue
+		if runIDRE.MatchString(c.label(labelRun)) && !c.State.StartedAt.IsZero() {
+			r.resume(c)
 		}
-		j := r.jobs.start(run)
+	}
+}
+
+// resume watches a job container, unless someone does already.
+func (r *runner) resume(c container) *job {
+	run := c.label(labelRun)
+	j, fresh := r.jobs.start(run)
+	if fresh {
 		r.wg.Go(func() {
-			release, err := r.locks.acquire(ctx, jobLock(c.label(labelProject), c.label(labelService)))
+			release, err := r.locks.acquire(r.ctx, jobLock(c.label(labelProject), c.label(labelService)))
 			var res core.JobResult
 			if err == nil {
 				defer release()
-				res, err = r.supervise(ctx, run, c)
+				res, err = r.supervise(r.ctx, run, c.ID)
 			}
 			r.jobs.finish(run, j, res, err)
 		})
 	}
+	return j
 }

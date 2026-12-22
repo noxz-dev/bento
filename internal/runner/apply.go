@@ -32,6 +32,7 @@ func (r *runner) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyRe
 		res, err := r.apply(ctx, req)
 		if err != nil {
 			log.Warn("apply failed", "error", err)
+			r.notice() // the revision may have risen all the same
 			return res, err
 		}
 		log.Info("applied", "recreated", res.Recreated, "took", time.Since(start).Round(time.Millisecond))

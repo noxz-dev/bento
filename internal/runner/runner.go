@@ -229,7 +229,7 @@ func (r *runner) recover(ctx context.Context) error {
 		rec, known := r.projects.get(name)
 		r.secrets.recover(rec, known, cs)
 	}
-	r.resumeJobs(ctx, list)
+	r.resumeJobs(list)
 	return r.refresh(ctx)
 }
 
@@ -292,9 +292,16 @@ func (k *keyLocks) acquire(ctx context.Context, name string) (release func(), er
 	return func() { <-ch }, nil
 }
 
+func (r *runner) checkProject(name string) error {
+	if !projectRE.MatchString(name) || !strings.HasPrefix(name, r.opts.Prefix+"-") {
+		return core.Errorf(core.ReasonInvalidRequest, "%q is not a project of this installation", name)
+	}
+	return nil
+}
+
 func (r *runner) lockProject(ctx context.Context, project string) (release func(), err error) {
-	if !projectRE.MatchString(project) || !strings.HasPrefix(project, r.opts.Prefix+"-") {
-		return nil, core.Errorf(core.ReasonInvalidRequest, "%q is not a project of this installation", project)
+	if err := r.checkProject(project); err != nil {
+		return nil, err
 	}
 	return r.locks.acquire(ctx, "project/"+project)
 }

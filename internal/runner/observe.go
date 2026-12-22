@@ -611,6 +611,9 @@ func (r *runner) housekeeping(ctx context.Context) {
 		case <-time.After(10 * time.Minute):
 		}
 		r.jobs.prune(time.Now())
+		if list, err := r.ownContainers(ctx, labelRun); err == nil {
+			r.resumeJobs(list)
+		}
 		r.capture.prune(r.opts.LogKeep, r.opts.LogCap)
 		if err := r.images.prune(ctx, r.projects.images()); err != nil && ctx.Err() == nil {
 			slog.Warn("images not pruned", "error", err)
