@@ -26,6 +26,8 @@ type change struct {
 	revision func(next core.Environment) core.Revision
 	// guard may refuse the revision before anything is stored.
 	guard func(ctx context.Context, next core.Environment, rev core.Revision) error
+	// due is asked inside the transaction. When it says no, nothing is stored.
+	due func(core.Environment) bool
 
 	again  bool // run the plan once more, also without a difference
 	unseen bool // does not count as use of the environment
@@ -140,6 +142,9 @@ func (s *Service) commit(ctx context.Context, seen core.Environment, p proposal,
 		if !alive(*e) || !same(intent(seen), intent(*e)) {
 			return nil, nil, errChanged
 		}
+		if c.due != nil && !c.due(*e) {
+			return nil, nil, core.ErrNoChange
+		}
 		*e = clone(*e)
 		p.edit(e)
 		switch {
@@ -213,7 +218,7 @@ func (s *Service) behind(ctx context.Context, e core.Environment, rev core.Revis
 // intent is everything that intents write and that a change is worked out from.
 // The reconciler writes the rest.
 func intent(e core.Environment) any {
-	return []any{layers(e), e.Goal, e.Revision, e.ResetWanted, e.Owners, e.ExpiresAt, e.Conflict, e.Applied.DataEpoch}
+	return []any{layers(e), e.Goal, e.Revision, e.ResetWanted, e.Owners, e.Carrier, e.ExpiresAt, e.Conflict, e.Applied.DataEpoch}
 }
 
 func layers(e core.Environment) core.Layers {

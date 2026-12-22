@@ -99,7 +99,7 @@ func (y *yard) start(s core.Store) {
 func (y *yard) join(id core.HostID) *docker {
 	d := &docker{}
 	y.hosts[id] = d
-	if err := y.Store.SaveHost(y.t.Context(), core.Host{HostInfo: core.HostInfo{ID: id}}); err != nil {
+	if err := y.Store.SaveHost(y.t.Context(), core.Host{HostInfo: core.HostInfo{ID: id}, LastHeartbeat: time.Now()}); err != nil {
 		y.t.Fatal(err)
 	}
 	return d
@@ -405,20 +405,34 @@ func TestSweepReportsUntilEveryServerAnswered(t *testing.T) {
 	})
 }
 
-// A host that is cut off may run what has no record, so its database stays.
+// A host that is cut off may run what has no record, so its database stays. When
+// the host does not come back, an admin decides.
 func TestSweepWaitsForSilentHosts(t *testing.T) {
 	old(t, func(t *testing.T, y *yard) {
 		const id core.EnvID = "aaaaa1"
 		y.database(id)
+		y.must(y.Store.SaveHost(t.Context(), core.Host{HostInfo: core.HostInfo{ID: "h1"}, LastHeartbeat: time.Now()}))
 		y.h1.off = true
-		for range 48 {
-			if r := y.sweep(); len(r.Removed) != 0 || r.Halted {
-				t.Fatalf("report %+v", r)
+		for hour := range 48 {
+			if r := y.sweep(); len(r.Removed) != 0 || r.Halted != (hour >= 24) {
+				t.Fatalf("after %d hours: %+v", hour, r)
 			}
 			time.Sleep(time.Hour)
 		}
+		if y.confirm(); y.hasDatabase(id) {
+			t.Error("an admin cannot decide")
+		}
+
+		const other core.EnvID = "aaaaa2"
+		y.must(y.Store.SaveHost(t.Context(), core.Host{HostInfo: core.HostInfo{ID: "h1"}, LastHeartbeat: time.Now()}))
+		y.database(other)
+		y.sweep()
+		time.Sleep(2 * time.Hour)
+		if r := y.sweep(); r.Halted || !y.hasDatabase(other) {
+			t.Fatalf("report %+v", r)
+		}
 		y.h1.off = false
-		if r := y.sweep(); len(r.Removed) == 0 || y.hasDatabase(id) {
+		if r := y.sweep(); len(r.Removed) == 0 || y.hasDatabase(other) {
 			t.Errorf("once the host says that nothing runs: %+v", r)
 		}
 	})

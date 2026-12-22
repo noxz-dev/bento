@@ -156,15 +156,22 @@ func TestIdentityProviderDown(t *testing.T) {
 	}
 }
 
-func TestSharedService(t *testing.T) {
-	var calls int
-	var last http.Header
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		last = r.Header.Clone()
-		if r.Method != http.MethodGet || r.URL.Path != "/authorize" {
-			t.Errorf("call %s %s", r.Method, r.URL.Path)
-		}
+// signInService is a platform's authentication service: it accepts the
+// credentials of its environments at /authorize, and at /redeem one ticket for
+// the address it was issued for.
+type signInService struct {
+	*httptest.Server
+	calls   int
+	last    http.Header
+	tickets map[string]string // ticket -> return address it was issued for
+}
+
+func newSignInService(t *testing.T) *signInService {
+	p := &signInService{tickets: map[string]string{}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /authorize", func(w http.ResponseWriter, r *http.Request) {
+		p.calls++
+		p.last = r.Header.Clone()
 		switch r.Header.Get("Authorization") {
 		case "Bearer json":
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -178,76 +185,173 @@ func TestSharedService(t *testing.T) {
 		default:
 			http.Redirect(w, r, "https://login.example.test", http.StatusFound)
 		}
-	}))
-	t.Cleanup(service.Close)
+	})
+	mux.HandleFunc("POST /redeem", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
+			t.Error("the redeem call carries credentials of the browser")
+		}
+		var req struct {
+			Ticket   string `json:"ticket"`
+			ReturnTo string `json:"return_to"`
+		}
+		err := json.NewDecoder(r.Body).Decode(&req)
+		address, ok := p.tickets[req.Ticket]
+		if err != nil || !ok || address != req.ReturnTo {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		delete(p.tickets, req.Ticket)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"email":"Anna@example.test","name":"Anna","roles":["bento-admin"]}`))
+	})
+	p.Server = httptest.NewServer(mux)
+	t.Cleanup(p.Close)
+	return p
+}
 
+func (p *signInService) spec() *core.SharedSpec {
+	return &core.SharedSpec{URL: p.URL, Authorize: "/authorize", Redeem: "/redeem", SignIn: "https://sso.example.test/start?app=bento"}
+}
+
+func (p *signInService) bento(t *testing.T, spec *core.SharedSpec) (*auth.Service, *config.Config) {
 	cfg := testConfig(t)
 	cfg.Auth.Kind, cfg.Auth.Service = "shared", "auth"
 	s, _ := newService(t, cfg, func(o *auth.Options) {
 		o.Central = func() core.Catalog {
-			return core.Catalog{Components: map[string]core.Descriptor{"auth": {Scope: core.ScopeShared, Shared: &core.SharedSpec{
-				URL: service.URL, Authorize: "/authorize", SignIn: "https://sso.example.test/start?app=bento"}}}}
+			return core.Catalog{Components: map[string]core.Descriptor{"auth": {Scope: core.ScopeShared, Shared: spec}}}
 		}
 	})
-	ask := func(target, authorization string) (core.Identity, bool, error) {
-		req := httptest.NewRequest("POST", target, strings.NewReader("body"))
-		if authorization != "" {
-			req.Header.Set("Authorization", authorization)
-		}
-		req.Header.Set("Cookie", "__Host-bento_session=bento_mine; sso=1")
-		req.Header.Set("X-Bento-Environment", "forged")
-		return s.Authenticate(req)
-	}
+	return s, cfg
+}
 
-	id, ok, err := ask(envA+"/orders?x=1", "Bearer json")
+func askWith(s *auth.Service, target, authorization string) (core.Identity, bool, error) {
+	req := httptest.NewRequest("POST", target, strings.NewReader("body"))
+	if authorization != "" {
+		req.Header.Set("Authorization", authorization)
+	}
+	req.Header.Set("Cookie", "__Host-bento_session=bento_mine; sso=1")
+	req.Header.Set("X-Bento-Environment", "forged")
+	return s.Authenticate(req)
+}
+
+func TestSharedServiceAtTheEdge(t *testing.T) {
+	service := newSignInService(t)
+	s, _ := service.bento(t, service.spec())
+
+	id, ok, err := askWith(s, envA+"/orders?x=1", "Bearer json")
 	if err != nil || !ok || id.ID != "anna@example.test" || !id.Admin {
 		t.Fatalf("json answer: %+v %v %v", id, ok, err)
 	}
 	for name, want := range map[string]string{"X-Bento-Environment": "a", "X-Original-Method": "POST", "X-Original-Url": envA + "/orders?x=1", "Cookie": "sso=1", "X-Forwarded-Host": "app-a.envs.example.test"} {
-		if last.Get(name) != want {
-			t.Errorf("%s = %q, want %q", name, last.Get(name), want)
+		if service.last.Get(name) != want {
+			t.Errorf("%s = %q, want %q", name, service.last.Get(name), want)
 		}
 	}
-	_, _, _ = ask(envA+"/other", "Bearer json")
-	if calls != 1 {
-		t.Errorf("%d calls for the same credentials", calls)
+	_, _, _ = askWith(s, envA+"/other", "Bearer json")
+	if service.calls != 1 {
+		t.Errorf("%d calls for the same credentials", service.calls)
 	}
-	_, _, _ = ask(envB+"/other", "Bearer json")
-	if calls != 2 {
+	_, _, _ = askWith(s, envB+"/other", "Bearer json")
+	if service.calls != 2 {
 		t.Error("an answer for one environment was reused for another")
 	}
-	if id, ok, err := ask(control+"/", "Bearer headers"); err != nil || !ok || id.ID != "ben@example.test" || !id.Admin {
+	if id, ok, err := askWith(s, envA+"/", "Bearer headers"); err != nil || !ok || id.ID != "ben@example.test" || !id.Admin {
 		t.Errorf("header answer: %+v %v %v", id, ok, err)
 	}
-	if _, ok, err := ask(control+"/", ""); ok || err != nil {
+	if _, ok, err := askWith(s, envA+"/", ""); ok || err != nil {
 		t.Errorf("redirect answer: %v %v", ok, err)
 	}
 	for _, token := range []string{"Bearer broken", "Bearer nameless"} {
-		if _, ok, err := ask(control+"/", token); ok || !core.IsReason(err, core.ReasonSharedServerDown) {
+		if _, ok, err := askWith(s, envA+"/", token); ok || !core.IsReason(err, core.ReasonSharedServerDown) {
 			t.Errorf("%s: %v %v", token, ok, err)
 		}
 	}
+}
 
-	t.Run("browser sign-in with a ticket", func(t *testing.T) {
-		b := newBrowser(t, site(s))
+// Branch code holds the credentials of everyone who opens its environment, and
+// an agent is given the test login. Neither may turn into a session with Bento.
+func TestCredentialsOfEnvironmentsDoNotOpenBento(t *testing.T) {
+	service := newSignInService(t)
+	s, _ := service.bento(t, service.spec())
+
+	for _, host := range []string{control, "https://unknown.example.test"} {
+		if id, ok, err := askWith(s, host+"/api/v1/me", "Bearer json"); ok || err != nil {
+			t.Errorf("%s accepted a credential of an environment: %+v %v", host, id, err)
+		}
+	}
+	start := func(authorization string) {
+		t.Helper()
+		req := httptest.NewRequest("GET", control+"/auth/login", nil)
+		req.Header.Set("Authorization", authorization)
+		req.Header.Set("Cookie", "sso=1")
+		w := httptest.NewRecorder()
+		s.Routes().ServeHTTP(w, req)
+		to, _ := url.Parse(w.Header().Get("Location"))
+		if to == nil || to.Host != "sso.example.test" {
+			t.Fatalf("the sign-in did not go to the authentication service: %d %q", w.Code, w.Header().Get("Location"))
+		}
+	}
+	start("Bearer json")
+	if service.calls != 0 {
+		t.Errorf("Bento asked the service about a credential on its own hostname %d times", service.calls)
+	}
+
+	b := newBrowser(t, site(s))
+	open := func() string {
+		t.Helper()
 		u, _ := url.Parse(location(t, b.get(control+"/audit")))
-		back := u.Query().Get("return_to")
-		if u.Host != "sso.example.test" || u.Query().Get("app") != "bento" || !strings.HasPrefix(back, control+"/auth/shared/callback?state=") {
-			t.Fatalf("sign-in address %v", u)
+		return u.Query().Get("return_to")
+	}
+	signedOut := func(name string, res *http.Response) {
+		t.Helper()
+		if res.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s: status %d", name, res.StatusCode)
 		}
-		if res := newBrowser(t, site(s)).get(back + "&ticket=json"); res.StatusCode != http.StatusBadRequest {
-			t.Fatalf("another browser finished the sign-in: %d", res.StatusCode)
+		if again := b.get(control + "/"); again.StatusCode != http.StatusFound {
+			t.Errorf("%s opened a session", name)
 		}
-		if got := location(t, b.get(back+"&ticket=json")); got != control+"/audit" {
-			t.Fatalf("returned to %q", got)
-		}
-		whoami(t, b.get(control+"/"))
-	})
-	t.Run("refused sign-in does not loop", func(t *testing.T) {
-		b := newBrowser(t, site(s))
-		u, _ := url.Parse(location(t, b.get(control+"/")))
-		if res := b.get(u.Query().Get("return_to") + "&ticket=nobody"); res.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("status %d", res.StatusCode)
-		}
-	})
+	}
+	signedOut("the test login's token", b.get(open()+"&ticket=json"))
+	service.tickets["elsewhere"] = envA + "/auth/callback?to=/"
+	signedOut("a ticket for an environment", b.get(open()+"&ticket=elsewhere"))
+	service.tickets["earlier"] = open()
+	signedOut("a ticket of another sign-in", b.get(open()+"&ticket=earlier"))
+	signedOut("no ticket", b.get(open()))
+}
+
+func TestSharedSignIn(t *testing.T) {
+	service := newSignInService(t)
+	s, _ := service.bento(t, service.spec())
+	b := newBrowser(t, site(s))
+	u, _ := url.Parse(location(t, b.get(control+"/audit")))
+	back := u.Query().Get("return_to")
+	if u.Host != "sso.example.test" || u.Query().Get("app") != "bento" || !strings.HasPrefix(back, control+"/auth/shared/callback?state=") {
+		t.Fatalf("sign-in address %v", u)
+	}
+	service.tickets["t1"] = back
+	if res := newBrowser(t, site(s)).get(back + "&ticket=t1"); res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("another browser finished the sign-in: %d", res.StatusCode)
+	}
+	if got := location(t, b.get(back+"&ticket=t1")); got != control+"/audit" {
+		t.Fatalf("returned to %q", got)
+	}
+	if id := whoami(t, b.get(control+"/")); id.ID != "anna@example.test" || !id.Admin {
+		t.Fatalf("identity %+v", id)
+	}
+
+}
+
+func TestAdminLinkWorksWhileTheSharedSignInDoesNot(t *testing.T) {
+	service := newSignInService(t)
+	old := service.spec()
+	old.Redeem = ""
+	s, cfg := service.bento(t, old)
+	b := newBrowser(t, site(s))
+	if res := b.get(control + "/"); res.StatusCode != core.ReasonCatalogInvalid.Info().HTTP {
+		t.Errorf("a service without a redeem path: status %d", res.StatusCode)
+	}
+	signInAsAdmin(t, cfg, b)
+	if id := whoami(t, b.get(control+"/")); !id.Admin {
+		t.Errorf("identity %+v", id)
+	}
 }

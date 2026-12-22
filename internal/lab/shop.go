@@ -24,7 +24,7 @@ type Shop struct {
 // StartShop starts compose.yaml with the newest images of main, on free ports.
 // overrides are further Compose files. Wait for the builds first.
 func (l *Lab) StartShop(ctx context.Context, overrides ...string) (*Shop, error) {
-	ports, err := freePorts(2)
+	ports, err := FreePorts(2)
 	if err != nil {
 		return nil, err
 	}

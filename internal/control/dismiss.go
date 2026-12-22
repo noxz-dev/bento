@@ -35,9 +35,19 @@ func (s *Service) claim(ctx context.Context, e core.Environment) (map[core.PRKey
 		return nil, err
 	}
 	for _, r := range records {
-		if _, member := keys[r.PRKey]; !member && r.StoreJoin == e.ID && !r.Dismissed {
-			keys[r.PRKey] = core.Member{PRKey: r.PRKey} // it never got in, for example over a conflict
+		if _, member := keys[r.PRKey]; member || r.StoreJoin != e.ID || r.Dismissed {
+			continue
 		}
+		if r.Env != "" && r.Env != e.ID {
+			other, err := s.Store.Environment(ctx, r.Env)
+			if err != nil && !core.IsReason(err, core.ReasonNotFound) {
+				return nil, err
+			}
+			if err == nil && alive(other) {
+				continue // its tag has put it somewhere else since
+			}
+		}
+		keys[r.PRKey] = core.Member{PRKey: r.PRKey} // it never got in, for example over a conflict
 	}
 	for key := range keys {
 		if _, err := s.Store.UpdatePRRecord(ctx, key, func(r *core.PRRecord) { r.Env = e.ID }); err != nil {
@@ -167,6 +177,11 @@ func (s *Service) undismiss(ctx context.Context, id core.EnvID, w wishes) error 
 
 // Destroy ends an environment. Repeating it is not an error.
 func (s *Service) Destroy(ctx context.Context, actor core.Identity, env string, req core.ConfirmRequest) (core.ChangeResult, error) {
+	return s.destroy(ctx, actor, env, req, func(core.Environment) bool { return true })
+}
+
+// destroy ends an environment if it still is due when that is written.
+func (s *Service) destroy(ctx context.Context, actor core.Identity, env string, req core.ConfirmRequest, due func(core.Environment) bool) (core.ChangeResult, error) {
 	if err := s.changing(actor, req.DryRun); err != nil {
 		return core.ChangeResult{}, err
 	}
@@ -202,12 +217,15 @@ func (s *Service) Destroy(ctx context.Context, actor core.Identity, env string, 
 	if e, err = s.Store.Environment(ctx, e.ID); err != nil {
 		return core.ChangeResult{}, err
 	}
+	if alive(e) && !due(e) {
+		return core.ChangeResult{Name: e.Name, ID: e.ID, Revision: e.Revision}, nil
+	}
 	keys, err := s.claim(ctx, e)
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
 	e, err = s.Store.UpdateEnvironment(ctx, e.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
-		if !alive(*e) {
+		if !alive(*e) || !due(*e) {
 			return nil, nil, core.ErrNoChange
 		}
 		if e.RoleOf(actor) != core.RoleOwner {
@@ -222,6 +240,10 @@ func (s *Service) Destroy(ctx context.Context, actor core.Identity, env string, 
 	})
 	if err != nil {
 		return core.ChangeResult{}, err
+	}
+	if alive(e) {
+		res.Changed = false
+		return res, nil
 	}
 	s.Manager.Notify(e.ID)
 	s.dismiss(ctx, e, keys)

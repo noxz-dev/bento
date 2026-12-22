@@ -16,6 +16,7 @@ import (
 	"bento/internal/core"
 	"bento/internal/intake"
 	"bento/internal/logs"
+	"bento/internal/reconciler"
 	"bento/internal/reconciler/reconcilertest"
 )
 
@@ -36,6 +37,8 @@ type platform struct {
 	t   *testing.T
 	ops *control.Service
 	in  *intake.Intake
+
+	manager *reconciler.Manager
 }
 
 func bubble(t *testing.T, test func(t *testing.T, p *platform)) {
@@ -53,6 +56,7 @@ func bubble(t *testing.T, test func(t *testing.T, p *platform)) {
 // start brings up a control process, also after Stop.
 func (p *platform) start() {
 	m := p.World.Start()
+	p.manager = m
 	identity := func(u core.GitUser) (core.Identity, bool) {
 		if u.Email == "" {
 			return core.Identity{}, false
@@ -259,7 +263,7 @@ func TestTwoPullRequestsShareAnEnvironmentThatFollowsPushes(t *testing.T) {
 		}
 
 		// A stopped environment wakes up for a push.
-		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), ben, "shop"))
+		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), ben, "shop", false))
 		p.Await(id, time.Minute, core.StateStopped)
 		p.pr("web", 2, ben, "b", "Card form, reworded [env:shop]")
 		p.poll()
@@ -691,7 +695,7 @@ func TestEventsReplayAndFollow(t *testing.T) {
 				t.Fatalf("replayed %d, want %d", got.Seq, want.Seq)
 			}
 		}
-		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), anna, "shop"))
+		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), anna, "shop", false))
 		if got := <-events; got.Message != "Stopped" || got.Actor != "user:anna@test" {
 			t.Errorf("followed %+v", got)
 		}

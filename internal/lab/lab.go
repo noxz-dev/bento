@@ -130,7 +130,7 @@ func New(ctx context.Context, o Options) (_ *Lab, err error) {
 		return nil, fmt.Errorf("the lab needs Docker: %w", err)
 	}
 
-	ports, err := freePorts(1 + len(serverPorts))
+	ports, err := FreePorts(1 + len(serverPorts))
 	if err != nil {
 		return nil, err
 	}
@@ -203,10 +203,10 @@ func findExamples(dir string) (string, error) {
 	return "", fmt.Errorf("no example repositories in %s; name the folder", strings.Join(candidates, " or "))
 }
 
-// freePorts chooses below the ranges from which macOS and Linux take the ports of
+// FreePorts chooses below the ranges from which macOS and Linux take the ports of
 // outgoing connections and Docker its random ones. One of those could take a
 // port before its server starts.
-func freePorts(n int) ([]int, error) {
+func FreePorts(n int) ([]int, error) {
 	var out []int
 	for range 1000 {
 		port := 20000 + mathrand.IntN(12000)

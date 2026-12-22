@@ -135,6 +135,7 @@ components:
       port: 8090
       authorize: /check
       sign_in: http://auth.shop.example/sign-in
+      redeem: /redeem
       test_token: /test-token
       env_hook: /hooks/environment
 

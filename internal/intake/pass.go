@@ -47,7 +47,7 @@ type pull struct {
 	memDirty bool
 	comments []core.PRComment // only when read in this pass
 	justRead bool
-	fresh    []request // commands seen for the first time
+	fresh    []request // commands seen for the first time, also in mem.Open
 	tag      Tag
 	tagged   bool
 
@@ -176,6 +176,9 @@ func (p *pass) gather(sc scope) error {
 	for _, pr := range found {
 		seen[pr.PRKey] = true
 	}
+	if err := p.noteClosed(seen, repos, sc.repos == nil); err != nil {
+		return err
+	}
 	// A member that left the open list was completed or abandoned, or the list raced with a change.
 	for _, e := range p.envs {
 		for _, m := range e.Layers.Members {
@@ -223,6 +226,30 @@ func (p *pass) gather(sc scope) error {
 		})
 	}
 	return g.Wait()
+}
+
+// noteClosed marks the records of pull requests that are not open any more, so
+// that the store can forget them in time. A list that raced with a change is put
+// right by the next pass.
+func (p *pass) noteClosed(open map[core.PRKey]bool, repos map[core.RepoName]bool, all bool) error {
+	records, err := p.Store.PRRecords(p.ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		left := all && !repos[r.Repo] // the repository is not in the catalog any more
+		if !p.read[r.Repo] && !left || open[r.PRKey] == r.ClosedAt.IsZero() {
+			continue
+		}
+		var at time.Time
+		if !open[r.PRKey] {
+			at = p.now
+		}
+		if _, err := p.Store.UpdatePRRecord(p.ctx, r.PRKey, func(r *core.PRRecord) { r.ClosedAt = at }); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // record updates what Health reports and logs a change once, not on every poll.
@@ -493,6 +520,7 @@ func (p *pass) readComments(pl *pull) {
 		req := request{Command: cmd, comment: c}
 		p.accept(pl, &req)
 		pl.fresh = append(pl.fresh, req)
+		pl.mem.Open = append(pl.mem.Open, open{Command: req.Command, Refusal: req.refusal, Thread: c.ThreadID, By: c.Author, At: c.CreatedAt})
 		if req.refusal != "" || !cmd.Verb.membership() {
 			continue
 		}
@@ -517,7 +545,8 @@ func (p *pass) readComments(pl *pull) {
 // accept completes the name of a join and checks who may command: the pull
 // request's author and the owners of the environment it is about.
 func (p *pass) accept(pl *pull, req *request) {
-	target := p.current(pl)
+	from := p.current(pl)
+	target := from
 	switch req.Verb {
 	case VerbJoin:
 		if req.Name == "" {
@@ -550,8 +579,12 @@ func (p *pass) accept(pl *pull, req *request) {
 	if strings.EqualFold(by.ID, pl.Author.ID) {
 		return
 	}
-	if id, ok := p.Identity(by); ok && (id.Same(pl.author) || id.Admin || (target != nil && target.RoleOf(id) == core.RoleOwner)) {
-		return
+	if id, ok := p.Identity(by); ok {
+		// Whoever takes it out of an environment needs a say there as well.
+		stays := from == nil || from.RoleOf(id) == core.RoleOwner
+		if id.Same(pl.author) || id.Admin || (stays && target != nil && target.RoleOf(id) == core.RoleOwner) {
+			return
+		}
 	}
 	req.refusal = "Nothing happened. Only the author of this pull request and the owners of the environment can use commands here."
 }

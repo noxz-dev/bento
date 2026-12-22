@@ -85,7 +85,7 @@ func (s *Service) prepareUpdate(ctx context.Context, e core.Environment, rev cor
 	}
 	owner := u.actor
 	if len(e.Owners) > 0 {
-		owner = e.Owners[0]
+		owner = e.CarriedBy()
 	}
 	if next.Layers.Policy, err = s.patched(e.Layers.Policy, u.policy, owner, u.actor); err != nil {
 		return nil, err

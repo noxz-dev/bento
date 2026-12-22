@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/reconciler/plan"
 )
 
 // The sweep is the one part of bento that deletes without being asked. Its brakes:
@@ -26,6 +27,7 @@ import (
 // record before it creates anything, so this happens when the store lost it.
 const (
 	orphanAge  = time.Hour
+	silentWait = 24 * time.Hour // for a host that may run something without a record; then an admin decides
 	reportOnly = 24 * time.Hour
 	sweepLimit = 3
 
@@ -65,15 +67,43 @@ type orphan struct {
 	oldest, newest time.Time
 }
 
-// MarkRestored has to be called after a snapshot was restored, before anything
-// uses the store: it may know less than what really runs.
+// MarkRestored prepares a restored snapshot. It has to run before anything else
+// uses the store, which may know less than what really runs:
+//
+//   - The sweep only reports for a day.
+//   - Every living environment is applied once more, because its data may have
+//     been reset, moved or dropped since, and its passwords replaced. Data that
+//     exists is kept; see run.bring in package reconciler.
 func MarkRestored(ctx context.Context, s core.Store) error {
 	st, _, err := load[sweepState](ctx, s, sweepKey)
 	if err != nil {
 		return err
 	}
 	st.ReportUntil, st.Lost = time.Now().Add(reportOnly), true
-	return save(ctx, s, sweepKey, st)
+	if err := save(ctx, s, sweepKey, st); err != nil {
+		return err
+	}
+	envs, err := s.Environments(ctx, false)
+	if err != nil {
+		return err
+	}
+	for _, e := range envs {
+		// Also what the shared services were told is not known any more.
+		if err := s.SetKV(ctx, plan.ContainersKey(e.ID), nil); err != nil {
+			return err
+		}
+		_, err := s.UpdateEnvironment(ctx, e.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+			e.Applied.StartedRev, e.Applied.Provisioned = 0, plan.Stale(e.Applied.Provisioned)
+			if e.Goal == core.GoalRunning {
+				e.State, e.Problem = core.StateRequested, nil // a failed one gets a new chance as well
+			}
+			return nil, []core.Event{{Type: "action", Actor: actor, State: e.State, Revision: e.Revision, Message: "The control service was restored from a snapshot; the environment is checked against it"}}, nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (h *Hygiene) lastSweep(ctx context.Context) (time.Time, error) {
@@ -132,6 +162,10 @@ func (h *Hygiene) sweep(ctx context.Context, confirmedBy *core.Identity) (core.S
 	report := core.SweepReport{At: now, Orphans: []string{}, Removed: []string{}, ReportOnly: now.Before(st.ReportUntil)}
 	var due []orphan
 	doubts := map[core.EnvID]string{}
+	away, err := h.away(ctx, silent, now)
+	if err != nil {
+		return core.SweepReport{}, err
+	}
 	for _, o := range orphans {
 		for _, r := range o.resources {
 			report.Orphans = append(report.Orphans, r.String())
@@ -139,7 +173,7 @@ func (h *Hygiene) sweep(ctx context.Context, confirmedBy *core.Identity) (core.S
 		if now.Sub(o.newest) < orphanAge {
 			continue
 		}
-		wait, doubt := st.doubt(o, silent)
+		wait, doubt := st.doubt(o, silent, away)
 		if wait {
 			continue
 		}
@@ -362,14 +396,36 @@ func (st *sweepState) remember(orphans []orphan, silent map[string]bool, now tim
 	st.Seen = seen
 }
 
+// away names a silent host that nobody has heard of for so long that waiting for
+// it has no end in sight.
+func (h *Hygiene) away(ctx context.Context, silent map[string]bool, now time.Time) (string, error) {
+	hosts, err := h.Store.Hosts(ctx)
+	if err != nil {
+		return "", err
+	}
+	name := ""
+	for _, host := range hosts {
+		if silent["host "+string(host.ID)] {
+			if now.Sub(host.LastHeartbeat) < silentWait {
+				return "", nil // this one may still tell
+			}
+			name = string(host.ID)
+		}
+	}
+	return name, nil
+}
+
 // doubt looks for signs that the store is wrong about an orphan. wait means
-// that a host which could tell does not answer.
-func (st *sweepState) doubt(o orphan, silent map[string]bool) (wait bool, why string) {
+// that a host which could tell does not answer, and still may.
+func (st *sweepState) doubt(o orphan, silent map[string]bool, away string) (wait bool, why string) {
 	if o.recorded {
 		return false, ""
 	}
 	if slices.ContainsFunc(o.resources, func(r resource) bool { return r.running }) {
 		return false, "it is running, and there is no record of it"
+	}
+	if away != "" {
+		return false, "host " + away + " may run it and has not answered for a day; remove the host if it is gone"
 	}
 	for place := range silent {
 		if strings.HasPrefix(place, "host ") {

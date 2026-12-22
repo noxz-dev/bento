@@ -139,15 +139,13 @@ func (c control) change(op string, actor core.Identity, env string, change func(
 	return core.ChangeResult{Name: e.Name, Changed: true}, nil
 }
 
-func (c control) Stop(_ context.Context, actor core.Identity, env string) (core.ChangeResult, error) {
-	return c.change("stop", actor, env, func(e *core.Environment) { e.Goal = core.GoalStopped })
-}
-
-func (c control) Destroy(_ context.Context, actor core.Identity, env string, req core.ConfirmRequest) (core.ChangeResult, error) {
-	if !req.Confirm {
-		return core.ChangeResult{}, core.Errorf(core.ReasonConfirmNeeded, "confirm")
+func (c control) End(_ context.Context, id core.EnvID, goal core.Goal, due func(core.Environment) bool) error {
+	if !due(c.f.Env(id)) {
+		return nil
 	}
-	return c.change("destroy", actor, env, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
+	op := map[core.Goal]string{core.GoalStopped: "stop", core.GoalDestroyed: "destroy"}[goal]
+	_, err := c.change(op, core.SystemIdentity, string(id), func(e *core.Environment) { e.Goal = goal })
+	return err
 }
 
 func (c control) Refresh(ctx context.Context, actor core.Identity, env string, _ bool) (core.ChangeResult, error) {

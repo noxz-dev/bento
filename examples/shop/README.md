@@ -51,8 +51,9 @@ The lab starts a Git host with these repositories, a registry, and a pipeline th
 
 | Path | Purpose |
 | --- | --- |
-| `GET /check` | Called for each request. Takes a session cookie, or a bearer session, test token or ticket. Answers 200 with `X-Internal-Token`, `X-Auth-Request-*` headers and `{"email","name","roles"}`, or 401 |
-| `GET /sign-in?return_to=` | The public sign-in. Returns with `ticket=`, valid once and for a minute, and only to hosts below the base domain or `.localhost` |
+| `GET /check` | Called for each request. Takes the session cookie of an environment, or a bearer session or test token. Answers 200 with `X-Internal-Token`, `X-Auth-Request-*` headers and `{"email","name","roles"}`, or 401 |
+| `GET /sign-in?return_to=` | The public sign-in. Returns with `ticket=`, valid once, for a minute and for that address, and only to hosts below the base domain or `.localhost` |
+| `POST /redeem` | Takes `{"ticket","return_to"}` when Bento signs a person in to its own dashboard. Answers 200 with `{"email","name","roles"}`, or 401 for everything but an unused ticket for that address |
 | `GET` or `POST /test-token` | `{"username","token","expires_at"}` for the test identity |
 | `POST /hooks/environment` | Takes `{"event","name","id","hostnames"}`. `GET /environments` lists what it knows |
 | `GET /.well-known/jwks.json` | Public keys of the internal tokens |

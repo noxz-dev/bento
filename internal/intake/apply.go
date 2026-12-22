@@ -208,9 +208,7 @@ func (p *pass) remember() {
 			pl.mem.LastEnv, pl.memDirty = id, true
 		}
 		p.fail(p.saveRecord(p.ctx, pl))
-		if pl.memDirty && pl.memKnown {
-			p.fail(p.saveMemory(p.ctx, pl.PRKey, pl.mem))
-		}
+		p.fail(p.saveDirty(pl))
 	}
 }
 

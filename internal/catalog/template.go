@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
 	"bento/internal/core"
@@ -10,7 +11,7 @@ import (
 var templateRE = regexp.MustCompile(`\{\{\s*([^{}]*?)\s*\}\}`)
 
 // ExpandTemplate replaces every {{ key }} of s with what lookup returns. The
-// result is sensitive when one of the parts is.
+// result is sensitive when one of the parts is, and names those parts.
 func ExpandTemplate(s string, lookup func(key string) (core.Value, error)) (core.Value, error) {
 	var out strings.Builder
 	var v core.Value
@@ -31,12 +32,20 @@ func ExpandTemplate(s string, lookup func(key string) (core.Value, error)) (core
 			return core.Value{}, err
 		}
 		out.WriteString(part.V)
-		v.Sensitive = v.Sensitive || part.Sensitive
+		if part.Sensitive {
+			v.Sensitive = true
+			v.Pieces = append(append(v.Pieces, part.V), part.Pieces...)
+		}
 		last = m[1]
 	}
 	if err := literal(s[last:]); err != nil {
 		return v, err
 	}
 	v.V = out.String()
+	slices.Sort(v.Pieces)
+	v.Pieces = slices.Compact(slices.DeleteFunc(v.Pieces, func(p string) bool { return p == "" || p == v.V }))
+	if len(v.Pieces) == 0 {
+		v.Pieces = nil
+	}
 	return v, nil
 }

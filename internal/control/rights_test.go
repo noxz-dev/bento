@@ -65,18 +65,18 @@ func TestRoles(t *testing.T) {
 				return result(p.ops.ResetData(ctx, by, "shop", core.ConfirmRequest{DryRun: true}))
 			}},
 			{"extend", owner, func(ctx context.Context, by core.Identity) error {
-				_, err := p.ops.Extend(ctx, by, "shop", core.Duration(time.Minute))
+				_, err := p.ops.Extend(ctx, by, "shop", core.Duration(time.Minute), false)
 				return err
 			}},
 			{"name owners", owner, func(ctx context.Context, by core.Identity) error {
-				return result(p.ops.SetOwners(ctx, by, "shop", []core.Identity{anna}))
+				return result(p.ops.SetOwners(ctx, by, "shop", []core.Identity{anna}, false))
 			}},
 			{"destroy", owner, func(ctx context.Context, by core.Identity) error {
 				return result(p.ops.Destroy(ctx, by, "shop", core.ConfirmRequest{DryRun: true}))
 			}},
-			{"start", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop")) }},
-			{"stop", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Stop(ctx, by, "shop")) }},
-			{"start again", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop")) }},
+			{"start", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop", false)) }},
+			{"stop", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Stop(ctx, by, "shop", false)) }},
+			{"start again", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop", false)) }},
 		} {
 			for _, who := range []struct {
 				id   core.Identity
@@ -208,14 +208,14 @@ func TestLifetimes(t *testing.T) {
 		if left := time.Until(*e.ExpiresAt).Round(time.Second); left != 8*time.Hour || e.Layers.Policy.OnSchemaConflict != "reset" || e.Layers.Policy.IdleStopAfter != h(1) {
 			t.Errorf("an agent's environment lives %s with %+v", left, e.Layers.Policy)
 		}
-		_, err := p.ops.Extend(t.Context(), agent, "bot", h(17))
+		_, err := p.ops.Extend(t.Context(), agent, "bot", h(17), false)
 		refused(t, err, core.ReasonQuotaExceeded)
-		ok[core.ChangeResult](t)(p.ops.Extend(t.Context(), agent, "bot", h(16)))
+		ok[core.ChangeResult](t)(p.ops.Extend(t.Context(), agent, "bot", h(16), false))
 		if left := time.Until(*p.Env(id).ExpiresAt).Round(time.Second); left != 24*time.Hour {
 			t.Errorf("extended to %s", left)
 		}
 		// The person behind the agent has the longer limit.
-		ok[core.ChangeResult](t)(p.ops.Extend(t.Context(), anna, "bot", h(48)))
+		ok[core.ChangeResult](t)(p.ops.Extend(t.Context(), anna, "bot", h(48), false))
 	})
 }
 
@@ -224,7 +224,7 @@ func TestRateLimit(t *testing.T) {
 		p.Config.Quotas.Agents.ChangesPerMinute = 3
 		p.create(agent, core.CreateRequest{Name: "bot"})
 		extend := func() error {
-			_, err := p.ops.Extend(t.Context(), agent, "bot", core.Duration(time.Minute))
+			_, err := p.ops.Extend(t.Context(), agent, "bot", core.Duration(time.Minute), false)
 			return err
 		}
 		for range 2 {
@@ -264,6 +264,20 @@ func TestTokens(t *testing.T) {
 		if !join.Info.OneTime || join.Info.Purpose != "join" || join.Info.ExpiresAt.Sub(join.Info.CreatedAt) != time.Hour {
 			t.Errorf("join token %+v", join.Info)
 		}
+		if join.Info.Platform {
+			t.Error("a runner became the platform host unasked")
+		}
+		_, err = create(anna, core.TokenRequest{Kind: core.IdentityRunner, ID: "h3", Platform: true})
+		refused(t, err, core.ReasonForbidden)
+		_, err = create(root, core.TokenRequest{Kind: core.IdentityPipeline, ID: "api", Platform: true})
+		refused(t, err, core.ReasonInvalidRequest)
+		main := ok[core.TokenResponse](t)(create(root, core.TokenRequest{Kind: core.IdentityRunner, ID: "h3", Platform: true}))
+		if !main.Info.Platform {
+			t.Error("the platform role is lost")
+		}
+		if err := p.ops.DeleteToken(t.Context(), root, main.Info.ID); err != nil {
+			t.Error(err)
+		}
 		if n := len(ok[[]core.Token](t)(p.ops.Tokens(t.Context(), ben))); n != 0 {
 			t.Errorf("ben sees %d tokens", n)
 		}
@@ -289,9 +303,9 @@ func TestRollback(t *testing.T) {
 		p.ready(id)
 		ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", core.UpdateRequest{Dependencies: map[string]core.Mode{"postgres": core.ModeDedicated}, Confirm: true}))
 		p.ready(id)
-		_, err := p.ops.Rollback(t.Context(), anna, "shop", 9, false)
+		_, err := p.ops.Rollback(t.Context(), anna, "shop", 9, core.ConfirmRequest{})
 		refused(t, err, core.ReasonNotFound)
-		res := ok[core.ChangeResult](t)(p.ops.Rollback(t.Context(), anna, "shop", 1, false))
+		res := ok[core.ChangeResult](t)(p.ops.Rollback(t.Context(), anna, "shop", 1, core.ConfirmRequest{Confirm: true}))
 		e := p.ready(id)
 		rev := ok[core.Revision](t)(p.Store.Revision(t.Context(), id, res.Revision))
 		if res.Revision != 4 || rev.RollbackOf != 1 || rev.Components["api"].Commit != one || p.Hosts["h1"].Running(id)["api"] != one || len(e.Layers.Dependencies) != 0 {
@@ -344,9 +358,9 @@ func TestJoinByClick(t *testing.T) {
 		id := p.up(anna, branch("api", "shop"))
 		c := p.Push("web", "card", nil)
 		key := p.pr("web", 7, ben, "card", "Card form")
-		_, err := p.ops.JoinPullRequest(t.Context(), cara, "shop", key)
+		_, err := p.ops.JoinPullRequest(t.Context(), cara, "shop", key, false)
 		refused(t, err, core.ReasonForbidden)
-		ok[core.ChangeResult](t)(p.ops.JoinPullRequest(t.Context(), ben, "shop", key))
+		ok[core.ChangeResult](t)(p.ops.JoinPullRequest(t.Context(), ben, "shop", key, false))
 		p.ready(id)
 		if p.Hosts["h1"].Running(id)["web"] != c {
 			t.Error("the pull request does not run")
@@ -358,7 +372,7 @@ func TestJoinByClick(t *testing.T) {
 		other := p.pr("web", 8, anna, "shop2", "Other")
 		p.Push("web", "shop2", nil)
 		p.pr("web", 8, anna, "shop2", "Other")
-		_, err = p.ops.JoinPullRequest(t.Context(), anna, "shop", other)
+		_, err = p.ops.JoinPullRequest(t.Context(), anna, "shop", other, false)
 		refused(t, err, core.ReasonTagConflict)
 	})
 }
@@ -379,7 +393,7 @@ func TestTheQueueShowsInStatusAndCapacity(t *testing.T) {
 		if len(view.Queue) != 1 || view.Queue[0].Name != "second" || view.MaxEnvs != 1 || len(view.Hosts) != 1 || view.Components["api"].Containers != 1 {
 			t.Errorf("capacity %+v", view)
 		}
-		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), anna, "first"))
+		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), anna, "first", false))
 		p.ready(res.ID)
 	})
 }
@@ -456,12 +470,12 @@ func TestStoppedEnvironments(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		p.Push("api", "shop", nil)
 		id := p.up(anna, branch("api", "shop"))
-		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), core.SystemIdentity, "shop"))
+		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), core.SystemIdentity, "shop", false))
 		res := ok[core.WaitResult](t)(p.ops.Wait(t.Context(), anna, "shop", core.WaitRequest{}))
 		if st := res.Status; !res.Done || st.State != core.StateStopped || st.Components["api"].State != "stopped" || st.Reserved != 0 {
 			t.Errorf("stopped: %+v", res.Status)
 		}
-		if again := ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), anna, "shop")); again.Changed {
+		if again := ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), anna, "shop", false)); again.Changed {
 			t.Error("stopping twice is a change")
 		}
 		// The nightly refresh moves the baseline, but wakes nobody.
@@ -478,5 +492,42 @@ func TestStoppedEnvironments(t *testing.T) {
 		if p.Hosts["h1"].Running(id)["worker"] != worker {
 			t.Error("the refreshed baseline does not run")
 		}
+	})
+}
+
+func TestDryRunsChangeNothing(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "shop", nil)
+		id := p.up(anna, branch("api", "shop"))
+		p.ready(id)
+		p.Push("web", "b", nil)
+		p.pr("web", 2, ben, "b", "Second")
+		p.poll()
+		before := p.Env(id)
+		ctx := t.Context()
+		for name, try := range map[string]func() (core.ChangeResult, error){
+			"stop": func() (core.ChangeResult, error) { return p.ops.Stop(ctx, anna, "shop", true) },
+			"extend": func() (core.ChangeResult, error) {
+				return p.ops.Extend(ctx, anna, "shop", core.Duration(time.Hour), true)
+			},
+			"owners": func() (core.ChangeResult, error) {
+				return p.ops.SetOwners(ctx, anna, "shop", []core.Identity{anna, ben}, true)
+			},
+			"join": func() (core.ChangeResult, error) {
+				return p.ops.JoinPullRequest(ctx, anna, "shop", core.PRKey{Repo: "web", Number: 2}, true)
+			},
+		} {
+			ok[core.ChangeResult](t)(try())
+			if after := p.Env(id); after.Version != before.Version {
+				t.Errorf("a dry run of %s changed the environment", name)
+			}
+		}
+		ok[core.ChangeResult](t)(p.ops.Stop(ctx, anna, "shop", false))
+		ok[core.ChangeResult](t)(p.ops.Start(ctx, anna, "shop", true))
+		if e := p.Env(id); e.Goal != core.GoalStopped {
+			t.Error("a dry run started the environment")
+		}
+		_, err := p.ops.Stop(ctx, core.Identity{Kind: core.IdentityUser, ID: "stranger@test"}, "shop", true)
+		refused(t, err, core.ReasonForbidden)
 	})
 }

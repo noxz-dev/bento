@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"bento/internal/catalog"
 	"bento/internal/core"
 )
 
@@ -22,26 +25,16 @@ const (
 )
 
 // shared asks the platform's own authentication service, the catalog entry
-// auth.service names.
+// auth.service names. It does so in two places that never mix, because branch
+// code sees the credentials of everybody who opens its environment:
 //
-// Bento calls GET <service><shared.authorize> with the headers of the original
-// request, without Bento's own cookies and tokens, the way nginx does for
-// auth_request. It adds X-Original-Method, X-Original-URL, X-Forwarded-Host,
-// X-Forwarded-Proto and, for an environment's hostname, X-Bento-Environment.
+//   - On an environment's hostname, GET <service><shared.authorize> decides who
+//     sends a request.
+//   - On the control hostname nothing but Bento's own sessions and tokens counts.
+//     A session begins with a one-time ticket that the service issued for this
+//     very sign-in, exchanged with POST <service><shared.redeem>.
 //
-// Expected answers:
-//
-//	2xx       signed in. Either a JSON body {"email": "...", "name": "...", "roles": ["..."]}
-//	          or the headers X-Auth-Request-Email, X-Auth-Request-Preferred-Username and
-//	          X-Auth-Request-Groups (comma separated), as oauth2-proxy sends them.
-//	3xx, 401, 403  not signed in
-//	other     the service is down; the request is refused with shared_server_down
-//
-// A browser without a session goes to <shared.sign_in>?return_to=<address>. The
-// address is always https://<control host>/auth/shared/callback?state=..., so the
-// service has one address to allow. It must come back with a credential that its
-// authorize path accepts: a cookie that is sent to the control hostname, or a
-// ticket parameter, which Bento passes on as Authorization: Bearer <ticket>.
+// docs/ARCHITECTURE.md describes both calls, "Shared authentication service".
 type shared struct {
 	*Service
 	central func() core.Catalog
@@ -78,18 +71,14 @@ func (m *shared) descriptor() (core.Descriptor, error) {
 func (m *shared) register(mux *http.ServeMux) { mux.HandleFunc("GET "+sharedCallback, m.callback) }
 
 func (m *shared) begin(w http.ResponseWriter, r *http.Request, returnTo string) {
-	if id, ok, err := m.authorize(r, ""); err == nil && ok {
-		m.openSession(w, r, id, sessionTTL, returnTo)
-		return
-	}
-	d, err := m.descriptor()
-	if err != nil {
+	cat := m.central()
+	if err := catalog.CheckSignIn(m.cfg.Auth.Service, cat); err != nil {
 		m.fail(w, r, err)
 		return
 	}
-	target, err := url.Parse(d.Shared.SignIn)
-	if err != nil || target.Host == "" {
-		m.fail(w, r, core.Errorf(core.ReasonCatalogInvalid, "the shared service %q has no sign_in address", m.cfg.Auth.Service))
+	target, err := url.Parse(cat.Components[m.cfg.Auth.Service].Shared.SignIn)
+	if err != nil {
+		m.fail(w, r, err)
 		return
 	}
 	f, err := m.startFlow(w, returnTo)
@@ -98,9 +87,15 @@ func (m *shared) begin(w http.ResponseWriter, r *http.Request, returnTo string) 
 		return
 	}
 	q := target.Query()
-	q.Set("return_to", m.URL(r, m.Control, sharedCallback+"?state="+f.State))
+	q.Set("return_to", m.returnAddress(r, f))
 	target.RawQuery = q.Encode()
 	http.Redirect(w, r, target.String(), http.StatusFound)
+}
+
+// returnAddress is what a ticket is issued for. The state in it is known only to
+// the browser that began the sign-in, so a ticket works for that browser alone.
+func (m *shared) returnAddress(r *http.Request, f flow) string {
+	return m.URL(r, m.Control, sharedCallback+"?state="+f.State)
 }
 
 func (m *shared) callback(w http.ResponseWriter, r *http.Request) {
@@ -110,7 +105,7 @@ func (m *shared) callback(w http.ResponseWriter, r *http.Request) {
 		writeExpired(w)
 		return
 	}
-	id, ok, err := m.authorize(r, q.Get("ticket"))
+	id, ok, err := m.redeem(r.Context(), q.Get("ticket"), m.returnAddress(r, f))
 	if err == nil && !ok { // sending the browser back would loop
 		err = core.Errorf(core.ReasonUnauthorized, "the authentication service did not confirm the sign-in")
 	}
@@ -121,20 +116,38 @@ func (m *shared) callback(w http.ResponseWriter, r *http.Request) {
 	m.openSession(w, r, id, sessionTTL, f.ReturnTo)
 }
 
+func (m *shared) redeem(ctx context.Context, ticket, returnTo string) (core.Identity, bool, error) {
+	if ticket == "" {
+		return core.Identity{}, false, nil
+	}
+	d, err := m.descriptor()
+	if err != nil {
+		return core.Identity{}, false, err
+	}
+	body, err := json.Marshal(map[string]string{"ticket": ticket, "return_to": returnTo})
+	if err != nil {
+		return core.Identity{}, false, err
+	}
+	req, err := m.request(ctx, http.MethodPost, d, d.Shared.Redeem, bytes.NewReader(body))
+	if err != nil {
+		return core.Identity{}, false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return m.identify(req)
+}
+
 // hopHeaders and body headers describe the original connection, not this call.
 var hopHeaders = []string{"Connection", "Upgrade", "Keep-Alive", "Te", "Trailer", "Transfer-Encoding", "Content-Length", "Content-Type",
 	"Expect", "Proxy-Authorization", "Proxy-Connection", "Accept-Encoding", "Range", "If-None-Match", "If-Modified-Since", "If-Match", "If-Range", "If-Unmodified-Since"}
 
-func (m *shared) authorize(r *http.Request, ticket string) (core.Identity, bool, error) {
+// authorize asks who sends a request to an environment, the way nginx does for
+// auth_request.
+func (m *shared) authorize(r *http.Request, env string) (core.Identity, bool, error) {
 	h := r.Header.Clone()
 	StripCredentials(h)
-	if ticket != "" {
-		h.Set("Authorization", "Bearer "+ticket)
-	}
 	if h.Get("Authorization") == "" && h.Get("Cookie") == "" {
 		return core.Identity{}, false, nil
 	}
-	_, env, _ := m.Environment(Hostname(r))
 	key := sha256.Sum256([]byte(strings.Join([]string{h.Get("Authorization"), h.Get("Cookie"), env}, "\x00")))
 	if id, ok := m.remembered(key); ok {
 		return id, true, nil
@@ -154,14 +167,29 @@ func (m *shared) authorize(r *http.Request, ticket string) (core.Identity, bool,
 	h.Set("X-Original-Url", m.URL(r, Hostname(r), r.URL.RequestURI()))
 	h.Set("X-Forwarded-Host", r.Host)
 	h.Set("X-Forwarded-Proto", m.Scheme)
-	if env != "" {
-		h.Set("X-Bento-Environment", env)
-	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, strings.TrimSuffix(m.address(m.cfg.Auth.Service, d), "/")+d.Shared.Authorize, nil)
+	h.Set("X-Bento-Environment", env)
+	req, err := m.request(r.Context(), http.MethodGet, d, d.Shared.Authorize, nil)
 	if err != nil {
-		return core.Identity{}, false, core.Wrap(core.ReasonCatalogInvalid, err, "the address of the authentication service is not valid")
+		return core.Identity{}, false, err
 	}
 	req.Header = h
+	id, ok, err := m.identify(req)
+	if ok {
+		m.remember(key, id)
+	}
+	return id, ok, err
+}
+
+func (m *shared) request(ctx context.Context, method string, d core.Descriptor, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimSuffix(m.address(m.cfg.Auth.Service, d), "/")+path, body)
+	if err != nil {
+		return nil, core.Wrap(core.ReasonCatalogInvalid, err, "the address of the authentication service is not valid")
+	}
+	return req, nil
+}
+
+// identify sends a question to the service. ok is false when it says nobody.
+func (m *shared) identify(req *http.Request) (core.Identity, bool, error) {
 	res, err := m.http.Do(req)
 	if err != nil {
 		return core.Identity{}, false, core.Wrap(core.ReasonSharedServerDown, err, "the authentication service does not answer")
@@ -174,11 +202,7 @@ func (m *shared) authorize(r *http.Request, ticket string) (core.Identity, bool,
 		return core.Identity{}, false, core.Errorf(core.ReasonSharedServerDown, "the authentication service answered with status %d", res.StatusCode)
 	}
 	id, err := m.parse(res)
-	if err != nil {
-		return core.Identity{}, false, err
-	}
-	m.remember(key, id)
-	return id, true, nil
+	return id, err == nil, err
 }
 
 func (m *shared) parse(res *http.Response) (core.Identity, error) {

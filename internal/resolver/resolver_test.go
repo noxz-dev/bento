@@ -252,6 +252,52 @@ func TestOverrideOfAComponentThatExistsOnlyOnABranch(t *testing.T) {
 	}
 }
 
+// The secrets and the outbound calls of a component go by its name.
+func TestABranchCannotTakeTheNameOfAnotherRepository(t *testing.T) {
+	w := newWorld(t)
+	const mine = "kind: service\nimage: reg.test/p/x\nhealth: { port: 8080 }\n"
+	w.commit("api", "main", map[string]string{".bento/worker.yaml": mine})
+	old := w.env() // knows worker
+	old.Layers.Baseline.Commits["worker"] = w.head("api")
+	w.commit("api", "main", map[string]string{".bento/pay.yaml": mine})
+	for _, repo := range []core.RepoName{"api", "web", "migrator", "auth"} {
+		if err := w.r.TrackMain(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, why := range map[string]string{"migrator": "central", "worker": "the baseline", "pay": "main, newer than the baseline"} {
+		head := w.commit("web", "steal-"+name, map[string]string{".bento/" + name + ".yaml": mine})
+		e := old
+		e.Layers.Members = map[string]core.Member{}
+		join(e, core.Member{PRKey: core.PRKey{Repo: "web", Number: 1}, Branch: "steal", Head: head})
+		if err := w.refused(e, core.ReasonCatalogInvalid); err.Component != name {
+			t.Errorf("%s (%s): %+v", name, why, err)
+		}
+		e.Layers.Members = map[string]core.Member{}
+		e.Layers.Overrides = map[string]core.Override{name: {Ref: "steal", Commit: head}}
+		if _, err := w.r.Compose(t.Context(), e, core.Cause{}); err == nil {
+			t.Errorf("%s (%s): the override is accepted", name, why)
+		}
+	}
+
+	// A component that moved to another repository on main is that repository's now.
+	w.commit("api", "main", map[string]string{".bento/worker.yaml": ""})
+	w.commit("web", "main", map[string]string{".bento/worker.yaml": mine})
+	for _, repo := range []core.RepoName{"api", "web"} {
+		if err := w.r.TrackMain(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := old
+	e.Layers.Members = map[string]core.Member{}
+	e.Layers.Overrides = map[string]core.Override{}
+	head := w.commit("web", "on-top", map[string]string{"a": "b"})
+	join(e, core.Member{PRKey: core.PRKey{Repo: "web", Number: 2}, Branch: "on-top", Head: head})
+	if rev := w.compose(e); rev.Components["worker"].Commit != head {
+		t.Errorf("worker = %+v", rev.Components["worker"])
+	}
+}
+
 func TestSharedServices(t *testing.T) {
 	w := newWorld(t)
 	head := w.commit("auth", "feature/login", map[string]string{"a": "b"})
@@ -499,7 +545,7 @@ func TestNewestMain(t *testing.T) {
 	}
 	first := w.head("api")
 	w.reg.push("reg.test/p/api", first)
-	if got := newest(); got["api"] != first || got["frontend"] != "" {
+	if got := newest(); got["api"] != first {
 		t.Errorf("an empty store found %v, want the current main image of api", got)
 	}
 	second := w.commit("api", "main", map[string]string{"a": "2"})
@@ -524,6 +570,40 @@ func TestNewestMain(t *testing.T) {
 	if _, err := w.r.NewestMain(t.Context()); !core.IsReason(err, core.ReasonGitUnavailable) {
 		t.Errorf("components without a known image while Git is down: %v", err)
 	}
+}
+
+// A store that starts empty knows only the head of main, which may still be
+// building. Without a commit the component would be missing from the revision.
+func TestAComponentWithoutAnImageIsPinnedToTheHeadOfMain(t *testing.T) {
+	w := newWorld(t)
+	check := func(when string, want, saved core.Commit) {
+		t.Helper()
+		b, err := w.r.NewestMain(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		known, err := w.r.Store.NewestMain(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.Commits["api"] != want || known["api"] != saved {
+			t.Errorf("%s: api is at %q and the store has %q, want %q and %q", when, b.Commits["api"], known["api"], want, saved)
+		}
+	}
+	first := w.head("api")
+	check("nothing is built", first, "")
+	w.reg.push("reg.test/p/api", first)
+	check("the image arrived", first, first)
+	second := w.commit("api", "main", map[string]string{"a": "2"})
+	if err := w.r.TrackMain(t.Context(), "api"); err != nil {
+		t.Fatal(err)
+	}
+	check("the next commit is still building", first, first)
+	w.reg.push("reg.test/p/api", second)
+	if err := w.r.TrackMain(t.Context(), "api"); err != nil {
+		t.Fatal(err)
+	}
+	check("the next image arrived", second, second)
 }
 
 func TestNewestMainForgetsRemovedComponents(t *testing.T) {

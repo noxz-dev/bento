@@ -42,7 +42,9 @@ func CreateLocalRunner(cfg *config.Config, host core.HostID, rand io.Reader) (to
 }
 
 // AdoptLocalRunner stores the token that bento install left behind, if any. The
-// control service calls it once at start, before it accepts runners.
+// control service calls it once at start, before it accepts runners. This host
+// runs the shared servers: whoever can write to the data directory rules the
+// installation anyway.
 func AdoptLocalRunner(ctx context.Context, cfg *config.Config, store TokenStore) error {
 	raw, err := os.ReadFile(localRunnerPath(cfg))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -57,7 +59,7 @@ func AdoptLocalRunner(ctx context.Context, cfg *config.Config, store TokenStore)
 	}
 	id := core.Identity{Kind: core.IdentityRunner, ID: string(f.Host)}
 	tokenID := "local-" + f.Hash[:12]
-	err = store.SaveToken(ctx, core.Token{ID: tokenID, Hash: f.Hash, Identity: id, Purpose: string(core.IdentityRunner), CreatedAt: time.Now()})
+	err = store.SaveToken(ctx, core.Token{ID: tokenID, Hash: f.Hash, Identity: id, Purpose: string(core.IdentityRunner), Platform: true, CreatedAt: time.Now()})
 	if err != nil {
 		return err
 	}

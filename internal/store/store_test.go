@@ -477,13 +477,6 @@ func TestRecords(t *testing.T) {
 	if !reflect.DeepEqual(rec, core.PRRecord{PRKey: key}) {
 		t.Errorf("unknown pull request: %+v", rec)
 	}
-	for i, want := range []bool{true, false} {
-		first, err := s.ClaimCommand(ctx, key, "12")
-		must(t, err)
-		if first != want {
-			t.Errorf("claim %d: first is %v", i, first)
-		}
-	}
 
 	if _, ok, err := s.Image(ctx, "r/api", "c1"); ok || err != nil {
 		t.Errorf("unknown image: %v, %v", ok, err)
@@ -606,11 +599,6 @@ func TestPruneHistory(t *testing.T) {
 	must(t, s.AppendEvent(ctx, core.Event{Env: "living", At: old, Message: "old"}))
 	must(t, s.SaveToken(ctx, core.Token{ID: "expired", Hash: "1", ExpiresAt: &old}))
 	must(t, s.SaveToken(ctx, core.Token{ID: "forever", Hash: "2"}))
-	first, err := s.ClaimCommand(ctx, core.PRKey{Repo: "api", Number: 1}, "1")
-	must(t, err)
-	if !first {
-		t.Fatal("claim failed")
-	}
 
 	must(t, s.PruneHistory(ctx, cutoff))
 
@@ -643,8 +631,106 @@ func TestPruneHistory(t *testing.T) {
 	if len(tokens) != 1 || tokens[0].ID != "forever" {
 		t.Errorf("tokens left: %+v", tokens)
 	}
-	if again, err := s.ClaimCommand(ctx, core.PRKey{Repo: "api", Number: 1}, "1"); again || err != nil {
-		t.Errorf("a pruned store runs an old command again: %v, %v", again, err)
+}
+
+func TestPruneHistoryKeepsTheRevisionsThatAreNeeded(t *testing.T) {
+	s, ctx := open(t), t.Context()
+	cutoff := time.Now().Add(-30 * 24 * time.Hour)
+	create(t, s, "living", "living")
+	add := func(at time.Time) {
+		t.Helper()
+		_, err := s.UpdateEnvironment(ctx, "living", func(e *core.Environment) (*core.Revision, []core.Event, error) {
+			e.Applied.Revision, e.Applied.StartedRev = 3, 4
+			return &core.Revision{CreatedAt: at.In(time.FixedZone("", 5*3600)), Components: map[string]core.Pin{"api": {Commit: core.Commit(fmt.Sprint("c", e.Revision+1))}}}, nil, nil
+		})
+		must(t, err)
+	}
+	for i := range 28 { // 2 to 29
+		add(cutoff.Add(time.Duration(i-40) * time.Hour))
+	}
+	for i := range 15 { // 30 to 44
+		add(cutoff.Add(time.Duration(i+1) * time.Hour))
+	}
+	must(t, s.SaveJobRun(ctx, core.JobRun{ID: "j", Env: "living", Revision: 6, StartedAt: time.Now()}))
+	for _, n := range []int{2, 4, 29} {
+		must(t, s.SaveImage(ctx, "r/api", core.Commit(fmt.Sprint("c", n)), "sha256:1"))
+		must(t, s.SaveBuildResult(ctx, "api", core.Commit(fmt.Sprint("c", n)), false))
+	}
+	must(t, s.PruneHistory(ctx, cutoff))
+
+	revs, err := s.Revisions(ctx, "living", 0)
+	must(t, err)
+	var got []int
+	for _, r := range revs {
+		got = append(got, r.Number)
+	}
+	// 29 was in use until 30 was made, after the cutoff.
+	want := []int{44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 6, 4, 3, 1}
+	if !slices.Equal(got, want) {
+		t.Errorf("revisions %v, want %v", got, want)
+	}
+
+	// What was found out about images goes by its own age, and stays while a revision has the commit.
+	must(t, s.PruneHistory(ctx, time.Now().Add(time.Hour)))
+	for commit, want := range map[core.Commit]bool{"c2": false, "c4": true, "c29": true} {
+		if _, ok, err := s.Image(ctx, "r/api", commit); ok != want || err != nil {
+			t.Errorf("image of %s: %v, %v, want %v", commit, ok, err, want)
+		}
+	}
+	for commit, want := range map[core.Commit]bool{"c2": false, "c4": true, "c29": false} {
+		if failed, err := s.BuildFailed(ctx, "api", commit); failed != want || err != nil {
+			t.Errorf("build of %s: %v, %v, want %v", commit, failed, err, want)
+		}
+	}
+	if revs, err = s.Revisions(ctx, "living", 0); err != nil || len(revs) != 10+3 {
+		t.Errorf("%d revisions of an old environment, want the ten newest, the first and those in use: %v", len(revs), err)
+	}
+}
+
+func TestPruneHistoryRemovesTheNotesOfWhatIsGone(t *testing.T) {
+	s, ctx := open(t), t.Context()
+	cutoff := time.Now().Add(-30 * 24 * time.Hour)
+	old, recent := cutoff.Add(-time.Hour), cutoff.Add(time.Hour)
+	create(t, s, "living", "living")
+	create(t, s, "gonenv", "gonenv")
+	must(t, update(s, "gonenv", func(e *core.Environment) { e.State, e.DestroyedAt = core.StateDestroyed, &recent }))
+	must(t, s.SaveJobRun(ctx, core.JobRun{ID: "young", Env: "living", StartedAt: recent}))
+	must(t, s.SaveJobRun(ctx, core.JobRun{ID: "old", Env: "living", StartedAt: old}))
+
+	kept := map[string]bool{
+		"job/young": true, "job/old": false, "job/unknown": false,
+		"containers/living": true, "containers/gonenv": false, "containers/unknown": false,
+		"main-heads:api": true,
+	}
+	for i, tt := range []struct {
+		rec  core.PRRecord
+		keep bool
+	}{
+		{core.PRRecord{LastCommentAt: "1"}, true}, // open, however old
+		{core.PRRecord{ClosedAt: old}, false},
+		{core.PRRecord{ClosedAt: old, Dismissed: true}, false},
+		{core.PRRecord{ClosedAt: recent}, true},
+		{core.PRRecord{ClosedAt: old, Env: "living"}, true},
+		{core.PRRecord{ClosedAt: old, Env: "gonenv"}, false},
+	} {
+		key := core.PRKey{Repo: "api", Number: i + 1}
+		_, err := s.UpdatePRRecord(ctx, key, func(r *core.PRRecord) { *r = tt.rec })
+		must(t, err)
+		kept["intake-pr:"+key.String()] = tt.keep
+	}
+	for key := range kept {
+		must(t, s.SetKV(ctx, key, []byte("{}")))
+	}
+	must(t, s.PruneHistory(ctx, cutoff))
+	for key, want := range kept {
+		if _, ok, err := s.KV(ctx, key); ok != want || err != nil {
+			t.Errorf("%s: kept %v, want %v (%v)", key, ok, want, err)
+		}
+	}
+	records, err := s.PRRecords(ctx)
+	must(t, err)
+	if len(records) != 3 {
+		t.Errorf("records left: %+v", records)
 	}
 }
 

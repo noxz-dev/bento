@@ -35,16 +35,31 @@ func always(do edit) func(context.Context, core.Environment, core.Revision) (edi
 	return func(context.Context, core.Environment, core.Revision) (edit, error) { return do, nil }
 }
 
-func (s *Service) Stop(ctx context.Context, actor core.Identity, env string) (core.ChangeResult, error) {
+func (s *Service) Stop(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error) {
 	return s.on(ctx, env, change{
-		actor: actor, need: core.RoleMember, cause: core.Cause{Intent: "stop"}, say: "Stopped",
+		actor: actor, need: core.RoleMember, cause: core.Cause{Intent: "stop"}, say: "Stopped", dryRun: dryRun,
 		prepare: always(func(e *core.Environment) { e.Goal = core.GoalStopped }),
 	})
 }
 
-func (s *Service) Start(ctx context.Context, actor core.Identity, env string) (core.ChangeResult, error) {
+// End stops or destroys an environment because its time is over. due is asked
+// again in the transaction that ends it: somebody may have joined, extended or
+// used the environment since the caller looked. Then nothing happens.
+func (s *Service) End(ctx context.Context, id core.EnvID, goal core.Goal, due func(core.Environment) bool) error {
+	if goal == core.GoalDestroyed {
+		_, err := s.destroy(ctx, core.SystemIdentity, string(id), core.ConfirmRequest{Confirm: true}, due)
+		return err
+	}
+	_, _, err := s.change(ctx, id, change{
+		actor: core.SystemIdentity, cause: core.Cause{Actor: core.SystemIdentity.String(), Intent: "stop"}, say: "Stopped", noPlan: true, due: due,
+		prepare: always(func(e *core.Environment) { e.Goal = goal }),
+	})
+	return err
+}
+
+func (s *Service) Start(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error) {
 	return s.on(ctx, env, change{
-		actor: actor, need: core.RoleMember, cause: core.Cause{Intent: "start"}, say: "Started",
+		actor: actor, need: core.RoleMember, cause: core.Cause{Intent: "start"}, say: "Started", dryRun: dryRun,
 		prepare: always(func(e *core.Environment) { e.Goal = core.GoalRunning }),
 	})
 }
@@ -63,12 +78,12 @@ func (s *Service) ResetData(ctx context.Context, actor core.Identity, env string
 	})
 }
 
-func (s *Service) Extend(ctx context.Context, actor core.Identity, env string, by core.Duration) (core.ChangeResult, error) {
+func (s *Service) Extend(ctx context.Context, actor core.Identity, env string, by core.Duration, dryRun bool) (core.ChangeResult, error) {
 	if by <= 0 {
 		return core.ChangeResult{}, invalid("the extension must be positive")
 	}
 	return s.on(ctx, env, change{
-		actor: actor, need: core.RoleOwner, cause: core.Cause{Intent: "extend"}, say: "Extended the lifetime by " + short(by.D()), noPlan: true,
+		actor: actor, need: core.RoleOwner, cause: core.Cause{Intent: "extend"}, say: "Extended the lifetime by " + short(by.D()), noPlan: true, dryRun: dryRun,
 		prepare: func(_ context.Context, e core.Environment, _ core.Revision) (edit, error) {
 			now := time.Now()
 			end := now
@@ -84,8 +99,10 @@ func (s *Service) Extend(ctx context.Context, actor core.Identity, env string, b
 	})
 }
 
-// SetOwners names the owners. The first one's quota carries the environment.
-func (s *Service) SetOwners(ctx context.Context, actor core.Identity, env string, owners []core.Identity) (core.ChangeResult, error) {
+// SetOwners names the owners. Whose quota carries the environment changes only
+// to somebody who agrees to that: the caller, an agent the caller answers for, or
+// the first owner when an admin decides.
+func (s *Service) SetOwners(ctx context.Context, actor core.Identity, env string, owners []core.Identity, dryRun bool) (core.ChangeResult, error) {
 	if actor.Kind == core.IdentityAgent {
 		return core.ChangeResult{}, core.Errorf(core.ReasonForbidden, "an agent cannot name owners")
 	}
@@ -109,7 +126,7 @@ func (s *Service) SetOwners(ctx context.Context, actor core.Identity, env string
 		return core.ChangeResult{}, invalid("name at least one owner")
 	}
 	return s.on(ctx, env, change{
-		actor: actor, need: core.RoleOwner, cause: core.Cause{Intent: "owners"}, say: "The owners are " + strings.Join(names, ", "), noPlan: true,
+		actor: actor, need: core.RoleOwner, cause: core.Cause{Intent: "owners"}, say: "The owners are " + strings.Join(names, ", "), noPlan: true, dryRun: dryRun,
 		prepare: func(ctx context.Context, e core.Environment, _ core.Revision) (edit, error) {
 			if e.Name == core.MainEnvName {
 				return nil, invalid("bento owns the environment %s", e.Name)
@@ -126,12 +143,19 @@ func (s *Service) SetOwners(ctx context.Context, actor core.Identity, env string
 					wanted[i].Responsible = responsible
 				}
 			}
-			if len(e.Owners) == 0 || !wanted[0].Same(e.Owners[0]) {
-				if err := s.room(ctx, wanted[0]); err != nil {
-					return nil, err
+			carrier := e.CarriedBy()
+			if !slices.ContainsFunc(wanted, carrier.Same) {
+				agrees := func(o core.Identity) bool {
+					return o.Same(actor) || actor.Admin || o.Kind == core.IdentityAgent && o.Responsible == actor.ID
+				}
+				if i := slices.IndexFunc(wanted, agrees); i >= 0 {
+					carrier = wanted[i]
+					if err := s.room(ctx, carrier); err != nil {
+						return nil, err
+					}
 				}
 			}
-			return func(e *core.Environment) { e.Owners = slices.Clone(wanted) }, nil
+			return func(e *core.Environment) { e.Owners, e.Carrier = slices.Clone(wanted), carrier }, nil
 		},
 	})
 }
@@ -351,12 +375,12 @@ func (s *Service) refreshed(ctx context.Context, e core.Environment, rev core.Re
 // ---- rollback -----------------------------------------------------------------
 
 // Rollback makes a new revision with the content of an older one.
-func (s *Service) Rollback(ctx context.Context, actor core.Identity, env string, number int, dryRun bool) (core.ChangeResult, error) {
+func (s *Service) Rollback(ctx context.Context, actor core.Identity, env string, number int, req core.ConfirmRequest) (core.ChangeResult, error) {
 	var old core.Revision
 	return s.on(ctx, env, change{
-		actor: actor, need: core.RoleOwner, dryRun: dryRun,
+		actor: actor, need: core.RoleOwner, dryRun: req.DryRun,
 		cause: core.Cause{Intent: "rollback"}, say: fmt.Sprintf("Rolled back to revision %d", number),
-		prepare: func(ctx context.Context, e core.Environment, _ core.Revision) (edit, error) {
+		prepare: func(ctx context.Context, e core.Environment, now core.Revision) (edit, error) {
 			var err error
 			if old, err = s.Store.Revision(ctx, e.ID, number); core.IsReason(err, core.ReasonNotFound) {
 				return nil, core.Errorf(core.ReasonNotFound, "%s has no revision %d", e.Name, number)
@@ -365,6 +389,13 @@ func (s *Service) Rollback(ctx context.Context, actor core.Identity, env string,
 			}
 			if number == e.Revision {
 				return nil, invalid("%s is at revision %d already", e.Name, number)
+			}
+			if !req.Confirm && !req.DryRun {
+				for _, name := range slices.Sorted(maps.Keys(now.Dependencies)) {
+					if mode, has := old.Dependencies[name]; has && mode != now.Dependencies[name] {
+						return nil, core.Errorf(core.ReasonConfirmNeeded, "revision %d has %s in mode %s; changing the mode deletes its data in this environment", number, name, mode)
+					}
+				}
 			}
 			l := s.layersOf(e, old, actor)
 			return func(e *core.Environment) { e.Layers = l }, nil

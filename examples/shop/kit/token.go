@@ -17,7 +17,8 @@ import (
 // What a token is good for. Services accept internal tokens only.
 const (
 	UseInternal = "internal" // from the authentication service to services
-	UseSession  = "session"  // in the browser's cookie
+	UseSession  = "session"  // in the browser's cookie on an environment's hostname, which branch code reads
+	UseSignIn   = "sign-in"  // in the browser's cookie on the sign-in page's own hostname, which nobody else sees
 	UseTicket   = "ticket"   // carries a sign-in to another host once
 	UseTest     = "test"     // for test jobs and agents, in place of a session
 )
@@ -31,6 +32,7 @@ type Claims struct {
 	Roles       []string `json:"roles"`
 	Workspace   string   `json:"workspace"`
 	Environment string   `json:"env,omitempty"` // which environment the request came from
+	Audience    string   `json:"aud,omitempty"` // of a ticket: the address it was issued for
 	IssuedAt    int64    `json:"iat"`
 	Expires     int64    `json:"exp"`
 }

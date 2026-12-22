@@ -480,4 +480,7 @@ func TestLocalRunnerIsAdoptedOnce(t *testing.T) {
 	if _, err := s.Tokens.Runner(t.Context(), tokens[0]); err == nil {
 		t.Error("the replaced token still works")
 	}
+	if tok, err := store.TokenByHash(t.Context(), auth.HashToken(tokens[1])); err != nil || !tok.Platform {
+		t.Errorf("the installer's own runner is not the platform host: %+v %v", tok, err)
+	}
 }

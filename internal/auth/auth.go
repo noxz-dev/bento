@@ -52,6 +52,7 @@ type Options struct {
 // method is one way to sign in on the control hostname.
 type method interface {
 	begin(w http.ResponseWriter, r *http.Request, returnTo string)
+	// register adds the addresses beside those of the admin link.
 	register(mux *http.ServeMux)
 }
 
@@ -62,7 +63,8 @@ type Service struct {
 	rand    io.Reader
 	log     *slog.Logger
 	method  method
-	shared  *shared // nil unless auth.kind is shared
+	admin   *adminLink // works beside every method, so nobody is locked out
+	shared  *shared    // nil unless auth.kind is shared
 	handler http.Handler
 }
 
@@ -77,6 +79,7 @@ func New(o Options) (*Service, error) {
 		o.Log = slog.Default()
 	}
 	s := &Service{Sites: SitesOf(o.Config), Tokens: NewTokens(o.Store, o.Rand), cfg: o.Config, rand: o.Rand, log: o.Log}
+	s.admin = &adminLink{Service: s}
 	switch o.Config.Auth.Kind {
 	case "oidc":
 		secret, err := config.Secret(o.Config.Auth.ClientSecretFile, "")
@@ -88,15 +91,16 @@ func New(o Options) (*Service, error) {
 		s.shared = newShared(s, o)
 		s.method = s.shared
 	default:
-		s.method = &adminLink{Service: s}
+		s.method = s.admin
 	}
 	s.handler = s.routes()
 	return s, nil
 }
 
 // Authenticate accepts a Bento token, or the session cookie of the hostname the
-// request was sent to. With a shared authentication service it also accepts
-// whatever that service accepts.
+// request was sent to. On an environment's hostname it also accepts what the
+// platform's shared authentication service accepts. Environments receive those
+// credentials, so on the control hostname they prove nothing.
 func (s *Service) Authenticate(r *http.Request) (core.Identity, bool, error) {
 	ctx := r.Context()
 	if token, ok := BearerToken(r); ok && strings.HasPrefix(token, TokenPrefix) {
@@ -109,8 +113,8 @@ func (s *Service) Authenticate(r *http.Request) (core.Identity, bool, error) {
 			return tok.Identity, ok, err
 		}
 	}
-	if s.shared != nil {
-		return s.shared.authorize(r, "")
+	if _, env, ok := s.Environment(Hostname(r)); ok && s.shared != nil {
+		return s.shared.authorize(r, env)
 	}
 	return core.Identity{}, false, nil
 }
@@ -153,6 +157,7 @@ func (s *Service) routes() http.Handler {
 	control.HandleFunc("GET /auth/cli", s.confirmLogin)
 	control.HandleFunc("POST /auth/cli", s.issueLoginCode)
 	control.HandleFunc("POST /auth/token", s.redeemLoginCode)
+	s.admin.routes(control)
 	s.method.register(control)
 	env := http.NewServeMux()
 	env.HandleFunc("GET "+EnvPath+"auth", s.redeemEnvCode)

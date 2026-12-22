@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -32,9 +33,7 @@ func (p *pass) answer() {
 		return out
 	}
 	for _, pl := range p.pulls {
-		for _, req := range pl.fresh {
-			p.fail(p.reply(pl, req, status))
-		}
+		p.fail(p.replies(pl, status))
 	}
 	for _, pl := range p.pulls {
 		if r, ok := p.report(pl, status(pl.group)); ok {
@@ -48,23 +47,47 @@ func (p *pass) answer() {
 
 // ---- replies to commands -----------------------------------------------------------
 
-// reply runs a one-time command and answers every command, once.
-func (p *pass) reply(pl *pull, req request, status func(*group) *core.Status) error {
-	if p.now.Sub(req.comment.CreatedAt) > oneTimeLimit {
-		return nil
+// replies carries out and answers the open commands of a pull request, each once.
+// What fails stays open for the next pass, until it is too old.
+func (p *pass) replies(pl *pull, status func(*group) *core.Status) error {
+	for len(pl.mem.Open) > 0 {
+		if err := p.saveDirty(pl); err != nil {
+			return err // without a record, the next pass would do it again
+		}
+		c := &pl.mem.Open[0]
+		if p.now.Sub(c.At) <= oneTimeLimit {
+			if c.Answer == "" {
+				text := c.Refusal
+				if text == "" {
+					text = p.carryOut(pl, *c, status)
+				}
+				if p.ctx.Err() != nil {
+					return p.ctx.Err()
+				}
+				c.Answer, pl.memDirty = text, true
+				if err := p.saveDirty(pl); err != nil {
+					return err
+				}
+			}
+			if err := p.Provider.Reply(p.ctx, pl.PRKey, c.Thread, signed(c.Answer)); err != nil {
+				return err
+			}
+		}
+		pl.mem.Open, pl.memDirty = pl.mem.Open[1:], true
 	}
-	first, err := p.Store.ClaimCommand(p.ctx, pl.PRKey, req.comment.ID)
-	if err != nil || !first {
-		return err
-	}
-	text := req.refusal
-	if text == "" {
-		text = p.carryOut(pl, req, status)
-	}
-	return p.Provider.Reply(p.ctx, pl.PRKey, req.comment.ThreadID, signed(text))
+	return p.saveDirty(pl)
 }
 
-func (p *pass) carryOut(pl *pull, req request, status func(*group) *core.Status) string {
+func (p *pass) saveDirty(pl *pull) error {
+	if !pl.memDirty || !pl.memKnown {
+		return nil
+	}
+	err := p.saveMemory(p.ctx, pl.PRKey, pl.mem)
+	pl.memDirty = err != nil
+	return err
+}
+
+func (p *pass) carryOut(pl *pull, req open, status func(*group) *core.Status) string {
 	g := pl.group
 	switch req.Verb {
 	case VerbLeave:
@@ -76,7 +99,7 @@ func (p *pass) carryOut(pl *pull, req request, status func(*group) *core.Status)
 		if g == nil || g.env == nil {
 			return "This pull request is in no environment, so there is nothing to redeploy. `/bento up` creates one."
 		}
-		actor, _ := p.identity(req.comment.Author)
+		actor, _ := p.identity(req.By)
 		components, err := p.components(g.env.ID, pl)
 		if err == nil {
 			err = p.Control.Redeploy(p.ctx, g.env.ID, components, actor)
@@ -174,6 +197,12 @@ func (p *pass) report(pl *pull, st *core.Status) (r core.PRReport, ok bool) {
 		r.State, r.Summary = overall(st), fmt.Sprintf("%s is %s", g.name, st.State)
 		r.URL = p.envURL(g.name)
 		b.WriteString(p.describe(st))
+		results, err := p.results(g.env.ID)
+		if err != nil {
+			p.fail(err)
+			return r, false
+		}
+		b.WriteString(results)
 		if g.err != nil && !transient(g.err) && core.ReasonOf(g.err) != st.Reason {
 			r.State, r.Summary = core.StatusFailed, g.name+": "+message(g.err)
 			fmt.Fprintf(&b, "\n\n**The last change was not applied.** %s", p.explainFor(pl, g))
@@ -185,6 +214,38 @@ func (p *pass) report(pl *pull, st *core.Status) (r core.PRReport, ok bool) {
 	r.Comment = reportText(b.String())
 	r.Summary = oneLine(r.Summary)
 	return r, true
+}
+
+// results is a line about the newest run of every on-demand job.
+func (p *pass) results(id core.EnvID) (string, error) {
+	runs, err := p.Store.JobRuns(p.ctx, id, 0)
+	if err != nil {
+		return "", err
+	}
+	newest := map[string]core.JobRun{}
+	for _, j := range runs { // newest first
+		if _, seen := newest[j.Component]; !seen && j.Stage == core.StageOnDemand {
+			newest[j.Component] = j
+		}
+	}
+	var b strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(newest)) {
+		j := newest[name]
+		what := "**" + j.State + "**"
+		switch {
+		case j.FinishedAt == nil:
+			what = "is **running**"
+		case j.State == "timeout":
+			what = "**timed out**"
+		case j.ExitCode != nil && *j.ExitCode != 0:
+			what += fmt.Sprintf(" with exit code %d", *j.ExitCode)
+		}
+		fmt.Fprintf(&b, "\n- Job %s %s at commit %s", code(name), what, code(j.Commit.Short()))
+	}
+	if b.Len() == 0 {
+		return "", nil
+	}
+	return "\n" + b.String(), nil
 }
 
 func overall(st *core.Status) core.StatusState {

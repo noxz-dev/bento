@@ -83,9 +83,7 @@ func (s *Snapshotter) Last() time.Time {
 func (s *Snapshotter) setLast(at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if at.After(s.last) {
-		s.last = at
-	}
+	s.last = at
 }
 
 func (s *Snapshotter) loadLast(ctx context.Context) {
@@ -207,14 +205,18 @@ func listSnapshots(ctx context.Context, b core.BlobStore) ([]snapshot, error) {
 }
 
 // expired expects the newest first. It keeps everything for 24 hours, then the
-// newest of each day (UTC) for 30 days, and always the newest of all.
+// newest of each day (UTC) for 30 days. now is the time of a snapshot that was
+// just taken, so a later one comes from a clock that ran ahead: it holds older
+// data and would win every restore.
 func expired(all []snapshot, now time.Time) []snapshot {
 	var out []snapshot
 	keptDay := ""
-	for i, s := range all {
+	for _, s := range all {
 		age, day := now.Sub(s.at), s.at.Format(time.DateOnly)
 		switch {
-		case i == 0 || age <= keepAll:
+		case age < 0:
+			out = append(out, s)
+		case age <= keepAll:
 		case age <= keepDaily && day != keptDay:
 			keptDay = day
 		default:
@@ -230,7 +232,11 @@ func expired(all []snapshot, now time.Time) []snapshot {
 //   - b answers that it holds no snapshot: false and no error. Starting empty is safe.
 //   - b cannot be read, or its newest snapshot is damaged: an error. The caller
 //     must not start, because an empty store would forget every environment.
-func Restore(ctx context.Context, b core.BlobStore, dbPath string) (restored bool, at time.Time, err error) {
+//
+// prepare gets the path of the downloaded database before it appears at dbPath.
+// When it fails, or the process ends before it is done, nothing was restored and
+// the next call starts over. It has to close the database.
+func Restore(ctx context.Context, b core.BlobStore, dbPath string, prepare func(path string) error) (restored bool, at time.Time, err error) {
 	exists, err := databaseExists(dbPath)
 	if err != nil || exists {
 		return false, time.Time{}, err
@@ -243,7 +249,7 @@ func Restore(ctx context.Context, b core.BlobStore, dbPath string) (restored boo
 		return false, time.Time{}, nil
 	}
 	newest := all[0]
-	switch err := fetch(ctx, b, newest.key, dbPath); {
+	switch err := fetch(ctx, b, newest.key, dbPath, prepare); {
 	case errors.Is(err, fs.ErrExist): // appeared during the download; it wins
 		return false, time.Time{}, nil
 	case err != nil:
@@ -276,7 +282,7 @@ const sqliteHeader = "SQLite format 3\x00"
 
 // fetch writes a complete file under another name and links it into place, so a
 // crash leaves no partial database and an existing one is never replaced.
-func fetch(ctx context.Context, b core.BlobStore, key, dbPath string) error {
+func fetch(ctx context.Context, b core.BlobStore, key, dbPath string, prepare func(path string) error) error {
 	dir := filepath.Dir(dbPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -298,7 +304,12 @@ func fetch(ctx context.Context, b core.BlobStore, key, dbPath string) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	path := f.Name()
+	defer func() {
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			os.Remove(path + suffix)
+		}
+	}()
 	defer f.Close()
 	if _, err := io.Copy(f, contextReader{ctx, z}); err != nil { // gzip checks length and checksum
 		return err
@@ -307,15 +318,30 @@ func fetch(ctx context.Context, b core.BlobStore, key, dbPath string) error {
 	if _, err := f.ReadAt(header, 0); err != nil || string(header) != sqliteHeader {
 		return errors.New("the snapshot is not a database")
 	}
-	if err := f.Sync(); err != nil {
+	// Closed before SQLite opens the file, and synced after it wrote: closing any
+	// descriptor of a database drops the locks that this process holds on it.
+	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Link(f.Name(), dbPath); err != nil {
+	if err := prepare(path); err != nil {
 		return err
 	}
-	d, err := os.Open(dir)
+	if _, err := os.Lstat(path + "-wal"); err == nil {
+		return errors.New("the restored database was not closed")
+	}
+	if err := syncFile(path); err != nil {
+		return err
+	}
+	if err := os.Link(path, dbPath); err != nil {
+		return err
+	}
+	return syncFile(dir)
+}
+
+func syncFile(path string) error {
+	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	return errors.Join(d.Sync(), d.Close())
+	return errors.Join(f.Sync(), f.Close())
 }

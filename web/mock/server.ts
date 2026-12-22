@@ -241,7 +241,7 @@ function route(method: string, path: string, q: URLSearchParams, body: any, who:
     case 'DELETE /secrets': admin(); data.secrets.splice(data.secrets.findIndex((s) => s.name === p[1]), 1); return undefined
     case 'GET /tokens': return mode === 'empty' ? [] : who.admin ? data.tokens : data.tokens.filter((t) => t.identity.id === who.id || t.identity.responsible === who.id)
     case 'POST /tokens': {
-      const info = { id: `t${Date.now()}`, identity: { kind: body.kind, id: body.id, responsible: body.responsible }, purpose: body.kind === 'runner' ? 'join' : body.kind, created_at: new Date().toISOString(), expires_at: body.ttl && new Date(Date.now() + parseFloat(body.ttl) * 3_600_000).toISOString() }
+      const info = { id: `t${Date.now()}`, identity: { kind: body.kind, id: body.id, responsible: body.responsible }, purpose: body.kind === 'runner' ? 'join' : body.kind, platform: body.platform, created_at: new Date().toISOString(), expires_at: body.ttl && new Date(Date.now() + parseFloat(body.ttl) * 3_600_000).toISOString() }
       data.tokens.unshift(info)
       return { token: `bento_${data.sha(info.id)}`, info }
     }

@@ -13,7 +13,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"regexp"
+	"slices"
 	"sync"
 
 	"bento/internal/core"
@@ -52,11 +54,14 @@ type Archive struct {
 
 type entry struct {
 	name string // of the environment
-	env  core.EnvID
+	inst core.LogInstance
 }
 
 // LogChunk archives lines of one container start. A call without lines
-// announces the instance or its end.
+// announces the instance or its end. A known instance is taken from the host
+// that announced it, also after its environment moved away; a new one only from
+// the host the environment is on. The rest is dropped without an error, because
+// a runner repeats what fails.
 func (a *Archive) LogChunk(ctx context.Context, host core.HostID, inst core.LogInstance, lines []core.LogLine) error {
 	if !instanceRE.MatchString(inst.ID) || inst.ID == "reports" {
 		return core.Errorf(core.ReasonInvalidRequest, "the log instance %q is not valid", inst.ID)
@@ -65,18 +70,14 @@ func (a *Archive) LogChunk(ctx context.Context, host core.HostID, inst core.LogI
 	a.mu.Lock()
 	seen, known := a.known[inst.ID]
 	a.mu.Unlock()
-	if known && seen.env != inst.Env {
-		return core.Errorf(core.ReasonInvalidRequest, "the log instance %s belongs to another environment", inst.ID)
+	if known && (seen.inst.Env != inst.Env || seen.inst.Host != host || seen.inst.Component != inst.Component) {
+		return core.Errorf(core.ReasonInvalidRequest, "the log instance %s belongs to another container", inst.ID)
 	}
-	if !known && inst.Env != "" {
-		e, err := a.Store.Environment(ctx, inst.Env)
-		if core.IsReason(err, core.ReasonNotFound) {
-			return nil // its history was pruned; the runner must not repeat this for ever
-		}
-		if err != nil {
+	if !known {
+		var err error
+		if seen, err = a.admit(ctx, inst); err != nil || seen.inst.ID == "" {
 			return err
 		}
-		seen = entry{e.Name, e.ID}
 	}
 	if !known || inst.EndedAt != nil {
 		if err := a.Store.SaveLogInstance(ctx, inst); err != nil {
@@ -97,6 +98,46 @@ func (a *Archive) LogChunk(ctx context.Context, host core.HostID, inst core.LogI
 	sum := sha256.Sum256(raw)
 	key := fmt.Sprintf("%s%s/%020d-%s.jsonl.gz", Prefix(seen.name, inst.Env), inst.ID, max(lines[0].At.UnixNano(), 0), hex.EncodeToString(sum[:4]))
 	return a.Blobs.Put(ctx, key, bytes.NewReader(raw), int64(len(raw)))
+}
+
+// admit decides about an instance that this process has not seen yet. The entry
+// is empty when its lines are to be dropped.
+func (a *Archive) admit(ctx context.Context, inst core.LogInstance) (entry, error) {
+	drop := func(why string) (entry, error) {
+		slog.Warn("log lines dropped", "host", inst.Host, "environment", inst.Env, "component", inst.Component, "instance", inst.ID, "reason", why)
+		return entry{}, nil
+	}
+	if inst.Env == "" {
+		hosts, err := a.Store.Hosts(ctx)
+		if err != nil {
+			return entry{}, err
+		}
+		i := slices.IndexFunc(hosts, func(h core.Host) bool { return h.ID == inst.Host })
+		if i < 0 {
+			return entry{}, core.Errorf(core.ReasonNotFound, "host %s is not known yet", inst.Host)
+		}
+		if !hosts[i].Platform {
+			return drop("the host does not run the platform project")
+		}
+		return entry{inst: inst}, nil
+	}
+	e, err := a.Store.Environment(ctx, inst.Env)
+	if core.IsReason(err, core.ReasonNotFound) {
+		return entry{}, nil // its history was pruned
+	}
+	if err != nil {
+		return entry{}, err
+	}
+	if e.Host != inst.Host {
+		old, err := a.Store.LogInstances(ctx, inst.Env, inst.Component)
+		if err != nil {
+			return entry{}, err
+		}
+		if !slices.ContainsFunc(old, func(l core.LogInstance) bool { return l.ID == inst.ID && l.Host == inst.Host }) {
+			return drop("the environment is on another host")
+		}
+	}
+	return entry{e.Name, inst}, nil
 }
 
 func (a *Archive) remember(inst core.LogInstance, e entry) {

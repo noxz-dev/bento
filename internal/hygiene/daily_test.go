@@ -8,6 +8,7 @@ import (
 
 	"bento/internal/core"
 	"bento/internal/hygiene"
+	"bento/internal/logs"
 )
 
 func TestMeasureData(t *testing.T) {
@@ -68,8 +69,8 @@ func TestPrune(t *testing.T) {
 			return key
 		}
 		dir := core.LogPrefix("gone", gone)
-		old := []string{put(dir + "/api/1.log"), put(dir + "/reports/1/junit.xml"), put("logs/" + dir + "/1"), put("jobs/" + dir + "/1")}
-		kept := []string{put(core.LogPrefix("recent", recent) + "/1"), put(core.LogPrefix("alive", alive) + "/1"), put(dir + "x/1"), put("state/1")}
+		old := []string{put(logs.Prefix("gone", gone) + "0123/1.jsonl.gz"), put(logs.ReportKey("gone", gone, "1", "junit.xml"))}
+		kept := []string{put(logs.Prefix("recent", recent) + "1"), put(logs.Prefix("alive", alive) + "1"), put("logs/" + dir + "x/1"), put("state/1")}
 
 		f.goal(gone, core.GoalDestroyed)
 		time.Sleep(29 * day)

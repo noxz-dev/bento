@@ -7,6 +7,7 @@ import AppDialog from './AppDialog.vue'
 import ErrorNotice from './ErrorNotice.vue'
 import SecretText from './SecretText.vue'
 import SegmentedControl from './SegmentedControl.vue'
+import ToggleSwitch from './ToggleSwitch.vue'
 
 const { after } = defineProps<{ after?: () => void }>()
 const kinds: { value: TokenRequest['kind']; label: string; id: string; example: string; text: string }[] = [
@@ -20,6 +21,7 @@ const about = computed(() => kinds.find((k) => k.value === kind.value)!)
 const name = ref('')
 const responsible = ref(me.value.identity.id)
 const days = ref(90)
+const platform = ref(false)
 const wrong = ref('')
 const token = ref('')
 const task = useTask()
@@ -30,6 +32,7 @@ async function create() {
   const made = await task.run(() => api.createToken({
     kind: kind.value, id: name.value,
     responsible: kind.value === 'agent' ? responsible.value : undefined,
+    platform: (kind.value === 'runner' && platform.value) || undefined,
     ttl: kind.value === 'runner' || !days.value ? undefined : `${days.value * 24}h`,
   }))
   if (!made) return
@@ -43,7 +46,7 @@ async function create() {
     <template v-if="token">
       <p class="font-medium">Copy it now. It is not shown again.</p>
       <div class="card py-1.5 pr-1.5 pl-3.5"><SecretText :value="token" what="the token" /></div>
-      <p v-if="kind === 'runner'" class="hint">On the new server, run <code class="code">bento runner join</code> with it. The token works once.</p>
+      <p v-if="kind === 'runner'" class="hint">On the new server, run <code class="code">bento runner join --host {{ name }}{{ platform ? ' --platform' : '' }}</code> with it. The token works once.</p>
       <p v-else class="hint">{{ about.text }}</p>
     </template>
     <form v-else id="token" class="space-y-4" novalidate @submit.prevent="create">
@@ -55,6 +58,10 @@ async function create() {
         <p id="t-name-e" class="mistake">{{ wrong }}</p>
       </div>
       <div v-if="admin && kind === 'agent'" class="space-y-1"><label for="t-resp" class="label">Responsible person</label><input id="t-resp" v-model.trim="responsible" class="field" type="email" autocomplete="off"></div>
+      <div v-if="kind === 'runner'" class="space-y-1.5">
+        <div class="card"><ToggleSwitch v-model="platform" class="min-h-11 w-full flex-row-reverse justify-between gap-3 px-3.5 py-2"><span class="text-ui text-zinc-900 dark:text-zinc-100">Also runs the shared servers</span></ToggleSwitch></div>
+        <p v-if="platform" class="hint">This host receives the admin passwords of the shared databases and brokers. Only one host can do this.</p>
+      </div>
       <div v-if="kind !== 'runner'" class="space-y-1"><label for="t-days" class="label">Valid for</label>
         <select id="t-days" v-model.number="days" class="select-field"><option :value="1">1 day</option><option :value="30">30 days</option><option :value="90">90 days</option><option :value="365">1 year</option></select></div>
     </form>

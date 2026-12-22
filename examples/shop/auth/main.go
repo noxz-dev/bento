@@ -33,7 +33,8 @@ import (
 var version string
 
 const (
-	cookieName  = "shop_session"
+	cookieName  = "shop_session" // on an environment's hostname
+	signInName  = "shop_sign_in" // on this service's own hostname
 	sessionTTL  = 12 * time.Hour
 	ticketTTL   = time.Minute
 	testTTL     = time.Hour
@@ -69,10 +70,7 @@ func main() {
 }
 
 func run(ctx context.Context) error {
-	s := &server{
-		public: strings.TrimSuffix(kit.Env("PUBLIC_URL"), "/"), baseDomain: os.Getenv("BASE_DOMAIN"),
-		used: map[string]int64{}, envs: map[string]notice{},
-	}
+	s := newService(nil, strings.TrimSuffix(kit.Env("PUBLIC_URL"), "/"), os.Getenv("BASE_DOMAIN"))
 	if seed := os.Getenv("SIGNING_KEY"); seed != "" {
 		raw, err := base64.StdEncoding.DecodeString(seed)
 		if err != nil || len(raw) != ed25519.SeedSize {
@@ -83,7 +81,14 @@ func run(ctx context.Context) error {
 		slog.Warn("SIGNING_KEY is not set; a restart signs everyone out")
 		_, s.key, _ = ed25519.GenerateKey(rand.Reader)
 	}
+	return kit.Serve(ctx, s.routes(), nil)
+}
 
+func newService(key ed25519.PrivateKey, public, baseDomain string) *server {
+	return &server{key: key, public: public, baseDomain: baseDomain, used: map[string]int64{}, envs: map[string]notice{}}
+}
+
+func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", kit.Healthy)
 	mux.HandleFunc("GET /version", kit.Version("auth", version))
@@ -91,6 +96,7 @@ func run(ctx context.Context) error {
 		kit.JSON(w, http.StatusOK, kit.PublicKeys(s.key.Public().(ed25519.PublicKey)))
 	})
 	mux.HandleFunc("GET /check", s.check)
+	mux.HandleFunc("POST /redeem", s.redeem)
 	mux.HandleFunc("/test-token", s.testToken)
 	mux.HandleFunc("POST /hooks/environment", s.hook)
 	mux.HandleFunc("GET /environments", s.environments)
@@ -99,53 +105,83 @@ func run(ctx context.Context) error {
 	mux.HandleFunc("GET /auth/start", s.start)
 	mux.HandleFunc("GET /auth/callback", s.callback)
 	mux.HandleFunc("GET /auth/sign-out", s.signOut)
-	return kit.Serve(ctx, mux, nil)
+	return mux
 }
 
-func (s *server) issue(p person, use string, ttl time.Duration, env string) string {
+func (s *server) issue(p person, use string, ttl time.Duration, more ...func(*kit.Claims)) string {
 	now := time.Now()
-	return kit.Sign(s.key, kit.Claims{
+	c := kit.Claims{
 		ID: rand.Text(), Issuer: "shop-auth", Use: use, Email: p.Email, Name: p.Name, Roles: p.Roles, Workspace: p.Workspace,
-		Environment: env, IssuedAt: now.Unix(), Expires: now.Add(ttl).Unix(),
+		IssuedAt: now.Unix(), Expires: now.Add(ttl).Unix(),
+	}
+	for _, set := range more {
+		set(&c)
+	}
+	return kit.Sign(s.key, c)
+}
+
+func (s *server) claims(token, use string) (kit.Claims, person, bool) {
+	c, err := kit.Verify(token, use, func(kid string) (ed25519.PublicKey, error) {
+		if pub := s.key.Public().(ed25519.PublicKey); kid == kit.KeyID(pub) {
+			return pub, nil
+		}
+		return nil, errors.New("unknown key")
 	})
+	return c, person{c.Email, c.Name, c.Workspace, c.Roles}, err == nil
 }
 
 func (s *server) verify(token string, uses ...string) (person, bool) {
 	for _, use := range uses {
-		c, err := kit.Verify(token, use, func(kid string) (ed25519.PublicKey, error) {
-			if pub := s.key.Public().(ed25519.PublicKey); kid == kit.KeyID(pub) {
-				return pub, nil
-			}
-			return nil, errors.New("unknown key")
-		})
-		if err != nil || use == kit.UseTicket && !s.redeem(c) {
-			continue
+		if _, p, ok := s.claims(token, use); ok {
+			return p, true
 		}
-		return person{c.Email, c.Name, c.Workspace, c.Roles}, true
 	}
 	return person{}, false
 }
 
-// redeem lets a ticket pass once.
-func (s *server) redeem(c kit.Claims) bool {
+// spend accepts a ticket once, at the address it was issued for.
+func (s *server) spend(ticket, returnTo string) (person, bool) {
+	c, p, ok := s.claims(ticket, kit.UseTicket)
+	if !ok || c.Audience != returnTo {
+		return person{}, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().Unix()
 	maps.DeleteFunc(s.used, func(_ string, until int64) bool { return until < now })
 	if _, seen := s.used[c.ID]; seen {
-		return false
+		return person{}, false
 	}
 	s.used[c.ID] = c.Expires
-	return true
+	return p, true
 }
 
-// check is what nginx calls for auth_request and bento for its own dashboard.
-// It turns a session, a ticket or a test token into an internal token.
+// redeem is where bento exchanges the ticket of a sign-in to its own dashboard.
+// It takes nothing that an environment gets to see.
+func (s *server) redeem(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Ticket   string `json:"ticket"`
+		ReturnTo string `json:"return_to"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		kit.Fail(w, http.StatusBadRequest, "want ticket and return_to")
+		return
+	}
+	p, ok := s.spend(req.Ticket, req.ReturnTo)
+	if !ok {
+		kit.Fail(w, http.StatusUnauthorized, "the ticket is not valid here")
+		return
+	}
+	kit.JSON(w, http.StatusOK, map[string]any{"email": p.Email, "name": p.Name, "roles": p.Roles})
+}
+
+// check is what nginx calls for auth_request, and bento for an environment that
+// leaves the sign-in to it. It turns a session or a test token into an internal token.
 func (s *server) check(w http.ResponseWriter, r *http.Request) {
 	var p person
 	ok := false
 	if token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); bearer {
-		p, ok = s.verify(token, kit.UseTest, kit.UseSession, kit.UseTicket)
+		p, ok = s.verify(token, kit.UseTest, kit.UseSession)
 	} else if c, err := r.Cookie(cookieName); err == nil {
 		p, ok = s.verify(c.Value, kit.UseSession)
 	}
@@ -154,7 +190,7 @@ func (s *server) check(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h := w.Header()
-	h.Set("X-Internal-Token", s.issue(p, kit.UseInternal, internalTTL, r.Header.Get("X-Bento-Environment")))
+	h.Set("X-Internal-Token", s.issue(p, kit.UseInternal, internalTTL, func(c *kit.Claims) { c.Environment = r.Header.Get("X-Bento-Environment") }))
 	h.Set("X-Auth-Request-Email", p.Email)
 	h.Set("X-Auth-Request-Preferred-Username", p.Name)
 	h.Set("X-Auth-Request-Groups", strings.Join(p.Roles, ","))
@@ -166,7 +202,7 @@ func (s *server) check(w http.ResponseWriter, r *http.Request) {
 func (s *server) testToken(w http.ResponseWriter, r *http.Request) {
 	slog.Info("test token issued", "env", r.Header.Get("X-Bento-Environment"))
 	kit.JSON(w, http.StatusOK, map[string]any{
-		"username": tester.Email, "token": s.issue(tester, kit.UseTest, testTTL, ""),
+		"username": tester.Email, "token": s.issue(tester, kit.UseTest, testTTL),
 		"expires_at": time.Now().Add(testTTL).UTC().Format(time.RFC3339),
 	})
 }
@@ -236,9 +272,10 @@ func (s *server) signInPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "This address does not belong to the shop, so the sign-in does not return to it.", http.StatusBadRequest)
 		return
 	}
-	// A session on this host makes the next environment a redirect, not a page.
-	if c, err := r.Cookie(cookieName); err == nil {
-		if p, ok := s.verify(c.Value, kit.UseSession); ok {
+	// The cookie of this host makes the next environment a redirect, not a page. The
+	// session of an environment does not count: branch code could bring it here.
+	if c, err := r.Cookie(signInName); err == nil {
+		if p, ok := s.verify(c.Value, kit.UseSignIn); ok {
 			s.back(w, r, u, p)
 			return
 		}
@@ -254,42 +291,48 @@ func (s *server) signIn(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "The sign-in form is not valid.", http.StatusBadRequest)
 		return
 	}
-	s.setSession(w, r, people[i])
+	s.setCookie(w, r, signInName, s.issue(people[i], kit.UseSignIn, sessionTTL))
 	s.back(w, r, u, people[i])
 }
 
-// back returns the browser with a ticket. Cookies do not cross hosts.
+// back returns the browser with a ticket for that address. Cookies do not cross hosts.
 func (s *server) back(w http.ResponseWriter, r *http.Request, u *url.URL, p person) {
 	q := u.Query()
-	q.Set("ticket", s.issue(p, kit.UseTicket, ticketTTL, ""))
+	q.Set("ticket", s.issue(p, kit.UseTicket, ticketTTL, func(c *kit.Claims) { c.Audience = u.String() }))
 	u.RawQuery = q.Encode()
 	http.Redirect(w, r, u.String(), http.StatusSeeOther)
 }
 
-func (s *server) setSession(w http.ResponseWriter, r *http.Request, p person) {
+func (s *server) setCookie(w http.ResponseWriter, r *http.Request, name, value string) {
 	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: s.issue(p, kit.UseSession, sessionTTL, ""), Path: "/", MaxAge: int(sessionTTL.Seconds()),
+		Name: name, Value: value, Path: "/", MaxAge: int(sessionTTL.Seconds()),
 		HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: r.Header.Get("X-Forwarded-Proto") == "https",
 	})
 }
 
 // start is reached through a gateway when a page needs a session.
 func (s *server) start(w http.ResponseWriter, r *http.Request) {
-	callback := url.URL{
+	callback := callbackURL(r, localPath(r.Header.Get("X-Original-URI")))
+	http.Redirect(w, r, s.public+"/sign-in?"+url.Values{"return_to": {callback}}.Encode(), http.StatusFound)
+}
+
+func callbackURL(r *http.Request, to string) string {
+	u := url.URL{
 		Scheme: r.Header.Get("X-Forwarded-Proto"), Host: r.Header.Get("X-Forwarded-Host"), Path: "/auth/callback",
-		RawQuery: url.Values{"to": {localPath(r.Header.Get("X-Original-URI"))}}.Encode(),
+		RawQuery: url.Values{"to": {to}}.Encode(),
 	}
-	http.Redirect(w, r, s.public+"/sign-in?"+url.Values{"return_to": {callback.String()}}.Encode(), http.StatusFound)
+	return u.String()
 }
 
 func (s *server) callback(w http.ResponseWriter, r *http.Request) {
-	p, ok := s.verify(r.URL.Query().Get("ticket"), kit.UseTicket)
+	q := r.URL.Query()
+	p, ok := s.spend(q.Get("ticket"), callbackURL(r, q.Get("to")))
 	if !ok {
 		http.Error(w, "The sign-in took too long. Open the page again.", http.StatusBadRequest)
 		return
 	}
-	s.setSession(w, r, p)
-	http.Redirect(w, r, localPath(r.URL.Query().Get("to")), http.StatusSeeOther)
+	s.setCookie(w, r, cookieName, s.issue(p, kit.UseSession, sessionTTL))
+	http.Redirect(w, r, localPath(q.Get("to")), http.StatusSeeOther)
 }
 
 func (s *server) signOut(w http.ResponseWriter, _ *http.Request) {

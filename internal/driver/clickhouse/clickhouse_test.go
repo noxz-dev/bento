@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -13,6 +14,7 @@ import (
 	"bento/internal/core"
 	"bento/internal/driver"
 	"bento/internal/driver/drivertest"
+	"bento/internal/render"
 )
 
 const codeUnknownTable = 60
@@ -36,7 +38,8 @@ func (s session) Get(ctx context.Context, key string) (value string, err error) 
 
 func TestClickHouse(t *testing.T) {
 	server := drivertest.Start(t, "clickhouse/clickhouse-server:25.8", []int{8123, 9000},
-		"-e", "CLICKHOUSE_USER="+drivertest.AdminUser, "-e", "CLICKHOUSE_PASSWORD="+drivertest.AdminPass, "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1")
+		append([]string{"-e", "CLICKHOUSE_USER=" + drivertest.AdminUser, "-e", "CLICKHOUSE_PASSWORD=" + drivertest.AdminPass, "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", "--"},
+			render.ClickHouseCommand(nil)...)...)
 	open := func(t *testing.T, n core.Naming, target core.ServerTarget) core.Driver {
 		t.Helper()
 		d, err := driver.NewFactory(n).Open(t.Context(), core.Dependency{Name: "clickhouse", Engine: core.EngineClickHouse, Ports: []int{8123, 9000}}, target)
@@ -105,12 +108,83 @@ func TestClickHouse(t *testing.T) {
 			"CREATE MATERIALIZED VIEW v ENGINE = SummingMergeTree ORDER BY a AS SELECT a, count() AS n FROM t GROUP BY a",
 			"INSERT INTO t VALUES (1, 'x')",
 			"OPTIMIZE TABLE t FINAL",
+			"CREATE TABLE r (a Int32, v UInt32) ENGINE = ReplacingMergeTree(v) ORDER BY a SETTINGS index_granularity = 1024",
+			"CREATE TABLE l (a Int32) ENGINE = Log",
+			"CREATE VIEW w AS SELECT a FROM t",
+			"CREATE MATERIALIZED VIEW m TO l AS SELECT a FROM t",
 			"RENAME TABLE t TO u",
 			"DROP TABLE v",
 		} {
 			if err := s.Exec(t.Context(), statement); err != nil {
 				t.Errorf("%s: %v", statement, err)
 			}
+		}
+	})
+
+	// The shared server sits outside every gate, so a statement that makes it
+	// connect somewhere is a way out of the environment.
+	t.Run("NoWayOutOfTheServer", func(t *testing.T) {
+		tenant := core.Tenant{Env: "bbbbbb", Databases: []string{"app"}, Password: "pb"}
+		other := core.Tenant{Env: "cccccc", Databases: []string{"app"}, Password: "pc"}
+		for _, x := range []core.Tenant{tenant, other} {
+			if err := d.Create(t.Context(), x); err != nil {
+				t.Fatal(err)
+			}
+			defer d.Remove(context.WithoutCancel(t.Context()), x.Env)
+		}
+		admin, err := login(t.Context(), "clickhouse://"+drivertest.AdminUser+":"+drivertest.AdminPass+"@clickhouse:9000/default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer admin.Close()
+		// A user from before this rule.
+		for _, statement := range []string{"GRANT CREATE DICTIONARY ON env_bbbbbb_app.* TO env_bbbbbb", "CREATE TABLE env_cccccc_app.secrets (a Int32) ENGINE = MergeTree ORDER BY a"} {
+			if err := admin.Exec(t.Context(), statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := d.Create(t.Context(), tenant); err != nil {
+			t.Fatal(err)
+		}
+		s, err := login(t.Context(), d.Outputs("clickhouse", tenant)["app.native_url"].V)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		const at = "127.0.0.1:1"
+		refused := func(statement string, codes ...int32) {
+			t.Helper()
+			err := s.Exec(t.Context(), statement)
+			if e, ok := errors.AsType[*clickhouse.Exception](err); !ok || !slices.Contains(codes, e.Code) {
+				t.Errorf("%s: %v", statement, err)
+			}
+		}
+		const denied, constraint = 497, 452
+		refused("CREATE DICTIONARY x (a UInt64) PRIMARY KEY a SOURCE(HTTP(URL 'http://"+at+"/' FORMAT 'CSV')) LAYOUT(FLAT()) LIFETIME(0)", denied)
+		refused("CREATE DICTIONARY x (a UInt64) PRIMARY KEY a SOURCE(CLICKHOUSE(DB 'env_cccccc_app' TABLE 'secrets')) LAYOUT(FLAT()) LIFETIME(0)", denied)
+		for _, engine := range []string{
+			"URL('http://" + at + "/', 'CSV')", "S3('http://" + at + "/bucket/x', 'CSV')", "MySQL('" + at + "', 'd', 't', 'u', 'p')", "PostgreSQL('" + at + "', 'd', 't', 'u', 'p')",
+			"MongoDB('" + at + "', 'd', 'c', 'u', 'p')", "Redis('" + at + "') PRIMARY KEY a", "Kafka('" + at + "', 't', 'g', 'CSV')", "Distributed('default', 'env_cccccc_app', 'secrets')",
+			"IcebergS3('http://" + at + "/bucket/x', 'a', 'b')", "DeltaLake('http://" + at + "/bucket/x', 'a', 'b')", "S3Queue('http://" + at + "/bucket/x', 'CSV') SETTINGS mode = 'unordered'", "ArrowFlight('" + at + "', 'x')",
+			"File(CSV)", "Executable('x', 'CSV')",
+			// These act on the other table with the rights of the server.
+			"Buffer('env_cccccc_app', 'secrets', 1, 1, 1, 1, 1, 1, 1)", "Merge('env_cccccc_app', 'secrets')",
+		} {
+			refused("CREATE TABLE x (a Int32) ENGINE = "+engine, denied)
+		}
+		refused("CREATE TABLE x (a Int32) ENGINE = MergeTree ORDER BY a SETTINGS disk = disk(type = web, endpoint = 'http://127.0.0.1:8123/')", constraint)
+		refused("ALTER USER env_bbbbbb SETTINGS NONE", denied)
+		for _, function := range []string{
+			"url('http://" + at + "/', 'CSV', 'a Int')", "s3('http://" + at + "/bucket/x', 'CSV', 'a Int')", "remote('" + at + "', 'd', 't')", "cluster('default', 'env_cccccc_app', 'secrets')",
+			"mysql('" + at + "', 'd', 't', 'u', 'p')", "postgresql('" + at + "', 'd', 't', 'u', 'p')", "mongodb('" + at + "', 'd', 'c', 'u', 'p', 'a Int')", "redis('" + at + "', 'a', 'a Int')",
+			"file('x', 'CSV', 'a Int')", "sqlite('x', 't')", "iceberg('http://" + at + "/bucket/x')", "deltaLake('http://" + at + "/bucket/x')",
+			"hdfs('hdfs://" + at + "/x', 'CSV', 'a Int')", "azureBlobStorage('http://" + at + "/a', 'c', 'b', 'a', 'YQ==', 'CSV', 'auto', 'a Int')", "env_cccccc_app.secrets",
+		} {
+			refused("SELECT * FROM "+function, denied)
+		}
+		for _, engine := range []string{"PostgreSQL('" + at + "', 'd', 'u', 'p')", "MySQL('" + at + "', 'd', 'u', 'p')", "Filesystem('/')", "S3('http://" + at + "/bucket/')"} {
+			refused("CREATE DATABASE env_bbbbbb_app ENGINE = "+engine, denied)
 		}
 	})
 }

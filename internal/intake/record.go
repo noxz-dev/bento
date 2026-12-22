@@ -17,7 +17,20 @@ import (
 type memory struct {
 	Seen     []string   `json:"seen"` // comment IDs
 	Commands []recorded `json:"commands,omitempty"`
+	Open     []open     `json:"open,omitempty"`     // commands of every kind without an answer yet, oldest first
 	LastEnv  core.EnvID `json:"last_env,omitempty"` // survives closing and reopening the pull request
+}
+
+// open is a command that has to be carried out and answered. It is stored
+// together with its place in Seen, so a crash neither loses nor repeats it. Only
+// one that ends the process between the deed and its record makes bento do it twice.
+type open struct {
+	Command
+	Refusal string       `json:"refusal,omitempty"`
+	Thread  string       `json:"thread"`
+	By      core.GitUser `json:"by"`
+	At      time.Time    `json:"at"`
+	Answer  string       `json:"answer,omitempty"` // set when it is carried out and only the reply is missing
 }
 
 // recorded is an accepted membership command.

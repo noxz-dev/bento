@@ -6,10 +6,12 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
+
+	"bento/internal/core"
 )
 
-// Only one schema has been released, so the upgrade path is tested with scripts
-// of its own.
+// The rules of the upgrade path, tested with scripts of their own.
 func TestMigrate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bento.db")
 	db, err := sql.Open("sqlite", dsn(path, url.Values{"_txlock": {"immediate"}, "_pragma": {busyPragma}}))
@@ -50,5 +52,35 @@ func TestMigrate(t *testing.T) {
 	wg.Wait()
 	if n := rows(); n != 3 {
 		t.Errorf("%d rows after the upgrade, want 3: each migration runs once", n)
+	}
+}
+
+func TestUpgradeFromTheFirstSchemaKeepsTheImages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bento.db")
+	db, err := sql.Open("sqlite", dsn(path, url.Values{"_txlock": {"immediate"}, "_pragma": {busyPragma}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(t.Context(), db, migrations()[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO images VALUES ('r/api', 'c1', 'sha256:1'), ('r/api', 'c2', 'sha256:2')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.PruneHistory(t.Context(), time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []core.Commit{"c1", "c2"} { // their age is not known, so they count as new
+		if _, ok, err := s.Image(t.Context(), "r/api", c); !ok || err != nil {
+			t.Errorf("%s: %v, %v", c, ok, err)
+		}
 	}
 }

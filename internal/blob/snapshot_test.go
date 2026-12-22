@@ -36,10 +36,13 @@ func value(t testing.TB, s *store.Store) string {
 	return string(v)
 }
 
+// keep leaves a restored database as it is.
+func keep(string) error { return nil }
+
 func snapshotAndRestore(t *testing.T, b core.BlobStore) {
 	ctx, dir := t.Context(), t.TempDir()
 	fresh := filepath.Join(dir, "new-server", "bento.db")
-	if restored, at, err := blob.Restore(ctx, b, fresh); restored || !at.IsZero() || err != nil {
+	if restored, at, err := blob.Restore(ctx, b, fresh, keep); restored || !at.IsZero() || err != nil {
 		t.Fatalf("a bucket without snapshots: %v, %v, %v", restored, at, err)
 	}
 	if _, err := os.Stat(fresh); err == nil {
@@ -59,7 +62,7 @@ func snapshotAndRestore(t *testing.T, b core.BlobStore) {
 
 	must(t, os.MkdirAll(filepath.Dir(fresh), 0o700))
 	must(t, os.WriteFile(filepath.Join(filepath.Dir(fresh), ".restore-1"), []byte("a crash during an earlier restore"), 0o600))
-	restored, at, err := blob.Restore(ctx, b, fresh)
+	restored, at, err := blob.Restore(ctx, b, fresh, keep)
 	if err != nil || !restored || !at.Equal(snap.Last()) {
 		t.Fatalf("restore: %v, %v, %v, want a snapshot from %v", restored, at, err, snap.Last())
 	}
@@ -125,11 +128,11 @@ func TestRestoreNeverReplacesADatabase(t *testing.T) {
 	must(t, s.Close())
 
 	b.fail(errors.New("bucket is down")) // a running installation starts without its bucket
-	if restored, _, err := blob.Restore(t.Context(), b, path); restored || err != nil {
+	if restored, _, err := blob.Restore(t.Context(), b, path, keep); restored || err != nil {
 		t.Fatalf("restore over a database: %v, %v", restored, err)
 	}
 	b.heal()
-	if restored, _, err := blob.Restore(t.Context(), b, path); restored || err != nil {
+	if restored, _, err := blob.Restore(t.Context(), b, path, keep); restored || err != nil {
 		t.Fatalf("restore over a database: %v, %v", restored, err)
 	}
 	if got := value(t, openStore(t, path)); got != "current" {
@@ -138,7 +141,7 @@ func TestRestoreNeverReplacesADatabase(t *testing.T) {
 
 	orphan := filepath.Join(t.TempDir(), "bento.db")
 	must(t, os.WriteFile(orphan+"-wal", []byte("committed work"), 0o600))
-	if restored, _, err := blob.Restore(t.Context(), b, orphan); restored || err == nil {
+	if restored, _, err := blob.Restore(t.Context(), b, orphan, keep); restored || err == nil {
 		t.Errorf("restored a snapshot under the log of another database: %v, %v", restored, err)
 	}
 }
@@ -152,7 +155,7 @@ func TestConcurrentRestoresAgree(t *testing.T) {
 	for range 4 {
 		go func() {
 			// One of them may lose its temporary file to another; it must then fail, not damage the winner.
-			restored, _, _ := blob.Restore(t.Context(), b, path)
+			restored, _, _ := blob.Restore(t.Context(), b, path, keep)
 			results <- restored
 		}()
 	}
@@ -189,7 +192,7 @@ func TestRestoreRefusesADamagedSnapshot(t *testing.T) {
 	} {
 		put(t, b, key, content)
 		target := t.TempDir()
-		if restored, _, err := blob.Restore(t.Context(), b, filepath.Join(target, "bento.db")); restored || err == nil {
+		if restored, _, err := blob.Restore(t.Context(), b, filepath.Join(target, "bento.db"), keep); restored || err == nil {
 			t.Errorf("%s: %v, %v", name, restored, err)
 		}
 		if entries, _ := os.ReadDir(target); len(entries) != 0 {
@@ -250,7 +253,7 @@ func TestSnapshotterRun(t *testing.T) {
 		expect("at shutdown", 7)
 
 		restored := filepath.Join(files, "restored.db")
-		_, at, err := blob.Restore(t.Context(), b, restored)
+		_, at, err := blob.Restore(t.Context(), b, restored, keep)
 		must(t, err)
 		if !at.Equal(snap.Last()) {
 			t.Errorf("restored the snapshot of %v, want %v", at, snap.Last())
@@ -357,4 +360,56 @@ func TestRetention(t *testing.T) {
 			t.Errorf("left after a long pause: %v", left)
 		}
 	})
+}
+
+// A clock that ran ahead for a while must not make its snapshots the newest
+// ones for ever.
+func TestSnapshotsFromTheFutureEnd(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		b := memory{}
+		snap := &blob.Snapshotter{Store: stubStore{}, Blobs: b, Dir: dir}
+		now := time.Now().UTC()
+		ahead := now.AddDate(1, 0, 0)
+		for _, at := range []time.Time{ahead, now.Add(time.Minute), now.Add(-time.Hour)} {
+			must(t, b.Put(t.Context(), "state/"+at.Format("20060102T150405.000Z")+".db.gz", strings.NewReader("x"), 1))
+		}
+		must(t, snap.Now(t.Context()))
+		want := []string{"state/" + now.Add(-time.Hour).Format("20060102T150405.000Z") + ".db.gz", "state/" + now.Format("20060102T150405.000Z") + ".db.gz"}
+		if got := keys(t, b, "state/"); !slices.Equal(got, want) {
+			t.Errorf("snapshots %v, want %v", got, want)
+		}
+	})
+}
+
+func TestRestoreIsPreparedBeforeItCounts(t *testing.T) {
+	b := blob.NewDir(t.TempDir())
+	s := openStore(t, filepath.Join(t.TempDir(), "bento.db"))
+	must(t, s.SetKV(t.Context(), "value", []byte("old")))
+	must(t, (&blob.Snapshotter{Store: s, Blobs: b, Dir: t.TempDir()}).Now(t.Context()))
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bento.db")
+	prepare := func(result error) func(string) error {
+		return func(path string) error {
+			s, err := store.Open(path)
+			must(t, err)
+			must(t, s.SetKV(t.Context(), "value", []byte("prepared")))
+			return errors.Join(result, s.Close())
+		}
+	}
+	if restored, _, err := blob.Restore(t.Context(), b, path, prepare(errors.New("no key"))); restored || err == nil {
+		t.Errorf("restored %v, %v", restored, err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("a failed preparation left %v", entries)
+	}
+	if restored, _, err := blob.Restore(t.Context(), b, path, prepare(nil)); !restored || err != nil {
+		t.Fatalf("restored %v, %v", restored, err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("left %v", entries)
+	}
+	if got := value(t, openStore(t, path)); got != "prepared" {
+		t.Errorf("value %q", got)
+	}
 }

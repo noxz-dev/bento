@@ -18,8 +18,8 @@ import (
 
 const adminLinkTTL = 24 * time.Hour
 
-// adminLink is the sign-in of a new installation: one admin, through a link that
-// works once. A command on the server writes the hash of the link's token into the
+// adminLink is the sign-in of a new installation and the way in when another
+// sign-in is broken: one admin, through a link that works once. A command on the server writes the hash of the link's token into the
 // data directory, because only someone with access to that directory may create one.
 type adminLink struct{ *Service }
 
@@ -73,7 +73,9 @@ func (a *adminLink) begin(w http.ResponseWriter, _ *http.Request, _ string) {
 	})
 }
 
-func (a *adminLink) register(mux *http.ServeMux) {
+func (a *adminLink) register(*http.ServeMux) {}
+
+func (a *adminLink) routes(mux *http.ServeMux) {
 	// Opening the link only shows a button, so a chat client that previews links does not use it up.
 	mux.HandleFunc("GET /auth/admin", func(w http.ResponseWriter, r *http.Request) {
 		WritePage(w, http.StatusOK, Page{

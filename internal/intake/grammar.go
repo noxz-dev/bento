@@ -49,8 +49,8 @@ const (
 func (v Verb) membership() bool { return v == VerbUp || v == VerbJoin || v == VerbLeave }
 
 type Command struct {
-	Verb Verb
-	Name string // join only; may be empty
+	Verb Verb   `json:"verb"`
+	Name string `json:"name,omitempty"` // join only; may be empty
 }
 
 var commandRE = regexp.MustCompile(`^/bento[ \t]+(?:(up|leave|redeploy|status)|(join)(?:[ \t]+(\S+))?)[ \t]*$`)

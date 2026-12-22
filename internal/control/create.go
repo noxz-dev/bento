@@ -173,6 +173,14 @@ func (s *Service) join(ctx context.Context, actor core.Identity, e core.Environm
 			if strict && !sameWish(e.Layers, next.Layers) {
 				return nil, core.Errorf(core.ReasonConflict, "an environment named %s exists with other content; change it with update, or choose another name", e.Name)
 			}
+			if rank[next.RoleOf(actor)] < rank[core.RoleMember] {
+				// The request adds nothing of the caller's own, so it is no reason
+				// to start the environment or to keep it longer.
+				if e.Goal != core.GoalRunning {
+					return nil, need(e, actor, core.RoleMember)
+				}
+				return change, nil
+			}
 			if len(next.Layers.Overrides) == 0 || e.Name == core.MainEnvName || (e.ExpiresAt != nil && e.ExpiresAt.After(time.Now())) {
 				return change, nil
 			}
@@ -245,7 +253,7 @@ func (s *Service) create(ctx context.Context, n newborn) (core.ChangeResult, err
 	}
 	n.owner.Admin = false // a role of the person today, not of the environment
 	e := clone(core.Environment{
-		ID: id, Name: n.name, Owners: []core.Identity{n.owner}, Goal: core.GoalRunning, State: core.StateRequested,
+		ID: id, Name: n.name, Owners: []core.Identity{n.owner}, Carrier: n.owner, Goal: core.GoalRunning, State: core.StateRequested,
 		CreatedAt: now, LastUsed: now, Layers: core.Layers{Baseline: baseline, Policy: defaults(s.Config(), n.owner)},
 	})
 	if e.ExpiresAt, err = n.expires(now); err != nil {

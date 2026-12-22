@@ -47,6 +47,7 @@ type stack struct {
 	version string
 	home    string // of the person at the command line
 	server  string // http://bento.localhost:port
+	metrics string // address for a monitoring system
 	lab     *lab.Lab
 	docker  dockerHost
 	admin   *client.Client // signed in as ada, who is an admin
@@ -88,6 +89,11 @@ func start(t *testing.T, ctx context.Context) *stack {
 	go func() { built <- buildBento(ctx, s.bento, s.version) }()
 	go func() { built <- buildBento(ctx, s.linux(), s.version, "GOOS=linux", "GOARCH="+s.docker.arch) }()
 
+	ports, err := lab.FreePorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.metrics = fmt.Sprint("127.0.0.1:", ports[0])
 	s.lab, err = lab.New(ctx, lab.Options{Dir: filepath.Join(dir, "lab"), Edit: func(c *config.Config) {
 		c.Lifetime.Grace = core.Duration(grace)
 		c.Quotas.Agents.Environments = 1
@@ -95,6 +101,7 @@ func start(t *testing.T, ctx context.Context) *stack {
 		// Its environment would appear at 02:00 in the middle of a run.
 		c.Baseline.Verify = new(bool)
 		c.Limits.Components = map[string]config.LimitEntry{hog: s.docker.hogLimit()}
+		c.MetricsListen = s.metrics
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -110,6 +117,7 @@ func start(t *testing.T, ctx context.Context) *stack {
 	s.startControl(t)
 	s.signIn(t)
 	step("signed in")
+	s.metricsAreGuarded(t)
 	pools := s.docker.freePools(t, 2)
 	for i, host := range []core.HostID{platformHost, secondHost} {
 		s.join(t, host, pools[i])
@@ -286,6 +294,21 @@ func (s *stack) startControl(t *testing.T) {
 	})
 }
 
+// metricsAreGuarded: they name environments, repositories and hosts.
+func (s *stack) metricsAreGuarded(t *testing.T) {
+	t.Helper()
+	for address, want := range map[string]int{s.server + "/metrics": http.StatusUnauthorized, "http://" + s.metrics + "/metrics": http.StatusOK} {
+		res, err := browser(nil).Get(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Errorf("%s answers %d, want %d", address, res.StatusCode, want)
+		}
+	}
+}
+
 func (s *stack) runnerFile(host core.HostID) string {
 	return filepath.Join(s.dir, string(host), "runner.yaml")
 }
@@ -294,15 +317,16 @@ func (s *stack) runnerFile(host core.HostID) string {
 func (s *stack) join(t *testing.T, host core.HostID, pool string) {
 	t.Helper()
 	var join core.TokenResponse
-	s.cliJSON(t, &join, "token", "create", "runner", string(host))
+	create, role := []string{"token", "create", "runner", string(host)}, []string(nil)
+	if host == platformHost {
+		role = []string{"--platform"}
+	}
+	s.cliJSON(t, &join, append(create, role...)...)
 	reg := s.lab.Loaded().Registry
 	args := []string{"runner", "join", s.server, "--host", string(host), "--insecure-http", "--prefix", s.lab.Prefix,
 		"--registry", reg.URL, "--registry-user", reg.User, "--registry-token-file", reg.TokenFile, "--registry-insecure",
 		"--config", s.runnerFile(host), "--data-dir", filepath.Join(s.dir, string(host), "data"), "--network-pool", pool}
-	if host == platformHost {
-		args = append(args, "--platform")
-	}
-	if out := s.run(t, join.Token, nil, args...); out.code != 0 {
+	if out := s.run(t, join.Token, nil, append(args, role...)...); out.code != 0 {
 		t.Fatalf("join %s: %s", host, out)
 	}
 }

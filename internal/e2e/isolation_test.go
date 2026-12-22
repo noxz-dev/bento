@@ -143,6 +143,34 @@ func (s *stack) environmentsAreIsolated(t *testing.T) {
 	s.destroy(t, "neighbour")
 }
 
+// serversHaveNoWayOut looks from inside the network of each shared server. That
+// their published ports answer the host and the gates is shown by every
+// environment that gets ready.
+func (s *stack) serversHaveNoWayOut(t *testing.T) {
+	in := func(service, script string) error {
+		_, err := docker(s.ctx, "run", "--rm", "--network", "container:"+s.platform(service), "alpine:3", "sh", "-c", script)
+		return err
+	}
+	const connect, resolve = "nc -z -w 3 1.1.1.1 443", "nslookup example.com"
+	if err := in("auth", connect+" && "+resolve); err != nil {
+		t.Skipf("this machine has no internet, or a shared service has none: %v", err)
+	}
+	for service, port := range map[string]int{"postgres": 5432, "mongodb": 27017, "clickhouse": 9000, "rabbitmq": 5672} {
+		if err := in(service, fmt.Sprintf("nc -z -w 3 127.0.0.1 %d", port)); err != nil {
+			t.Fatalf("%s is not where the test looks: %v", service, err)
+		}
+		if in(service, connect) == nil {
+			t.Errorf("%s reaches the internet", service)
+		}
+		if in(service, resolve) == nil {
+			t.Errorf("%s resolves foreign names", service)
+		}
+		if err := in("auth", fmt.Sprintf("nc -z -w 3 %s %d", service, port)); err != nil {
+			t.Errorf("a shared service does not reach %s by name: %v", service, err)
+		}
+	}
+}
+
 // hostName is how a gate finds this machine.
 const hostName = "host.docker.internal"
 

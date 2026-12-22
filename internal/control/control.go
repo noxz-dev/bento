@@ -45,6 +45,9 @@ type Deps struct {
 	DataBytes    func(ctx context.Context, id core.EnvID) (map[string]int64, error)
 	SharedHealth func() map[string]core.SharedHealth // of what the platform project runs
 	LastSnapshot func() time.Time
+	// PokePlatform makes the platform project take up a change now, see
+	// platform.Platform.Poke. nil: its next pass does.
+	PokePlatform func()
 }
 
 // Hygiene is the part of hygiene.Hygiene that admins start by hand.

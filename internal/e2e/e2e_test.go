@@ -25,6 +25,7 @@ func TestBento(t *testing.T) {
 	}
 	s := start(t, ctx)
 
+	t.Run("the shared servers have no way out", s.serversHaveNoWayOut)
 	t.Run("side by side", func(t *testing.T) {
 		for _, scenario := range []struct {
 			name string

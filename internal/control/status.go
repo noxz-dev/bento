@@ -90,7 +90,7 @@ func (s *Service) status(ctx context.Context, e core.Environment, actor core.Ide
 	}
 	switch p := e.Problem; {
 	case p != nil:
-		st.Step, st.Reason, st.Message = cmp.Or(p.Step, doing.Step), p.Reason, p.Message
+		st.Step, st.Reason, st.Message, st.Output = cmp.Or(p.Step, doing.Step), p.Reason, p.Message, p.Output
 	case e.Conflict != "":
 		st.Reason, st.Message = core.ReasonTagConflict, e.Conflict
 	}

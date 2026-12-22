@@ -155,7 +155,9 @@ func (r *Resolver) built(ctx context.Context, repo core.RepoName, at core.Commit
 
 // NewestMain returns the newest main commit with an image of every component.
 // Components the store knows nothing about are looked up now, so a new or
-// restored installation works before the first poll.
+// restored installation works before the first poll. A component without any
+// image yet gets the head of main: every component is pinned, and the resolver
+// waits for the image.
 func (r *Resolver) NewestMain(ctx context.Context) (core.Baseline, error) {
 	commits, err := r.Store.NewestMain(ctx)
 	if err != nil {
@@ -178,33 +180,49 @@ func (r *Resolver) NewestMain(ctx context.Context) (core.Baseline, error) {
 			return core.Baseline{}, err
 		}
 	}
-	if on, known := r.onMain(ctx); known {
-		for name := range commits {
-			if !on[name] {
-				delete(commits, name)
-			}
+	on, known := r.onMain(ctx)
+	for name := range commits {
+		if _, ok := on[name]; known && !ok {
+			delete(commits, name)
+		}
+	}
+	for name, head := range on {
+		if commits[name] == "" && head != "" {
+			commits[name] = head
 		}
 	}
 	return core.Baseline{Ref: baselineRef, PinnedAt: time.Now().UTC(), Commits: commits}, nil
 }
 
-// onMain names the components the newest main commits describe. known is false
-// when any repository cannot be read; then nothing may be concluded from absence.
-func (r *Resolver) onMain(ctx context.Context) (names map[string]bool, known bool) {
-	names = map[string]bool{}
+// onMain maps the components that the newest main commits describe to the
+// commit that describes them, which is empty for those that are never built.
+// known is false when any repository cannot be read; then nothing may be
+// concluded from absence.
+func (r *Resolver) onMain(ctx context.Context) (on map[string]core.Commit, known bool) {
+	on, known = map[string]core.Commit{}, true
+	central := r.Central()
 	for _, repo := range r.repositories() {
 		heads, err := r.heads(ctx, repo)
 		if err != nil || len(heads) == 0 {
-			return nil, false
+			known = false
+			continue
 		}
 		head := heads[len(heads)-1]
 		ds, err := r.Loader.Load(ctx, repo, head, head)
 		if err != nil {
-			return nil, false
+			known = false
+			continue
 		}
-		for name := range ds {
-			names[name] = true
+		for name, d := range ds {
+			owner, listed := central.Components[name]
+			switch {
+			case on[name] != "" || listed && owner.Repository != repo:
+			case buildable(d):
+				on[name] = head
+			default:
+				on[name] = ""
+			}
 		}
 	}
-	return names, true
+	return on, known
 }

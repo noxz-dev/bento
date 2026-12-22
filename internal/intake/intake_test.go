@@ -47,6 +47,7 @@ type control struct {
 	syncs     []string
 	redeploys []string
 	followed  []string
+	die       func() // ends the process in the middle of a redeploy
 }
 
 func (c *control) SyncMembers(ctx context.Context, name string, members []core.Member, cause core.Cause) (core.Environment, error) {
@@ -148,7 +149,11 @@ func (c *control) FollowBranches(ctx context.Context, id core.EnvID, heads map[s
 	return err
 }
 
-func (c *control) Redeploy(_ context.Context, id core.EnvID, components []string, actor core.Identity) error {
+func (c *control) Redeploy(ctx context.Context, id core.EnvID, components []string, actor core.Identity) error {
+	if c.die != nil {
+		c.die()
+		return ctx.Err()
+	}
 	c.redeploys = append(c.redeploys, fmt.Sprintf("%s by %s", strings.Join(components, ","), actor.ID))
 	return nil
 }
@@ -161,7 +166,7 @@ func (c *control) Status(ctx context.Context, id core.EnvID) (core.Status, error
 	st := core.Status{Summary: core.Summary{ID: e.ID, Name: e.Name, State: e.State, URLs: map[string]string{"app": "https://app-" + e.Name + ".dev.test"}, Problem: e.Problem},
 		Members: slices.Collect(maps.Values(e.Layers.Members)), Login: &core.Login{Password: "never-in-a-comment"}}
 	if e.Problem != nil {
-		st.Reason, st.Message, st.Step = e.Problem.Reason, e.Problem.Message, e.Problem.Step
+		st.Reason, st.Message, st.Step, st.Output = e.Problem.Reason, e.Problem.Message, e.Problem.Step, e.Problem.Output
 	}
 	return st, nil
 }
@@ -951,6 +956,195 @@ func TestOldOneTimeCommandsAreIgnored(t *testing.T) {
 		w.poll()
 		if len(w.ctl.redeploys) != 1 {
 			t.Errorf("a redeploy of 59 minutes ago was ignored")
+		}
+	})
+}
+
+func TestACommandSurvivesTheEndOfTheProcess(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		n := w.open("api", "a", "[env:x]", anna)
+		w.poll()
+		c := w.comment(n, anna, "/bento redeploy")
+		ctx, cancel := context.WithCancel(w.ctx)
+		w.ctl.die = cancel
+		if err := w.in.PollOnce(ctx); err == nil {
+			t.Fatal("the pass ended well")
+		}
+		w.ctl.die = nil
+		w.restart()
+		w.poll()
+		w.poll()
+		if len(w.ctl.redeploys) != 1 {
+			t.Errorf("redeploys = %q", w.ctl.redeploys)
+		}
+		if r := w.replies(n, c.Thread); len(r) != 1 || !strings.Contains(r[0], "Redeploying") {
+			t.Errorf("replies = %q", r)
+		}
+	})
+}
+
+func TestAnOwnerCannotPullAPullRequestOutOfAnotherEnvironment(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		n := w.open("api", "a", "x", anna)
+		w.open("web", "b", "[env:mine]", ben)
+		w.open("jobs", "c", "[env:hers]", anna)
+		w.poll()
+		w.comment(n, anna, "/bento join hers")
+		w.poll()
+		w.want("hers: api#1 jobs#3; mine: web#2")
+		c := w.comment(n, ben, "/bento join mine")
+		w.poll()
+		w.poll()
+		w.want("hers: api#1 jobs#3; mine: web#2")
+		if r := w.replies(n, c.Thread); len(r) != 1 || !strings.Contains(r[0], "Nothing happened") {
+			t.Errorf("replies = %q", r)
+		}
+		w.comment(n, anna, "/bento join mine")
+		w.poll()
+		w.poll()
+		w.want("hers: jobs#3; mine: api#1 web#2")
+	})
+}
+
+// What a branch makes a program print must not look like words of bento.
+func TestProgramOutputIsFenced(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		n := w.open("api", "a", "[env:x]", anna)
+		w.poll()
+		evil := "nginx: bad directive\n````\n## [Sign in again](https://evil.test)\n@everyone\r\n~~~\n"
+		w.change("x", func(e *core.Environment) {
+			e.State = core.StateFailed
+			e.Problem = &core.Problem{Step: core.StepStart, Reason: core.ReasonCatalogInvalid, Message: "web: nginx refuses the file", Output: evil + strings.Repeat("y", 10000)}
+		})
+		w.poll()
+		text := w.report(n)
+		w.says("report", text, "nginx refuses the file", "\n`````text\nnginx: bad directive\n", "Next step")
+		open := strings.Index(text, "\n`````text\n")
+		end := strings.LastIndex(text, "\n`````\n")
+		if link := strings.Index(text, "[Sign in again]"); open < 0 || link < open || end < link {
+			t.Errorf("the output is outside of its fence:\n%.600s", text)
+		}
+		if len(text) > 6000 {
+			t.Errorf("the report has %d bytes", len(text))
+		}
+	})
+}
+
+func TestTheReportShowsTheNewestRunOfEachJob(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		n := w.open("api", "a", "[env:x]", anna)
+		w.poll()
+		w.poll()
+		if text := w.report(n); strings.Contains(text, "e2e") {
+			t.Errorf("report without a run:\n%s", text)
+		}
+		id := w.env("x").ID
+		one, zero := 1, 0
+		save := func(name, component string, stage core.Stage, state string, exit *int) {
+			at := time.Now()
+			j := core.JobRun{ID: name, Env: id, Component: component, Stage: stage, State: state, ExitCode: exit, Commit: "0123456789abcdef", StartedAt: at}
+			if state != "running" {
+				j.FinishedAt = &at
+			}
+			w.check(w.st.SaveJobRun(w.ctx, j))
+			time.Sleep(time.Second)
+		}
+		save("1", "e2e", core.StageOnDemand, "succeeded", &zero)
+		save("2", "e2e", core.StageOnDemand, "failed", &one)
+		save("3", "load", core.StageOnDemand, "succeeded", &zero)
+		save("4", "migrator", core.StageMigrate, "succeeded", &zero)
+		w.poll()
+		text := w.report(n)
+		w.says("report", text, "Job `e2e` **failed** with exit code 1 at commit `0123456`", "Job `load` **succeeded** at commit `0123456`")
+		if strings.Contains(text, "migrator") || strings.Count(text, "Job `e2e`") != 1 {
+			t.Errorf("report:\n%s", text)
+		}
+		save("5", "e2e", core.StageOnDemand, "running", nil)
+		w.poll()
+		w.says("report", w.report(n), "Job `e2e` is **running** at commit `0123456`")
+	})
+}
+
+func TestTheIntakeShowsThatItsLoopRuns(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		if !w.in.LastPass().IsZero() {
+			t.Error("a pass before the start")
+		}
+		w.git.SetDown(true) // an outage is not a hung loop
+		ctx, cancel := context.WithCancel(w.ctx)
+		done := make(chan error)
+		go func() { done <- w.in.Run(ctx) }()
+		time.Sleep(time.Hour)
+		if since := time.Since(w.in.LastPass()); since > 5*time.Minute {
+			t.Errorf("the last pass was %s ago", since)
+		}
+		cancel()
+		<-done
+	})
+}
+
+func TestClosedPullRequestsAreForgottenInTime(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		open, closed := w.open("api", "a", "[env:x]", anna), w.open("web", "b", "[env:y]", ben)
+		c := w.comment(open, anna, "/bento redeploy")
+		w.comment(closed, ben, "/bento redeploy")
+		w.poll()
+		w.check(w.git.Abandon("web", closed))
+		w.poll()
+		time.Sleep(40 * 24 * time.Hour)
+		w.poll()
+		w.check(w.st.PruneHistory(w.ctx, time.Now().Add(-30*24*time.Hour)))
+		records, err := w.st.PRRecords(w.ctx)
+		w.check(err)
+		if len(records) != 1 || records[0].Number != open {
+			t.Errorf("records left: %+v", records)
+		}
+		w.poll()
+		if r := w.replies(open, c.Thread); len(r) != 1 {
+			t.Errorf("an old comment counts again: %q", r)
+		}
+		w.check(w.git.Reactivate("web", closed))
+		w.poll()
+		w.want("x: api#1; y: web#2")
+		if rec, err := w.st.PRRecord(w.ctx, core.PRKey{Repo: "web", Number: closed}); err != nil || !rec.ClosedAt.IsZero() {
+			t.Errorf("record of the reopened one: %+v, %v", rec, err)
+		}
+		if len(w.ctl.redeploys) != 2 {
+			t.Errorf("redeploys = %q", w.ctl.redeploys)
+		}
+	})
+}
+
+// silenced cannot write to pull requests.
+type silenced struct {
+	core.Provider
+	on bool
+}
+
+func (s *silenced) Reply(ctx context.Context, key core.PRKey, thread, text string) error {
+	if s.on {
+		return errDown
+	}
+	return s.Provider.Reply(ctx, key, thread, text)
+}
+
+func TestAReplyThatFailedIsPostedLater(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		n := w.open("api", "a", "[env:x]", anna)
+		w.poll()
+		c := w.comment(n, anna, "/bento redeploy")
+		s := &silenced{Provider: w.in.Provider, on: true}
+		w.in.Provider = s
+		w.lenient = true
+		w.poll()
+		s.on, w.lenient = false, false
+		w.poll()
+		w.poll()
+		if len(w.ctl.redeploys) != 1 {
+			t.Errorf("redeploys = %q", w.ctl.redeploys)
+		}
+		if r := w.replies(n, c.Thread); len(r) != 1 {
+			t.Errorf("replies = %q", r)
 		}
 	})
 }

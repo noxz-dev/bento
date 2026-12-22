@@ -40,6 +40,7 @@ type composer struct {
 	pins      map[string]core.Pin
 	described map[string]core.Descriptor
 	repoOf    map[string]core.RepoName // every component seen on main, pinned or not
+	now       map[string]core.RepoName // what the newest main commits describe, once claim needed it
 	modes     map[string]core.Mode
 }
 
@@ -142,6 +143,9 @@ func (c *composer) members() error {
 				shared = name
 				continue
 			}
+			if err := c.claim(name, repo); err != nil {
+				return err
+			}
 			covered++
 			c.set(name, core.Pin{Commit: m.Head, Ref: m.Branch, Source: MemberSource(m.PRKey), Override: true}, ds[name])
 		}
@@ -176,6 +180,63 @@ func (c *composer) overrides() error {
 	return nil
 }
 
+// claim refuses a branch that describes a component of another repository. The
+// name decides which secrets and outbound calls a component gets, so whoever can
+// push to one repository must not get those of another.
+func (c *composer) claim(name string, repo core.RepoName) error {
+	owner := c.repoOf[name]
+	if d, listed := c.central.Components[name]; listed {
+		if owner = d.Repository; owner == "" {
+			err := core.Errorf(core.ReasonCatalogInvalid, "repository %s describes %s, which the central catalog lists without a repository; use another name, or set its repository there", repo, name)
+			err.Component = name
+			return err
+		}
+	} else if owner != repo {
+		// The baseline may be older than the component, or than its move to this repository.
+		if err := c.look(); err != nil {
+			return err
+		}
+		if now := c.now[name]; now != "" {
+			owner = now
+		}
+	}
+	if owner == "" || owner == repo {
+		return nil
+	}
+	err := core.Errorf(core.ReasonCatalogInvalid, "repository %s describes %s, which belongs to repository %s; use another name", repo, name, owner)
+	err.Component = name
+	return err
+}
+
+func (c *composer) look() error {
+	if c.now != nil {
+		return nil
+	}
+	now := map[string]core.RepoName{}
+	for _, repo := range c.r.repositories() {
+		heads, err := c.r.heads(c.ctx, repo)
+		if err != nil {
+			return err
+		}
+		if len(heads) == 0 {
+			continue // not polled yet
+		}
+		head := heads[len(heads)-1]
+		ds, err := c.r.Loader.Load(c.ctx, repo, head, head)
+		if core.IsReason(err, core.ReasonCatalogInvalid) {
+			continue // a broken main must not stop the environments of the others
+		}
+		if err != nil {
+			return err
+		}
+		for name := range ds {
+			now[name] = repo
+		}
+	}
+	c.now = now
+	return nil
+}
+
 // find returns the descriptor of a component at a commit. A component that is
 // unknown on main may exist only on the branch, in any repository.
 func (c *composer) find(name string, at core.Commit) (core.Descriptor, error) {
@@ -193,7 +254,7 @@ func (c *composer) find(name string, at core.Commit) (core.Descriptor, error) {
 			return core.Descriptor{}, err
 		}
 		if d, ok := ds[name]; ok {
-			return d, nil
+			return d, c.claim(name, repo)
 		}
 	}
 	err := core.Errorf(core.ReasonInvalidRequest, "no repository describes component %s at commit %s", name, at.Short())

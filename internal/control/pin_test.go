@@ -24,7 +24,7 @@ func TestAPinOfARollbackEndsWithThePullRequest(t *testing.T) {
 		p.pr("api", 1, anna, "gift", "[env:shop]")
 		p.poll()
 		p.ready(id)
-		ok[core.ChangeResult](t)(p.ops.Rollback(t.Context(), anna, "shop", 1, false))
+		ok[core.ChangeResult](t)(p.ops.Rollback(t.Context(), anna, "shop", 1, core.ConfirmRequest{Confirm: true}))
 		if e := p.ready(id); p.Hosts["h1"].Running(id)["api"] != one || !e.Layers.Overrides["api"].Pinned {
 			t.Fatalf("not rolled back: %+v", e.Layers)
 		}

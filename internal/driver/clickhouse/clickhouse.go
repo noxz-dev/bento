@@ -23,9 +23,18 @@ const (
 )
 
 // grants cover what migrations and services do inside a database. They leave out
-// BACKUP, which can write elsewhere, and row policies, which can name other users.
-const grants = "SHOW, SELECT, INSERT, ALTER, CREATE DATABASE, CREATE TABLE, CREATE VIEW, CREATE DICTIONARY, " +
+// BACKUP, which can write elsewhere, row policies, which can name other users,
+// and dictionaries, which read from any address or as another user.
+const grants = "SHOW, SELECT, INSERT, ALTER, CREATE DATABASE, CREATE TABLE, CREATE VIEW, " +
 	"DROP DATABASE, DROP TABLE, DROP VIEW, DROP DICTIONARY, TRUNCATE, OPTIMIZE, dictGet"
+
+// engines are those that keep their data in the database itself. Others connect
+// to an address, or act on a table of another tenant, as Buffer and Merge do.
+// Only a server with table_engines_require_grant refuses every other engine.
+var engines = []string{
+	"MergeTree", "ReplacingMergeTree", "SummingMergeTree", "AggregatingMergeTree", "CollapsingMergeTree", "VersionedCollapsingMergeTree", "GraphiteMergeTree",
+	"Log", "TinyLog", "StripeLog", "Memory", "Null", "Set", "Join",
+}
 
 type driver struct {
 	engine.Server
@@ -86,14 +95,18 @@ func (d *driver) Create(ctx context.Context, t core.Tenant) error {
 	user := d.User(t.Env)
 	// The hash keeps the password out of the server's query log and needs no escaping.
 	hash := sha256.Sum256([]byte(t.Password))
-	// READONLY stops the tenant from raising its own limits.
-	account := fmt.Sprintf("`%s` IDENTIFIED WITH sha256_hash BY '%s' SETTINGS max_memory_usage_for_user = %d READONLY, max_concurrent_queries_for_user = %d READONLY",
+	// READONLY stops the tenant from raising its own limits, and from placing a table on a disk behind an address.
+	account := fmt.Sprintf("`%s` IDENTIFIED WITH sha256_hash BY '%s' SETTINGS max_memory_usage_for_user = %d READONLY, max_concurrent_queries_for_user = %d READONLY, merge_tree_disk READONLY",
 		user, hex.EncodeToString(hash[:]), int64(memoryLimit), queryLimit)
 	statements := []string{"CREATE USER IF NOT EXISTS " + account, "ALTER USER " + account}
+	for _, name := range engines {
+		statements = append(statements, fmt.Sprintf("GRANT TABLE ENGINE ON %s TO `%s`", name, user))
+	}
 	for _, name := range names {
 		statements = append(statements,
 			fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", name),
-			fmt.Sprintf("GRANT %s ON `%s`.* TO `%s`", grants, name, user))
+			fmt.Sprintf("GRANT %s ON `%s`.* TO `%s`", grants, name, user),
+			fmt.Sprintf("REVOKE CREATE DICTIONARY ON `%s`.* FROM `%s`", name, user))
 	}
 	for _, statement := range statements {
 		if err := d.conn.Exec(ctx, statement); err != nil {

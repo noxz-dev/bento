@@ -54,13 +54,6 @@ func (s *Store) PRRecords(ctx context.Context) ([]core.PRRecord, error) {
 	return docs[core.PRRecord](ctx, s.reader, "list pull requests", `SELECT doc FROM pr_records ORDER BY repo, number`)
 }
 
-func (s *Store) ClaimCommand(ctx context.Context, key core.PRKey, commentID string) (bool, error) {
-	changed, err := s.exec(ctx, "claim command",
-		`INSERT INTO claimed_commands (repo, number, comment_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
-		key.Repo, key.Number, commentID)
-	return changed == 1, err
-}
-
 // ---- images -----------------------------------------------------------------
 
 func (s *Store) Image(ctx context.Context, image string, commit core.Commit) (core.Digest, bool, error) {
@@ -70,15 +63,17 @@ func (s *Store) Image(ctx context.Context, image string, commit core.Commit) (co
 
 func (s *Store) SaveImage(ctx context.Context, image string, commit core.Commit, d core.Digest) error {
 	_, err := s.exec(ctx, "save image",
-		`INSERT INTO images (image, commit_hash, digest) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET digest = excluded.digest`,
-		image, commit, d)
+		`INSERT INTO images (image, commit_hash, digest, saved_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT DO UPDATE SET digest = excluded.digest, saved_at = excluded.saved_at`,
+		image, commit, d, stamp(time.Now()))
 	return err
 }
 
 func (s *Store) SaveBuildResult(ctx context.Context, repo core.RepoName, commit core.Commit, ok bool) error {
 	_, err := s.exec(ctx, "save build result",
-		`INSERT INTO builds (repo, commit_hash, ok) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET ok = excluded.ok`,
-		repo, commit, ok)
+		`INSERT INTO builds (repo, commit_hash, ok, saved_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT DO UPDATE SET ok = excluded.ok, saved_at = excluded.saved_at`,
+		repo, commit, ok, stamp(time.Now()))
 	return err
 }
 
@@ -191,16 +186,22 @@ func (s *Store) JobRuns(ctx context.Context, env core.EnvID, limit int) ([]core.
 		`SELECT doc FROM job_runs WHERE env = ? ORDER BY started_at DESC, rowid DESC LIMIT ?`, env, rowLimit(limit))
 }
 
+// SaveLogInstance returns ReasonConflict when the ID is that of a container of
+// another environment, component or host.
 func (s *Store) SaveLogInstance(ctx context.Context, l core.LogInstance) error {
 	raw, err := encode(l)
 	if err != nil {
 		return wrap("save log instance", err)
 	}
-	_, err = s.exec(ctx, "save log instance",
+	changed, err := s.exec(ctx, "save log instance",
 		`INSERT INTO log_instances (id, env, component, started_at, ended_at, doc) VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT DO UPDATE SET env = excluded.env, component = excluded.component,
-			started_at = excluded.started_at, ended_at = excluded.ended_at, doc = excluded.doc`,
+		 ON CONFLICT DO UPDATE SET started_at = excluded.started_at, ended_at = excluded.ended_at, doc = excluded.doc
+			WHERE env = excluded.env AND component = excluded.component
+				AND json_extract(doc, '$.host') IS json_extract(excluded.doc, '$.host')`,
 		l.ID, l.Env, l.Component, stamp(l.StartedAt), stampPtr(l.EndedAt), raw)
+	if err == nil && changed == 0 {
+		err = core.Errorf(core.ReasonConflict, "the log instance %s belongs to another container", l.ID)
+	}
 	return err
 }
 

@@ -49,6 +49,10 @@ type Config struct {
 	Nginx          string            `yaml:"nginx_image,omitempty"`     // image for nginx: components, without tag check; default <registry>/nginx:stable
 	Identities     map[string]string `yaml:"identities,omitempty"`      // Git host account -> e-mail
 	SandboxRuntime string            `yaml:"sandbox_runtime,omitempty"` // e.g. runsc
+	// MetricsListen is an address for a monitoring system. Whoever reaches it reads
+	// /metrics, without a token and without encryption. Default none; admins read
+	// /metrics on the control host.
+	MetricsListen string `yaml:"metrics_listen,omitempty"` // e.g. 127.0.0.1:9090
 }
 
 type Certificate struct {

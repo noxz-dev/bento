@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"bento/internal/core"
 )
@@ -66,12 +67,44 @@ func sentence(s string) string {
 	return s
 }
 
+const (
+	outputHead = 1500 // of a program's output in a comment, in characters
+	outputTail = 500
+)
+
+var backticksRE = regexp.MustCompile("`+")
+
+// printed shows what a program wrote as a block that the text cannot end. A
+// branch controls it, so it must not look like words of bento.
+func printed(output string) string {
+	output = strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(output))
+	if output == "" {
+		return ""
+	}
+	if r := []rune(output); len(r) > outputHead+outputTail {
+		output = string(r[:outputHead]) + "\n[...]\n" + string(r[len(r)-outputTail:])
+	}
+	fence := "```"
+	for _, run := range backticksRE.FindAllString(output, -1) {
+		if len(run) >= len(fence) {
+			fence = run + "`"
+		}
+	}
+	return "\n\n" + fence + "text\n" + output + "\n" + fence
+}
+
 // explain is the failure and its next step.
 func explain(err error) string {
 	text := sentence(message(err))
 	if e, ok := errors.AsType[*core.Error](err); ok && len(e.Missing) > 0 {
 		text += "\n\nMigrations: " + strings.Join(codes(e.Missing), ", ") + "."
 	}
+	text += printed(core.OutputOf(err))
 	return text + "\n\nNext step: " + core.ReasonOf(err).Info().Hint
 }
 
@@ -87,7 +120,7 @@ func (p *pass) explainFor(pl *pull, g *group) string {
 	}
 	var owned []string
 	for _, e := range p.envs {
-		if len(e.Owners) > 0 && e.Owners[0].Same(owner) {
+		if e.CarriedBy().Same(owner) {
 			owned = append(owned, fmt.Sprintf("- [%s](%s)", code(e.Name), p.envURL(e.Name)))
 		}
 	}
@@ -121,6 +154,7 @@ func (p *pass) describe(st *core.Status) string {
 		if st.Problem != nil && len(st.Problem.Missing) > 0 {
 			fmt.Fprintf(&b, "\n\nMigrations: %s.", strings.Join(codes(st.Problem.Missing), ", "))
 		}
+		b.WriteString(printed(st.Output))
 		hint := st.Hint
 		if hint == "" {
 			hint = st.Reason.Info().Hint

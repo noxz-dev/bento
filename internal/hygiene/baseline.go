@@ -20,9 +20,11 @@ const (
 
 // BaselineCheck is the state of the check of the newest main images.
 type BaselineCheck struct {
-	// Pending is why a check has to run or runs, "" when none does. It survives a
-	// restart, which starts the check over.
+	// Pending is why a check has to run, and Running why one runs; "" when none
+	// does. A request during a check becomes the next one, because the check may
+	// have missed the newest images. A restart starts a running check over.
 	Pending pending `json:"pending,omitempty"`
+	Running pending `json:"running,omitempty"`
 	// The last finished check.
 	FinishedAt time.Time `json:"finished_at,omitzero"`
 	OK         bool      `json:"ok"`
@@ -56,11 +58,33 @@ func (h *Hygiene) RequestBaselineCheck(ctx context.Context) error {
 }
 
 func (h *Hygiene) pend(ctx context.Context, why pending) error {
+	return h.editCheck(ctx, func(c *BaselineCheck) { c.Pending = stronger(c.Pending, why) })
+}
+
+// stronger: a night check also does what a request asks for.
+func stronger(a, b pending) pending {
+	if a == pendingNight || b == "" {
+		return a
+	}
+	return b
+}
+
+// editCheck changes the record. Requests and the running check both do.
+func (h *Hygiene) editCheck(ctx context.Context, edit func(*BaselineCheck)) error {
+	select {
+	case h.checks <- struct{}{}:
+		defer func() { <-h.checks }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	c, err := h.LastBaselineCheck(ctx)
-	if err != nil || c.Pending == why || c.Pending == pendingNight {
+	if err != nil {
 		return err
 	}
-	c.Pending = why
+	before := c
+	if edit(&c); c == before {
+		return nil
+	}
 	return save(ctx, h.Store, baselineKey, c)
 }
 
@@ -109,17 +133,22 @@ func (h *Hygiene) Nightly(ctx context.Context) error {
 }
 
 func (h *Hygiene) runPending(ctx context.Context) error {
-	c, err := h.LastBaselineCheck(ctx)
-	if err != nil || c.Pending == "" {
+	var why pending
+	err := h.editCheck(ctx, func(c *BaselineCheck) {
+		why = stronger(c.Pending, c.Running)
+		c.Pending, c.Running = "", why
+	})
+	if err != nil || why == "" {
 		return err
 	}
-	if err := h.VerifyBaseline(ctx); err != nil {
-		return err
+	err = h.VerifyBaseline(ctx)
+	if err == nil && why == pendingNight {
+		err = h.RefreshAll(ctx)
 	}
-	if c.Pending != pendingNight {
-		return nil
+	if ctx.Err() != nil {
+		return ctx.Err() // it stays running, so the next process starts it over
 	}
-	return h.RefreshAll(ctx)
+	return errors.Join(err, h.editCheck(ctx, func(c *BaselineCheck) { c.Running = "" }))
 }
 
 // VerifyBaseline runs the newest main images together in bento's own
@@ -134,18 +163,18 @@ func (h *Hygiene) VerifyBaseline(ctx context.Context) error {
 	}
 	id, err := h.verify(ctx)
 	if ctx.Err() != nil {
-		return ctx.Err() // the check stays pending and starts over
+		return ctx.Err()
 	}
 	if id != "" {
 		err = errors.Join(err, h.stopMain(ctx, id))
 	}
-	c := BaselineCheck{FinishedAt: time.Now(), OK: err == nil}
-	message := "The newest main images run together and are the new baseline"
+	why, message := "", "The newest main images run together and are the new baseline"
 	if err != nil {
-		c.Message = err.Error()
-		message = "The newest main images do not pass as a baseline: " + c.Message
+		why = err.Error()
+		message = "The newest main images do not pass as a baseline: " + why
 	}
-	return errors.Join(err, save(ctx, h.Store, baselineKey, c), h.Store.AppendEvent(ctx, core.Event{Type: "baseline", Actor: actor, Message: message}))
+	saved := h.editCheck(ctx, func(c *BaselineCheck) { c.FinishedAt, c.OK, c.Message = time.Now(), err == nil, why })
+	return errors.Join(err, saved, h.Store.AppendEvent(ctx, core.Event{Type: "baseline", Actor: actor, Message: message}))
 }
 
 func (h *Hygiene) verify(ctx context.Context) (core.EnvID, error) {

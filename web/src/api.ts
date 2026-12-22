@@ -50,6 +50,7 @@ export interface Problem {
   missing?: string[]
   since: Time
   attempts?: number
+  output?: string
 }
 
 export interface Summary {
@@ -114,6 +115,7 @@ export interface Status extends Summary {
   step?: Step
   reason?: string
   message?: string
+  output?: string
   hint?: string
   next_actions: NextAction[]
   components: Record<string, ComponentStatus>
@@ -339,6 +341,7 @@ export interface Token {
   id: string
   identity: Identity
   purpose: string
+  platform?: boolean
   one_time?: boolean
   created_at: Time
   expires_at?: Time
@@ -347,6 +350,7 @@ export interface TokenRequest {
   kind: 'agent' | 'pipeline' | 'runner'
   id: string
   responsible?: string
+  platform?: boolean
   ttl?: Duration
 }
 export interface EgressRequest { component: string; host: string; port?: number; private?: boolean; remove?: boolean }
@@ -361,6 +365,8 @@ export class ApiError extends Error {
     readonly hint = '',
     readonly missing: string[] = [],
     readonly component = '',
+    /** Printed by a program of a branch. */
+    readonly output = '',
   ) {
     super(message)
   }
@@ -407,6 +413,7 @@ export async function send(method: string, path: string, body?: unknown, init: R
     err?.hint ?? 'Try again. If it fails again, ask an admin to read the control service log.',
     err?.missing ?? [],
     err?.component,
+    err?.output,
   )
 }
 

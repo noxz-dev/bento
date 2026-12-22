@@ -31,6 +31,9 @@ const (
 // PostgreSQL refuses two at once with "tuple concurrently updated".
 const serverLock = 0x62656e746f // "bento"
 
+// adminDatabase is where the admin works. No tenant can connect to it.
+const adminDatabase = "postgres"
+
 type driver struct{ engine.Server }
 
 func Open(s engine.Server) (core.Driver, error) { return &driver{Server: s}, nil }
@@ -57,8 +60,10 @@ func (d *driver) connect(ctx context.Context, database string) (*pgx.Conn, error
 	cfg.Host, cfg.Port, cfg.Database = host, uint16(port), database
 	cfg.User, cfg.Password = d.Target.AdminUser, d.Target.AdminPass
 	cfg.Fallbacks, cfg.ConnectTimeout = nil, 10*time.Second
-	// The owner of a database can change its default search_path. The admin must not follow it.
-	cfg.RuntimeParams = map[string]string{"application_name": "bento", "search_path": "public"}
+	// Tenants create functions and operators in public that match better than the
+	// ones of the server, and the admin would run them as a superuser. A setting of
+	// the connection wins over what the owner of a database set as its default.
+	cfg.RuntimeParams = map[string]string{"application_name": "bento", "search_path": "pg_catalog, pg_temp"}
 	cfg.DialFunc = d.Dial
 	// Dial decides what a name means; it may exist only on a runner.
 	cfg.LookupFunc = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
@@ -88,17 +93,17 @@ func (d *driver) with(ctx context.Context, database, doing string, f func(*pgx.C
 }
 
 func (d *driver) Check(ctx context.Context) error {
-	return d.with(ctx, "postgres", "check the server", func(c *pgx.Conn) error { return c.Ping(ctx) })
+	return d.with(ctx, adminDatabase, "check the server", func(c *pgx.Conn) error { return c.Ping(ctx) })
 }
 
 func (d *driver) Create(ctx context.Context, t core.Tenant) error {
-	return d.with(ctx, "postgres", "create the databases", func(c *pgx.Conn) error {
+	return d.with(ctx, adminDatabase, "create the databases", func(c *pgx.Conn) error {
 		return d.create(ctx, c, t)
 	})
 }
 
 func (d *driver) Reset(ctx context.Context, t core.Tenant) error {
-	return d.with(ctx, "postgres", "reset the databases", func(c *pgx.Conn) error {
+	return d.with(ctx, adminDatabase, "reset the databases", func(c *pgx.Conn) error {
 		if err := d.remove(ctx, c, t.Env); err != nil {
 			return err
 		}
@@ -107,13 +112,13 @@ func (d *driver) Reset(ctx context.Context, t core.Tenant) error {
 }
 
 func (d *driver) Remove(ctx context.Context, env core.EnvID) error {
-	return d.with(ctx, "postgres", "remove the databases", func(c *pgx.Conn) error {
+	return d.with(ctx, adminDatabase, "remove the databases", func(c *pgx.Conn) error {
 		return d.remove(ctx, c, env)
 	})
 }
 
 func (d *driver) Rotate(ctx context.Context, t core.Tenant) error {
-	return d.with(ctx, "postgres", "rotate the credentials", func(c *pgx.Conn) error {
+	return d.with(ctx, adminDatabase, "rotate the credentials", func(c *pgx.Conn) error {
 		if err := d.ensureRole(ctx, c, t); err != nil {
 			return err
 		}
@@ -190,7 +195,7 @@ func (d *driver) ensureDatabase(ctx context.Context, c *pgx.Conn, name, owner st
 }
 
 func (d *driver) ensureExtensions(ctx context.Context, c *pgx.Conn) error {
-	rows, err := c.Query(ctx, `SELECT e FROM unnest($1::text[]) e WHERE e NOT IN (SELECT extname FROM pg_catalog.pg_extension)`, d.Dep.Extensions)
+	rows, err := c.Query(ctx, `SELECT e FROM pg_catalog.unnest($1::pg_catalog.text[]) e WHERE e NOT IN (SELECT extname FROM pg_catalog.pg_extension)`, d.Dep.Extensions)
 	if err != nil {
 		return err
 	}
@@ -199,7 +204,7 @@ func (d *driver) ensureExtensions(ctx context.Context, c *pgx.Conn) error {
 		return err
 	}
 	for _, name := range missing {
-		err := exec(ctx, c, `CREATE EXTENSION IF NOT EXISTS %s CASCADE`, ident(name))
+		err := exec(ctx, c, `CREATE EXTENSION IF NOT EXISTS %s SCHEMA public CASCADE`, ident(name))
 		if code := sqlState(err); code == codeNotSupported || code == codeUndefinedFile {
 			return core.Wrap(core.ReasonCatalogInvalid, err, "%s: the server has no extension %q", d.Dep.Name, name)
 		}
@@ -281,11 +286,23 @@ func (d *driver) remove(ctx context.Context, c *pgx.Conn, env core.EnvID) error 
 	if !exists {
 		return nil
 	}
-	err = exec(ctx, c, `DROP ROLE IF EXISTS %s`, ident(role))
+	err = dropRole(ctx, c, role)
 	if sqlState(err) != codeDependentObjects {
 		return err
 	}
 	if err := d.releaseRole(ctx, c, role); err != nil {
+		return err
+	}
+	return dropRole(ctx, c, role)
+}
+
+// dropRole first ends the sessions that hold the role. Any tenant can hold it
+// with a GRANT that it never commits, and DROP ROLE would wait for that.
+func dropRole(ctx context.Context, c *pgx.Conn, role string) error {
+	_, err := c.Exec(ctx, `SELECT pg_terminate_backend(pid, 5000) FROM pg_locks
+		WHERE locktype = 'object' AND classid = 'pg_authid'::regclass AND pid <> pg_backend_pid()
+		AND objid = (SELECT oid FROM pg_roles WHERE rolname = $1)`, role)
+	if err != nil {
 		return err
 	}
 	return exec(ctx, c, `DROP ROLE IF EXISTS %s`, ident(role))
@@ -305,6 +322,11 @@ func (d *driver) releaseRole(ctx context.Context, c *pgx.Conn, role string) erro
 		return err
 	}
 	for _, name := range databases {
+		if name != adminDatabase {
+			if err := unlock(ctx, c, name); err != nil {
+				return err
+			}
+		}
 		err := d.with(ctx, name, "release the role", func(c *pgx.Conn) error {
 			return exec(ctx, c, `DROP OWNED BY %s`, ident(role))
 		})
@@ -315,9 +337,22 @@ func (d *driver) releaseRole(ctx context.Context, c *pgx.Conn, role string) erro
 	return nil
 }
 
+// unlock opens the database of another tenant to the admin. Its owner can close
+// it, make it read-only by default, or keep a transaction open in it. Only a
+// tenant that gave rights to the role of another one loses its settings here.
+func unlock(ctx context.Context, c *pgx.Conn, database string) error {
+	for _, statement := range []string{`ALTER DATABASE %s ALLOW_CONNECTIONS true CONNECTION LIMIT -1`, `ALTER DATABASE %s RESET ALL`} {
+		if err := exec(ctx, c, statement, ident(database)); err != nil {
+			return err
+		}
+	}
+	_, err := c.Exec(ctx, `SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND usename <> current_user`, database)
+	return err
+}
+
 func (d *driver) List(ctx context.Context) ([]core.Tenancy, error) {
 	var out []core.Tenancy
-	err := d.with(ctx, "postgres", "list the databases", func(c *pgx.Conn) error {
+	err := d.with(ctx, adminDatabase, "list the databases", func(c *pgx.Conn) error {
 		rows, err := c.Query(ctx, `SELECT datname, coalesce(pg_database_size(oid), 0) FROM pg_database WHERE starts_with(datname, $1)
 			UNION ALL SELECT rolname, 0 FROM pg_roles WHERE starts_with(rolname, $1) ORDER BY 1`, d.User(""))
 		if err != nil {

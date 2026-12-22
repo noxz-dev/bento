@@ -72,7 +72,7 @@ const sweep = () => openDialog(ConfirmDialog, {
           <thead><tr><th>Belongs to</th><th>Use</th><th>Responsible</th><th class="end">Created</th><th class="end">Expires</th><th><span class="sr-only">Actions</span></th></tr></thead>
           <tbody><tr v-for="t in data" :key="t.id">
             <td class="whole font-medium wrap-anywhere">{{ person(t.identity) }}</td>
-            <td data-label="Use">{{ purposes[t.purpose] ?? t.purpose }}</td>
+            <td data-label="Use">{{ purposes[t.purpose] ?? t.purpose }}{{ t.platform ? ', shared servers' : '' }}</td>
             <td data-label="Responsible" class="whole wrap-anywhere" :class="{ none: !t.identity.responsible }">{{ t.identity.responsible }}</td>
             <td data-label="Created" class="end whitespace-nowrap tabular-nums" :title="exact(t.created_at)">{{ ago(t.created_at, now) }}</td>
             <td data-label="Expires" class="end whitespace-nowrap tabular-nums" :title="t.expires_at && exact(t.expires_at)">{{ until(t.expires_at, now) }}</td>

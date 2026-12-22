@@ -280,6 +280,46 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+// The driver speaks the native protocol, and tenants get an address for both.
+func TestClickHouseNeedsBothPorts(t *testing.T) {
+	for ports, want := range map[string]string{"[8123]": "native port", "[8123, 9000]": ""} {
+		cat, err := catalog.ParseCentral([]byte("dependencies: { ch: { engine: clickhouse, image: 'clickhouse/clickhouse-server:25.8', ports: " + ports + " } }"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		errs := catalog.Validate(nil, cat, registry, "envs.example.internal")
+		if want == "" && len(errs) > 0 || want != "" && (len(errs) != 1 || !strings.Contains(errs[0].Message, want)) {
+			t.Errorf("ports %s: got %v, want %q", ports, errs, want)
+		}
+	}
+}
+
+func TestCheckSignIn(t *testing.T) {
+	whole := core.SharedSpec{Port: 80, Authorize: "/check", SignIn: "https://sso.example.test/start", Redeem: "/redeem"}
+	check := func(change func(*core.SharedSpec)) error {
+		spec := whole
+		change(&spec)
+		return catalog.CheckSignIn("auth", core.Catalog{Components: map[string]core.Descriptor{"auth": {Scope: core.ScopeShared, Shared: &spec}, "api": {}}})
+	}
+	if err := check(func(*core.SharedSpec) {}); err != nil {
+		t.Error(err)
+	}
+	for field, change := range map[string]func(*core.SharedSpec){
+		"shared.authorize": func(s *core.SharedSpec) { s.Authorize = "" },
+		"shared.sign_in":   func(s *core.SharedSpec) { s.SignIn = "/start" },
+		"shared.redeem":    func(s *core.SharedSpec) { s.Redeem = "" },
+	} {
+		if err := check(change); !core.IsReason(err, core.ReasonCatalogInvalid) || !strings.Contains(err.Error(), field) {
+			t.Errorf("%s: %v", field, err)
+		}
+	}
+	for _, name := range []string{"api", "nobody"} {
+		if err := catalog.CheckSignIn(name, core.Catalog{Components: map[string]core.Descriptor{"api": {}}}); !core.IsReason(err, core.ReasonCatalogInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func TestValidateNames(t *testing.T) {
 	mk := func(names ...string) map[string]core.Descriptor {
 		out := map[string]core.Descriptor{}

@@ -28,11 +28,11 @@ const (
 	failedAgain    = 10 * time.Minute // before the daily work is repeated after a failure
 )
 
-// Operations is the part of core.Operations used here, as core.SystemIdentity.
+// Operations is the part of control.Service used here.
 type Operations interface {
-	Stop(ctx context.Context, actor core.Identity, env string) (core.ChangeResult, error)
+	// End stops or destroys an environment if due still holds when that is written.
+	End(ctx context.Context, id core.EnvID, goal core.Goal, due func(core.Environment) bool) error
 	Refresh(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error)
-	Destroy(ctx context.Context, actor core.Identity, env string, req core.ConfirmRequest) (core.ChangeResult, error)
 }
 
 // Reconciler is the part of reconciler.Manager used here.
@@ -74,6 +74,7 @@ type Hygiene struct {
 	Deps
 	sweeping  chan struct{} // capacity 1: held during a sweep
 	verifying chan struct{} // capacity 1: held during a baseline check
+	checks    chan struct{} // capacity 1: held while the record of the check changes
 	wake      chan struct{} // capacity 1: a baseline check was requested
 
 	mu     sync.Mutex
@@ -86,7 +87,7 @@ func New(d Deps) *Hygiene {
 		d.Log = slog.Default()
 	}
 	return &Hygiene{
-		Deps: d, sweeping: make(chan struct{}, 1), verifying: make(chan struct{}, 1), wake: make(chan struct{}, 1),
+		Deps: d, sweeping: make(chan struct{}, 1), verifying: make(chan struct{}, 1), checks: make(chan struct{}, 1), wake: make(chan struct{}, 1),
 		unsent: map[core.EnvID]core.Notification{},
 	}
 }

@@ -30,6 +30,8 @@ type fate struct {
 	warn time.Time
 }
 
+func (f fate) over(now time.Time) bool { return !f.at.IsZero() && !now.Before(f.at) }
+
 func (f fate) before(o fate) bool { return !f.at.IsZero() && (o.at.IsZero() || f.at.Before(o.at)) }
 
 // warned reports whether the owners were told about this end. An extension
@@ -56,7 +58,7 @@ func orphaned(e core.Environment) (start, end bool) {
 }
 
 func noticePeriod(e core.Environment) time.Duration {
-	if len(e.Owners) > 0 && e.Owners[0].Kind == core.IdentityAgent {
+	if e.CarriedBy().Kind == core.IdentityAgent {
 		return warnAgents
 	}
 	return warnPeople
@@ -148,10 +150,12 @@ func (h *Hygiene) lifetime(ctx context.Context, id core.EnvID) error {
 	}
 	f := fateOf(e, cfg, now)
 	switch {
-	case !f.at.IsZero() && !now.Before(f.at):
+	case f.over(now):
 		h.Log.Info("destroying an environment", "env", e.Name, "because", f.why)
-		_, err := h.Control.Destroy(ctx, core.SystemIdentity, string(e.ID), core.ConfirmRequest{Confirm: true})
-		return err
+		return h.Control.End(ctx, e.ID, core.GoalDestroyed, func(e core.Environment) bool {
+			now := time.Now()
+			return fateOf(e, cfg, now).over(now)
+		})
 	case !f.at.IsZero() && !now.Before(f.warn) && !f.warned(e):
 		if err := h.warn(ctx, e, f, now); err != nil {
 			return err
@@ -161,8 +165,7 @@ func (h *Hygiene) lifetime(ctx context.Context, id core.EnvID) error {
 		return nil
 	}
 	h.Log.Info("stopping an idle environment", "env", e.Name, "last_used", e.LastUsed)
-	_, err = h.Control.Stop(ctx, core.SystemIdentity, string(e.ID))
-	return err
+	return h.Control.End(ctx, e.ID, core.GoalStopped, func(e core.Environment) bool { return h.idle(e, time.Now()) })
 }
 
 // idle: no use for longer than the policy allows, and nothing in progress.

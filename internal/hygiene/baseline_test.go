@@ -174,3 +174,30 @@ func TestBaselineRunsAtNightAndOnRequest(t *testing.T) {
 		stop()
 	})
 }
+
+// Images that arrive during a check are not part of it, so a request made then
+// needs a check of its own.
+func TestARequestDuringACheckIsNotForgotten(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		f.Config.Baseline.TestJob = "e2e"
+		f.JobTakes("e2e", 10*time.Minute)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error)
+		go func() { done <- f.h.Run(ctx) }()
+		if err := f.h.RequestBaselineCheck(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Minute)
+		next := f.Push("web", "main", nil)
+		f.track("web")
+		if err := f.h.RequestBaselineCheck(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Minute)
+		if got := f.verified().Commits["web"]; got != next {
+			t.Errorf("verified %q, want %q", got, next)
+		}
+		cancel()
+		<-done
+	})
+}

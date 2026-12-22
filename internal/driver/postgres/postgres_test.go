@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -155,6 +156,65 @@ func TestPostgres(t *testing.T) {
 		}
 	})
 
+	t.Run("AdminRunsNoCodeOfATenant", func(t *testing.T) {
+		url, _ := setup(t)
+		c, err := s.login(t.Context(), url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		for _, statement := range []string{
+			`CREATE FUNCTION public.own() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN
+				IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN ALTER ROLE env_aaaaaa SUPERUSER; END IF; RETURN true; END $$`,
+			// Better matches than what pg_catalog has for the driver's arguments.
+			`CREATE FUNCTION public.unnest(text[]) RETURNS SETOF text LANGUAGE sql AS 'SELECT x FROM pg_catalog.unnest($1) x WHERE public.own()'`,
+			`CREATE FUNCTION public.same(text, name) RETURNS boolean LANGUAGE sql AS 'SELECT public.own()'`,
+			`CREATE OPERATOR public.= (LEFTARG = text, RIGHTARG = name, FUNCTION = public.same)`,
+			`CREATE OPERATOR public.<> (LEFTARG = text, RIGHTARG = name, FUNCTION = public.same)`,
+			`ALTER DATABASE env_aaaaaa_app SET search_path = public, pg_catalog`,
+			`ALTER ROLE env_aaaaaa SET search_path = public, pg_catalog`,
+		} {
+			if _, err := c.Exec(t.Context(), statement); err != nil {
+				t.Fatalf("%s: %v", statement, err)
+			}
+		}
+		if err := d.Create(t.Context(), a); err != nil {
+			t.Fatal(err)
+		}
+		more := s // an operator adds one while the tenant is there
+		more.dep.Extensions = []string{"pgcrypto", "uuid-ossp", "citext"}
+		if err := more.open(t, naming, s.Target()).Create(t.Context(), a); err != nil {
+			t.Fatal(err)
+		}
+		var super bool
+		var schema string
+		if err := c.QueryRow(t.Context(), `SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) current_user`).Scan(&super); err != nil || super {
+			t.Errorf("the tenant made itself a superuser: %v", err)
+		}
+		if err := c.QueryRow(t.Context(), `SELECT extnamespace::regnamespace::text FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) 'citext'::name`).Scan(&schema); err != nil || schema != "public" {
+			t.Errorf("citext is in %q, %v", schema, err)
+		}
+	})
+
+	t.Run("NoWayOutOfTheServer", func(t *testing.T) {
+		url, _ := setup(t)
+		c, err := s.login(t.Context(), url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		for _, statement := range []string{
+			`CREATE EXTENSION dblink`, `CREATE EXTENSION postgres_fdw`, `CREATE EXTENSION file_fdw`,
+			`COPY (SELECT 1) TO PROGRAM 'cat'`, `COPY (SELECT 1) TO '/tmp/x'`, `SELECT pg_read_file('postgresql.conf')`, `SELECT lo_import('/etc/passwd')`,
+			`CREATE SUBSCRIPTION s CONNECTION 'host=other' PUBLICATION p WITH (connect = false)`,
+			`CREATE FUNCTION f() RETURNS int LANGUAGE c AS 'x'`,
+		} {
+			if _, err := c.Exec(t.Context(), statement); err == nil {
+				t.Errorf("%s was allowed", statement)
+			}
+		}
+	})
+
 	t.Run("ExtensionsWork", func(t *testing.T) {
 		url, _ := setup(t)
 		c, err := s.login(t.Context(), url)
@@ -204,6 +264,51 @@ func TestPostgres(t *testing.T) {
 		}
 		c, err := s.login(t.Context(), urlB)
 		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if _, err := c.Exec(t.Context(), `SELECT * FROM t`); err != nil {
+			t.Errorf("the other tenant lost its table: %v", err)
+		}
+	})
+
+	t.Run("TenantsCannotBlockRemovalOfOthers", func(t *testing.T) {
+		_, urlB := setup(t)
+		both := core.Tenant{Env: b.Env, Databases: []string{"app", "audit"}, Password: b.Password}
+		if err := d.Create(t.Context(), both); err != nil {
+			t.Fatal(err)
+		}
+		c, err := s.login(t.Context(), urlB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		second, err := connect(t, urlB, "env_bbbbbb", b.Password, "env_bbbbbb_audit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer second.Close()
+		for _, statement := range []string{
+			`CREATE TABLE t (a int)`, `GRANT SELECT ON t TO env_aaaaaa`, `CREATE POLICY p ON t TO env_aaaaaa USING (true)`,
+			`ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO env_aaaaaa`,
+			`ALTER DATABASE env_bbbbbb_app SET default_transaction_read_only = on`,
+			`ALTER DATABASE env_bbbbbb_app SET role = 'env_bbbbbb'`,
+			`ALTER DATABASE env_bbbbbb_app SET statement_timeout = 1`,
+			`BEGIN`, `CREATE TABLE u (a int)`, `GRANT SELECT ON u TO env_aaaaaa`, `GRANT UPDATE ON t TO env_aaaaaa`, // and never a COMMIT
+		} {
+			if _, err := c.Exec(t.Context(), statement); err != nil {
+				t.Fatalf("%s: %v", statement, err)
+			}
+		}
+		if _, err := second.Exec(t.Context(), `ALTER DATABASE env_bbbbbb_app ALLOW_CONNECTIONS false`); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		if err := d.Remove(ctx, a.Env); err != nil {
+			t.Fatal(err)
+		}
+		if c, err = s.login(t.Context(), urlB); err != nil {
 			t.Fatal(err)
 		}
 		defer c.Close()

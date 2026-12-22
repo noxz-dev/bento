@@ -13,6 +13,7 @@ import (
 	"maps"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"bento/internal/config"
@@ -75,6 +76,8 @@ type Intake struct {
 	poked  map[core.RepoName]bool
 	health Health
 	wake   chan struct{}
+
+	lastPass atomic.Int64 // Unix nanoseconds, 0 before the first
 }
 
 func New(d Deps) *Intake {
@@ -113,6 +116,15 @@ func (in *Intake) Health() Health {
 	return h
 }
 
+// LastPass is when the last pass of Run ended, well or not, for the liveness
+// check. An outage of the Git host is not a hung loop; Health tells about it.
+func (in *Intake) LastPass() time.Time {
+	if at := in.lastPass.Load(); at != 0 {
+		return time.Unix(0, at)
+	}
+	return time.Time{}
+}
+
 // pokeDelay lets the webhooks of one push arrive together, and bounds how
 // often a flood of webhooks can make the intake poll.
 const pokeDelay = time.Second
@@ -122,7 +134,11 @@ func (in *Intake) Run(ctx context.Context) error {
 	pollEvery, commentsEvery := in.Config.Intake.PollEvery.D(), in.Config.Intake.CommentsEvery.D()
 	tick := time.NewTicker(pollEvery)
 	defer tick.Stop()
-	in.log(in.pass(ctx, scope{comments: true}))
+	pass := func(sc scope) {
+		in.log(in.pass(ctx, sc))
+		in.lastPass.Store(time.Now().UnixNano())
+	}
+	pass(scope{comments: true})
 	comments := time.Now()
 	for {
 		select {
@@ -133,7 +149,7 @@ func (in *Intake) Run(ctx context.Context) error {
 			if sc.comments {
 				comments = time.Now()
 			}
-			in.log(in.pass(ctx, sc))
+			pass(sc)
 		case <-in.wake:
 			select {
 			case <-ctx.Done():
@@ -144,7 +160,7 @@ func (in *Intake) Run(ctx context.Context) error {
 			repos := in.poked
 			in.poked = map[core.RepoName]bool{}
 			in.mu.Unlock()
-			in.log(in.pass(ctx, scope{repos: repos, comments: true}))
+			pass(scope{repos: repos, comments: true})
 		}
 	}
 }

@@ -107,7 +107,7 @@ func TestS3(t *testing.T) {
 				t.Errorf("%s: Get returned %v, want an error other than not found", name, err)
 			}
 			db := filepath.Join(t.TempDir(), "bento.db")
-			if restored, _, err := blob.Restore(ctx, b, db); err == nil || restored {
+			if restored, _, err := blob.Restore(ctx, b, db, keep); err == nil || restored {
 				t.Errorf("%s: Restore returned %v, %v", name, restored, err)
 			}
 			if _, err := os.Stat(db); err == nil {

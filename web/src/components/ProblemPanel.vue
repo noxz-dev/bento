@@ -8,6 +8,7 @@ import { ago, exact, sentence, short } from '../format.ts'
 import { me } from '../session.ts'
 import { now } from '../ui.ts'
 import AppIcon from './AppIcon.vue'
+import ProgramOutput from './ProgramOutput.vue'
 
 const { env } = defineProps<{ env: Status }>()
 const { catalog, refresh } = useEnv()
@@ -29,6 +30,7 @@ const previous = computed(() => logLink(env.previous_logs))
     <div class="min-w-0 flex-1 space-y-1">
       <h2 id="problem" class="text-sm font-semibold wrap-anywhere">{{ sentence(env.message || env.problem?.message || '') }}</h2>
       <p v-if="env.hint" class="text-pretty">{{ env.hint }}</p>
+      <ProgramOutput :text="env.output || env.problem?.output" />
       <ul v-if="env.problem?.missing?.length" class="list-disc pl-4" aria-label="Migrations"><li v-for="m in env.problem.missing" :key="m"><code class="code wrap-anywhere">{{ m }}</code></li></ul>
       <p class="text-xs text-zinc-600 dark:text-zinc-300">
         <template v-if="component">{{ component }} at <code class="code">{{ short(env.components[component]?.commit) }}</code>, </template>

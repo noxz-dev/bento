@@ -1,0 +1,779 @@
+package sim
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"bento/internal/core"
+	"bento/internal/provider/fakehost"
+	"bento/internal/reconciler/reconcilertest"
+)
+
+// Invariant is one line of the table below.
+type Invariant struct {
+	Name   string
+	Design string // where docs/DESIGN.md states it
+	When   string // "always": after every step. "settled": once the faults are over. "end": after the sweep had its time.
+	How    string // what the simulator compares, and how it reads the design where that is not obvious
+}
+
+// Invariants maps every invariant the simulator checks to its place in the design.
+var Invariants = []Invariant{
+	{"Convergence", "Simulation testing, Invariants", "settled",
+		"Every environment is ready, stopped, failed with a reason, or queued for memory with a reason. A destroyed one finished its teardown. Degraded does not count: all faults are over, so it has to clear by itself (Health after ready)."},
+	{"Spec equals reality", "Simulation testing, Invariants; Environment spec, Rules", "settled",
+		"The containers that really are on the host of a ready environment are those of its newest revision, at the commits it pins. An environment with the reason data_reset_required is compared with the revision before, which the design tells it to keep (Failure handling, Schema no longer matches)."},
+	{"Stop keeps data", "Reconciler, Stop and start", "settled",
+		"A stopped environment has no running container, holds no memory, and still has its databases."},
+	{"No orphans", "Simulation testing, Invariants; Failure handling, Orphan sweep", "end",
+		"Every project, database user and database with an ID of this installation belongs to a living environment. The window is read as: one hour of age, the next hourly sweep, and an admin's confirmation where the design makes the sweep stop itself."},
+	{"Destroy leaves nothing", "Failure handling, Teardown order", "settled",
+		"A destroyed environment has nothing on the servers, and nothing on any host that could be reached during its teardown. This does not wait for the sweep."},
+	{"No crossing", "Simulation testing, Invariants; Guardrails, Blast radius", "always",
+		"No request to a runner for one environment holds a sensitive value or a database password of another one."},
+	{"Secrets stay hidden", "Simulation testing, Invariants; Secrets and config delivery, Rules", "always",
+		"No sensitive value is in a Compose file, an answer of the API (but the login that owners and members get on purpose), the log of the control process, an event, a mail, a comment or status on a pull request, or readable in the store file."},
+	{"No destruction on missing data", "Simulation testing, Invariants; Intake, Polling first", "always",
+		"While the Git host is down or refuses the token, no environment loses a member, changes a member's commit or is destroyed, unless a person asked through the API or its lifetime ended."},
+	{"Order", "Simulation testing, Invariants; Reconciler, Plan steps", "always",
+		"When a service gets a new container, the database of the environment has every migration of that revision's migrator, and bootstrap has succeeded on the present data. A new bootstrap commit alone runs nothing (Updates)."},
+	{"Databases move forward", "Data, Migrations; Environment spec, Comparing schemas", "always",
+		"No migrator succeeds on a database that has a migration this migrator does not contain."},
+	{"Schema fits", "Simulation testing, Invariants", "settled",
+		"The database of a running environment has no migration that the migrator of the revision it runs lacks. That is the newest revision, or the last good one while the environment waits for a data reset."},
+	{"Merged features stay", "Simulation testing, Invariants; Intake, Tag rules", "always and settled",
+		"After a member is merged, no component of its repository follows a baseline commit without the merge. Once main has images with the merge, the component is on main. Not checked where a person pinned the component, put a branch there or rolled back after the merge."},
+	{"Capacity", "Simulation testing, Invariants; Host runners, Placement; Capacity, Limits", "always",
+		"The reservations on a host never exceed its memory, and the hard limits never exceed it times the overcommit factor."},
+	{"One reconcile", "Simulation testing, Invariants; Reconciler, Triggers and concurrency", "always",
+		"The control process never has two calls that change one environment in flight at once."},
+	{"Global limit", "Reconciler, Triggers and concurrency", "always",
+		"Never more than four environments have an apply or a job of a plan in flight. Stopping again what should not run and removing a left-over copy belong to watching, not to a reconcile, and do not count."},
+	{"Update waits for a job", "Reconciler, Updates", "always",
+		"No container of an environment is applied while one of its on-demand jobs runs."},
+	{"One job of a name", "Reconciler, Triggers and concurrency; Host runners, Runner contract", "always",
+		"A job starts on a host only when no run of the same job of that environment is under way on a host the control process can reach."},
+	{"Recovery", "Simulation testing, Invariants", "settled",
+		"Not a check of its own: after a crash, a restart, a restore from a snapshot up to five minutes old and a lost store, all other checks have to hold again without anybody's help."},
+	{"Destroyed stays destroyed", "Simulation testing, Invariants; Intake, What re-reading must not repeat", "always",
+		"A pull request whose environment an owner destroyed is in no environment until its tag changes, somebody comments a command or uses bento up."},
+	{"No lost intent", "Intake, Tag rules, Automatic names, Comment commands", "settled",
+		"Every open pull request is a member of the environment its tag or last command asks for, at its newest commit, and of no other. Excused: two pull requests of one repository in one environment, an owner over the quota, a name that is not allowed, and every pull request that asks for an environment while it is conflicted, because that environment keeps its state until one tag is removed (Intake, Tag rules). A join by comment is read as binding only when the environment it names lived when the comment was written and lives on: a join that names no environment is refused, and a refused command does nothing later."},
+	{"Lifetime", "Failure handling, Lifetime; Intake, Tag rules", "settled",
+		"No environment lives on after its last pull request closed, the grace period passed and its lifetime ended."},
+	{"One copy at work", "Simulation testing, Invariants; Host runners, Moving and losing hosts", "always and settled",
+		"At no time do containers on two hosts hold passwords of one environment that still work. Once settled, no second copy is left on a host that can be reached."},
+	{"The sweep is harmless", "Simulation testing, Invariants; Failure handling, Orphan sweep", "always",
+		"The sweep removes nothing of a living environment, nothing without an ID of this installation, and nothing the store does not know unless an admin confirmed it. The projects of other owners on the hosts stay."},
+	{"One environment per name", "Environment spec, Rules; Names and IDs", "always",
+		"Living environments have different names, each a valid one. Only bento itself owns main."},
+	{"Revisions never change", "Environment spec, Rules", "always",
+		"A stored revision reads the same for ever, the numbers have no gap, every component is pinned to a commit, and each revision names an actor and an intent. History older than 30 days may be pruned, which no run reaches."},
+	{"Quotas", "Identity, Quotas", "always",
+		"Nobody carries more environments than the quota allows, unless the owners of one were changed. Who carries one is who created it, or whose tag did."},
+	{"Rights", "Identity, Roles in an environment", "always",
+		"A reader changes nothing. A member cannot reset data, destroy, extend, roll back or name owners."},
+	{"Guardrails", "Identity, Guardrails", "always",
+		"Destroy and reset data do nothing without the confirm flag."},
+	{"Idempotent create", "API and agent interface, Properties; Intake, Automatic names", "always",
+		"Repeating a create call returns the same environment and changes nothing."},
+	{"Report agrees", "Intake, Comment commands; Provider adapter", "settled",
+		"The status on each member pull request names the environment and its state, and exactly one kept comment says the same."},
+}
+
+func known(name string) bool {
+	return slices.ContainsFunc(Invariants, func(i Invariant) bool { return i.Name == name })
+}
+
+// reporter takes what a check finds. The checks of a settled system are asked
+// several times while it settles, and only what is left at the end counts.
+type reporter func(inv, format string, a ...any)
+
+func (s *Sim) everything() []core.Environment {
+	envs, err := s.w.Store.Environments(outside(), true)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return envs
+}
+
+func isAlive(e core.Environment) bool {
+	return e.Goal != core.GoalDestroyed && e.State != core.StateDestroyed
+}
+
+func (s *Sim) newest(e core.Environment) (core.Revision, bool) {
+	rev, err := s.w.Store.Revision(outside(), e.ID, e.Revision)
+	return rev, err == nil
+}
+
+// ---- always ---------------------------------------------------------------------
+
+// safe checks what has to hold at every moment.
+func (s *Sim) safe() {
+	envs := s.everything()
+	s.names(envs)
+	s.capacity(envs)
+	s.history(envs)
+	s.mergedStay(envs, s.violate, false)
+	s.oneCopy(envs, s.violate, false)
+	s.missingData()
+	s.dismissedStay(envs)
+	s.foreign()
+	s.readable()
+}
+
+func (s *Sim) names(envs []core.Environment) {
+	seen := map[string]bool{}
+	owned := map[string]int{}
+	for _, e := range envs {
+		if !isAlive(e) {
+			continue
+		}
+		if seen[e.Name] {
+			s.violate("One environment per name", "two living environments are named %s", e.Name)
+		}
+		seen[e.Name] = true
+		switch {
+		case e.Name == core.MainEnvName:
+			if len(e.Owners) == 0 || e.Owners[0].Kind != core.IdentitySystem {
+				s.violate("One environment per name", "main belongs to %v", e.Owners)
+			}
+			continue
+		case core.ValidateEnvName(e.Name) != nil:
+			s.violate("One environment per name", "%q is not a valid name", e.Name)
+		}
+		owned[e.CarriedBy().String()]++
+	}
+	if s.ownersMoved {
+		return
+	}
+	for n := range whoAdmin {
+		if who := actor(n); owned[who.String()] > s.quota(who) {
+			s.violate("Quotas", "%s owns %d environments", actorName(n), owned[who.String()])
+		}
+	}
+}
+
+func (s *Sim) capacity(envs []core.Environment) {
+	reserved, limits := map[core.HostID]int64{}, map[core.HostID]int64{}
+	for _, e := range envs {
+		if isAlive(e) || e.State == core.StateDestroying {
+			reserved[e.Host] += e.Reserved
+			limits[e.Host] += e.Limits
+		}
+	}
+	for id, l := range s.links {
+		if reserved[id] > l.memory {
+			s.violate("Capacity", "%d MiB are reserved on %s, which has %d", reserved[id]/mib, id, l.memory/mib)
+		}
+		if float64(limits[id]) > float64(l.memory)*s.w.Config.Capacity.Overcommit {
+			s.violate("Capacity", "the limits on %s add up to %d MiB, with %d MiB of memory", id, limits[id]/mib, l.memory/mib)
+		}
+	}
+	if reserved[""] != 0 {
+		s.violate("Capacity", "%d MiB are reserved on no host", reserved[""]/mib)
+	}
+}
+
+// history reads every revision and compares it with what it was before.
+func (s *Sim) history(envs []core.Environment) {
+	m := s.model
+	for _, e := range envs {
+		if e.State == core.StateDestroyed {
+			continue
+		}
+		revs, err := s.w.Store.Revisions(outside(), e.ID, 10000)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		if m.revisions[e.ID] == nil {
+			m.revisions[e.ID] = map[int]string{}
+		}
+		if len(revs) != e.Revision {
+			s.violate("Revisions never change", "%s is at revision %d and has %d revisions", e.Name, e.Revision, len(revs))
+		}
+		for _, rev := range revs {
+			text, _ := json.Marshal(rev)
+			old, known := m.revisions[e.ID][rev.Number]
+			if known && old != string(text) {
+				s.violate("Revisions never change", "revision %d of %s changed", rev.Number, e.Name)
+			}
+			if known {
+				continue
+			}
+			m.revisions[e.ID][rev.Number] = string(text)
+			for name, d := range s.w.Cat.Components {
+				if d.Repository != "" && rev.Components[name].Commit == "" {
+					s.violate("Revisions never change", "revision %d of %s pins no commit for %s", rev.Number, e.Name, name)
+				}
+			}
+			if rev.Cause.Actor == "" || rev.Cause.Intent == "" || rev.CreatedAt.IsZero() {
+				s.violate("Revisions never change", "revision %d of %s does not say who made it and why", rev.Number, e.Name)
+			}
+		}
+	}
+}
+
+// mergedStay checks the pull requests that were merged while they were members.
+func (s *Sim) mergedStay(envs []core.Environment, report reporter, settled bool) {
+	m, cat := s.model, s.w.Cat
+	for _, e := range envs {
+		if !isAlive(e) || len(m.merged[e.ID]) == 0 {
+			continue
+		}
+		rev, ok := s.newest(e)
+		if !ok {
+			continue
+		}
+		for _, h := range m.merged[e.ID] {
+			if h.excused {
+				continue
+			}
+			s.gmu.Lock()
+			onMain := m.imageSince(cat, h.pr.Repo, h.pr.merge)
+			s.gmu.Unlock()
+			for name, d := range cat.Components {
+				pin := rev.Components[name]
+				if d.Repository != h.pr.Repo || m.pinned[e.ID][name] {
+					continue
+				}
+				has := m.onMain(h.pr.Repo, pin.Commit, h.pr.merge)
+				switch {
+				case !pin.Override && !has:
+					report("Merged features stay", "%s of %s follows the baseline at a commit without the merged %s", name, e.Name, h.pr.PRKey)
+				case settled && onMain && e.Conflict == "" && !has && !s.otherMember(e, h.pr, pin.Source) && strings.HasPrefix(pin.Source, "pr:"):
+					report("Merged features stay", "%s of %s is still at %s from %s, although main has an image with the merged %s",
+						name, e.Name, s.describe(h.pr.Repo, pin.Commit), pin.Source, h.pr.PRKey)
+				}
+			}
+		}
+	}
+}
+
+// otherMember tells whether an override comes from another pull request that is open.
+func (s *Sim) otherMember(e core.Environment, merged *pull, source string) bool {
+	for _, member := range e.Layers.Members {
+		if member.PRKey != merged.PRKey && member.State == core.PROpen && source == "pr:"+member.PRKey.String() {
+			return true
+		}
+	}
+	return false
+}
+
+// describe names a commit without its hash, which differs from run to run only
+// if the scenario does.
+func (s *Sim) describe(repo core.RepoName, c core.Commit) string {
+	if i := slices.Index(s.model.line[repo], c); i >= 0 {
+		return fmt.Sprintf("commit %d of main", i+1)
+	}
+	for _, p := range s.model.pulls {
+		if i := slices.Index(p.heads, c); i >= 0 && p.Repo == repo {
+			return fmt.Sprintf("commit %d of %s", i+1, p.PRKey)
+		}
+	}
+	return "an unknown commit"
+}
+
+// tenant tells whether an environment has something on a server. It does not
+// ask the factory for a server that is not there, which would make one.
+func (s *Sim) tenant(server string, id core.EnvID) bool {
+	if !slices.Contains(s.w.Servers.Servers(), server) {
+		return false
+	}
+	_, ok := s.w.Servers.Server(server).Tenant(id)
+	return ok
+}
+
+// passwords returns the database and broker passwords of an environment that work now.
+func (s *Sim) passwords(id core.EnvID) []string {
+	var out []string
+	for _, name := range s.w.Servers.Servers() {
+		if t, ok := s.w.Servers.Server(name).Tenant(id); ok && len(t.Password) >= minSecret {
+			out = append(out, t.Password)
+		}
+	}
+	return out
+}
+
+func (s *Sim) oneCopy(envs []core.Environment, report reporter, settled bool) {
+	type copyOf struct {
+		host  core.HostID
+		works bool
+	}
+	copies := map[core.EnvID][]copyOf{}
+	for id, l := range s.links {
+		if l.host.Lost() || settled && !l.reachable() {
+			continue
+		}
+		for _, p := range l.host.Truth() {
+			if p.Env == "" {
+				continue
+			}
+			c := copyOf{host: id}
+			s.seen.learn(p.Env, s.passwords(p.Env)...)
+			for _, container := range p.Containers {
+				for _, v := range container.Values {
+					if !container.Stopped && slices.ContainsFunc(s.passwords(p.Env), func(pw string) bool { return strings.Contains(v.V, pw) }) {
+						c.works = true
+					}
+				}
+			}
+			copies[p.Env] = append(copies[p.Env], c)
+		}
+	}
+	for _, e := range envs {
+		working := 0
+		for _, c := range copies[e.ID] {
+			if c.works {
+				working++
+			}
+		}
+		if working > 1 {
+			report("One copy at work", "containers of %s on %d hosts hold passwords that work", e.Name, working)
+		}
+		if settled && isAlive(e) && len(copies[e.ID]) > 1 {
+			report("One copy at work", "%s has copies on %d hosts", e.Name, len(copies[e.ID]))
+		}
+	}
+}
+
+// missingData compares the environments with what they were when the Git host
+// stopped answering.
+func (s *Sim) missingData() {
+	if s.out == nil {
+		return
+	}
+	now := time.Now()
+	for id, before := range s.out.envs {
+		after, err := s.w.Store.Environment(outside(), id)
+		if err != nil || s.out.touched[before.Name] || before.Name == core.MainEnvName {
+			continue
+		}
+		// The end of a lifetime or of a grace period needs nothing from the Git host.
+		ending := before.OrphanedAt != nil || before.ExpiresAt != nil && !before.ExpiresAt.After(now)
+		if isAlive(before) && !isAlive(after) && !ending {
+			s.violate("No destruction on missing data", "%s was destroyed while the Git host did not answer", before.Name)
+		}
+		for key, was := range before.Layers.Members {
+			is, ok := after.Layers.Members[key]
+			if isAlive(after) && (!ok || is.Head != was.Head || is.State != was.State) {
+				s.violate("No destruction on missing data", "the member %s of %s changed while the Git host did not answer", key, before.Name)
+			}
+		}
+	}
+}
+
+func (s *Sim) dismissedStay(envs []core.Environment) {
+	for _, e := range envs {
+		if !isAlive(e) {
+			continue
+		}
+		for _, member := range e.Layers.Members {
+			if p := s.model.find(member.PRKey); p != nil && p.dismissed == yes && p.state == core.PROpen && member.State == core.PROpen {
+				s.violate("Destroyed stays destroyed", "%s is in %s again, although its environment was destroyed and nothing was asked since", p.PRKey, e.Name)
+			}
+		}
+	}
+}
+
+// foreign checks what the simulator put on the hosts for somebody else.
+func (s *Sim) foreign() {
+	for id, name := range s.planted {
+		if l := s.links[id]; l.host.Lost() {
+			continue
+		}
+		if !slices.ContainsFunc(s.links[id].host.Truth(), func(p reconcilertest.Project) bool { return p.Name == name }) {
+			s.violate("The sweep is harmless", "the project %s on %s, which is not bento's, is gone", name, id)
+		}
+	}
+}
+
+const reportSignature = "_Posted by Bento. This comment is kept up to date._"
+
+// readable looks for sensitive values in what people and operators can read.
+func (s *Sim) readable() {
+	log := s.logs.since(s.read.log)
+	if id, ok := s.seen.anyLeak(log); ok {
+		s.violate("Secrets stay hidden", "the log of the control process holds a sensitive value of %s", s.nameOf(id))
+	}
+	s.read.log += len(log)
+	events, err := s.w.Store.Events(outside(), "", s.read.event, 100000)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	for _, ev := range events {
+		s.read.event = max(s.read.event, ev.Seq)
+		s.hidden("an event", ev)
+	}
+	for _, p := range s.model.pulls {
+		if pr, err := s.git.PullRequest(p.Repo, p.Number); err == nil {
+			s.hidden("the pull request "+p.PRKey.String(), []any{pr.Statuses, pr.Comments})
+		}
+	}
+	if id, ok := s.seen.anyLeak(s.mail.text()); ok {
+		s.violate("Secrets stay hidden", "a mail holds a sensitive value of %s", s.nameOf(id))
+	}
+}
+
+// ---- settled ----------------------------------------------------------------------
+
+// unsettled checks what has to hold once the faults are over.
+func (s *Sim) unsettled(report reporter) {
+	envs := s.everything()
+	s.converged(envs, report)
+	s.reality(envs, report)
+	s.intent(envs, report)
+	s.lifetimes(envs, report)
+	s.mergedStay(envs, report, true)
+	s.oneCopy(envs, report, true)
+	s.reports(envs, report)
+	s.nothingLeft(envs, report)
+}
+
+func (s *Sim) converged(envs []core.Environment, report reporter) {
+	for _, e := range envs {
+		reason := core.Reason("")
+		if e.Problem != nil {
+			reason = e.Problem.Reason
+		}
+		switch {
+		case e.Goal == core.GoalDestroyed:
+			if e.State != core.StateDestroyed {
+				report("Convergence", "the teardown of %s does not end: %s, %s", e.Name, e.State, reason)
+			}
+		case e.State == core.StateReady && e.Goal == core.GoalRunning, e.State == core.StateStopped && e.Goal == core.GoalStopped:
+		case e.State == core.StateFailed && reason != "":
+		case e.QueuedAt != nil && reason != "":
+		default:
+			report("Convergence", "%s stays %s with goal %s and reason %q", e.Name, e.State, e.Goal, reason)
+		}
+	}
+}
+
+func (s *Sim) projectsOf(id core.EnvID) map[core.HostID]reconcilertest.Project {
+	out := map[core.HostID]reconcilertest.Project{}
+	for host, l := range s.links {
+		if l.host.Lost() {
+			continue
+		}
+		for _, p := range l.host.Truth() {
+			if p.Env == id {
+				out[host] = p
+			}
+		}
+	}
+	return out
+}
+
+// heldBack reports an environment whose newest revision lacks a migration its
+// databases have. By the design it keeps its last good revision and asks its
+// owner for a data reset.
+func (s *Sim) heldBack(e core.Environment) bool {
+	return e.Problem != nil && e.Problem.Reason == core.ReasonDataResetRequired && e.Applied.Revision > 0 && e.Applied.Revision < e.Revision
+}
+
+func (s *Sim) reality(envs []core.Environment, report reporter) {
+	cat := s.w.Cat
+	for _, e := range envs {
+		if !isAlive(e) {
+			continue
+		}
+		projects := s.projectsOf(e.ID)
+		rev, ok := s.newest(e)
+		var err error
+		switch {
+		case e.State == core.StateStopped:
+			for host, p := range projects {
+				for _, c := range p.Containers {
+					if !c.Stopped {
+						report("Stop keeps data", "%s is stopped, and %s runs on %s", e.Name, c.Service, host)
+					}
+				}
+			}
+			if e.Reserved != 0 {
+				report("Stop keeps data", "%s is stopped and holds %d MiB", e.Name, e.Reserved/mib)
+			}
+			for dep := range e.Applied.Provisioned {
+				if !s.tenant(dep, e.ID) && !s.tenant(string(e.ID)+"/"+dep, e.ID) {
+					report("Stop keeps data", "%s is stopped and has nothing on %s any more", e.Name, dep)
+				}
+			}
+		case e.State == core.StateReady && ok:
+			p, there := projects[e.Host]
+			if !there {
+				report("Spec equals reality", "%s is ready and has no project on %s", e.Name, e.Host)
+				continue
+			}
+			if s.heldBack(e) {
+				if rev, err = s.w.Store.Revision(outside(), e.ID, e.Applied.Revision); err != nil {
+					report("Spec equals reality", "%s is kept at revision %d, which the store does not have", e.Name, e.Applied.Revision)
+					continue
+				}
+			}
+			if p.Revision != rev.Number || e.Applied.Revision != rev.Number {
+				report("Spec equals reality", "%s is ready and should run revision %d of %d, the host has %d and the store says %d is applied", e.Name, rev.Number, e.Revision, p.Revision, e.Applied.Revision)
+			}
+			running := map[string]core.Commit{}
+			for _, c := range p.Containers {
+				if !c.Stopped {
+					running[c.Service] = c.Commit
+				}
+			}
+			for name, d := range cat.Components {
+				if d.Kind != core.KindService {
+					continue
+				}
+				if got, ok := running[name]; !ok || got != rev.Components[name].Commit {
+					report("Spec equals reality", "%s is ready, and %s runs %s, not %s as revision %d says",
+						e.Name, name, s.describe(d.Repository, got), s.describe(d.Repository, rev.Components[name].Commit), rev.Number)
+				}
+				delete(running, name)
+			}
+			delete(running, core.GateService)
+			for name := range running {
+				if _, dependency := cat.Dependencies[name]; !dependency {
+					report("Spec equals reality", "%s runs %s, which no revision asks for", e.Name, name)
+				}
+			}
+			s.gmu.Lock()
+			files := s.model.db[rev.Components["migrator"].Commit]
+			s.gmu.Unlock()
+			for mark := range s.w.Marks(e.ID) {
+				if rest, ok := strings.CutPrefix(mark, reconcilertest.MarkMigration); ok {
+					if path, hash, _ := strings.Cut(rest, "@"); files[path] != hash {
+						report("Schema fits", "%s is ready with %s applied, which its migrator does not contain", e.Name, path)
+					}
+				}
+			}
+		}
+	}
+}
+
+// intent compares the members of the environments with what the pull requests ask for.
+func (s *Sim) intent(envs []core.Environment, report reporter) {
+	in := map[core.PRKey][]core.Environment{}
+	byName := map[string]core.Environment{}
+	owned := map[string]int{}
+	for _, e := range envs {
+		if !isAlive(e) {
+			continue
+		}
+		byName[e.Name] = e
+		owned[e.CarriedBy().String()]++
+		for _, member := range e.Layers.Members {
+			if member.State == core.PROpen {
+				in[member.PRKey] = append(in[member.PRKey], e)
+			}
+		}
+	}
+	names := func(envs []core.Environment) []string {
+		var out []string
+		for _, e := range envs {
+			out = append(out, e.Name)
+		}
+		slices.Sort(out)
+		return out
+	}
+	full := func(p *pull) bool { return owned[people[p.who].id.String()] >= s.quota(people[p.who].id) }
+	for _, p := range s.model.pulls {
+		here := in[p.PRKey]
+		if p.state != core.PROpen {
+			// A conflicted environment keeps its state, and with it its list of members.
+			if here = slices.DeleteFunc(slices.Clone(here), func(e core.Environment) bool { return e.Conflict != "" }); len(here) > 0 {
+				report("No lost intent", "%s is %s and still an open member of %v", p.PRKey, p.state, names(here))
+			}
+			continue
+		}
+		wish, name := p.wants()
+		// Two pull requests of one repository cannot be in one environment, and
+		// an owner over the quota gets no new one.
+		excused := false
+		for _, q := range s.model.pulls {
+			if q == p || q.state != core.PROpen {
+				continue
+			}
+			qWish, qName := q.wants()
+			rival := qWish == wishUnknown || qWish == wishNamed && qName == name || slices.ContainsFunc(in[q.PRKey], func(e core.Environment) bool { return e.Name == name })
+			if q.Repo == p.Repo && wish == wishNamed && rival {
+				excused = true
+			}
+			if _, exists := byName[name]; !exists && qWish == wishNamed && qName == name && full(q) {
+				excused = true
+			}
+		}
+		target, exists := byName[name]
+		byCommand := p.tag == ""
+		if wish == wishNamed && byCommand && target.ID != p.joined {
+			wish = wishUnknown // the environment the join named is gone, so it may have been refused
+		}
+		switch {
+		case wish == wishUnknown:
+		case wish == wishNone:
+			if len(here) > 0 {
+				report("No lost intent", "%s asks for no environment and is in %v", p.PRKey, names(here))
+			}
+		case len(here) > 1:
+			report("No lost intent", "%s is in %v at once", p.PRKey, names(here))
+		case len(here) == 1 && (wish == wishSome || here[0].Name == name):
+			if member := here[0].Layers.Members[p.PRKey.String()]; member.Head != p.head() && here[0].Conflict == "" {
+				report("No lost intent", "%s is in %s at %s, and its newest commit is %s", p.PRKey, here[0].Name, s.describe(p.Repo, member.Head), s.describe(p.Repo, p.head()))
+			}
+		case excused, !exists && full(p), exists && target.Conflict != "":
+		case len(here) == 1:
+			report("No lost intent", "%s asks for %s and is in %s", p.PRKey, name, here[0].Name)
+		case wish == wishSome:
+			report("No lost intent", "%s asks for an environment and is in none", p.PRKey)
+		default:
+			report("No lost intent", "%s asks for %s and is not in it", p.PRKey, name)
+		}
+	}
+}
+
+// lifetimes finds environments that nothing keeps alive any more.
+func (s *Sim) lifetimes(envs []core.Environment, report reporter) {
+	now, grace := time.Now(), s.w.Config.Lifetime.Grace.D()+5*time.Minute
+	for _, e := range envs {
+		if !isAlive(e) || e.Name == core.MainEnvName {
+			continue
+		}
+		open := slices.ContainsFunc(slices.Collect(maps.Values(e.Layers.Members)), func(m core.Member) bool { return m.State == core.PROpen })
+		expired := e.ExpiresAt == nil || now.Sub(*e.ExpiresAt) > 5*time.Minute
+		orphaned := e.OrphanedAt != nil && now.Sub(*e.OrphanedAt) > grace
+		if !open && expired && (orphaned || e.ExpiresAt != nil && len(e.Layers.Members) == 0) {
+			report("Lifetime", "%s has no open pull request and no lifetime left, and is still there", e.Name)
+		}
+	}
+}
+
+// reports compares what bento wrote on the pull requests with the environments.
+func (s *Sim) reports(envs []core.Environment, report reporter) {
+	for _, e := range envs {
+		if !isAlive(e) || e.Conflict != "" {
+			continue
+		}
+		for _, member := range e.Layers.Members {
+			p := s.model.find(member.PRKey)
+			if p == nil || p.state != core.PROpen || member.State != core.PROpen {
+				continue
+			}
+			pr, err := s.git.PullRequest(p.Repo, p.Number)
+			if err != nil {
+				s.t.Fatal(err)
+			}
+			want := fmt.Sprintf("%s is %s", e.Name, e.State)
+			state := map[core.State]string{core.StateReady: "succeeded", core.StateStopped: "succeeded", core.StateFailed: "failed", core.StateDegraded: "failed"}[e.State]
+			if state == "" {
+				state = "pending"
+			}
+			switch last := lastStatus(pr); {
+			case last.Description == want && last.State == state:
+			case strings.HasPrefix(last.Description, e.Name+": ") && last.State == "failed": // a change that was refused
+			default:
+				report("Report agrees", "the status of %s says %q (%s), and %s is %s", p.PRKey, last.Description, last.State, e.Name, e.State)
+			}
+			var kept []string
+			for _, c := range pr.Comments {
+				if !c.Deleted && strings.HasSuffix(strings.TrimSpace(c.Text), reportSignature) {
+					kept = append(kept, c.Text)
+				}
+			}
+			switch {
+			case len(kept) != 1:
+				report("Report agrees", "%s has %d kept comments", p.PRKey, len(kept))
+			case !strings.Contains(kept[0], "`"+e.Name+"`") || !strings.Contains(kept[0], "is **"+string(e.State)+"**"):
+				report("Report agrees", "the kept comment of %s does not say that %s is %s", p.PRKey, e.Name, e.State)
+			}
+		}
+	}
+}
+
+func lastStatus(pr fakehost.PullRequest) fakehost.Status {
+	if len(pr.Statuses) == 0 {
+		return fakehost.Status{}
+	}
+	return pr.Statuses[len(pr.Statuses)-1]
+}
+
+func (s *Sim) nothingLeft(envs []core.Environment, report reporter) {
+	for _, e := range envs {
+		if e.State != core.StateDestroyed {
+			continue
+		}
+		for _, name := range s.w.Servers.Servers() {
+			if _, ok := s.w.Servers.Server(name).Tenant(e.ID); ok || strings.HasPrefix(name, string(e.ID)+"/") {
+				report("Destroy leaves nothing", "%s is destroyed and still has something on the server %s", e.Name, strings.TrimPrefix(name, string(e.ID)+"/"))
+			}
+		}
+		for host := range s.projectsOf(e.ID) {
+			// A host that was away for long was given up, and the sweep cleans it.
+			if l := s.links[host]; l.reachable() && !l.wasAway(e.CreatedAt) {
+				report("Destroy leaves nothing", "%s is destroyed and still has a project on %s", e.Name, host)
+			}
+		}
+	}
+}
+
+// ---- the end ----------------------------------------------------------------------
+
+// orphans looks for what belongs to no living environment.
+func (s *Sim) orphans(report reporter) {
+	alive := map[core.EnvID]core.Environment{}
+	for _, e := range s.everything() {
+		if isAlive(e) {
+			alive[e.ID] = e
+		}
+	}
+	naming := s.w.Config.Naming()
+	for host, l := range s.links {
+		if l.host.Lost() {
+			continue
+		}
+		for _, p := range l.host.Truth() {
+			id, ok := naming.ParseID(p.Name)
+			if !ok {
+				continue
+			}
+			e, living := alive[id]
+			switch {
+			case !living:
+				report("No orphans", "a project of an environment that does not exist is left on %s", host)
+			case e.Host != host && e.State != core.StateStopped:
+				report("No orphans", "a project of %s is left on %s, and it lives on %q", e.Name, host, e.Host)
+			}
+		}
+	}
+	for _, name := range s.w.Servers.Servers() {
+		if id, _, dedicated := strings.Cut(name, "/"); dedicated {
+			if _, living := alive[core.EnvID(id)]; !living {
+				report("No orphans", "a dedicated %s of an environment that does not exist is left", strings.TrimPrefix(name, id+"/"))
+			}
+			continue
+		}
+		for _, t := range s.w.Servers.Server(name).Tenants() {
+			if _, living := alive[t.Env]; !living {
+				report("No orphans", "a tenant of an environment that does not exist is left on %s", name)
+			}
+		}
+	}
+}
+
+// storeFile looks for sensitive values in the store as it is on disk.
+func (s *Sim) storeFile() {
+	path := filepath.Join(s.t.TempDir(), "final.db")
+	if err := s.w.Store.Backup(outside(), path); err != nil {
+		s.t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if id, ok := s.seen.anyLeak(string(data)); ok {
+		s.violate("Secrets stay hidden", "the store file holds a sensitive value of %s in plain text", s.nameOf(id))
+	}
+}

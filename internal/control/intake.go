@@ -231,10 +231,31 @@ func (c intakeControl) Status(ctx context.Context, id core.EnvID) (core.Status, 
 	return c.s.status(ctx, e, core.Identity{})
 }
 
+// residence is the environment a pull request is in now, or nil.
+func (s *Service) residence(ctx context.Context, key core.PRKey) (*core.Environment, error) {
+	envs, err := s.Store.Environments(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	r, err := s.Store.PRRecord(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	for i, e := range envs {
+		if _, member := e.Layers.Members[key.String()]; alive(e) && (member || r.Env == e.ID && !r.Dismissed) {
+			return &envs[i], nil
+		}
+	}
+	return nil, nil
+}
+
 // JoinPullRequest adds an open pull request by click or CLI.
-func (s *Service) JoinPullRequest(ctx context.Context, actor core.Identity, env string, key core.PRKey) (core.ChangeResult, error) {
-	if err := s.changing(actor, false); err != nil {
+func (s *Service) JoinPullRequest(ctx context.Context, actor core.Identity, env string, key core.PRKey, dryRun bool) (core.ChangeResult, error) {
+	if err := s.changing(actor, dryRun); err != nil {
 		return core.ChangeResult{}, err
+	}
+	if _, known := s.Central().Repositories()[key.Repo]; !known {
+		return core.ChangeResult{}, invalid("the catalog has no repository %s", key.Repo)
 	}
 	e, err := s.find(ctx, actor, env)
 	if err != nil {
@@ -257,8 +278,17 @@ func (s *Service) JoinPullRequest(ctx context.Context, actor core.Identity, env 
 		}
 	}
 	author.Admin = false
-	if !(matched && author.Same(actor)) && e.RoleOf(actor) != core.RoleOwner {
-		return core.ChangeResult{}, core.Errorf(core.ReasonForbidden, "only the author of the pull request and the owners of %s can add it", e.Name)
+	if !(matched && author.Same(actor)) {
+		if e.RoleOf(actor) != core.RoleOwner {
+			return core.ChangeResult{}, core.Errorf(core.ReasonForbidden, "only the author of the pull request and the owners of %s can add it", e.Name)
+		}
+		from, err := s.residence(ctx, key)
+		if err != nil {
+			return core.ChangeResult{}, err
+		}
+		if from != nil && from.ID != e.ID && from.RoleOf(actor) != core.RoleOwner {
+			return core.ChangeResult{}, core.Errorf(core.ReasonForbidden, "the pull request is in the environment %s; only its author and the owners of %s can take it out", from.Name, from.Name)
+		}
 	}
 	if tag, ok := intake.ParseTag(pr.Title); ok {
 		wanted := tag.Name
@@ -298,8 +328,8 @@ func (s *Service) JoinPullRequest(ctx context.Context, actor core.Identity, env 
 	}
 	// The record makes the intake keep the pull request, so it is written first,
 	// but only when the join is possible at all.
-	if _, _, err := s.change(ctx, e.ID, c); err != nil {
-		return core.ChangeResult{}, err
+	if _, res, err := s.change(ctx, e.ID, c); err != nil || dryRun {
+		return res, err
 	}
 	release, err := hold(ctx, s.naming)
 	if err != nil {

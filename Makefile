@@ -2,7 +2,7 @@ VERSION ?= dev
 LDFLAGS := -s -w -X bento/internal/cli.Version=$(VERSION)
 LINUX_ARCH ?= $(shell go env GOARCH)
 
-.PHONY: build web go linux test test-docker test-e2e vet
+.PHONY: build web go linux test test-docker test-e2e sim vet
 
 build: web go linux
 
@@ -21,6 +21,7 @@ vet:
 
 test:
 	go test -short ./...
+	cd examples/shop && go test ./...
 	cd web && pnpm typecheck && pnpm test
 
 test-docker: test-e2e
@@ -29,3 +30,10 @@ test-docker: test-e2e
 # The real binaries on this machine's Docker, with a Git host and a registry of their own.
 test-e2e:
 	BENTO_E2E=1 go test -count=1 -timeout 10m -v ./internal/e2e
+
+# The simulation of docs/DESIGN.md, "Simulation testing": the control plane on a
+# simulated world, one scenario of actions and faults for each seed.
+# make sim SEEDS=1-2000 WORKERS=8 runs more of them, make sim SEEDS=417 one.
+SEEDS ?= 1-300
+sim:
+	go test -count=1 -timeout 120m ./internal/sim -run 'TestSeeds$$' -sim.seeds=$(SEEDS) $(if $(WORKERS),-sim.workers=$(WORKERS)) $(if $(PROCS),-sim.procs=$(PROCS))

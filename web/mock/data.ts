@@ -139,7 +139,7 @@ export const environments: Status[] = [
       pull('web', 988, 'Checkout: saved cards', 'feature/checkout-v2', jonas, 'suggestion'),
       pull('database', 131, 'Add payment_methods', 'feature/checkout-v2-schema', anna, 'comment'),
     ],
-    problem: { step: 'migrate', reason: 'job_exit_nonzero', message: 'migrator exited with code 1', component: 'migrator', attempts: 1 },
+    problem: { step: 'migrate', reason: 'job_exit_nonzero', message: 'migrator exited with code 1', output: 'applying 0144_totals.sql\nERROR: relation "totals" already exists', component: 'migrator', attempts: 1 },
     states: { migrator: 'failed' }, expires: 60 * 19,
   }),
   build({ id: 'p7c2xd', name: 'saved-searches', state: 'ready', owner: priya, age: 60 * 27, revision: 4, host: 'host-1', members: [pull('search', 77, 'Saved searches', 'feature/saved-searches', priya, 'tag'), pull('api', 420, 'Endpoints for saved searches', 'feature/saved-searches', priya, 'tag')], used: 2 }),
@@ -281,7 +281,7 @@ export const secrets: SecretInfo[] = [
 export const tokens: Token[] = [
   { id: 't1', identity: { ...bot }, purpose: 'agent', created_at: ago(60 * 24 * 12), expires_at: inMinutes(60 * 24 * 78) },
   { id: 't2', identity: { kind: 'pipeline', id: 'api' }, purpose: 'pipeline', created_at: ago(60 * 24 * 40) },
-  { id: 't3', identity: { kind: 'runner', id: 'host-1' }, purpose: 'runner', created_at: ago(60 * 24 * 90) },
+  { id: 't3', identity: { kind: 'runner', id: 'host-1' }, purpose: 'runner', platform: true, created_at: ago(60 * 24 * 90) },
   { id: 't4', identity: { ...anna }, purpose: 'login', created_at: ago(60 * 24 * 2), expires_at: inMinutes(60 * 24 * 28) },
 ]
 export const refused: RefusedCall[] = [

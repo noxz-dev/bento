@@ -135,7 +135,7 @@ func (s *Service) room(ctx context.Context, owner core.Identity) error {
 	}
 	var owned []string
 	for _, e := range envs {
-		if alive(e) && e.Name != core.MainEnvName && len(e.Owners) > 0 && e.Owners[0].Same(owner) {
+		if alive(e) && e.Name != core.MainEnvName && e.CarriedBy().Same(owner) {
 			owned = append(owned, e.Name)
 		}
 	}
@@ -143,7 +143,7 @@ func (s *Service) room(ctx context.Context, owner core.Identity) error {
 		return nil
 	}
 	slices.Sort(owned)
-	return core.Errorf(core.ReasonQuotaExceeded, "%s owns %d of %d environments: %s", owner.ID, len(owned), limit, strings.Join(owned, ", "))
+	return core.Errorf(core.ReasonQuotaExceeded, "the quota of %s holds %d of %d environments: %s", owner.ID, len(owned), limit, strings.Join(owned, ", "))
 }
 
 // lifetime checks a wanted lifetime. Zero means the default.

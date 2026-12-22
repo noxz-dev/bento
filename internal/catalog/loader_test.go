@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -180,6 +181,8 @@ func TestExpandTemplate(t *testing.T) {
 		switch key {
 		case "a.url":
 			return core.Value{V: "x{{y}}"}, nil
+		case "dsn":
+			return core.Value{V: "u=s", Sensitive: true, Pieces: []string{"s"}}, nil
 		case "secret.k":
 			return core.Value{V: "s", Sensitive: true}, nil
 		}
@@ -188,11 +191,14 @@ func TestExpandTemplate(t *testing.T) {
 	for in, want := range map[string]core.Value{
 		"":                         {},
 		`{"a":{"b":1}}`:            {V: `{"a":{"b":1}}`},
-		"{{a.url}}/{{ secret.k }}": {V: "x{{y}}/s", Sensitive: true},
+		"{{a.url}}/{{ secret.k }}": {V: "x{{y}}/s", Sensitive: true, Pieces: []string{"s"}},
+		"{{ secret.k }}":           {V: "s", Sensitive: true},
+		"{{ dsn }}":                {V: "u=s", Sensitive: true, Pieces: []string{"s"}},
+		"{{ dsn }}&{{ secret.k }}": {V: "u=s&s", Sensitive: true, Pieces: []string{"s", "u=s"}},
 		"{{  a.url  }}":            {V: "x{{y}}"},
 	} {
-		if got, err := catalog.ExpandTemplate(in, lookup); err != nil || got != want {
-			t.Errorf("%q: got %q %v, %v", in, got.V, got.Sensitive, err)
+		if got, err := catalog.ExpandTemplate(in, lookup); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: got %q %v %q, %v", in, got.V, got.Sensitive, got.Pieces, err)
 		}
 	}
 	for _, bad := range []string{"{{ a.url", "{{ b }}", "{{{ a.url"} {

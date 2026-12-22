@@ -137,6 +137,9 @@ func (v *validator) dependency(name string, d core.Dependency) {
 	for _, p := range d.Ports {
 		v.port(name, "ports", p)
 	}
+	if d.Engine == core.EngineClickHouse && len(d.Ports) == 1 {
+		v.invalid(name, "ports needs the HTTP and the native port, such as [8123, 9000]")
+	}
 	if len(d.Extensions) > 0 && d.Engine != core.EnginePostgres {
 		v.invalid(name, "extensions exist for postgres only")
 	}
@@ -152,8 +155,12 @@ func (v *validator) dependency(name string, d core.Dependency) {
 func (v *validator) component(name string, d core.Descriptor) {
 	central, isCentral := v.cat.Components[name]
 	fromFolder := d.Origin == core.OriginBranch || d.Origin == core.OriginMain
-	if fromFolder && isCentral && central.Repository != "" && d.Repository != "" && central.Repository != d.Repository {
-		v.invalid(name, "the central catalog gives this name to repository %s, not %s", central.Repository, d.Repository)
+	if fromFolder && isCentral && d.Repository != "" && central.Repository != d.Repository {
+		if central.Repository == "" {
+			v.invalid(name, "the central catalog lists this name without a repository; use another name, or set repository: %s there", d.Repository)
+		} else {
+			v.invalid(name, "the central catalog gives this name to repository %s, not %s", central.Repository, d.Repository)
+		}
 	}
 	if fromFolder && d.Scope == core.ScopeShared && central.Scope != core.ScopeShared {
 		v.invalid(name, "scope: shared can only be set in the central catalog")
@@ -304,11 +311,33 @@ func (v *validator) sharedSpec(name string, d core.Descriptor) {
 	if s.URL == "" && len(d.Needs.Dependencies) > 0 {
 		v.invalid(name, "a shared service has no databases of its own environment; pass it connection details as a secret")
 	}
-	for field, p := range map[string]string{"authorize": s.Authorize, "test_token": s.TestToken, "env_hook": s.EnvHook} {
+	for field, p := range map[string]string{"authorize": s.Authorize, "redeem": s.Redeem, "test_token": s.TestToken, "env_hook": s.EnvHook} {
 		if p != "" && !strings.HasPrefix(p, "/") {
 			v.invalid(name, "shared.%s %q must be a path on the shared service", field, p)
 		}
 	}
+}
+
+// CheckSignIn reports why the shared service named by auth.service cannot sign
+// people in to Bento itself.
+func CheckSignIn(service string, cat core.Catalog) error {
+	d, ok := cat.Components[service]
+	if !ok || d.Shared == nil {
+		return core.Errorf(core.ReasonCatalogInvalid, "auth.service %q must be a shared service in the central catalog", service)
+	}
+	missing := func(field, why string) error {
+		return &core.Error{Reason: core.ReasonCatalogInvalid, Component: service, Message: fmt.Sprintf("%s: shared.%s is missing; %s", service, field, why)}
+	}
+	if d.Shared.Authorize == "" {
+		return missing("authorize", "Bento asks it who opens an environment")
+	}
+	if u, err := url.Parse(d.Shared.SignIn); err != nil || u.Host == "" || u.Scheme != "http" && u.Scheme != "https" {
+		return missing("sign_in", "it is the full address where people sign in")
+	}
+	if d.Shared.Redeem == "" {
+		return missing("redeem", "Bento exchanges the one-time ticket of a sign-in there, see the shared authentication service in docs/ARCHITECTURE.md")
+	}
+	return nil
 }
 
 func (v *validator) sandbox(name string, d core.Descriptor) {

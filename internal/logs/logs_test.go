@@ -22,7 +22,10 @@ func newArchive(t *testing.T) *logs.Archive {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	e := core.Environment{ID: "aaaaaa", Name: "shop", Goal: core.GoalRunning, State: core.StateReady}
+	if err := st.SaveHost(t.Context(), core.Host{HostInfo: core.HostInfo{ID: "h1", Platform: true}}); err != nil {
+		t.Fatal(err)
+	}
+	e := core.Environment{ID: "aaaaaa", Name: "shop", Goal: core.GoalRunning, State: core.StateReady, Host: "h1"}
 	if err := st.CreateEnvironment(t.Context(), e, core.Revision{}, core.Event{Type: "revision"}); err != nil {
 		t.Fatal(err)
 	}
@@ -100,6 +103,68 @@ func TestInstancesAreRecorded(t *testing.T) {
 		if err := a.LogChunk(t.Context(), "h1", core.LogInstance{ID: id, Env: "aaaaaa"}, lines(0, 1)); err == nil {
 			t.Errorf("instance %q was accepted", id)
 		}
+	}
+}
+
+func TestAHostWritesOnlyForItsOwnEnvironments(t *testing.T) {
+	a := newArchive(t)
+	if err := a.Store.SaveHost(t.Context(), core.Host{HostInfo: core.HostInfo{ID: "h2"}}); err != nil {
+		t.Fatal(err)
+	}
+	other := core.Environment{ID: "bbbbbb", Name: "blog", Goal: core.GoalRunning, State: core.StateReady, Host: "h2"}
+	if err := a.Store.CreateEnvironment(t.Context(), other, core.Revision{}, core.Event{Type: "revision"}); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() (n int) {
+		all, err := a.Blobs.List(t.Context(), logs.Root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(all)
+	}
+	gate := core.LogInstance{ID: "g1", Env: "aaaaaa", Component: core.GateService, StartedAt: start}
+	add(t, a, gate, lines(0, 1))
+	refusal := []core.LogLine{{At: start, Text: `{"bento":"refused","host":"evil.test","port":443}`}}
+	restarted := func() *logs.Archive { return &logs.Archive{Store: a.Store, Blobs: a.Blobs, Refused: a.Refused} }
+
+	for name, inst := range map[string]core.LogInstance{
+		"an instance of another host":          gate,
+		"a new one for another host":           {ID: "g2", Env: "aaaaaa", Component: core.GateService, StartedAt: start},
+		"the platform project":                 {ID: "p1", Component: "postgres", StartedAt: start},
+		"another's instance as its own":        {ID: "g1", Env: "bbbbbb", Component: core.GateService, StartedAt: start},
+		"the same under a different component": {ID: "g1", Env: "aaaaaa", Component: "web", StartedAt: start},
+	} {
+		for _, a := range []*logs.Archive{a, restarted()} {
+			_ = a.LogChunk(t.Context(), "h2", inst, refusal) // the answer may be an error or not
+			if n := stored(); n != 1 {
+				t.Fatalf("%s: %d chunks are stored", name, n)
+			}
+			if got := a.Refused.List(); len(got) != 0 {
+				t.Fatalf("%s: refused %+v", name, got)
+			}
+		}
+	}
+	got, err := a.Store.LogInstances(t.Context(), "aaaaaa", "")
+	if err != nil || len(got) != 1 || got[0].Host != "h1" || got[0].Component != core.GateService {
+		t.Errorf("instances %+v, %v", got, err)
+	}
+
+	// The environment moves. What the old host still has of a known instance arrives.
+	_, err = a.Store.UpdateEnvironment(t.Context(), "aaaaaa", func(e *core.Environment) (*core.Revision, []core.Event, error) {
+		e.Host = "h2"
+		return nil, nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, a := range []*logs.Archive{a, restarted()} {
+		add(t, a, gate, lines(1+i, 1))
+		if n := stored(); n != 2+i {
+			t.Errorf("%d chunks are stored after the move", n)
+		}
+	}
+	if err := a.LogChunk(t.Context(), "h2", core.LogInstance{ID: "g3", Env: "aaaaaa", Component: core.GateService, StartedAt: start}, lines(0, 1)); err != nil || stored() != 4 {
+		t.Errorf("the new host: %v, %d chunks", err, stored())
 	}
 }
 

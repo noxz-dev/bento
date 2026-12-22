@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/logs"
 	"bento/internal/reconciler/plan"
 )
 
@@ -41,16 +42,13 @@ func (h *Hygiene) Prune(ctx context.Context) error {
 }
 
 func (h *Hygiene) deleteBlobs(ctx context.Context, e core.Environment) error {
-	dir := core.LogPrefix(e.Name, e.ID) + "/"
-	for _, prefix := range []string{dir, "logs/" + dir, "jobs/" + dir} {
-		blobs, err := h.Blobs.List(ctx, prefix)
-		if err != nil {
+	blobs, err := h.Blobs.List(ctx, logs.Prefix(e.Name, e.ID))
+	if err != nil {
+		return err
+	}
+	for _, b := range blobs {
+		if err := h.Blobs.Delete(ctx, b.Key); err != nil && !errors.Is(err, core.ErrBlobNotFound) {
 			return err
-		}
-		for _, b := range blobs {
-			if err := h.Blobs.Delete(ctx, b.Key); err != nil && !errors.Is(err, core.ErrBlobNotFound) {
-				return err
-			}
 		}
 	}
 	return nil
