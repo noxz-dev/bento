@@ -5,12 +5,17 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"bento/internal/cli"
 	"bento/internal/config"
 	"bento/internal/gate"
+	"bento/internal/observe"
 	"bento/internal/runner"
 	"bento/internal/secret"
 	"bento/internal/urls"
@@ -44,11 +49,42 @@ func Runner(ctx context.Context, args []string) error {
 	if webhook == "" {
 		webhook = c.AlertWebhook
 	}
+	alive, stopping := signs(ctx, observe.SystemdFromEnv())
+	defer stopping()
 	return runner.Run(ctx, runner.Options{
+		Alive:      alive,
 		ControlURL: c.Server, TokenFile: c.TokenFile, DataDir: c.DataDir, HostID: c.Host, Version: cli.Version,
 		Platform: c.Platform, Prefix: c.Prefix, Registry: c.Registry, AlertWebhook: webhook,
 		NetworkPool: c.NetworkPool, HTTPClient: &http.Client{Transport: urls.Transport},
 		SandboxRuntime: c.SandboxRuntime, Insecure: c.Insecure, GateBinary: *gateBinary,
 		NewRedactor: func(values []string) runner.Redactor { return secret.NewRedactor(values) },
 	})
+}
+
+// stuckAfter is how long the runner's main loop may take for one round. A round
+// reads the containers, which takes long on a busy Docker daemon.
+const stuckAfter = 3 * time.Minute
+
+// signs tells systemd that the runner is ready when its main loop has made the
+// first round, and keeps the watchdog quiet as long as rounds follow. The
+// connection to the control service does not count: containers keep running
+// without it, and a restart would not bring it back.
+func signs(ctx context.Context, systemd observe.Systemd) (alive, stopping func()) {
+	var last atomic.Int64
+	var first sync.Once
+	alive = func() {
+		last.Store(time.Now().UnixNano())
+		first.Do(func() {
+			if err := systemd.Ready(); err != nil {
+				slog.Warn("systemd not reached", "error", err)
+			}
+			go systemd.Watch(ctx, func() error {
+				if quiet := time.Since(time.Unix(0, last.Load())); quiet > stuckAfter {
+					return fmt.Errorf("the main loop has been stuck for %s", quiet.Round(time.Second))
+				}
+				return nil
+			})
+		})
+	}
+	return alive, func() { systemd.Stopping() }
 }

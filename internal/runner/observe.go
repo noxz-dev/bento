@@ -137,9 +137,8 @@ func (r *runner) observe(ctx context.Context) {
 	for {
 		if err := r.refresh(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("containers could not be listed", "error", err)
-		} else {
-			r.opts.Alive()
 		}
+		r.opts.Alive() // also after an error: a restart does not help when Docker is down
 		select {
 		case <-ctx.Done():
 			return
