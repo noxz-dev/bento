@@ -62,6 +62,7 @@ A component describes itself in the `.bento` folder of its repository. `bento in
 | `make test-docker` | The above, and every driver on its real engine | Docker |
 
 The Docker tests give everything they create a prefix of its own and remove only that.
+Run them without other heavy work beside them: their scenarios have time limits, and an overloaded machine can miss one.
 
 ## Read on
 
