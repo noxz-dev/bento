@@ -130,7 +130,8 @@ func remove(s state) error {
 	each([]string{"network", "rm"}, "network", "ls", "--format", "{{.Name}}", "--filter", "name="+s.Prefix+"-")
 	each([]string{"volume", "rm"}, "volume", "ls", "-q", "--filter", "name="+s.Prefix+"-")
 	if s.Registry != "" {
-		each([]string{"rmi", "-f"}, "images", "--format", "{{.Repository}}{{if eq .Tag \"<none>\"}}@{{.Digest}}{{else}}:{{.Tag}}{{end}}", "--filter", "reference="+s.Registry+"/*/*")
+		// No reference filter: it leaves out images that were pulled by digest.
+		each([]string{"rmi", "-f"}, "images", "--digests", "--format", "{{.Repository}}{{if eq .Tag \"<none>\"}}@{{.Digest}}{{else}}:{{.Tag}}{{end}}")
 	}
 	return errors.Join(errs...)
 }

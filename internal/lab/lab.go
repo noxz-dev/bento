@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -202,17 +203,23 @@ func findExamples(dir string) (string, error) {
 	return "", fmt.Errorf("no example repositories in %s; name the folder", strings.Join(candidates, " or "))
 }
 
+// freePorts chooses below the ranges from which macOS and Linux take the ports of
+// outgoing connections and Docker its random ones. One of those could take a
+// port before its server starts.
 func freePorts(n int) ([]int, error) {
 	var out []int
-	for range n {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+	for range 1000 {
+		port := 20000 + mathrand.IntN(12000)
+		ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 		if err != nil {
-			return nil, err
+			continue
 		}
 		defer ln.Close() // all stay open until every port is chosen
-		out = append(out, ln.Addr().(*net.TCPAddr).Port)
+		if out = append(out, port); len(out) == n {
+			return out, nil
+		}
 	}
-	return out, nil
+	return nil, errors.New("no free ports between 20000 and 32000")
 }
 
 // ---- config ---------------------------------------------------------------------

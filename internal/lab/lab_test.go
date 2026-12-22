@@ -40,7 +40,7 @@ func newLab(t *testing.T, o lab.Options) *lab.Lab {
 		if out, err := exec.Command("docker", "ps", "-aq", "--filter", "label=bento.lab="+l.ID).CombinedOutput(); err != nil || len(out) > 0 {
 			t.Errorf("containers left: %s %v", out, err)
 		}
-		if out, err := exec.Command("docker", "images", "-q", "--filter", "reference="+l.Registry+"/*/*").CombinedOutput(); err != nil || len(out) > 0 {
+		if out, err := exec.Command("docker", "images", "--format", "{{.Repository}}").CombinedOutput(); err != nil || strings.Contains(string(out), l.Registry+"/") {
 			t.Errorf("images left: %s %v", out, err)
 		}
 	})

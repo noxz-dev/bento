@@ -2,7 +2,7 @@ VERSION ?= dev
 LDFLAGS := -s -w -X bento/internal/cli.Version=$(VERSION)
 LINUX_ARCH ?= $(shell go env GOARCH)
 
-.PHONY: build web go linux test test-docker vet
+.PHONY: build web go linux test test-docker test-e2e vet
 
 build: web go linux
 
@@ -23,5 +23,9 @@ test:
 	go test -short ./...
 	cd web && pnpm typecheck && pnpm test
 
-test-docker:
+test-docker: test-e2e
 	go test ./...
+
+# The real binaries on this machine's Docker, with a Git host and a registry of their own.
+test-e2e:
+	BENTO_E2E=1 go test -count=1 -timeout 10m -v ./internal/e2e
