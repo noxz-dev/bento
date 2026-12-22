@@ -192,7 +192,7 @@ func (v *values) url(key, value, u string) string {
 			out += ":" + port
 		}
 		return out + dbPath + query
-	case host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" || host == "host.docker.internal":
+	case host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "127.0.0.1" || host == "0.0.0.0" || host == "host.docker.internal":
 		n, _ := strconv.Atoi(port)
 		if i := slices.IndexFunc(v.im.ports, func(p published) bool { return p.host == n && n != 0 }); i >= 0 {
 			v.im.ask(v.d.Component, "%s points at port %d of the machine, where %s is published. Does it mean the public address ({{ expose.<name>.url }}) or the service itself ({{ services.%s.host }})?", key, n, v.im.ports[i].component, v.im.ports[i].component)

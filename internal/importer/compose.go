@@ -321,7 +321,7 @@ func (im *importer) listensOn(name string, svc fields) int {
 
 var secretWord = regexp.MustCompile(`(?i)pass|secret|token|key`)
 
-var localURLRE = regexp.MustCompile(`https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::(\d+))?(/[^\s"'|;&)]*)?`)
+var localURLRE = regexp.MustCompile(`https?://(?:[a-z0-9.-]*\.?localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::(\d+))?(/[^\s"'|;&)]*)?`)
 
 func (im *importer) setHealth(d *core.Descriptor, svc fields) {
 	if d.Kind == core.KindJob {
