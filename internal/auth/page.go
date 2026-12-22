@@ -8,7 +8,10 @@ import (
 	"strings"
 )
 
-type Link struct{ Text, URL string }
+type Link struct {
+	Text, URL string
+	Main      bool // looks like a button
+}
 
 // Form posts to the hostname the page was served from.
 type Form struct {
@@ -37,24 +40,31 @@ type Detail struct{ Name, Value string }
 
 func (p Page) CSS() template.CSS { return pageCSS }
 
+// The dashboard's look in one small sheet: zinc, one lime accent that carries dark
+// text, the system's font.
 const pageCSS template.CSS = `
-:root{color-scheme:light dark;--bg:#f6f5f2;--card:#fff;--ink:#1d1c1a;--soft:#66625b;--line:#e2dfd8;--accent:#1d1c1a;--on:#fff;--busy:#8a5a00;--bad:#a8281c}
-@media (prefers-color-scheme:dark){:root{--bg:#171614;--card:#201f1c;--ink:#f0eee9;--soft:#a5a097;--line:#35332e;--accent:#f0eee9;--on:#171614;--busy:#e7b45a;--bad:#f08a7d}}
+:root{color-scheme:light dark;--page:#fafafa;--card:#fff;--ink:#18181b;--soft:#52525b;--line:#e4e4e7;--chip:#f4f4f5;--link:#4d7c0f;--focus:#65a30d;--busy:#92400e;--busy-bg:#fef3c7;--bad:#b91c1c;--bad-bg:#fee2e2}
+@media (prefers-color-scheme:dark){:root{--page:#09090b;--card:#18181b;--ink:#f4f4f5;--soft:#a1a1aa;--line:#27272a;--chip:#27272a;--link:#a3e635;--focus:#a3e635;--busy:#fcd34d;--busy-bg:#451a03;--bad:#fca5a5;--bad-bg:#450a0a}}
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{width:100%;max-width:480px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:32px}
-.badge{display:inline-block;margin:0 0 12px;font-size:13px;font-weight:600;color:var(--soft)}
-.busy{color:var(--busy)}.bad{color:var(--bad)}
-h1{margin:0 0 8px;font-size:24px;line-height:1.25;letter-spacing:-.01em;text-wrap:balance;overflow-wrap:anywhere}
-p{margin:0 0 12px;text-wrap:pretty;overflow-wrap:anywhere}
-.soft{color:var(--soft)}
-dl{margin:20px 0;border-top:1px solid var(--line)}
-dl div{display:flex;gap:16px;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--line)}
-dt{color:var(--soft)}dd{margin:0;text-align:right;overflow-wrap:anywhere}
-.actions{display:flex;flex-wrap:wrap;gap:16px;align-items:center;margin-top:24px}
-button{font:inherit;font-weight:600;min-height:44px;padding:0 20px;border:0;border-radius:9px;background:var(--accent);color:var(--on);cursor:pointer}
-a{color:inherit;text-underline-offset:3px}
-:focus-visible{outline:2px solid currentColor;outline-offset:3px}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;background:var(--page);color:var(--ink);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}
+main{width:100%;max-width:400px;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:20px}
+.badge{display:inline-block;margin:0 0 10px;padding:1px 8px;border-radius:999px;font-size:12px;font-weight:500;background:var(--chip);color:var(--soft)}
+.busy{background:var(--busy-bg);color:var(--busy)}.bad{background:var(--bad-bg);color:var(--bad)}
+h1{margin:0 0 4px;font-size:16px;font-weight:600;line-height:1.35;text-wrap:balance;overflow-wrap:anywhere}
+p{margin:0 0 8px;text-wrap:pretty;overflow-wrap:anywhere}
+p:last-child{margin-bottom:0}
+.soft,dt{color:var(--soft)}
+dl{margin:14px 0 0;border-top:1px solid var(--line)}
+dl div{display:flex;gap:16px;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)}
+dd{margin:0;text-align:right;overflow-wrap:anywhere}
+.actions{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-top:16px}
+form{margin:0}
+button,.main{display:inline-flex;align-items:center;min-height:32px;padding:0 14px;border:0;border-radius:8px;background:#84cc16;color:#1a2e05;font:inherit;font-weight:500;text-decoration:none;cursor:pointer}
+@media (hover:hover){button:hover,.main:hover{background:#a3e635}}
+@media (pointer:coarse){button,.main{min-height:44px}}
+.quiet{color:var(--link);text-underline-offset:3px}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:4px}
+button:focus-visible,.main:focus-visible{border-radius:8px}
 `
 
 var pageTemplate = template.Must(template.New("page").Parse(`<!doctype html>
@@ -76,7 +86,7 @@ var pageTemplate = template.Must(template.New("page").Parse(`<!doctype html>
 {{end}}{{if .Details}}<dl>{{range .Details}}<div><dt>{{.Name}}</dt><dd>{{.Value}}</dd></div>{{end}}</dl>
 {{end}}{{if or .Form .Links}}<div class="actions">
 {{with .Form}}<form method="post" action="{{.Action}}">{{range $name, $value := .Fields}}<input type="hidden" name="{{$name}}" value="{{$value}}">{{end}}<button type="submit">{{.Button}}</button></form>
-{{end}}{{range .Links}}<a href="{{.URL}}">{{.Text}}</a>
+{{end}}{{range .Links}}<a class="{{if .Main}}main{{else}}quiet{{end}}" href="{{.URL}}">{{.Text}}</a>
 {{end}}</div>
 {{end}}</main>
 </body>

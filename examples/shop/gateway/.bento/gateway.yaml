@@ -1,0 +1,6 @@
+nginx: nginx.conf
+needs:
+  services: [frontend, api]
+  shared: [auth]
+health: { http: /healthz, port: 8080, timeout: 30s }
+expose: { name: app, port: 8080, auth: self }

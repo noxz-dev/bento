@@ -20,6 +20,7 @@ import (
 
 	"bento/internal/config"
 	"bento/internal/core"
+	"bento/internal/urls"
 )
 
 const (
@@ -70,7 +71,7 @@ func New(o Options) (*Service, error) {
 		o.Rand = rand.Reader
 	}
 	if o.HTTP == nil {
-		o.HTTP = &http.Client{Timeout: 10 * time.Second}
+		o.HTTP = &http.Client{Timeout: 10 * time.Second, Transport: urls.Transport}
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()
@@ -146,7 +147,7 @@ func (s *Service) routes() http.Handler {
 	control.HandleFunc("GET /auth/login", s.signIn)
 	control.HandleFunc("POST /auth/logout", s.signOut)
 	control.HandleFunc("GET /auth/signed-out", func(w http.ResponseWriter, r *http.Request) {
-		WritePage(w, http.StatusOK, Page{Title: "Signed out", Lead: "Your Bento session has ended on this browser.", Links: []Link{{"Sign in again", "/auth/login"}}})
+		WritePage(w, http.StatusOK, Page{Title: "Signed out", Lead: "Your Bento session has ended on this browser.", Links: []Link{{Text: "Sign in again", URL: "/auth/login"}}})
 	})
 	control.HandleFunc("GET /auth/env", s.issueEnvCode)
 	control.HandleFunc("GET /auth/cli", s.confirmLogin)
@@ -233,7 +234,11 @@ func (s *Service) user(email, name string, roles []string) core.Identity {
 func (s *Service) fail(w http.ResponseWriter, r *http.Request, err error) {
 	s.log.WarnContext(r.Context(), "sign-in failed", "path", r.URL.Path, "error", err)
 	reason := core.ReasonOf(err)
-	page := Page{Title: "Sign-in failed", Lead: "Bento could not finish the sign-in.", Links: []Link{{"Try again", "/auth/login"}}}
+	again := "/auth/login"
+	if !s.IsControl(Hostname(r)) {
+		again = "/" // paths below /auth/ belong to the environment there
+	}
+	page := Page{Title: "Sign-in failed", Lead: "Bento could not finish the sign-in.", Links: []Link{{Text: "Try again", URL: again}}}
 	if e, ok := errors.AsType[*core.Error](err); ok {
 		page.Lead = e.Message
 		page.Text = reason.Info().Hint

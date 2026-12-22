@@ -50,5 +50,5 @@ func (s *Service) finishFlow(w http.ResponseWriter, r *http.Request, state strin
 }
 
 func writeExpired(w http.ResponseWriter) {
-	WritePage(w, http.StatusBadRequest, Page{Title: "Sign-in expired", Lead: "The sign-in took too long or was started in another browser.", Links: []Link{{"Try again", "/auth/login"}}})
+	WritePage(w, http.StatusBadRequest, Page{Title: "Sign-in expired", Lead: "The sign-in took too long or was started in another browser.", Links: []Link{{Text: "Try again", URL: "/auth/login"}}})
 }

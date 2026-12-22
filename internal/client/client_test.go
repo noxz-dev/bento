@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -176,6 +179,41 @@ func TestEventsContinueAfterADroppedConnection(t *testing.T) {
 	}
 	if a, b, c := <-after, <-after, <-after; a != "4" || b != "5" || c != "5" {
 		t.Errorf("asked after %s, %s, %s", a, b, c)
+	}
+}
+
+func TestUnixSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("", "bento") // t.TempDir is too long for a socket address
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "s")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops := apitest.New()
+	handler := api.New(api.Deps{Ops: ops, Fixed: &admin})
+	local := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
+	local.Start()
+	defer local.Close()
+
+	if _, err := client.NewUnix(socket).Create(t.Context(), core.Identity{}, core.CreateRequest{Name: "shop"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.NewUnix(socket).DeleteSecret(t.Context(), core.Identity{}, "x"); err != nil {
+		t.Errorf("admin work: %v", err)
+	}
+	if got := ops.Calls("Create"); len(got) != 1 || got[0].Actor != admin {
+		t.Errorf("calls %+v", got)
+	}
+
+	// The same handler on a port would let every web page in.
+	open := httptest.NewServer(handler)
+	defer open.Close()
+	if _, err := client.New(open.URL, client.Static("x")).List(t.Context(), core.Identity{}); !core.IsReason(err, core.ReasonForbidden) {
+		t.Errorf("over TCP: %v", err)
 	}
 }
 

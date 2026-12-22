@@ -1,0 +1,14 @@
+kind: job
+image: registry.shop.example/platform/migrator
+build: Dockerfile
+stage: migrate
+timeout: 5m
+migrations: [db/postgres, db/mongodb, db/clickhouse]
+needs:
+  postgres: { databases: [app] }
+  mongodb: { databases: [app] }
+  clickhouse: { databases: [analytics] }
+config:
+  POSTGRES_URL: "{{ postgres.app.url }}"
+  MONGODB_URL: "{{ mongodb.app.url }}"
+  CLICKHOUSE_URL: "{{ clickhouse.analytics.url }}"

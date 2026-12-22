@@ -1,0 +1,189 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"time"
+
+	"bento/internal/core"
+)
+
+// events prints the newest events and then every new one, until it is interrupted.
+func (c *call) events() error {
+	tail := c.flags.Int("tail", 20, "`number` of earlier events to begin with")
+	after := c.flags.Int64("after", 0, "begin after the event with this `number` instead")
+	args, err := c.parse(0, 1)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	env := ""
+	if len(args) == 1 {
+		env = args[0]
+	}
+	last := *after
+	if last == 0 {
+		// At least one, because its number is where the stream has to continue.
+		recent, err := cl.Timeline(c.ctx, nobody, core.AuditFilter{Env: env, Limit: max(*tail, 1)})
+		if err != nil {
+			return err
+		}
+		if len(recent) > 0 {
+			last = recent[0].Seq
+		}
+		slices.Reverse(recent)
+		for _, ev := range recent[max(0, len(recent)-max(*tail, 0)):] {
+			c.printEvent(ev, env == "")
+		}
+	}
+	stream, err := cl.Events(c.ctx, nobody, env, last)
+	if err != nil {
+		return err
+	}
+	for ev := range stream {
+		c.printEvent(ev, env == "")
+	}
+	if c.ctx.Err() != nil {
+		return nil
+	}
+	return core.Errorf(core.ReasonUnauthorized, "the server ended the event stream; your login may have expired")
+}
+
+func (c *call) printEvent(ev core.Event, named bool) {
+	if c.json {
+		c.printJSONLine(ev)
+		return
+	}
+	line := ev.At.Local().Format("15:04:05") + "  "
+	if named && ev.EnvName != "" {
+		line += ev.EnvName + "  "
+	}
+	c.say("%s%s", line, what(ev))
+}
+
+func what(ev core.Event) string {
+	s := ev.Type
+	if ev.State != "" {
+		s = string(ev.State)
+	}
+	if ev.Step != "" {
+		s += ": " + string(ev.Step)
+	}
+	if ev.Reason != "" {
+		s += " (" + string(ev.Reason) + ")"
+	}
+	if ev.Message != "" {
+		s += "  " + ev.Message
+	}
+	return s
+}
+
+// printJSONLine prints one value per line, for output that has no end.
+func (a *App) printJSONLine(v any) {
+	_ = json.NewEncoder(a.Out).Encode(v)
+}
+
+func (c *call) audit() error {
+	var f core.AuditFilter
+	c.flags.StringVar(&f.Env, "env", "", "only this `environment`")
+	c.flags.StringVar(&f.Actor, "actor", "", "only this `identity`, such as user:ada@example.com")
+	c.flags.StringVar(&f.Type, "type", "", "only this `type`: state, revision, job, action, sweep or admin")
+	c.flags.Int64Var(&f.Before, "before", 0, "only records before this `number`, to read further back")
+	c.flags.IntVar(&f.Limit, "limit", 50, "`number` of records")
+	if _, err := c.parse(0, 0); err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	records, err := cl.Timeline(c.ctx, nobody, f)
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(records)
+		return nil
+	}
+	var rows [][]string
+	for _, ev := range records {
+		rows = append(rows, []string{strconv.FormatInt(ev.Seq, 10), ev.At.Local().Format(time.DateTime), ev.Actor, orDash(ev.EnvName), what(ev)})
+	}
+	c.table([]string{"NUMBER", "TIME", "WHO", "ENVIRONMENT", "WHAT"}, rows)
+	return nil
+}
+
+func (c *call) confirmSweep() error {
+	c.confirmFlag()
+	if _, err := c.parse(0, 0); err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	if err := c.confirm("Let the halted sweep remove everything it reported as left over?"); err != nil {
+		return err
+	}
+	report, err := cl.ConfirmSweep(c.ctx, nobody)
+	if err != nil {
+		return err
+	}
+	if c.json {
+		c.printJSON(report)
+		return nil
+	}
+	for _, name := range report.Removed {
+		c.say("Removed %s", name)
+	}
+	c.say("%d of %d leftovers are removed.", len(report.Removed), max(len(report.Orphans), len(report.Removed)))
+	return nil
+}
+
+func (c *call) verifyBaseline() error {
+	if _, err := c.parse(0, 0); err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	return c.done(cl.VerifyBaseline(c.ctx, nobody), "The check of the newest main has started. Follow it with bento events %s.", core.MainEnvName)
+}
+
+func (c *call) jobReport() error {
+	file := c.flags.String("output", "", "write it to this `file` instead of standard output")
+	args, err := c.parse(2, 2)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	name, content, err := cl.JobReport(c.ctx, nobody, args[0], args[1])
+	if err != nil {
+		return err
+	}
+	if *file != "" {
+		if err := writeReport(c.local(*file), content); err != nil {
+			return err
+		}
+		return c.done(nil, "Wrote %s (%d bytes) to %s.", name, len(content), *file)
+	}
+	if c.json {
+		c.printJSON(map[string]string{"name": name, "content": string(content)})
+		return nil
+	}
+	text := string(content)
+	if c.Terminal { // a program under test wrote it
+		text = clean(text)
+	}
+	fmt.Fprint(c.Out, text)
+	return nil
+}

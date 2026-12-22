@@ -36,6 +36,17 @@ var (
 	Gate   = missing("gate")
 )
 
+// Local mode is set by package main too. Local receives everything after "bento
+// local"; LocalMCP is the body of bento mcp --local.
+var (
+	Local = func(context.Context, *App, []string) error {
+		return core.Errorf(core.ReasonInternal, "this build of bento has no local mode")
+	}
+	LocalMCP = func(context.Context, *App) error {
+		return core.Errorf(core.ReasonInternal, "this build of bento has no local mode")
+	}
+)
+
 func missing(name string) func(context.Context, []string) error {
 	return func(context.Context, []string) error {
 		return core.Errorf(core.ReasonInternal, "this build of bento has no %s command", name)
@@ -79,6 +90,26 @@ type App struct {
 	OpenBrowser func(ctx context.Context, url string) error
 	Docker      runner.Docker
 	Lookup      func(ctx context.Context, host string) ([]string, error)
+
+	ops core.Operations // replaces the login, see With
+}
+
+// With returns an App whose commands work on ops instead of the server the
+// person is signed in to.
+func (a *App) With(ops core.Operations) *App {
+	b := *a
+	b.ops = ops
+	return &b
+}
+
+// Command runs one command line, such as "wait", "shop" or "logs", "shop", "api",
+// and prints its result or its error. The error it returns carries only the exit
+// code. Together with With it gives other modes the ordinary commands.
+func (a *App) Command(ctx context.Context, args ...string) error {
+	if code := a.Run(ctx, args); code != 0 {
+		return exitError(code)
+	}
+	return nil
 }
 
 // path places an absolute path of the server below Root.
@@ -139,7 +170,12 @@ func commands() []command {
 		{"extend", "<environment> <duration>", "Move the expiry, for example by 24h", (*call).extend},
 		{"job run", "<environment> <job>", "Run a job, such as the end-to-end tests", (*call).jobRun},
 		{"job ls", "<environment>", "List job runs", (*call).jobList},
+		{"job report", "<environment> <run>", "Print the report a job run left behind", (*call).jobReport},
+		{"events", "[environment]", "Print state changes as they happen", (*call).events},
+		{"owners", "<environment> [owner...]", "Show who owns an environment, or name its owners", (*call).owners},
 		{"catalog", "", "List components and dependencies", (*call).catalog},
+
+		{"local", "<command>", "Run an environment on this machine; bento local help lists its commands", (*call).localMode},
 
 		{"host ls", "", "List hosts with their memory", (*call).hostList},
 		{"host drain", "<host>", "Stop placing environments on a host", (*call).hostDrain},
@@ -153,6 +189,9 @@ func commands() []command {
 		{"egress ls", "", "List outbound calls that were refused", (*call).egressList},
 		{"egress allow", "<component|*> <host[:port]>", "Allow a component to call a host", (*call).egressAllow},
 		{"egress revoke", "<component|*> <host[:port]>", "Take that back", (*call).egressRevoke},
+		{"audit", "", "Print who did what, newest first", (*call).audit},
+		{"sweep confirm", "", "Let a halted sweep remove many leftovers at once", (*call).confirmSweep},
+		{"baseline verify", "", "Check the newest main now instead of tonight", (*call).verifyBaseline},
 
 		{"login", "[server]", "Sign in through the browser", (*call).login},
 		{"logout", "", "Forget the login on this machine", (*call).logout},
@@ -227,6 +266,11 @@ func find(args []string) (command, []string, bool) {
 		}
 	}
 	return command{}, nil, false
+}
+
+func (c *call) localMode() error {
+	c.json = slices.Contains(c.args, "--json") // for the error, if there is one
+	return Local(c.ctx, c.App, c.args)
 }
 
 func (a *App) finish(ctx context.Context, err error, asJSON bool) int {

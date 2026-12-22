@@ -1,0 +1,6 @@
+kind: service
+image: registry.shop.example/platform/frontend
+build: Dockerfile
+config:
+  API_URL: "{{ expose.app.url }}/api"
+health: { http: /healthz, port: 8080 }

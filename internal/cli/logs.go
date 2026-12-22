@@ -62,12 +62,16 @@ func (c *call) logs() error {
 		c.printJSON(page)
 		return nil
 	}
-	if page.Truncated {
+	if page.Truncated && !c.json {
 		c.warn("older lines are left out; use --since, --until or --tail")
 	}
 	for {
 		for _, l := range page.Lines {
-			c.printLine(l)
+			if c.json {
+				c.printJSONLine(l)
+			} else {
+				c.printLine(l)
+			}
 			req.Since = l.At.Add(time.Nanosecond)
 		}
 		if !*follow {
@@ -150,7 +154,7 @@ func (c *call) jobRun() error {
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(*report, content, 0o644); err != nil {
+		if err := writeReport(c.local(*report), content); err != nil {
 			return err
 		}
 	}
@@ -169,6 +173,8 @@ func (c *call) jobRun() error {
 	}
 	return nil
 }
+
+func writeReport(path string, content []byte) error { return os.WriteFile(path, content, 0o644) }
 
 func took(run core.JobRun) string {
 	out := ""

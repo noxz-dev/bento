@@ -28,15 +28,13 @@ import (
 )
 
 // docker answers the questions of runner.Check for a new server with Docker 28.
-type docker struct{ version, pools string }
+type docker struct{ version string }
 
 func (d docker) Run(_ context.Context, c runner.Command) error {
 	line, out := strings.Join(c.Args, " "), ""
 	switch {
 	case strings.HasPrefix(line, "version"):
 		out = d.version
-	case strings.Contains(line, "DefaultAddressPools"):
-		out = d.pools
 	case strings.HasPrefix(line, "ps"):
 		out = "a\nb\nc"
 	}
@@ -45,8 +43,6 @@ func (d docker) Run(_ context.Context, c runner.Command) error {
 	}
 	return nil
 }
-
-const largePools = `[{"Base":"10.201.0.0/16","Size":24}]`
 
 func write(t *testing.T, path, content string) {
 	t.Helper()
@@ -88,7 +84,7 @@ func (f *fixture) server(change func(*config.Config)) *config.Config {
 		write(f.t, etc+"/"+name, "token\n")
 	}
 	f.certificate(cfg.Certificate, time.Now().Add(90*24*time.Hour), "*.envs.test")
-	f.app.Docker = docker{"28.1.0", largePools}
+	f.app.Docker = docker{"28.1.0"}
 	return cfg
 }
 
@@ -117,7 +113,7 @@ func (f *fixture) ran(prefix string) bool {
 
 func TestInstall(t *testing.T) {
 	f := setup(t)
-	f.server(nil)
+	f.server(func(c *config.Config) { c.NetworkPool = "10.90.0.0/16" })
 	out := f.run(0, "install", "--yes", "--binary", "/usr/local/bin/bento")
 	contains(t, out+f.err.String(), "https://bento.envs.test/auth/admin?token=")
 
@@ -140,7 +136,7 @@ func TestInstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rc.Server != "https://bento.envs.test" || !rc.Platform || rc.Host == "" {
+	if rc.Server != "https://bento.envs.test" || !rc.Platform || rc.Host == "" || rc.NetworkPool != "10.90.0.0/16" {
 		t.Errorf("%+v", rc)
 	}
 	token := read(t, f.app.path(rc.TokenFile))
@@ -187,7 +183,6 @@ func TestInstallChangesDockerOnlyAfterItsOwnConfirmation(t *testing.T) {
 	const old = `{"log-driver":"local"}`
 	f := setup(t)
 	f.server(nil)
-	f.app.Docker = docker{"28.1.0", "null"}
 	daemon := f.app.path(daemonFile)
 	write(t, daemon, old)
 
@@ -197,22 +192,22 @@ func TestInstallChangesDockerOnlyAfterItsOwnConfirmation(t *testing.T) {
 			t.Errorf("%s: daemon.json %s, commands %v", when, read(t, daemon), f.commands)
 		}
 	}
-	contains(t, f.run(0, "install", "--dry-run"), "default-address-pools", "3 containers", "Nothing was changed")
+	contains(t, f.run(0, "install", "--userns-remap", "--dry-run"), "userns-remap", "3 containers", "Nothing was changed")
 	untouched("dry run")
-	f.run(1, "install", "--yes")
+	f.run(1, "install", "--userns-remap", "--yes")
 	contains(t, f.err.String(), "--change-docker")
 	untouched("--yes alone")
 	f.app.Interactive, f.app.In = true, strings.NewReader("n\n")
-	f.run(1, "install", "--yes")
+	f.run(1, "install", "--userns-remap", "--yes")
 	untouched("answered no")
 
 	f.app.In = strings.NewReader("y\ny\n")
-	f.run(0, "install")
+	f.run(0, "install", "--userns-remap")
 	var got map[string]any
 	if err := json.Unmarshal([]byte(read(t, daemon)), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got["log-driver"] != "local" || got["default-address-pools"] == nil || got["bip"] != "172.17.0.1/16" || got["userns-remap"] != nil {
+	if got["log-driver"] != "local" || got["userns-remap"] != "default" {
 		t.Errorf("%v", got)
 	}
 	if read(t, daemon+".before-bento") != old || !f.ran("systemctl restart docker") {
@@ -243,7 +238,7 @@ func TestDoctorNamesAFixForEachFailure(t *testing.T) {
 		c.ControlHost, c.Listen = "127.0.0.1", "127.0.0.1:1"
 	})
 	f.certificate(cfg.Certificate, time.Now().Add(-time.Hour), "*.envs.test", "127.0.0.1")
-	f.app.Docker = docker{"27.0.0", "null"}
+	f.app.Docker = docker{"27.0.0"}
 	f.app.Lookup = func(context.Context, string) ([]string, error) { return nil, os.ErrNotExist }
 
 	var checks []check
@@ -354,10 +349,24 @@ func TestRunnerJoinWritesTheConfigItsUnitReads(t *testing.T) {
 	f.app.In = strings.NewReader("bento_join\n")
 	f.run(0, "runner", "join", control.URL, "--insecure-http", "--host", "second", "--registry", "registry.test/platform")
 	rc, err := LoadRunnerConfig(f.app.path(DefaultRunnerConfig))
-	if err != nil || rc.Host != core.HostID("second") || rc.Server != control.URL {
+	if err != nil || rc.Host != core.HostID("second") || rc.Server != control.URL || rc.NetworkPool != "10.231.0.0/16" {
 		t.Fatalf("%+v, %v", rc, err)
 	}
 	if info, err := os.Stat(f.app.path(rc.TokenFile)); err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("token file: %v, %v", info, err)
 	}
+
+	// On a developer's machine nothing outside the named directories is touched.
+	f.app.GOOS, f.app.In = "darwin", strings.NewReader("bento_join\n")
+	out := f.run(0, "runner", "join", control.URL, "--insecure-http", "--registry", "localhost:5000", "--registry-insecure", "--platform",
+		"--network-pool", "10.90.0.0/16", "--data-dir", "runner", "--config", "runner.yaml")
+	contains(t, out, "bento runner --config")
+	rc, err = LoadRunnerConfig(filepath.Join(f.app.Dir, "runner.yaml"))
+	if err != nil || !rc.Platform || !rc.Insecure || !rc.Registry.Insecure || rc.NetworkPool != "10.90.0.0/16" || rc.TokenFile != filepath.Join(f.app.Dir, "runner", "token") {
+		t.Fatalf("%+v, %v", rc, err)
+	}
+	if read(t, rc.TokenFile) != "bento_host_x\n" {
+		t.Error("the token is not in the data directory")
+	}
+	f.run(2, "runner", "join", control.URL, "--registry", "r.test", "--network-pool", "10.0.0.0/28")
 }

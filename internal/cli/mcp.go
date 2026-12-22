@@ -18,8 +18,12 @@ const (
 // mcp offers the tools under an identity of its own: an agent for which the
 // person who is signed in is responsible. The agent never gets the person's token.
 func (c *call) mcp() error {
+	local := c.flags.Bool("local", false, "work on the environments of this machine instead of the server")
 	if _, err := c.parse(0, 0); err != nil {
 		return err
+	}
+	if *local {
+		return LocalMCP(c.ctx, c.App)
 	}
 	server, token, err := c.connection()
 	if err != nil {
@@ -41,7 +45,7 @@ func (c *call) mcp() error {
 	default:
 		return core.Errorf(core.ReasonForbidden, "a token of kind %q cannot run the agent tools", me.Identity.Kind)
 	}
-	return mcp.Run(c.ctx, client.New(server, token), Version)
+	return mcp.Run(c.ctx, client.New(server, token), Version, c.In, c.Out)
 }
 
 // agentToken keeps a short-lived token of a stable agent identity, so the agent

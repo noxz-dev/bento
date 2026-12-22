@@ -1,0 +1,5 @@
+# Two repositories, one feature: the api stores a new column that only the new
+# migration creates. Each half alone does not work.
+branch: feature/gift-wrap
+title: Offer gift wrapping
+author: ada

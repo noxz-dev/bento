@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -18,13 +19,14 @@ import (
 	"bento/internal/api"
 	"bento/internal/api/wire"
 	"bento/internal/core"
+	"bento/internal/urls"
 )
 
 const maxAnswer = 32 << 20
 
 type Client struct {
 	base  string
-	token func(ctx context.Context) (string, error)
+	token func(ctx context.Context) (string, error) // nil for none
 	http  *http.Client
 }
 
@@ -34,9 +36,20 @@ var _ core.Operations = (*Client)(nil)
 // token is asked before each request, so a short-lived one can be renewed.
 func New(server string, token func(ctx context.Context) (string, error)) *Client {
 	return &Client{base: strings.TrimSuffix(server, "/") + api.Base, token: token, http: &http.Client{
+		Transport: urls.Transport,
 		// Nothing in the API redirects. Following one could carry a token elsewhere.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
+}
+
+// NewUnix returns a client for a server that listens on a Unix socket and gives
+// every request the same identity (api.Deps.Fixed). It sends no token.
+func NewUnix(socket string) *Client {
+	return &Client{base: "http://bento" + api.Base, http: &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}}}
 }
 
 // Static is a token that does not change.
@@ -64,11 +77,13 @@ func (c *Client) send(ctx context.Context, method, path string, q url.Values, bo
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	token, err := c.token(ctx)
-	if err != nil {
-		return nil, err
+	if c.token != nil {
+		token, err := c.token(ctx)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
 	res, err := c.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {

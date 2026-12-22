@@ -1,0 +1,17 @@
+kind: service
+image: registry.shop.example/platform/api
+build: Dockerfile
+compose:
+  environment:
+    LOG_LEVEL: info
+needs:
+  postgres: { databases: [app] }
+  rabbitmq: {}
+  services: [worker]
+  shared: [auth]
+config:
+  DATABASE_URL: "{{ postgres.app.url }}"
+  AMQP_URL: "{{ rabbitmq.url }}"
+  AUTH_URL: "{{ shared.auth.url }}"
+  WORKER_URL: "http://{{ services.worker.host }}:8080"
+health: { http: /healthz, port: 8080, timeout: 60s }

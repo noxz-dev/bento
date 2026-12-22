@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 
@@ -29,6 +30,10 @@ const (
 type Deps struct {
 	Ops  core.Operations
 	Auth core.Authenticator // identifies API callers and serves /auth/
+	// Fixed takes the place of Auth: every request has this identity, without a
+	// token and without the CSRF header. The permissions of a Unix socket are the
+	// only protection then, so a request that came in any other way is refused.
+	Fixed *core.Identity
 	// Quota is what GET /me shows. nil shows none.
 	Quota func(core.IdentityKind) config.Quota
 	// Webhook handles POST /webhooks/git. It may only trigger a poll.
@@ -71,8 +76,12 @@ func New(d Deps) http.Handler {
 	mux.HandleFunc(Base+"/", func(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, core.Errorf(core.ReasonNotFound, "the API has no %s %s", r.Method, r.URL.Path))
 	})
+	var signIn http.Handler
+	if d.Fixed == nil {
+		signIn = d.Auth.Routes()
+	}
 	for path, h := range map[string]http.Handler{
-		"/auth/": d.Auth.Routes(), "/mcp": d.MCP, "/runner/v1/": d.Runner,
+		"/auth/": signIn, "/mcp": d.MCP, "/runner/v1/": d.Runner,
 		"/healthz": d.Health, "/readyz": d.Ready, "/metrics": d.Metrics, "/": d.Static,
 	} {
 		if h != nil {
@@ -171,6 +180,12 @@ func (s *server) handleRaw(mux *http.ServeMux, pattern string, a access, h func(
 }
 
 func (s *server) authenticate(r *http.Request) (core.Identity, error) {
+	if s.Fixed != nil {
+		if at, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); !ok || at.Network() != "unix" {
+			return core.Identity{}, core.Errorf(core.ReasonForbidden, "this API is open on its Unix socket only")
+		}
+		return *s.Fixed, nil
+	}
 	id, ok, err := s.Auth.Authenticate(r)
 	if err != nil {
 		return id, err

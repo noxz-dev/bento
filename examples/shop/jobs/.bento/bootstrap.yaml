@@ -1,0 +1,11 @@
+kind: job
+image: registry.shop.example/platform/jobs
+build: Dockerfile
+stage: bootstrap
+timeout: 2m
+compose:
+  command: [bootstrap]
+needs:
+  postgres: { databases: [app] }
+config:
+  DATABASE_URL: "{{ postgres.app.url }}"

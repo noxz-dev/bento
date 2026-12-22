@@ -24,6 +24,7 @@ import (
 	"bento/internal/auth"
 	"bento/internal/client"
 	"bento/internal/core"
+	"bento/internal/urls"
 )
 
 // credentials is the file a login leaves in the person's settings directory.
@@ -122,7 +123,10 @@ func (c *call) connection() (string, func(context.Context) (string, error), erro
 	}, nil
 }
 
-func (c *call) client() (*client.Client, error) {
+func (c *call) client() (core.Operations, error) {
+	if c.ops != nil {
+		return c.ops, nil
+	}
 	server, token, err := c.connection()
 	if err != nil {
 		return nil, err
@@ -235,7 +239,7 @@ func postJSON(ctx context.Context, target string, in, out any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	res, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	res, err := (&http.Client{Timeout: 30 * time.Second, Transport: urls.Transport}).Do(req)
 	if err != nil {
 		return fmt.Errorf("the server does not answer: %w", err)
 	}
@@ -269,8 +273,7 @@ func (c *call) logout() error {
 	if err := c.saveCredentials(creds); err != nil {
 		return err
 	}
-	c.say("Signed out of %s.", orDash(server))
-	return nil
+	return c.done(nil, "Signed out of %s.", orDash(server))
 }
 
 func openBrowser(ctx context.Context, target string) error {

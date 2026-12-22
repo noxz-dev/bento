@@ -1,0 +1,4 @@
+# The worker ends as soon as it starts, so the environment never becomes ready.
+branch: feature/crashing-worker
+title: Ask the payment provider
+author: cleo

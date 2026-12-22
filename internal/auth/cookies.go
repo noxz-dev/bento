@@ -83,8 +83,9 @@ func StripCredentials(h http.Header) {
 }
 
 // StripSetCookies stops an environment from writing Bento's cookies and makes its
-// own cookies valid for its hostname only, so no other environment receives them.
-func StripSetCookies(h http.Header, baseDomain string) {
+// own cookies valid for its hostname only. With a wider domain, such as the base
+// domain or the one above it, every environment and Bento would receive them.
+func StripSetCookies(h http.Header) {
 	lines := h["Set-Cookie"]
 	if len(lines) == 0 {
 		return
@@ -95,7 +96,7 @@ func StripSetCookies(h http.Header, baseDomain string) {
 		if err == nil && isBentoCookie(c.Name) || err != nil && strings.Contains(line, "bento_") {
 			continue
 		}
-		if err == nil && strings.EqualFold(strings.TrimPrefix(c.Domain, "."), baseDomain) {
+		if err != nil || c.Domain != "" {
 			var kept []string
 			for i, part := range strings.Split(line, ";") {
 				name, _, _ := strings.Cut(strings.TrimSpace(part), "=")

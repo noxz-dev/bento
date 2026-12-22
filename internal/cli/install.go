@@ -19,6 +19,7 @@ import (
 	"bento/internal/core"
 	"bento/internal/runner"
 	"bento/internal/secret"
+	"bento/internal/urls"
 )
 
 const (
@@ -150,18 +151,24 @@ func (c *call) install() error {
 	}
 
 	var cfg *config.Config
+	var pool string
 	if control {
 		var err error
 		if cfg, err = config.Load(*configPath); err != nil {
 			return err
 		}
-	} else if _, err := LoadRunnerConfig(*runnerPath); err != nil {
-		return err
+		pool = cfg.NetworkPool
+	} else {
+		rc, err := LoadRunnerConfig(*runnerPath)
+		if err != nil {
+			return err
+		}
+		pool = rc.NetworkPool
 	}
 	var daemon *daemonChange
 	if run {
 		var err error
-		if daemon, err = c.checkDocker(*userns); err != nil {
+		if daemon, err = c.checkDocker(pool, *userns); err != nil {
 			return err
 		}
 	}
@@ -229,7 +236,7 @@ func (c *call) install() error {
 	}
 	c.say("\nDone.")
 	if control {
-		c.say("The dashboard is at %s", auth.PublicURL(cfg))
+		c.say("The dashboard is at %s", urls.Control(cfg))
 		if cfg.Auth.Kind == "admin-link" {
 			return c.printAdminLink(cfg)
 		}
@@ -350,8 +357,9 @@ func (c *call) runnerSteps(cfg *config.Config, runnerPath, binary string) []step
 				if err != nil {
 					rc = RunnerConfig{Host: hostID(), TokenFile: tokenFile, DataDir: runnerDataDir}
 				}
-				rc.Server, rc.Insecure = auth.PublicURL(cfg), cfg.InsecureTLS
+				rc.Server, rc.Insecure = urls.Control(cfg), cfg.InsecureTLS
 				rc.Platform, rc.Prefix, rc.Registry, rc.SandboxRuntime = true, cfg.Prefix, cfg.Registry, cfg.SandboxRuntime
+				rc.NetworkPool = cfg.NetworkPool
 				rc.AlertWebhook, rc.AlertFile = cfg.Alerts.Webhook, cfg.Alerts.WebhookFile
 				if _, err := os.Stat(c.path(rc.TokenFile)); errors.Is(err, fs.ErrNotExist) {
 					token, err := auth.CreateLocalRunner(cfg, rc.Host, rand.Reader)
@@ -380,9 +388,9 @@ type daemonChange struct {
 
 // checkDocker fails on what only a person can fix, and returns the settings that
 // bento install can change, or nil.
-func (c *call) checkDocker(userns bool) (*daemonChange, error) {
+func (c *call) checkDocker(networkPool string, userns bool) (*daemonChange, error) {
 	add := map[string]any{} // settings to change
-	for _, r := range runner.Check(c.ctx, c.Docker, runner.CheckOptions{}) {
+	for _, r := range runner.Check(c.ctx, c.Docker, runner.CheckOptions{NetworkPool: networkPool}) {
 		switch {
 		case r.OK:
 		case r.Required:
@@ -409,19 +417,7 @@ func (c *call) checkDocker(userns bool) (*daemonChange, error) {
 		}
 	}
 	after := maps.Clone(current)
-	if have, ok := current["default-address-pools"].([]any); ok && add["default-address-pools"] != nil {
-		// Networks of other people may live in the pools that are there.
-		raw, _ := json.Marshal(add["default-address-pools"])
-		var more []any
-		_ = json.Unmarshal(raw, &more)
-		add["default-address-pools"] = slices.Concat(have, more)
-	}
 	maps.Copy(after, add)
-	if _, ok := after["bip"]; !ok && add["default-address-pools"] != nil {
-		// Docker takes the address of docker0 from the pools as well. The shared
-		// servers are published on its usual one.
-		after["bip"] = "172.17.0.1/16"
-	}
 	change := &daemonChange{before: pretty(current), after: pretty(after)}
 	var out bytes.Buffer
 	if err := c.Docker.Run(c.ctx, runner.Command{Args: []string{"ps", "--quiet"}, Stdout: &out}); err == nil {

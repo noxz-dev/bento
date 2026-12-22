@@ -83,7 +83,7 @@ func New(d Deps) *Proxy {
 		},
 		FlushInterval: -1, // server-sent events and streamed answers arrive as they are written
 		ModifyResponse: func(res *http.Response) error {
-			auth.StripSetCookies(res.Header, p.Config.BaseDomain)
+			auth.StripSetCookies(res.Header)
 			p.count(res.Request.Context().Value(targetKey{}).(target).env.Name, res.StatusCode)
 			return nil
 		},
@@ -214,7 +214,7 @@ func (p *Proxy) environment(w http.ResponseWriter, r *http.Request, expose, name
 		}
 	}
 	if !s.forwards() {
-		p.status(w, r, s, rt)
+		p.status(w, r, s)
 		return
 	}
 	p.touch(s.env.ID)
@@ -306,7 +306,7 @@ func (p *Proxy) unreachable(w http.ResponseWriter, r *http.Request, err error) {
 		p.silent(w, r, s, t.route, err)
 		return
 	}
-	p.status(w, r, s, t.route)
+	p.status(w, r, s)
 }
 
 func (p *Proxy) refuse(w http.ResponseWriter, r *http.Request, err error) {

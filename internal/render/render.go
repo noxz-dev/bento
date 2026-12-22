@@ -18,6 +18,7 @@ import (
 	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/gate"
+	"bento/internal/urls"
 )
 
 const (
@@ -573,7 +574,7 @@ func (r *renderer) lookup(name string, d core.Descriptor, key string) (core.Valu
 	case "services":
 		return plain(strings.TrimSuffix(rest, ".host"))
 	case "expose":
-		return plain(publicURL(r.cfg, strings.TrimSuffix(rest, ".url"), r.in.Env.Name))
+		return plain(urls.Environment(r.cfg, strings.TrimSuffix(rest, ".url"), r.in.Env.Name))
 	default:
 		if err := catalog.CheckDependencyKey(d, key); err != nil {
 			return core.Value{}, invalid(name, "%v", err)
@@ -599,20 +600,6 @@ func httpURL(host string, port int) string {
 		return "http://" + host
 	}
 	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
-}
-
-// publicURL is the address of an exposed component, with the port a development
-// setup may listen on.
-func publicURL(cfg *config.Config, expose, env string) string {
-	scheme, standard := "https", "443"
-	if cfg.InsecureTLS {
-		scheme, standard = "http", "80"
-	}
-	host := core.Hostname(expose, env, cfg.BaseDomain)
-	if _, port, err := net.SplitHostPort(cfg.Listen); err == nil && port != "" && port != "0" && port != standard {
-		host = net.JoinHostPort(host, port)
-	}
-	return scheme + "://" + host
 }
 
 // size is the memory of everything that runs at once: services, servers and

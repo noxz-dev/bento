@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 
 	"bento/internal/config"
 	"bento/internal/core"
+	"bento/internal/urls"
 )
 
 const adminLinkTTL = 24 * time.Hour
@@ -44,7 +44,7 @@ func CreateAdminLink(cfg *config.Config, rand io.Reader) (string, error) {
 	if err := leaveForService(adminLinkPath(cfg), raw); err != nil {
 		return "", core.Wrap(core.ReasonInternal, err, "write the admin link to %s", cfg.DataDir)
 	}
-	return PublicURL(cfg) + "/auth/admin?token=" + secret, nil
+	return urls.Control(cfg) + "/auth/admin?token=" + secret, nil
 }
 
 // leaveForService writes a file into the data directory for the control service.
@@ -124,15 +124,4 @@ func (a *adminLink) consume(token string) (bool, error) {
 		return false, core.Wrap(core.ReasonInternal, err, "use up the admin link")
 	}
 	return true, nil
-}
-
-// PublicURL is the address of the control hostname as other machines use it.
-func PublicURL(cfg *config.Config) string {
-	s := SitesOf(cfg)
-	host := s.Control
-	_, port, err := net.SplitHostPort(cfg.Listen)
-	if err == nil && port != "" && port != map[string]string{"https": "443", "http": "80"}[s.Scheme] {
-		host = net.JoinHostPort(host, port)
-	}
-	return s.Scheme + "://" + host
 }

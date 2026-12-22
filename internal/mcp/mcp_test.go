@@ -3,6 +3,7 @@ package mcp_test
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -19,14 +20,14 @@ import (
 	"bento/internal/mcp"
 )
 
-func connect(t *testing.T, ops core.Operations) *sdk.ClientSession {
+func connect(t *testing.T, ops core.Operations, options ...mcp.Option) *sdk.ClientSession {
 	t.Helper()
 	server, client := sdk.NewInMemoryTransports()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = mcp.Serve(ctx, ops, "test", server)
+		_ = mcp.Serve(ctx, ops, "test", server, options...)
 	}()
 	session, err := sdk.NewClient(&sdk.Implementation{Name: "agent"}, nil).Connect(t.Context(), client, nil)
 	if err != nil {
@@ -84,6 +85,26 @@ func TestTools(t *testing.T) {
 		if got := strings.Join(c.got, " "); got != c.want {
 			t.Errorf("%s: %s", c.what, got)
 		}
+	}
+}
+
+func TestToolsCanBeLeftOut(t *testing.T) {
+	list, err := connect(t, apitest.New(), mcp.Without("extend_environment")).ListTools(t.Context(), nil)
+	if err != nil || len(list.Tools) != 9 || slices.ContainsFunc(list.Tools, func(x *sdk.Tool) bool { return x.Name == "extend_environment" }) {
+		t.Errorf("%d tools, %v", len(list.Tools), err)
+	}
+}
+
+func TestInterruptionEndsAWaitingServer(t *testing.T) {
+	in, _ := io.Pipe() // an agent that says nothing and does not go away
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error)
+	go func() { done <- mcp.Run(ctx, apitest.New(), "test", in, io.Discard) }()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("still running")
 	}
 }
 

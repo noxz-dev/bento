@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -31,30 +32,45 @@ type server struct {
 	identity core.Identity
 }
 
-func newServer(ops core.Operations, id core.Identity, version string) *sdk.Server {
+// Option changes what a server offers.
+type Option func(*sdk.Server)
+
+// Without leaves tools out, by name.
+func Without(tools ...string) Option {
+	return func(srv *sdk.Server) { srv.RemoveTools(tools...) }
+}
+
+func newServer(ops core.Operations, id core.Identity, version string, options []Option) *sdk.Server {
 	s := &server{ops: ops, identity: id}
 	srv := sdk.NewServer(&sdk.Implementation{Name: "bento", Title: "Bento environments", Version: version}, &sdk.ServerOptions{Instructions: instructions, Capabilities: &sdk.ServerCapabilities{}})
 	s.addTools(srv)
+	for _, o := range options {
+		o(srv)
+	}
 	return srv
 }
 
-// Run serves one agent on stdin and stdout until ctx ends or the input closes.
+// Run serves one agent on standard input and output until ctx ends or the input closes.
 // ops decides who the agent is; for bento mcp that is a client with an agent token.
-func Run(ctx context.Context, ops core.Operations, version string) error {
-	return Serve(ctx, ops, version, &sdk.StdioTransport{})
+func Run(ctx context.Context, ops core.Operations, version string, in io.Reader, out io.Writer, options ...Option) error {
+	return Serve(ctx, ops, version, &sdk.IOTransport{Reader: io.NopCloser(in), Writer: output{out}}, options...)
 }
 
+type output struct{ io.Writer }
+
+func (output) Close() error { return nil }
+
 // Serve is Run on another transport.
-func Serve(ctx context.Context, ops core.Operations, version string, t sdk.Transport) error {
-	return newServer(ops, core.Identity{Kind: core.IdentityAgent}, version).Run(ctx, t)
+func Serve(ctx context.Context, ops core.Operations, version string, t sdk.Transport, options ...Option) error {
+	return newServer(ops, core.Identity{Kind: core.IdentityAgent}, version, options).Run(ctx, t)
 }
 
 const identityKey = "bento.identity"
 
 // Handler serves /mcp. Every request needs the agent's own bearer token; a session
 // cookie is not accepted, so no web page can use the tools through a browser.
-func Handler(ops core.Operations, auth core.Authenticator, version string) http.Handler {
-	srv := newServer(ops, core.Identity{}, version)
+func Handler(ops core.Operations, auth core.Authenticator, version string, options ...Option) http.Handler {
+	srv := newServer(ops, core.Identity{}, version, options)
 	streams := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return srv }, &sdk.StreamableHTTPOptions{
 		Stateless: true, // a restart of the control service disturbs no agent
 		// The check compares the Host header for servers without authentication.

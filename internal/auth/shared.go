@@ -6,11 +6,8 @@ import (
 	"io"
 	"maps"
 	"mime"
-	"net"
 	"net/http"
 	"net/url"
-	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -65,27 +62,9 @@ func newShared(s *Service, o Options) *shared {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	m := &shared{Service: s, central: o.Central, address: o.SharedURL, http: &client, known: map[[32]byte]knownIdentity{}}
 	if m.address == nil {
-		m.address = m.publishedAddress
+		m.address = SharedAddress(s.cfg)
 	}
 	return m
-}
-
-func (m *shared) publishedAddress(name string, d core.Descriptor) string {
-	if d.Shared.URL != "" {
-		return d.Shared.URL
-	}
-	host := m.cfg.Shared.Bind
-	if host == "" {
-		host = "172.17.0.1"
-		if runtime.GOOS == "darwin" {
-			host = "127.0.0.1"
-		}
-	}
-	port := d.Shared.Port
-	if p := m.cfg.Shared.Ports[name][port]; p != 0 {
-		port = p
-	}
-	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 func (m *shared) descriptor() (core.Descriptor, error) {

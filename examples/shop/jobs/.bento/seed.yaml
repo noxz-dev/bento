@@ -1,0 +1,9 @@
+kind: job
+image: registry.shop.example/platform/jobs
+build: Dockerfile
+stage: seed
+timeout: 2m
+compose:
+  command: [seed]
+config:
+  SEED: "{{ seed }}"

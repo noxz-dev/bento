@@ -20,11 +20,12 @@ import (
 	"strings"
 	"time"
 
-	"bento/internal/auth"
 	"bento/internal/catalog"
+	"bento/internal/client"
 	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/runner"
+	"bento/internal/urls"
 )
 
 const (
@@ -63,7 +64,7 @@ func (c *call) doctor() error {
 	if err == nil {
 		checks = c.checkServer(c.local(*configPath))
 	} else if rc, rerr := LoadRunnerConfig(c.path(DefaultRunnerConfig)); rerr == nil {
-		checks = append(c.checkHost(), c.checkControl(rc.Server))
+		checks = append(c.checkHost(rc.NetworkPool), c.checkControl(rc.Server))
 	} else if *configPath != c.path(config.DefaultPath) {
 		return err
 	} else {
@@ -93,19 +94,19 @@ func (c *call) checkServer(path string) []check {
 		return []check{failed("config", err.Error(), "Correct the named setting in "+path+".")}
 	}
 	checks := []check{passed("config", "%s is valid.", path)}
-	checks = append(checks, c.checkHost()...)
+	checks = append(checks, c.checkHost(cfg.NetworkPool)...)
 	checks = append(checks, c.checkDNS(cfg)...)
 	if !cfg.InsecureTLS {
 		checks = append(checks, checkCertificate(cfg))
 	}
 	checks = append(checks, c.checkGit(cfg), c.checkRegistry(cfg))
 	checks = append(checks, c.checkShared(cfg)...)
-	return append(checks, c.checkControl(auth.PublicURL(cfg)))
+	return append(checks, c.checkControl(urls.Control(cfg)))
 }
 
-func (c *call) checkHost() []check {
+func (c *call) checkHost(networkPool string) []check {
 	var out []check
-	for _, r := range runner.Check(c.ctx, c.Docker, runner.CheckOptions{}) {
+	for _, r := range runner.Check(c.ctx, c.Docker, runner.CheckOptions{NetworkPool: networkPool}) {
 		k := check{Name: r.Name, Result: checkOK, Message: r.Message}
 		if !r.OK {
 			k.Result, k.Fix = checkWarn, r.Fix
@@ -120,7 +121,11 @@ func (c *call) checkHost() []check {
 
 func (c *call) checkDNS(cfg *config.Config) []check {
 	var out []check
-	for name, host := range map[string]string{"dns-dashboard": cfg.ControlHost, "dns-environments": "app-bento-doctor." + cfg.BaseDomain} {
+	for name, host := range map[string]string{"dns-dashboard": urls.ControlHostname(cfg), "dns-environments": "app-bento-doctor." + cfg.BaseDomain} {
+		if strings.HasSuffix(host, ".localhost") {
+			out = append(out, passed(name, "%s is this machine for every browser.", host))
+			continue
+		}
 		ctx, cancel := context.WithTimeout(c.ctx, checkTimeout)
 		addrs, err := c.Lookup(ctx, host)
 		cancel()
@@ -148,9 +153,9 @@ func checkCertificate(cfg *config.Config) check {
 	if err != nil {
 		return failed(name, err.Error(), "Replace "+cfg.Certificate.Cert+".")
 	}
-	for _, host := range []string{"app-example." + cfg.BaseDomain, cfg.ControlHost} {
+	for _, host := range []string{"app-example." + cfg.BaseDomain, urls.ControlHostname(cfg)} {
 		if leaf.VerifyHostname(host) != nil {
-			return failed(name, "The certificate is not valid for "+host+".", "Request one for *."+cfg.BaseDomain+" and "+cfg.ControlHost+".")
+			return failed(name, "The certificate is not valid for "+host+".", "Request one for *."+cfg.BaseDomain+" and "+urls.ControlHostname(cfg)+".")
 		}
 	}
 	left := time.Until(leaf.NotAfter)
@@ -163,7 +168,7 @@ func checkCertificate(cfg *config.Config) check {
 	return passed(name, "Valid for *.%s until %s.", cfg.BaseDomain, leaf.NotAfter.Format(time.DateOnly))
 }
 
-var doctorClient = &http.Client{Timeout: checkTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+var doctorClient = &http.Client{Timeout: checkTimeout, Transport: urls.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func (c *call) fetch(target, authorization string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, target, nil)
@@ -322,12 +327,10 @@ func (c *call) checkClient() []check {
 	out := []check{control}
 	if _, err := token(c.ctx); err != nil {
 		out = append(out, failed("login", errMessage(err), "Run bento login."))
-	} else if cl, err := c.client(); err == nil {
-		if me, err := cl.Me(c.ctx); err != nil {
-			out = append(out, failed("login", errMessage(err), "Run bento login."))
-		} else {
-			out = append(out, passed("login", "Signed in as %s.", me.Identity.ID))
-		}
+	} else if me, err := client.New(server, token).Me(c.ctx); err != nil {
+		out = append(out, failed("login", errMessage(err), "Run bento login."))
+	} else {
+		out = append(out, passed("login", "Signed in as %s.", me.Identity.ID))
 	}
 	if k, err := c.readCheckout(); err != nil {
 		out = append(out, check{"repository", checkWarn, errMessage(err) + ".", "bento up needs a checkout with a branch. Other commands work anywhere."})

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Example shop</title>
+<style>
+  body { font: 16px/1.5 system-ui; max-width: 44rem; margin: 2rem auto; padding: 0 1rem; }
+  header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
+  form { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; padding: 1rem 0; }
+  select, input, button { font: inherit; padding: .3rem .5rem; }
+  input[type=number] { width: 4rem; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid #ddd; }
+  footer { margin-top: 2rem; color: #666; font-size: .875rem; }
+</style>
+<header><h1>Example shop</h1><span><span id="who"></span> <a href="/auth/sign-out">Sign out</a></span></header>
+<form id="order">
+  <label>Product <select name="product"></select></label>
+  <label>Quantity <input name="quantity" type="number" min="1" max="100" value="1"></label>
+  <span id="options"></span>
+  <button>Place order</button>
+</form>
+<p id="message" role="status"></p>
+<table><thead><tr><th>Order</th><th>Product</th><th>Extras</th><th>Total</th><th>Status</th></tr></thead><tbody id="orders"></tbody></table>
+<footer>frontend <b id="frontend-version">{{.Version}}</b>, api <b id="api-version">?</b></footer>
+<script>
+const api = {{.API}}
+const $ = id => document.getElementById(id)
+const money = cents => (cents / 100).toFixed(2) + ' €'
+const say = text => { $('message').textContent = text }
+let options = []
+
+async function call(path, body) {
+  const res = await fetch(api + path, body ? { method: 'POST', body: JSON.stringify(body) } : {})
+  if (res.status === 401) location.reload()
+  const out = await res.json()
+  if (!res.ok) throw new Error(out.error)
+  return out
+}
+
+function row(cells) {
+  const tr = document.createElement('tr')
+  for (const c of cells) tr.insertCell().textContent = c
+  return tr
+}
+
+async function refresh() {
+  const orders = await call('/orders')
+  $('orders').replaceChildren(...orders.map(o => row([
+    o.id, o.quantity + ' × ' + o.product,
+    options.filter(x => o[x.field]).map(x => x.label).join(', '), money(o.cents), o.status,
+  ])))
+  if (orders.some(o => o.status === 'pending')) setTimeout(refresh, 1000)
+}
+
+$('order').addEventListener('submit', async e => {
+  e.preventDefault()
+  const f = e.target
+  const body = { product: f.product.value, quantity: Number(f.quantity.value) }
+  for (const o of options) body[o.field] = f[o.field].checked
+  try {
+    const order = await call('/orders', body)
+    say('Order ' + order.id + ' is placed.')
+    await refresh()
+  } catch (err) { say('Not placed. ' + err.message) }
+})
+
+async function start() {
+  $('api-version').textContent = (await call('/version')).version
+  $('who').textContent = (await call('/me')).name
+  options = await call('/options')
+  for (const p of await call('/products')) $('order').product.add(new Option(p.name + ', ' + money(p.cents), p.id))
+  $('options').replaceChildren(...options.map(o => {
+    const label = document.createElement('label'), box = document.createElement('input')
+    box.type = 'checkbox'
+    box.name = o.field
+    label.append(box, ' ' + o.label + ', ' + money(o.cents))
+    return label
+  }))
+  await refresh()
+}
+start().catch(err => say('The shop does not answer. ' + err.message))
+</script>
+</html>

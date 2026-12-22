@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 
 	"bento/internal/api/wire"
@@ -40,11 +41,13 @@ func (p *Proxy) unknown(w http.ResponseWriter, r *http.Request, s site, name str
 }
 
 // status is the page of an environment that has no containers to answer.
-func (p *Proxy) status(w http.ResponseWriter, r *http.Request, s site, rt route) {
+func (p *Proxy) status(w http.ResponseWriter, r *http.Request, s site) {
 	env := s.env
 	page := auth.Page{Badge: string(env.State), Links: []auth.Link{{Text: "Open in the dashboard", URL: p.dashboard(r, env.Name, "")}}}
 	err := core.Errorf(core.ReasonConflict, "environment %q is %s", env.Name, env.State)
 	code := http.StatusServiceUnavailable
+	// Paths and components that do not sign people in at the edge lead here too.
+	_, known, _ := p.Auth.Authenticate(r)
 
 	switch {
 	case env.Goal == core.GoalDestroyed:
@@ -54,13 +57,17 @@ func (p *Proxy) status(w http.ResponseWriter, r *http.Request, s site, rt route)
 		err = core.Errorf(core.ReasonConflict, "environment %q is stopped; start it with bento start %s", env.Name, env.Name)
 		page.Badge, page.Title, page.Lead = "stopped", env.Name+" is stopped", "Its data is kept. Start it to continue where you left off."
 		page.Text = "Owners and members can start it here or with bento start " + env.Name + "."
-		page.Form = &auth.Form{Action: startPath, Button: "Start environment", Fields: map[string]string{"to": auth.LocalPath(r.URL.RequestURI())}}
+		to := auth.LocalPath(r.URL.RequestURI())
+		if known {
+			page.Form = &auth.Form{Action: startPath, Button: "Start environment", Fields: map[string]string{"to": to}}
+		} else {
+			page.Links = append([]auth.Link{signInLink(to)}, page.Links...)
+		}
 	case env.State == core.StateFailed:
 		page.Tone, page.Title, page.Lead = "bad", env.Name+" did not start", "The dashboard shows which step failed and what to do."
 		if env.Problem != nil {
 			err = &core.Error{Reason: env.Problem.Reason, Message: env.Problem.Message, Component: env.Problem.Component}
-			// Without a sign-in at the edge anyone may see this page.
-			if rt.auth != core.AuthSelf {
+			if known {
 				page.Lead, page.Text = env.Problem.Message, env.Problem.Reason.Info().Hint
 				page.Details = append(page.Details, auth.Detail{Name: "Step", Value: string(env.Problem.Step)})
 				if env.Problem.Component != "" {
@@ -99,36 +106,45 @@ func (p *Proxy) silent(w http.ResponseWriter, r *http.Request, s site, rt route,
 	p.answer(w, r, code, err, page)
 }
 
-// start handles the button. The post comes from this hostname, because the API on
-// the control hostname accepts no forms of other hostnames.
+// signInLink leads to the sign-in and back. It is a link and not a form, because
+// browsers apply the form-action policy to every redirect after a post, and the
+// sign-in redirects to other hostnames.
+func signInLink(to string) auth.Link {
+	return auth.Link{Text: "Sign in to start it", URL: startPath + "?" + url.Values{"to": {to}}.Encode(), Main: true}
+}
+
+// start handles the button and the link of a stopped environment. The post comes
+// from this hostname, because the API on the control hostname accepts no forms of
+// other hostnames.
 func (p *Proxy) start(w http.ResponseWriter, r *http.Request, name string) {
-	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-		return
-	}
-	if p.origin.Check(r) != nil {
-		p.refuse(w, r, core.Errorf(core.ReasonForbidden, "this form was sent from another site"))
-		return
-	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-	to := auth.LocalPath(r.PostFormValue("to"))
-	id, ok, err := p.Auth.Authenticate(r)
-	if err != nil {
-		p.refuse(w, r, err)
-		return
-	}
-	if !ok { // back to the page with the button, now signed in
-		p.Auth.Challenge(w, r, p.sites.URL(r, auth.Hostname(r), to))
-		return
-	}
-	if _, err := p.Start(r.Context(), id, name); err != nil {
-		body := wire.Of(err)
-		p.answer(w, r, body.Reason.Info().HTTP, err, auth.Page{Title: name + " was not started", Lead: body.Message, Text: body.Hint,
-			Links: []auth.Link{{Text: "Back", URL: to}, {Text: "Open in the dashboard", URL: p.dashboard(r, name, "")}}})
-		return
-	}
+	to := auth.LocalPath(r.FormValue("to"))
 	if strings.HasPrefix(to, auth.EnvPath) {
 		to = "/"
 	}
-	http.Redirect(w, r, to, http.StatusSeeOther)
+	post := r.Method == http.MethodPost
+	if post && p.origin.Check(r) != nil {
+		p.refuse(w, r, core.Errorf(core.ReasonForbidden, "this form was sent from another site"))
+		return
+	}
+	id, ok, err := p.Auth.Authenticate(r)
+	switch {
+	case err != nil:
+		p.refuse(w, r, err)
+	case !ok && post: // the session ended while the page was open
+		p.answer(w, r, http.StatusUnauthorized, core.Errorf(core.ReasonUnauthorized, "sign in to Bento to start this environment"),
+			auth.Page{Title: "You are signed out", Lead: "Your session ended before " + name + " was started.", Links: []auth.Link{signInLink(to)}})
+	case !ok:
+		p.Auth.Challenge(w, r, p.sites.URL(r, auth.Hostname(r), to))
+	case !post:
+		http.Redirect(w, r, to, http.StatusSeeOther)
+	default:
+		if _, err := p.Start(r.Context(), id, name); err != nil {
+			body := wire.Of(err)
+			p.answer(w, r, body.Reason.Info().HTTP, err, auth.Page{Title: name + " was not started", Lead: body.Message, Text: body.Hint,
+				Links: []auth.Link{{Text: "Back", URL: to}, {Text: "Open in the dashboard", URL: p.dashboard(r, name, "")}}})
+			return
+		}
+		http.Redirect(w, r, to, http.StatusSeeOther)
+	}
 }

@@ -1,0 +1,4 @@
+[
+  { "create": "receipts" },
+  { "createIndexes": "receipts", "indexes": [{ "key": { "customer": 1, "at": -1 }, "name": "customer_at" }] }
+]

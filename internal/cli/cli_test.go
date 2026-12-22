@@ -6,12 +6,14 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +25,8 @@ import (
 	"bento/internal/auth/authtest"
 	"bento/internal/config"
 	"bento/internal/core"
+	"bento/internal/proxy"
+	"bento/internal/urls"
 )
 
 type fixture struct {
@@ -257,39 +261,39 @@ func press(t *testing.T, browser *http.Client, page string) {
 			t.Fatal(err)
 		}
 		_ = res.Body.Close()
-		// The dashboard does not exist here, so the last page may be missing.
-		if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusNotFound {
+		if res.StatusCode != http.StatusOK {
 			t.Fatalf("%s: %s", u.Path, res.Status)
 		}
 	}
 }
 
-// The browser here is an HTTP client that already has a session.
+// The browser here is an HTTP client that already has a session. The server runs
+// in development mode, on a name below .localhost and a port of its own.
 func TestLoginThroughTheBrowser(t *testing.T) {
 	f := setup(t)
 	f.env = map[string]string{}
-	mux := http.NewServeMux()
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	cfg := &config.Config{BaseDomain: "envs.test", ControlHost: "127.0.0.1", DataDir: t.TempDir(), InsecureTLS: true,
-		Listen: strings.TrimPrefix(srv.URL, "http://")}
-	cfg.Auth.Kind = "admin-link"
+	srv := httptest.NewUnstartedServer(nil)
+	cfg := &config.Config{BaseDomain: "envs.localhost", ControlHost: "bento.localhost", DataDir: t.TempDir(), InsecureTLS: true, Listen: srv.Listener.Addr().String()}
+	cfg.ApplyDefaults(cfg.DataDir)
 	service, err := auth.New(auth.Options{Config: cfg, Store: authtest.NewStore()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux.Handle("/auth/", service.Routes())
-	mux.Handle("/", api.New(api.Deps{Ops: f.ops, Auth: service}))
+	dashboard := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	srv.Config.Handler = proxy.New(proxy.Deps{Config: cfg, Auth: service, Control: api.New(api.Deps{Ops: f.ops, Auth: service, Static: dashboard})})
+	srv.Start()
+	defer srv.Close()
 	link, err := auth.CreateAdminLink(cfg, rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	jar, _ := cookiejar.New(nil)
-	browser := &http.Client{Jar: jar}
+	browser := &http.Client{Jar: jar, Transport: urls.Transport}
 	press(t, browser, link)
 	f.app.OpenBrowser = func(_ context.Context, target string) error { press(t, browser, target); return nil }
 
-	f.run(0, "login", srv.URL)
+	f.run(0, "login", urls.Control(cfg))
+	contains(t, f.out.String(), "Signed in to http://bento.localhost:", "as admin")
 	info, err := os.Stat(filepath.Join(f.app.ConfigDir, "credentials.json"))
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("credentials: %v, %v", info, err)
@@ -324,11 +328,11 @@ func TestRepositoryNames(t *testing.T) {
 	}
 }
 
-// go test gives the command an empty standard input, so the server ends at once.
+// The input is empty, so the server ends at once.
 func TestMCPRunsAsAnAgentOfThePerson(t *testing.T) {
 	f := setup(t)
 	expires := time.Now().Add(time.Hour)
-	f.ops.Set("CreateToken", core.TokenResponse{Token: "agent", Info: core.TokenInfo{ID: "t1", ExpiresAt: &expires}})
+	f.ops.Set("CreateToken", core.TokenResponse{Token: "agent", Info: core.Token{ID: "t1", ExpiresAt: &expires}})
 	f.run(0, "mcp")
 	created := f.ops.Calls("CreateToken")
 	if len(created) != 1 {
@@ -340,5 +344,122 @@ func TestMCPRunsAsAnAgentOfThePerson(t *testing.T) {
 	}
 	if gone := f.ops.Calls("DeleteToken"); len(gone) != 1 || gone[0].Args[0] != "t1" {
 		t.Errorf("the token stays valid: %v", gone)
+	}
+}
+
+func TestOwners(t *testing.T) {
+	f := setup(t)
+	bot := core.Identity{Kind: core.IdentityAgent, ID: "bot", Responsible: "ada@example.com"}
+	f.ops.Set("Describe", core.Status{Owners: []core.Identity{{Kind: core.IdentityUser, ID: "ada@example.com"}, bot}})
+	if out := f.run(0, "owners", "shop"); out != "ada@example.com\nagent:bot\n" {
+		t.Errorf("%q", out)
+	}
+	f.run(0, "owners", "shop", "agent:bot", "Ben@Example.com")
+	got := f.ops.Calls("SetOwners")[0].Args[1].([]core.Identity)
+	if want := []core.Identity{bot, {Kind: core.IdentityUser, ID: "ben@example.com"}}; !slices.Equal(got, want) {
+		t.Errorf("%+v", got)
+	}
+	f.run(2, "owners", "shop", "runner:x")
+}
+
+func TestEventsPrintThePastAndThenFollow(t *testing.T) {
+	f := setup(t)
+	at := time.Now()
+	f.ops.Set("Timeline", []core.Event{{Seq: 7, At: at, EnvName: "shop", State: core.StateMigrating}, {Seq: 6, At: at, EnvName: "shop", State: core.StateProvisioning}})
+	f.ops.Set("Events", []core.Event{{Seq: 7}, {Seq: 8, At: at, EnvName: "shop", State: core.StateReady}})
+	r, w := io.Pipe()
+	f.app.Out = w
+	ctx, cancel := context.WithCancel(t.Context())
+	exit := make(chan int)
+	go func() { exit <- f.app.Run(ctx, []string{"events", "--json"}) }()
+	lines := json.NewDecoder(r)
+	for _, want := range []int64{6, 7, 8} {
+		var ev core.Event
+		if err := lines.Decode(&ev); err != nil || ev.Seq != want {
+			t.Fatalf("event %d (%v), want %d", ev.Seq, err, want)
+		}
+	}
+	cancel()
+	if code := <-exit; code != 0 {
+		t.Errorf("exit %d after an interruption", code)
+	}
+}
+
+func TestJobReport(t *testing.T) {
+	f := setup(t)
+	f.ops.Set("JobReport", apitest.Report{Name: "junit.xml", Content: []byte("<tests/>")})
+	if out := f.run(0, "job", "report", "shop", "r1"); out != "<tests/>" {
+		t.Errorf("%q", out)
+	}
+	f.run(0, "job", "report", "shop", "r1", "--output", "out.xml")
+	if got := read(t, filepath.Join(f.app.Dir, "out.xml")); got != "<tests/>" {
+		t.Errorf("%q", got)
+	}
+}
+
+func TestAudit(t *testing.T) {
+	f := setup(t)
+	f.ops.Set("Timeline", []core.Event{{Seq: 9, Actor: "user:ada@example.com", EnvName: "shop", Type: "action", Message: "redeploy"}})
+	contains(t, f.run(0, "audit", "--env", "shop", "--type", "action", "--limit", "5"), "user:ada@example.com", "redeploy")
+	if got := f.ops.Calls("Timeline")[0].Args[0].(core.AuditFilter); got != (core.AuditFilter{Env: "shop", Type: "action", Limit: 5}) {
+		t.Errorf("%+v", got)
+	}
+}
+
+// Scripts read standard output, so with --json it is one JSON value and nothing else.
+func TestEveryCommandHasJSONOutput(t *testing.T) {
+	f := setup(t)
+	f.git(nil)
+	f.ops.Set("Wait", core.WaitResult{Done: true, Status: core.Status{Name: "a", State: core.StateReady}})
+	change := core.ChangeResult{Name: "a"}
+	for _, m := range []string{"Create", "Redeploy", "Refresh", "Rollback", "Start", "ResetData"} {
+		f.ops.Set(m, change)
+	}
+	f.ops.Set("RunJob", core.JobRun{ID: "r1", Component: "e2e", State: "succeeded"})
+	for _, args := range []string{
+		"up", "up a --dry-run", "ls", "logs a api", "logs a api --instances", "rm a --yes", "rm a --dry-run", "describe a", "wait a", "redeploy a api", "redeploy a --no-wait",
+		"refresh a", "rollback a 1", "stop a", "start a", "reset-data a --yes", "extend a 24h", "owners a", "owners a ada@example.com",
+		"job run a e2e", "job ls a", "job report a r1", "catalog", "audit",
+		"host ls", "host drain h", "host rm h --yes", "token ls", "token create agent bot", "token rm t",
+		"secret ls", "secret set S", "secret rm S --yes", "egress ls", "egress allow api x.test:443", "egress revoke api x.test",
+		"sweep confirm --yes", "baseline verify", "doctor", "logout", "version",
+	} {
+		f.app.In = strings.NewReader("value\n")
+		f.out.Reset()
+		f.err.Reset()
+		code := f.app.Run(t.Context(), append(strings.Fields(args), "--json"))
+		if !json.Valid(f.out.Bytes()) || code != 0 && args != "doctor" {
+			t.Errorf("bento %s: exit %d, %q %q", args, code, f.out, f.err)
+		}
+	}
+}
+
+func TestLocalModeUsesTheOrdinaryCommands(t *testing.T) {
+	f := setup(t)
+	defer func(l func(context.Context, *App, []string) error, m func(context.Context, *App) error) {
+		Local, LocalMCP = l, m
+	}(Local, LocalMCP)
+	f.run(1, "local", "up")
+	contains(t, f.err.String(), "no local mode")
+	contains(t, f.run(0, "help"), "local <command>")
+
+	here := apitest.New()
+	here.Set("Logs", core.LogPage{Lines: []core.LogLine{{Text: "hello"}}})
+	here.Set("Wait", core.WaitResult{Done: true, Status: core.Status{Name: "shop", State: core.StateFailed, Reason: core.ReasonHealthTimeout}})
+	Local = func(ctx context.Context, a *App, args []string) error { return a.With(here).Command(ctx, args...) }
+	f.env = map[string]string{} // no server, no login
+	contains(t, f.run(0, "local", "logs", "shop", "api"), "hello")
+	contains(t, f.run(1, "local", "wait", "shop"), "shop is failed")
+	f.run(2, "local", "logs")
+	if n := len(f.ops.Calls("")); n != 0 {
+		t.Errorf("the server received %d calls", n)
+	}
+	Local = func(context.Context, *App, []string) error { return core.Errorf(core.ReasonConflict, "no") }
+	contains(t, f.run(1, "local", "up", "--json"), `"reason": "conflict"`)
+
+	called := false
+	LocalMCP = func(context.Context, *App) error { called = true; return nil }
+	if f.run(0, "mcp", "--local"); !called {
+		t.Error("bento mcp --local did not reach local mode")
 	}
 }

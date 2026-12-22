@@ -74,7 +74,7 @@ func (c *call) describe() error {
 	c.printStatus(st)
 	var owners []string
 	for _, o := range st.Owners {
-		owners = append(owners, o.ID)
+		owners = append(owners, name(o))
 	}
 	c.say("  Owners: %s", strings.Join(owners, ", "))
 	c.say("  Created %s, expires %s", since(st.CreatedAt), until(st.ExpiresAt))
@@ -426,4 +426,67 @@ func (c *call) extend() error {
 	}
 	c.say("%s expires %s.", args[0], until(st.ExpiresAt))
 	return nil
+}
+
+// owners shows or replaces the owners. The first one's quota counts the environment.
+func (c *call) owners() error {
+	args, err := c.parse(1, 50)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	st, err := cl.Describe(c.ctx, nobody, args[0])
+	if err != nil {
+		return err
+	}
+	if len(args) > 1 {
+		var owners []core.Identity
+		for _, arg := range args[1:] {
+			id, ok := identity(arg)
+			if !ok {
+				return c.wrong("%q is not an owner; write ada@example.com for a person and agent:name for an agent", arg)
+			}
+			// The one who is an owner already keeps the person responsible for it.
+			if i := slices.IndexFunc(st.Owners, id.Same); i >= 0 {
+				id = st.Owners[i]
+			}
+			owners = append(owners, id)
+		}
+		res, err := cl.SetOwners(c.ctx, nobody, args[0], owners)
+		if err != nil {
+			return err
+		}
+		if c.json {
+			c.printJSON(res)
+			return nil
+		}
+		st.Owners = owners
+	}
+	if c.json {
+		c.printJSON(st.Owners)
+		return nil
+	}
+	for _, o := range st.Owners {
+		c.say("%s", name(o))
+	}
+	return nil
+}
+
+func identity(s string) (core.Identity, bool) {
+	if id, ok := strings.CutPrefix(s, "agent:"); ok {
+		return core.Identity{Kind: core.IdentityAgent, ID: id}, id != ""
+	}
+	id := strings.ToLower(strings.TrimPrefix(s, "user:"))
+	return core.Identity{Kind: core.IdentityUser, ID: id}, id != "" && !strings.Contains(id, ":")
+}
+
+// name is how identity reads an owner back.
+func name(id core.Identity) string {
+	if id.Kind == core.IdentityUser {
+		return id.ID
+	}
+	return id.String()
 }

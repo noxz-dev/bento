@@ -340,27 +340,33 @@ func TestPagesOfEnvironmentsThatCannotAnswer(t *testing.T) {
 		status int
 		has    []string
 		hasNot []string
+		user   string
 	}{
 		{"stopped", func(e *core.Environment) { e.Goal, e.State, e.Host = core.GoalStopped, core.StateStopped, "" }, app + "/orders?a=1", 503,
-			[]string{"shop is stopped", `action="/.bento/start"`, `value="/orders?a=1"`, "bento start shop"}, []string{"http-equiv"}},
-		{"starting", func(e *core.Environment) { e.State, e.Applied.StartedRev, e.Revision = core.StateMigrating, 0, 1 }, app + "/", 503, []string{"shop is starting", `http-equiv="refresh"`}, []string{"<form"}},
+			[]string{"shop is stopped", `action="/.bento/start"`, `value="/orders?a=1"`, "bento start shop"}, []string{"http-equiv"}, "anna"},
+		{"stopped, signed out", func(e *core.Environment) { e.Goal, e.State, e.Host = core.GoalStopped, core.StateStopped, "" }, app + "/orders?a=1", 503,
+			[]string{"shop is stopped", `href="/.bento/start?to=%2Forders%3Fa%3D1"`}, []string{"<form"}, ""},
+		{"starting", func(e *core.Environment) { e.State, e.Applied.StartedRev, e.Revision = core.StateMigrating, 0, 1 }, app + "/", 503, []string{"shop is starting", `http-equiv="refresh"`}, []string{"<form"}, ""},
 		{"queued", func(e *core.Environment) {
 			e.State, e.Applied.StartedRev, e.Revision, e.QueuedAt, e.Host = core.StateResolving, 0, 1, &queued, ""
-		}, app + "/", 503, []string{"waiting for memory"}, nil},
+		}, app + "/", 503, []string{"waiting for memory"}, nil, ""},
 		{"failed, signed in", func(e *core.Environment) {
 			e.State, e.Problem, e.Applied.StartedRev, e.Revision = core.StateFailed, problem, 0, 1
-		}, admin + "/", 503, []string{"migrator exited with code 1", "Read the job log"}, nil},
+		}, admin + "/", 503, []string{"migrator exited with code 1", "Read the job log"}, nil, "anna"},
 		{"failed, anyone", func(e *core.Environment) {
 			e.State, e.Problem, e.Applied.StartedRev, e.Revision = core.StateFailed, problem, 0, 1
-		}, app + "/", 503, []string{"shop did not start"}, []string{"migrator"}},
-		{"destroying", func(e *core.Environment) { e.Goal, e.State = core.GoalDestroyed, core.StateDestroying }, app + "/", 410, []string{"is being removed"}, []string{"<form"}},
-		{"host gone", func(e *core.Environment) { e.Host = "host.b" }, app + "/", 503, []string{"cannot be reached"}, nil},
+		}, app + "/", 503, []string{"shop did not start"}, []string{"migrator"}, ""},
+		{"failed, public path", func(e *core.Environment) {
+			e.State, e.Problem, e.Applied.StartedRev, e.Revision = core.StateFailed, problem, 0, 1
+		}, admin + "/hook", 503, []string{"shop did not start"}, []string{"migrator"}, ""},
+		{"destroying", func(e *core.Environment) { e.Goal, e.State = core.GoalDestroyed, core.StateDestroying }, app + "/", 410, []string{"is being removed"}, []string{"<form"}, ""},
+		{"host gone", func(e *core.Environment) { e.Host = "host.b" }, app + "/", 503, []string{"cannot be reached"}, nil, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			env := base
 			c.change(&env)
 			f.store.set(env, rev)
-			res, body := f.do("GET", c.url, "", "Accept", html, "Authorization", "Bearer anna")
+			res, body := f.do("GET", c.url, "", "Accept", html, "Authorization", "Bearer "+c.user)
 			if res.StatusCode != c.status {
 				t.Errorf("status %d, want %d", res.StatusCode, c.status)
 			}
@@ -374,7 +380,12 @@ func TestPagesOfEnvironmentsThatCannotAnswer(t *testing.T) {
 					t.Errorf("page shows %q", s)
 				}
 			}
-			res, body = f.do("GET", c.url, "", "Accept", "application/json", "Authorization", "Bearer anna")
+			res, body = f.do("GET", c.url, "", "Accept", "application/json", "Authorization", "Bearer "+c.user)
+			for _, s := range c.hasNot {
+				if strings.Contains(body, s) {
+					t.Errorf("a program sees %q", s)
+				}
+			}
 			var e struct {
 				Error struct{ Reason, Message string }
 			}
@@ -411,8 +422,15 @@ func TestStartButton(t *testing.T) {
 	if res := post("Cookie", "session=anna", "Sec-Fetch-Site", "same-site"); res.StatusCode != 403 {
 		t.Errorf("a sibling site: %d", res.StatusCode)
 	}
-	if res := post("Origin", app); res.StatusCode != 302 || res.Header.Get("Location") != "/challenge?return_to="+app+"/orders" {
+	// Not a redirect: browsers would apply the page's form-action policy to it.
+	if res := post("Origin", app); res.StatusCode != 401 {
 		t.Errorf("signed out: %d %s", res.StatusCode, res.Header.Get("Location"))
+	}
+	if res, _ := f.do("GET", app+"/.bento/start?to=%2Forders", ""); res.StatusCode != 302 || res.Header.Get("Location") != "/challenge?return_to="+app+"/orders" {
+		t.Errorf("sign-in link: %d %s", res.StatusCode, res.Header.Get("Location"))
+	}
+	if res, _ := f.do("GET", app+"/.bento/start?to=%2Forders", "", "Cookie", "session=anna"); res.StatusCode != 303 || res.Header.Get("Location") != "/orders" {
+		t.Errorf("sign-in link while signed in: %d %s", res.StatusCode, res.Header.Get("Location"))
 	}
 	if len(f.started) != 0 {
 		t.Fatalf("started by %v", f.started)
@@ -590,4 +608,39 @@ func TestLastUsed(t *testing.T) {
 			t.Errorf("the last use is lost at shutdown: %s", got)
 		}
 	})
+}
+
+func TestProbe(t *testing.T) {
+	f := setup(t)
+	env, rev := environment()
+	expose := *rev.Descriptors["gate_way"].Expose
+	var seen *http.Request
+	status := http.StatusInternalServerError
+	f.backend = func(w http.ResponseWriter, r *http.Request) { seen = r; w.WriteHeader(status) }
+
+	if err := f.proxy.Probe(t.Context(), env, "gate_way", expose); err != nil {
+		t.Errorf("an answer of the component is an answer: %v", err)
+	}
+	if seen == nil || seen.Host != "app-shop.envs.example.test" || seen.Header.Get("X-Forwarded-Proto") != "http" {
+		t.Errorf("the component saw %+v", seen)
+	}
+
+	refused := func(name string, reason core.Reason, component string, x core.Expose) {
+		t.Helper()
+		if err := f.proxy.Probe(t.Context(), env, component, x); !core.IsReason(err, reason) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	refused("no route", core.ReasonRouteFailed, "gate_way", core.Expose{Name: "other", Port: 80})
+	refused("another component's route", core.ReasonRouteFailed, "api", expose)
+	f.pool["host.a"] = host{addr: func(core.EnvID, string, int) (string, bool) { return "", false }}
+	env.Applied.StartedRev = 2 // new containers, new connections
+	rev.Number = 2
+	f.store.set(env, rev)
+	refused("the gate refuses", core.ReasonRouteFailed, "gate_way", expose)
+	delete(f.pool, "host.a")
+	refused("host gone", core.ReasonRunnerUnavailable, "gate_way", expose)
+	env.Goal, env.State = core.GoalStopped, core.StateStopped
+	f.store.set(env)
+	refused("stopped", core.ReasonRouteFailed, "gate_way", expose)
 }

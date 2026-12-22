@@ -435,10 +435,11 @@ func TestStripSetCookies(t *testing.T) {
 		"__Host-bento_session=evil; Path=/; Secure",
 		"sid=1; Domain=.envs.example.test; Path=/; HttpOnly",
 		"own=2; Domain=app-a.envs.example.test",
+		"parent=4; domain=example.test; Secure",
 		"plain=3",
 	}}
-	auth.StripSetCookies(h, "envs.example.test")
-	want := []string{"sid=1; Path=/; HttpOnly", "own=2; Domain=app-a.envs.example.test", "plain=3"}
+	auth.StripSetCookies(h)
+	want := []string{"sid=1; Path=/; HttpOnly", "own=2", "parent=4; Secure", "plain=3"}
 	if got := h.Values("Set-Cookie"); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("got %q", got)
 	}
@@ -448,7 +449,7 @@ var hiddenRE = regexp.MustCompile(`value="([^"]*)"`)
 
 func TestPagesEscapeWhatTheyShow(t *testing.T) {
 	rec := httptest.NewRecorder()
-	auth.WritePage(rec, 200, auth.Page{Title: `<script>alert(1)</script>`, Links: []auth.Link{{"x", "javascript:alert(1)"}},
+	auth.WritePage(rec, 200, auth.Page{Title: `<script>alert(1)</script>`, Links: []auth.Link{{Text: "x", URL: "javascript:alert(1)"}},
 		Form: &auth.Form{Action: "/a", Button: "Go", Fields: map[string]string{"token": `"><script>`}}})
 	body := rec.Body.String()
 	if strings.Contains(body, "<script>") || strings.Contains(body, `href="javascript:`) || len(hiddenRE.FindStringSubmatch(body)) == 0 {

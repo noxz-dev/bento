@@ -1,0 +1,157 @@
+# The shop's central catalog: the draft of `bento init` for compose.yaml and
+# nginx.conf, with every question answered.
+#
+# A repository with a .bento folder takes precedence over its entries here. Two
+# parts exist only in this file: the worker, whose team has not added the folder,
+# and everything the platform team owns (the shared service and the servers).
+components:
+  frontend:
+    kind: service
+    repository: frontend
+    image: registry.shop.example/platform/frontend
+    build: Dockerfile
+    config:
+      API_URL: "{{ expose.app.url }}/api"
+    health: { http: /healthz, port: 8080 }
+
+  api:
+    kind: service
+    repository: api
+    image: registry.shop.example/platform/api
+    build: Dockerfile
+    compose:
+      environment:
+        LOG_LEVEL: info
+    needs:
+      postgres: { databases: [app] }
+      rabbitmq: {}
+      services: [worker]
+      shared: [auth]
+    config:
+      DATABASE_URL: "{{ postgres.app.url }}"
+      AMQP_URL: "{{ rabbitmq.url }}"
+      AUTH_URL: "{{ shared.auth.url }}"
+      WORKER_URL: "http://{{ services.worker.host }}:8080"
+    health: { http: /healthz, port: 8080, timeout: 60s }
+
+  worker:
+    kind: service
+    repository: worker
+    image: registry.shop.example/platform/worker
+    build: Dockerfile
+    needs:
+      rabbitmq: {}
+      mongodb: { databases: [app] }
+      clickhouse: { databases: [analytics] }
+    config:
+      AMQP_URL: "{{ rabbitmq.url }}"
+      MONGODB_URL: "{{ mongodb.app.url }}"
+      CLICKHOUSE_URL: "{{ clickhouse.analytics.url }}"
+    health: { http: /healthz, port: 8080, timeout: 60s }
+
+  gateway:
+    repository: gateway
+    nginx: nginx.conf
+    needs:
+      services: [frontend, api]
+      shared: [auth]
+    health: { http: /healthz, port: 8080, timeout: 30s }
+    expose: { name: app, port: 8080, auth: self }
+
+  migrator:
+    kind: job
+    repository: migrator
+    image: registry.shop.example/platform/migrator
+    build: Dockerfile
+    stage: migrate
+    timeout: 5m
+    migrations: [db/postgres, db/mongodb, db/clickhouse]
+    needs:
+      postgres: { databases: [app] }
+      mongodb: { databases: [app] }
+      clickhouse: { databases: [analytics] }
+    config:
+      POSTGRES_URL: "{{ postgres.app.url }}"
+      MONGODB_URL: "{{ mongodb.app.url }}"
+      CLICKHOUSE_URL: "{{ clickhouse.analytics.url }}"
+
+  bootstrap:
+    kind: job
+    repository: jobs
+    image: registry.shop.example/platform/jobs
+    build: Dockerfile
+    stage: bootstrap
+    timeout: 2m
+    compose:
+      command: [bootstrap]
+    needs:
+      postgres: { databases: [app] }
+    config:
+      DATABASE_URL: "{{ postgres.app.url }}"
+
+  seed:
+    kind: job
+    repository: jobs
+    image: registry.shop.example/platform/jobs
+    build: Dockerfile
+    stage: seed
+    timeout: 2m
+    compose:
+      command: [seed]
+    config:
+      SEED: "{{ seed }}"
+
+  e2e:
+    kind: job
+    repository: e2e
+    image: registry.shop.example/platform/e2e
+    build: Dockerfile
+    stage: on-demand
+    rerun: always
+    timeout: 3m
+    needs:
+      services: [gateway]
+      shared: [auth]
+    config:
+      APP_URL: "http://{{ services.gateway.host }}:8080"
+      AUTH_URL: "{{ shared.auth.url }}"
+
+  # Runs once for all environments. Its sign-in address is the only one the
+  # identity provider has to know.
+  auth:
+    kind: service
+    scope: shared
+    repository: auth
+    image: registry.shop.example/platform/auth
+    build: Dockerfile
+    compose:
+      environment:
+        PORT: "8090"
+        PUBLIC_URL: http://auth.shop.example
+    config:
+      BASE_DOMAIN: "{{ env.base_domain }}"
+    health: { http: /healthz, port: 8090 }
+    shared:
+      port: 8090
+      authorize: /check
+      sign_in: http://auth.shop.example/sign-in
+      test_token: /test-token
+      env_hook: /hooks/environment
+
+dependencies:
+  postgres:
+    engine: postgres
+    image: postgres:17-alpine
+    memory: 512m
+  mongodb:
+    engine: mongodb
+    image: mongo:7.0
+    memory: 768m
+  clickhouse:
+    engine: clickhouse
+    image: clickhouse/clickhouse-server:25.8
+    memory: 1200m
+  rabbitmq:
+    engine: rabbitmq
+    image: rabbitmq:3-management-alpine
+    memory: 512m

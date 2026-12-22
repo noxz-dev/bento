@@ -79,7 +79,7 @@ func (s *Service) redeemEnvCode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !ok {
-		WritePage(w, http.StatusBadRequest, Page{Title: "Sign-in expired", Lead: "The sign-in took too long or was started in another browser.", Links: []Link{{"Try again", to}}})
+		WritePage(w, http.StatusBadRequest, Page{Title: "Sign-in expired", Lead: "The sign-in took too long or was started in another browser.", Links: []Link{{Text: "Try again", URL: to}}})
 		return
 	}
 	secret, _, err := s.Tokens.issue(r.Context(), tok.Identity, purposeEnvSession, envSessionTTL, false, host)

@@ -1,0 +1,383 @@
+package hygiene
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"bento/internal/core"
+)
+
+// The sweep is the one part of bento that deletes without being asked. Its brakes:
+//
+//   - Only names of this installation's prefix plus an ID count, and the runner's label has to agree.
+//   - An orphan is removed only an hour after the sweep saw it first.
+//   - For a day after a restore, or after a start without any state, it only reports.
+//     The day counts from when every shared server answers.
+//   - More than three environments in one run, or one that is in doubt, halt it until an admin confirms.
+//
+// In doubt is an ID that the store has no record of at all, not even of a
+// destroyed environment, and that runs or may run somewhere. Bento writes the
+// record before it creates anything, so this happens when the store lost it.
+const (
+	orphanAge  = time.Hour
+	reportOnly = 24 * time.Hour
+	sweepLimit = 3
+
+	sweepKey = "sweep"
+)
+
+type sweepState struct {
+	ReportUntil time.Time `json:"report_until"`
+	// Lost: the store began without any state or was restored, so there may be
+	// environments, and hosts that run them, which it does not know.
+	Lost bool `json:"lost,omitempty"`
+	// Seen is when each orphaned resource was seen first.
+	Seen map[string]time.Time `json:"seen"`
+	// Halted lists the environments an admin has to confirm.
+	Halted []core.EnvID     `json:"halted,omitempty"`
+	Last   core.SweepReport `json:"last"`
+}
+
+// resource is one thing outside the store that carries an environment's ID.
+type resource struct {
+	env     core.EnvID
+	name    string
+	place   string // "host h1" or "server postgres"
+	running bool
+	tenant  bool // on a shared server
+	remove  func(context.Context) error
+}
+
+func (r resource) String() string { return r.name + " on " + r.place }
+
+// orphan is everything found of one environment that the store does not know as alive.
+type orphan struct {
+	id        core.EnvID
+	resources []resource
+	recorded  bool // the store knows that it was destroyed
+	// When the first and the last of the resources appeared.
+	oldest, newest time.Time
+}
+
+// MarkRestored has to be called after a snapshot was restored, before anything
+// uses the store: it may know less than what really runs.
+func MarkRestored(ctx context.Context, s core.Store) error {
+	st, _, err := load[sweepState](ctx, s, sweepKey)
+	if err != nil {
+		return err
+	}
+	st.ReportUntil, st.Lost = time.Now().Add(reportOnly), true
+	return save(ctx, s, sweepKey, st)
+}
+
+func (h *Hygiene) lastSweep(ctx context.Context) (time.Time, error) {
+	r, err := h.LastSweep(ctx)
+	return r.At, err
+}
+
+// LastSweep is the report of the last sweep.
+func (h *Hygiene) LastSweep(ctx context.Context) (core.SweepReport, error) {
+	st, _, err := load[sweepState](ctx, h.Store, sweepKey)
+	return st.Last, err
+}
+
+// Sweep looks for orphans once and removes those that no brake holds.
+func (h *Hygiene) Sweep(ctx context.Context) (core.SweepReport, error) { return h.sweep(ctx, nil) }
+
+// ConfirmSweep sweeps once more and removes the environments that the halted
+// sweep listed. It does not shorten the time in which the sweep only reports.
+func (h *Hygiene) ConfirmSweep(ctx context.Context, by core.Identity) (core.SweepReport, error) {
+	return h.sweep(ctx, &by)
+}
+
+func (h *Hygiene) sweep(ctx context.Context, confirmedBy *core.Identity) (core.SweepReport, error) {
+	select {
+	case h.sweeping <- struct{}{}:
+		defer func() { <-h.sweeping }()
+	case <-ctx.Done():
+		return core.SweepReport{}, ctx.Err()
+	}
+	st, exists, err := load[sweepState](ctx, h.Store, sweepKey)
+	if err != nil {
+		return core.SweepReport{}, err
+	}
+	now := time.Now()
+	if !exists {
+		st = sweepState{ReportUntil: now.Add(reportOnly), Lost: true}
+		if err := save(ctx, h.Store, sweepKey, st); err != nil {
+			return core.SweepReport{}, err
+		}
+	}
+
+	found, silent, listErr := h.inventory(ctx)
+	// Read after the inventory: an environment is stored before it gets anything,
+	// so whatever was found of a new one is recognised.
+	orphans, err := h.orphans(ctx, found)
+	if err != nil {
+		return core.SweepReport{}, err
+	}
+	st.remember(orphans, silent, now)
+	// What a silent server holds would look new once it is back, so the day of
+	// reports only counts from when every server answers.
+	if now.Before(st.ReportUntil) && slices.ContainsFunc(slices.Collect(maps.Keys(silent)), func(p string) bool { return strings.HasPrefix(p, "server ") }) {
+		st.ReportUntil = now.Add(reportOnly)
+	}
+
+	report := core.SweepReport{At: now, Orphans: []string{}, Removed: []string{}, ReportOnly: now.Before(st.ReportUntil)}
+	var due []orphan
+	doubts := map[core.EnvID]string{}
+	for _, o := range orphans {
+		for _, r := range o.resources {
+			report.Orphans = append(report.Orphans, r.String())
+		}
+		if now.Sub(o.newest) < orphanAge {
+			continue
+		}
+		wait, doubt := st.doubt(o, silent)
+		if wait {
+			continue
+		}
+		due = append(due, o)
+		if doubt != "" {
+			doubts[o.id] = doubt
+		}
+	}
+
+	// What was halted stays halted until it is confirmed or gone.
+	if len(silent) == 0 && !slices.ContainsFunc(orphans, func(o orphan) bool { return slices.Contains(st.Halted, o.id) }) {
+		st.Halted = nil
+	}
+	var errs []error
+	switch {
+	case report.ReportOnly:
+		st.Halted = nil
+	case confirmedBy != nil && len(st.Halted) > 0:
+		confirmed := slices.DeleteFunc(due, func(o orphan) bool { return !slices.Contains(st.Halted, o.id) })
+		errs = h.removeOrphans(ctx, confirmed, confirmedBy.String(), &st, &report)
+		st.Halted = nil
+	case len(st.Halted) > 0 || len(due) > sweepLimit || len(doubts) > 0:
+		report.Halted = true
+		if len(silent) == 0 || len(st.Halted) == 0 {
+			errs = append(errs, h.halt(ctx, &st, due, doubts))
+		}
+	default:
+		errs = h.removeOrphans(ctx, due, actor, &st, &report)
+	}
+	st.Last = report
+	errs = append(errs, listErr, save(ctx, h.Store, sweepKey, st))
+	return report, errors.Join(errs...)
+}
+
+// halt records what has to be confirmed. The event is written when that changes, not every hour.
+func (h *Hygiene) halt(ctx context.Context, st *sweepState, due []orphan, doubts map[core.EnvID]string) error {
+	var ids []core.EnvID
+	var names []string
+	for _, o := range due {
+		ids = append(ids, o.id)
+		text := o.resources[0].String()
+		if why := doubts[o.id]; why != "" {
+			text += " (" + why + ")"
+		}
+		names = append(names, text)
+	}
+	if slices.Equal(ids, st.Halted) {
+		return nil
+	}
+	st.Halted = ids
+	message := fmt.Sprintf("The orphan sweep stopped itself. It would remove %d environments: %s", len(due), strings.Join(names, ", "))
+	h.Log.Warn("the orphan sweep stopped itself", "environments", names)
+	return h.Store.AppendEvent(ctx, core.Event{Type: "sweep", Actor: actor, Message: message})
+}
+
+func (h *Hygiene) removeOrphans(ctx context.Context, due []orphan, by string, st *sweepState, report *core.SweepReport) []error {
+	var errs []error
+	for _, o := range due {
+		if e, err := h.Store.Environment(ctx, o.id); err == nil && e.State != core.StateDestroyed || err != nil && !core.IsReason(err, core.ReasonNotFound) {
+			errs = append(errs, err)
+			continue
+		}
+		for _, r := range o.resources { // projects first: nothing may use a database while it goes
+			if err := r.remove(ctx); err != nil {
+				errs = append(errs, fmt.Errorf("remove %s: %w", r, err))
+				break
+			}
+			delete(st.Seen, r.String())
+			report.Removed = append(report.Removed, r.String())
+			h.Log.Info("removed an orphan", "env", o.id, "resource", r.String(), "by", by)
+			errs = append(errs, h.Store.AppendEvent(ctx, core.Event{Type: "sweep", Env: o.id, Actor: by, Message: "Removed " + r.String() + ", which belongs to no environment"}))
+		}
+	}
+	return errs
+}
+
+// inventory lists what carries this installation's prefix and an ID. silent are
+// the places that could not be read; about those nothing is concluded.
+func (h *Hygiene) inventory(ctx context.Context) (found []resource, silent map[string]bool, err error) {
+	silent = map[string]bool{}
+	var errs []error
+	fail := func(place string, err error) {
+		silent[place] = true
+		errs = append(errs, fmt.Errorf("%s: %w", place, err))
+	}
+	hosts, err := h.Store.Hosts(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, host := range hosts {
+		place := "host " + string(host.ID)
+		r, ok := h.Pool.Runner(host.ID)
+		if !ok {
+			silent[place] = true // the alert for silent runners tells operators
+			continue
+		}
+		projects, err := r.Projects(ctx)
+		if err != nil {
+			fail(place, err)
+			continue
+		}
+		for _, p := range projects {
+			id, ok := h.Config().Naming().ParseID(p.Name)
+			if !ok || p.Env != id {
+				continue
+			}
+			found = append(found, resource{env: id, name: p.Name, place: place, running: runs(p), remove: func(ctx context.Context) error { return r.Remove(ctx, p.Name) }})
+		}
+	}
+	for _, dep := range h.sharedServers() {
+		place := "server " + dep.Name
+		tenants, err := h.tenants(ctx, dep)
+		if err != nil {
+			fail(place, err)
+			continue
+		}
+		for _, t := range tenants {
+			if id, ok := h.Config().Naming().ParseID(t.Resource); ok && id == t.Env {
+				found = append(found, resource{env: id, name: t.Resource, place: place, tenant: true, remove: func(ctx context.Context) error { return h.removeTenant(ctx, dep, id) }})
+			}
+		}
+	}
+	return found, silent, errors.Join(errs...)
+}
+
+func runs(p core.ProjectState) bool {
+	return slices.ContainsFunc(p.Containers, func(c core.ContainerState) bool {
+		return c.State == "running" || c.State == "restarting" || c.State == "paused"
+	})
+}
+
+func (h *Hygiene) sharedServers() []core.Dependency {
+	deps := h.Central().Dependencies
+	var out []core.Dependency
+	for _, name := range slices.Sorted(maps.Keys(deps)) {
+		if dep := deps[name]; slices.Contains(dep.Modes, core.ModeShared) {
+			out = append(out, dep)
+		}
+	}
+	return out
+}
+
+func (h *Hygiene) tenants(ctx context.Context, dep core.Dependency) ([]core.Tenancy, error) {
+	d, err := h.Drivers.Shared(ctx, dep)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	return d.List(ctx)
+}
+
+// removeTenant drops everything of an environment on a server, so the second
+// resource of the same one finds nothing left to do.
+func (h *Hygiene) removeTenant(ctx context.Context, dep core.Dependency, id core.EnvID) error {
+	d, err := h.Drivers.Shared(ctx, dep)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Remove(ctx, id)
+}
+
+// orphans groups what belongs to no living environment. One whose teardown runs is alive.
+func (h *Hygiene) orphans(ctx context.Context, found []resource) ([]orphan, error) {
+	envs, err := h.Store.Environments(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	alive, recorded := map[core.EnvID]bool{}, map[core.EnvID]bool{}
+	for _, e := range envs {
+		alive[e.ID], recorded[e.ID] = e.State != core.StateDestroyed, true
+	}
+	byID := map[core.EnvID][]resource{}
+	for _, r := range found {
+		if !alive[r.env] {
+			byID[r.env] = append(byID[r.env], r)
+		}
+	}
+	var out []orphan
+	for _, id := range slices.Sorted(maps.Keys(byID)) {
+		rs := byID[id]
+		slices.SortStableFunc(rs, func(a, b resource) int {
+			if a.tenant != b.tenant {
+				if a.tenant {
+					return 1
+				}
+				return -1
+			}
+			return cmp.Compare(a.String(), b.String())
+		})
+		out = append(out, orphan{id: id, resources: rs, recorded: recorded[id]})
+	}
+	return out, nil
+}
+
+// remember notes when each orphan was seen first. What is gone is forgotten,
+// unless its place could not be read.
+func (st *sweepState) remember(orphans []orphan, silent map[string]bool, now time.Time) {
+	seen := map[string]time.Time{}
+	for key, at := range st.Seen {
+		if _, place, ok := strings.Cut(key, " on "); ok && silent[place] {
+			seen[key] = at
+		}
+	}
+	for i := range orphans {
+		for _, r := range orphans[i].resources {
+			at, known := st.Seen[r.String()]
+			if !known || at.After(now) { // the clock was set back
+				at = now
+			}
+			seen[r.String()] = at
+			if o := &orphans[i]; o.oldest.IsZero() || at.Before(o.oldest) {
+				o.oldest = at
+			}
+			if o := &orphans[i]; at.After(o.newest) {
+				o.newest = at
+			}
+		}
+	}
+	st.Seen = seen
+}
+
+// doubt looks for signs that the store is wrong about an orphan. wait means
+// that a host which could tell does not answer.
+func (st *sweepState) doubt(o orphan, silent map[string]bool) (wait bool, why string) {
+	if o.recorded {
+		return false, ""
+	}
+	if slices.ContainsFunc(o.resources, func(r resource) bool { return r.running }) {
+		return false, "it is running, and there is no record of it"
+	}
+	for place := range silent {
+		if strings.HasPrefix(place, "host ") {
+			return true, ""
+		}
+	}
+	if st.Lost && o.oldest.Before(st.ReportUntil) {
+		return false, "it is older than the data of this installation"
+	}
+	return false, ""
+}

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"bento/internal/config"
+	"bento/internal/urls"
 )
 
 // Sites knows which hostnames belong to an installation.
@@ -17,11 +18,7 @@ type Sites struct {
 }
 
 func SitesOf(cfg *config.Config) Sites {
-	s := Sites{Scheme: "https", Control: strings.ToLower(cfg.ControlHost), Base: strings.ToLower(cfg.BaseDomain)}
-	if cfg.InsecureTLS {
-		s.Scheme = "http"
-	}
-	return s
+	return Sites{Scheme: urls.Scheme(cfg), Control: urls.ControlHostname(cfg), Base: strings.ToLower(cfg.BaseDomain)}
 }
 
 // Hostname is the request's host in lower case, without port and trailing dot.
