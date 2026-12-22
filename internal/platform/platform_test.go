@@ -32,10 +32,11 @@ components:
 
 type fixture struct {
 	*reconcilertest.World
-	host   *reconcilertest.Host
-	p      *platform.Platform
-	probed map[string]error // by component
-	file   string           // the Compose file that runs
+	host    *reconcilertest.Host
+	p       *platform.Platform
+	probed  map[string]error // by component
+	file    string           // the Compose file that runs
+	applies int
 }
 
 // Runner makes the fixture the pool, to see the images that are applied.
@@ -52,6 +53,7 @@ type recorder struct {
 func (r recorder) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResult, error) {
 	res, err := r.Runner.Apply(ctx, req)
 	if err == nil {
+		r.f.applies++
 		r.f.file = string(req.Project.Compose)
 	}
 	return res, err
@@ -170,6 +172,35 @@ func TestReportsTheServerThatFails(t *testing.T) {
 		}
 		if h := f.p.Health(); h["postgres"].OK || h["postgres"].Message == "" || !h["rabbitmq"].OK {
 			t.Errorf("health %+v", h)
+		}
+	})
+}
+
+// A container can run and still not be reachable. Only the runner sees why, and only an apply repairs it.
+func TestAppliesAgainWhileAServerDoesNotAnswer(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		f.once(t)
+		f.Servers.Server("postgres").SetDown(true)
+		if err := f.p.Once(t.Context()); err == nil {
+			t.Fatal("no error")
+		}
+		applies := f.applies
+		began := time.Now()
+		if err := f.p.Once(t.Context()); err == nil {
+			t.Fatal("no error")
+		}
+		if f.applies != applies+1 {
+			t.Errorf("%d applies after a failed check", f.applies-applies)
+		}
+		if took := time.Since(began); took > time.Minute {
+			t.Errorf("waited %s although nothing was started", took)
+		}
+		f.Servers.Server("postgres").SetDown(false)
+		f.once(t)
+		applies = f.applies
+		f.once(t)
+		if f.applies != applies {
+			t.Error("applied again although every server answers")
 		}
 	})
 }

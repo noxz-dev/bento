@@ -72,6 +72,7 @@ type Platform struct {
 	wake chan struct{} // capacity 1
 
 	applied string // fingerprint of the last apply; guarded by pass
+	failing bool   // the last checks failed; guarded by pass
 
 	mu     sync.Mutex
 	health map[string]core.SharedHealth
@@ -153,6 +154,7 @@ func (p *Platform) Once(ctx context.Context) error {
 	}
 	changed, applyErr := p.apply(ctx)
 	checkErr := p.check(ctx, changed)
+	p.failing = checkErr != nil
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -189,9 +191,9 @@ func (p *Platform) apply(ctx context.Context) (changed bool, err error) {
 		return false, errors.Join(partly, err)
 	}
 	print := fingerprint(id, project, values)
-	if print == p.applied {
-		whole, err := complete(ctx, runner, project)
-		if whole || err != nil {
+	known, whole := print == p.applied, false
+	if known {
+		if whole, err = complete(ctx, runner, project); err != nil || whole && !p.failing {
 			return false, errors.Join(partly, err)
 		}
 	}
@@ -202,6 +204,9 @@ func (p *Platform) apply(ctx context.Context) (changed bool, err error) {
 		return false, errors.Join(partly, err)
 	}
 	p.applied = print
+	if known && whole && len(res.Recreated) == 0 {
+		return false, partly // the runner found nothing to repair, so there is nothing to wait for
+	}
 	p.Log.Info("applied the platform project", "host", id, "recreated", res.Recreated)
 	raw, err := json.Marshal(services)
 	if err == nil {
