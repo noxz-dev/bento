@@ -3,9 +3,11 @@ package sim
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -18,73 +20,73 @@ import (
 // Invariant is one line of the table below.
 type Invariant struct {
 	Name   string
-	Design string // where docs/DESIGN.md states it
+	Design string // where docs/DESIGN.md states it: "chapter / section", several with "; " between
 	When   string // "always": after every step. "settled": once the faults are over. "end": after the sweep had its time.
 	How    string // what the simulator compares, and how it reads the design where that is not obvious
 }
 
 // Invariants maps every invariant the simulator checks to its place in the design.
 var Invariants = []Invariant{
-	{"Convergence", "Simulation testing, Invariants", "settled",
-		"Every environment is ready, stopped, failed with a reason, or queued for memory with a reason. A destroyed one finished its teardown. Degraded does not count: all faults are over, so it has to clear by itself (Health after ready)."},
-	{"Spec equals reality", "Simulation testing, Invariants; Environment spec, Rules", "settled",
-		"The containers that really are on the host of a ready environment are those of its newest revision, at the commits it pins. An environment with the reason data_reset_required is compared with the revision before, which the design tells it to keep (Failure handling, Schema no longer matches)."},
-	{"Stop keeps data", "Reconciler, Stop and start", "settled",
+	{"Convergence", "Simulation testing / Invariants", "settled",
+		"Every environment is ready, stopped, failed with a reason, or queued for memory with a reason. A destroyed one finished its teardown. Degraded does not count: all faults are over, so it has to clear by itself (Health after ready). Ending a drain is part of ending the faults, also a drain that a restore brought back."},
+	{"Spec equals reality", "Simulation testing / Invariants; Environment spec / Rules", "settled",
+		"The containers that really are on the host of a ready environment are those of its newest revision, at the commits it pins. The revision number on the host is not compared for equality: it is a counter against late arrivals (Host runners and placement, Runner contract) and may be ahead. An environment with the reason data_reset_required is compared with the revision before, which the design tells it to keep (Failure handling and cleanup, Failures: Schema no longer matches)."},
+	{"Stop keeps data", "Reconciler / Stop and start", "settled",
 		"A stopped environment has no running container, holds no memory, and still has its databases."},
-	{"No orphans", "Simulation testing, Invariants; Failure handling, Orphan sweep", "end",
-		"Every project, database user and database with an ID of this installation belongs to a living environment. The window is read as: one hour of age, the next hourly sweep, and an admin's confirmation where the design makes the sweep stop itself."},
-	{"Destroy leaves nothing", "Failure handling, Teardown order", "settled",
+	{"No orphans", "Simulation testing / Invariants; Failure handling and cleanup / Orphan sweep", "end",
+		"Every project, database user and database with an ID of this installation belongs to a living environment. The window is read as: one hour of age, the next hourly sweep, and an admin's confirmation where the design makes the sweep stop itself. After a restore or an empty start the day of reports only comes first: it is read as beginning with the first sweep of that store, which runs five minutes after the start."},
+	{"Destroy leaves nothing", "Failure handling and cleanup / Teardown order", "settled",
 		"A destroyed environment has nothing on the servers, and nothing on any host that could be reached during its teardown. This does not wait for the sweep."},
-	{"No crossing", "Simulation testing, Invariants; Guardrails, Blast radius", "always",
+	{"No crossing", "Simulation testing / Invariants; Identity, quotas and guardrails / Guardrails", "always",
 		"No request to a runner for one environment holds a sensitive value or a database password of another one."},
-	{"Secrets stay hidden", "Simulation testing, Invariants; Secrets and config delivery, Rules", "always",
-		"No sensitive value is in a Compose file, an answer of the API (but the login that owners and members get on purpose), the log of the control process, an event, a mail, a comment or status on a pull request, or readable in the store file."},
-	{"No destruction on missing data", "Simulation testing, Invariants; Intake, Polling first", "always",
+	{"Secrets stay hidden", "Simulation testing / Invariants; Secrets and config delivery / Rules", "always",
+		"No sensitive value is in a Compose file, an answer of the API (but the login that owners and members get on purpose), the log of the control process, an event, a mail, a comment or status on a pull request, or readable in the store file or in an object of the bucket."},
+	{"No destruction on missing data", "Simulation testing / Invariants; Intake / Polling first, webhooks second", "always",
 		"While the Git host is down or refuses the token, no environment loses a member, changes a member's commit or is destroyed, unless a person asked through the API or its lifetime ended."},
-	{"Order", "Simulation testing, Invariants; Reconciler, Plan steps", "always",
+	{"Order", "Simulation testing / Invariants; Reconciler / Plan steps", "always",
 		"When a service gets a new container, the database of the environment has every migration of that revision's migrator, and bootstrap has succeeded on the present data. A new bootstrap commit alone runs nothing (Updates)."},
-	{"Databases move forward", "Data, Migrations; Environment spec, Comparing schemas", "always",
+	{"Databases move forward", "Data, messaging and migrations / Migrations; Environment spec / Comparing schemas", "always",
 		"No migrator succeeds on a database that has a migration this migrator does not contain."},
-	{"Schema fits", "Simulation testing, Invariants", "settled",
+	{"Schema fits", "Simulation testing / Invariants", "settled",
 		"The database of a running environment has no migration that the migrator of the revision it runs lacks. That is the newest revision, or the last good one while the environment waits for a data reset."},
-	{"Merged features stay", "Simulation testing, Invariants; Intake, Tag rules", "always and settled",
-		"After a member is merged, no component of its repository follows a baseline commit without the merge. Once main has images with the merge, the component is on main. Not checked where a person pinned the component, put a branch there or rolled back after the merge."},
-	{"Capacity", "Simulation testing, Invariants; Host runners, Placement; Capacity, Limits", "always",
+	{"Merged features stay", "Simulation testing / Invariants; Intake / Tag rules", "always and settled",
+		"After a member is merged, no component of its repository follows a baseline commit without the merge. Once main has images with the merge, the component is on main. A rollback from before the merge may hold the component at the old commit in the name of the pull request, and that hold ends with the images too. Not checked where a person pinned the component, put a branch there or rolled back after the merge."},
+	{"Capacity", "Simulation testing / Invariants; Host runners and placement / Placement; Capacity and scaling / Limits in the control plane", "always",
 		"The reservations on a host never exceed its memory, and the hard limits never exceed it times the overcommit factor."},
-	{"One reconcile", "Simulation testing, Invariants; Reconciler, Triggers and concurrency", "always",
+	{"One reconcile", "Simulation testing / Invariants; Reconciler / Triggers and concurrency", "always",
 		"The control process never has two calls that change one environment in flight at once."},
-	{"Global limit", "Reconciler, Triggers and concurrency", "always",
+	{"Global limit", "Reconciler / Triggers and concurrency", "always",
 		"Never more than four environments have an apply or a job of a plan in flight. Stopping again what should not run and removing a left-over copy belong to watching, not to a reconcile, and do not count."},
-	{"Update waits for a job", "Reconciler, Updates", "always",
+	{"Update waits for a job", "Reconciler / Updates", "always",
 		"No container of an environment is applied while one of its on-demand jobs runs."},
-	{"One job of a name", "Reconciler, Triggers and concurrency; Host runners, Runner contract", "always",
-		"A job starts on a host only when no run of the same job of that environment is under way on a host the control process can reach."},
-	{"Recovery", "Simulation testing, Invariants", "settled",
+	{"One job of a name", "Reconciler / Triggers and concurrency; Host runners and placement / Runner contract", "always",
+		"A job starts on a host only when no run of the same job of that environment is under way on a host the control process can reach. On one host the runner makes a new run wait for the one before, and the simulated host does the same, so this is about two hosts."},
+	{"Recovery", "Simulation testing / Invariants", "settled",
 		"Not a check of its own: after a crash, a restart, a restore from a snapshot up to five minutes old and a lost store, all other checks have to hold again without anybody's help."},
-	{"Destroyed stays destroyed", "Simulation testing, Invariants; Intake, What re-reading must not repeat", "always",
-		"A pull request whose environment an owner destroyed is in no environment until its tag changes, somebody comments a command or uses bento up."},
-	{"No lost intent", "Intake, Tag rules, Automatic names, Comment commands", "settled",
-		"Every open pull request is a member of the environment its tag or last command asks for, at its newest commit, and of no other. Excused: two pull requests of one repository in one environment, an owner over the quota, a name that is not allowed, and every pull request that asks for an environment while it is conflicted, because that environment keeps its state until one tag is removed (Intake, Tag rules). A join by comment is read as binding only when the environment it names lived when the comment was written and lives on: a join that names no environment is refused, and a refused command does nothing later."},
-	{"Lifetime", "Failure handling, Lifetime; Intake, Tag rules", "settled",
+	{"Destroyed stays destroyed", "Simulation testing / Invariants; Intake / What re-reading must not repeat", "always",
+		"A pull request whose environment an owner destroyed, or whose environment expired, is in no environment until its tag changes, somebody comments a command or uses bento up. A comment written before the destroy is not new, also when it is read after it. A pull request that asked for that environment and never got in, as over a tag conflict, may be dismissed with it: the model then does not say where it belongs."},
+	{"No lost intent", "Intake / Tag rules; Intake / Automatic names; Intake / Comment commands", "settled",
+		"Every open pull request is a member of the environment its tag or last command asks for, at its newest commit, and of no other. Excused: two pull requests of one repository in one environment, an owner over the quota, a name that is not allowed, and every pull request that asks for an environment while it is conflicted, because that environment keeps its state until one tag is removed (Intake, Tag rules). For the same reason a member that took its tag away stays listed in a conflicted environment until the conflict ends, also while it is in the environment it asks for now. A join by comment is read as binding only when the environment it names lived when the comment was written and lives on: a join that names no environment is refused, and a refused command does nothing later."},
+	{"Lifetime", "Failure handling and cleanup / Lifetime; Intake / Tag rules", "settled",
 		"No environment lives on after its last pull request closed, the grace period passed and its lifetime ended."},
-	{"One copy at work", "Simulation testing, Invariants; Host runners, Moving and losing hosts", "always and settled",
+	{"One copy at work", "Simulation testing / Invariants; Host runners and placement / Moving and losing hosts", "always and settled",
 		"At no time do containers on two hosts hold passwords of one environment that still work. Once settled, no second copy is left on a host that can be reached."},
-	{"The sweep is harmless", "Simulation testing, Invariants; Failure handling, Orphan sweep", "always",
+	{"The sweep is harmless", "Simulation testing / Invariants; Failure handling and cleanup / Orphan sweep", "always",
 		"The sweep removes nothing of a living environment, nothing without an ID of this installation, and nothing the store does not know unless an admin confirmed it. The projects of other owners on the hosts stay."},
-	{"One environment per name", "Environment spec, Rules; Names and IDs", "always",
+	{"One environment per name", "Environment spec / Rules; Environment spec / Names and IDs", "always",
 		"Living environments have different names, each a valid one. Only bento itself owns main."},
-	{"Revisions never change", "Environment spec, Rules", "always",
+	{"Revisions never change", "Environment spec / Rules", "always",
 		"A stored revision reads the same for ever, the numbers have no gap, every component is pinned to a commit, and each revision names an actor and an intent. History older than 30 days may be pruned, which no run reaches."},
-	{"Quotas", "Identity, Quotas", "always",
+	{"Quotas", "Identity, quotas and guardrails / Quotas", "always",
 		"Nobody carries more environments than the quota allows, unless the owners of one were changed. Who carries one is who created it, or whose tag did."},
-	{"Rights", "Identity, Roles in an environment", "always",
+	{"Rights", "Identity, quotas and guardrails / Roles in an environment", "always",
 		"A reader changes nothing. A member cannot reset data, destroy, extend, roll back or name owners."},
-	{"Guardrails", "Identity, Guardrails", "always",
+	{"Guardrails", "Identity, quotas and guardrails / Guardrails", "always",
 		"Destroy and reset data do nothing without the confirm flag."},
-	{"Idempotent create", "API and agent interface, Properties; Intake, Automatic names", "always",
+	{"Idempotent create", "API and agent interface / Properties that make it usable by agents; Intake / Automatic names", "always",
 		"Repeating a create call returns the same environment and changes nothing."},
-	{"Report agrees", "Intake, Comment commands; Provider adapter", "settled",
-		"The status on each member pull request names the environment and its state, and exactly one kept comment says the same."},
+	{"Report agrees", "Intake / Comment commands; Intake / Provider adapter", "settled",
+		"The status on each member pull request names the environment and its state, and exactly one kept comment says the same. An open pull request that is in no environment and asks for none does not show the state of one."},
 }
 
 func known(name string) bool {
@@ -123,6 +125,7 @@ func (s *Sim) safe() {
 	s.mergedStay(envs, s.violate, false)
 	s.oneCopy(envs, s.violate, false)
 	s.missingData()
+	s.ended(envs)
 	s.dismissedStay(envs)
 	s.foreign()
 	s.readable()
@@ -244,10 +247,14 @@ func (s *Sim) mergedStay(envs []core.Environment, report reporter, settled bool)
 					continue
 				}
 				has := m.onMain(h.pr.Repo, pin.Commit, h.pr.merge)
+				// A rollback from before the merge holds the component in the name of
+				// the pull request. The copied revision shows it as the baseline.
+				hold := e.Layers.Overrides[name]
+				held := hold.Pinned && hold.Source == "pr:"+h.pr.PRKey.String()
 				switch {
-				case !pin.Override && !has:
+				case !pin.Override && !has && !held:
 					report("Merged features stay", "%s of %s follows the baseline at a commit without the merged %s", name, e.Name, h.pr.PRKey)
-				case settled && onMain && e.Conflict == "" && !has && !s.otherMember(e, h.pr, pin.Source) && strings.HasPrefix(pin.Source, "pr:"):
+				case settled && onMain && e.Conflict == "" && !has && !s.otherMember(e, h.pr, pin.Source) && (held || strings.HasPrefix(pin.Source, "pr:")):
 					report("Merged features stay", "%s of %s is still at %s from %s, although main has an image with the merged %s",
 						name, e.Name, s.describe(h.pr.Repo, pin.Commit), pin.Source, h.pr.PRKey)
 				}
@@ -369,6 +376,22 @@ func (s *Sim) missingData() {
 	}
 }
 
+// ended finds the environments that ended without a step of the scenario:
+// their lifetime was over. Their open pull requests are dismissed like those
+// of one that an owner destroyed.
+func (s *Sim) ended(envs []core.Environment) {
+	for _, e := range envs {
+		before, known := s.model.living[e.ID]
+		switch {
+		case isAlive(e):
+			s.model.living[e.ID] = e
+		case known:
+			delete(s.model.living, e.ID)
+			s.dismiss(before, e)
+		}
+	}
+}
+
 func (s *Sim) dismissedStay(envs []core.Environment) {
 	for _, e := range envs {
 		if !isAlive(e) {
@@ -433,6 +456,7 @@ func (s *Sim) unsettled(report reporter) {
 	s.mergedStay(envs, report, true)
 	s.oneCopy(envs, report, true)
 	s.reports(envs, report)
+	s.silent(envs, report)
 	s.nothingLeft(envs, report)
 }
 
@@ -516,7 +540,10 @@ func (s *Sim) reality(envs []core.Environment, report reporter) {
 					continue
 				}
 			}
-			if p.Revision != rev.Number || e.Applied.Revision != rev.Number {
+			// The number on the host only counts upwards, to refuse what arrives
+			// late: it is above the revision that runs while an environment is
+			// kept back, and after a restore. The commits below say what runs.
+			if p.Revision < rev.Number || e.Applied.Revision != rev.Number {
 				report("Spec equals reality", "%s is ready and should run revision %d of %d, the host has %d and the store says %d is applied", e.Name, rev.Number, e.Revision, p.Revision, e.Applied.Revision)
 			}
 			running := map[string]core.Commit{}
@@ -591,6 +618,12 @@ func (s *Sim) intent(envs []core.Environment, report reporter) {
 			continue
 		}
 		wish, name := p.wants()
+		// A conflicted environment keeps its list of members, so one who left it is
+		// still listed there, and may be in the environment it asks for as well.
+		stale := func(e core.Environment) bool { return e.Conflict != "" && !(wish == wishNamed && e.Name == name) }
+		if rest := slices.DeleteFunc(slices.Clone(here), stale); len(rest) > 0 || wish != wishSome {
+			here = rest
+		}
 		// Two pull requests of one repository cannot be in one environment, and
 		// an owner over the quota gets no new one.
 		excused := false
@@ -693,6 +726,31 @@ func (s *Sim) reports(envs []core.Environment, report reporter) {
 	}
 }
 
+// silent finds a pull request that is in no environment and asks for none, and
+// still shows the state of one.
+func (s *Sim) silent(envs []core.Environment, report reporter) {
+	member := map[core.PRKey]bool{}
+	for _, e := range envs {
+		for _, m := range e.Layers.Members {
+			member[m.PRKey] = member[m.PRKey] || isAlive(e)
+		}
+	}
+	for _, p := range s.model.pulls {
+		if wish, _ := p.wants(); wish != wishNone || member[p.PRKey] {
+			continue
+		}
+		pr, err := s.git.PullRequest(p.Repo, p.Number)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		if last := lastStatus(pr); stateOfOne.MatchString(last.Description) {
+			report("Report agrees", "the status of %s says %q (%s), and it is in no environment", p.PRKey, last.Description, last.State)
+		}
+	}
+}
+
+var stateOfOne = regexp.MustCompile(`^\S+ is \S+$`)
+
 func lastStatus(pr fakehost.PullRequest) fakehost.Status {
 	if len(pr.Statuses) == 0 {
 		return fakehost.Status{}
@@ -775,5 +833,21 @@ func (s *Sim) storeFile() {
 	}
 	if id, ok := s.seen.anyLeak(string(data)); ok {
 		s.violate("Secrets stay hidden", "the store file holds a sensitive value of %s in plain text", s.nameOf(id))
+	}
+	// What went to the bucket: logs, reports and snapshots.
+	kept, err := s.w.Blobs.List(outside(), "")
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	for _, b := range kept {
+		r, err := s.w.Blobs.Get(outside(), b.Key)
+		if err != nil {
+			continue
+		}
+		data, _ := io.ReadAll(r)
+		r.Close()
+		if id, ok := s.seen.anyLeak(string(data)); ok {
+			s.violate("Secrets stay hidden", "the object %s in the bucket holds a sensitive value of %s in plain text", b.Key, s.nameOf(id))
+		}
 	}
 }

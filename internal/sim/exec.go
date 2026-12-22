@@ -484,11 +484,11 @@ func (s *Sim) onAPI(st Step) {
 			api(s, func(ctx context.Context, ops *control.Service) (struct{}, error) {
 				return struct{}{}, ops.DrainHost(ctx, root, l.id, !st.Flag)
 			})
+			s.drained[l.id] = !st.Flag
 			if !st.Flag {
 				s.heals = append(s.heals, func() {
-					call(s, func(ctx context.Context, ops *control.Service) (struct{}, error) {
-						return struct{}{}, ops.DrainHost(ctx, root, l.id, false)
-					})
+					s.drained[l.id] = false
+					s.undrain(l.id)
 				})
 			}
 		}
@@ -579,9 +579,18 @@ func (s *Sim) destroy(st Step) {
 	// Whether or not the call survived, it is destroyed, so its open pull requests are dismissed.
 	s.model.destroyed[st.Name] = time.Now()
 	delete(s.model.byAPI, st.Name)
+	delete(s.model.living, before.ID)
+	s.dismiss(before, after)
+}
+
+// dismiss notes what the end of an environment does to the pull requests,
+// whether an owner destroyed it or its lifetime ended. before is the
+// environment as the model last saw it alive.
+func (s *Sim) dismiss(before, after core.Environment) {
 	for _, p := range s.model.pulls {
 		in, was := after.Layers.Members[p.PRKey.String()]
 		_, seen := before.Layers.Members[p.PRKey.String()]
+		wish, name := p.wants()
 		switch {
 		case was && in.State == core.PROpen && p.state == core.PROpen:
 			// The tag that counts is the one the environment was built from.
@@ -594,6 +603,10 @@ func (s *Sim) destroy(st Step) {
 			}
 		case seen != was:
 			p.dismissed = unsure
+		case p.state == core.PROpen && p.dismissed == no && (wish == wishNamed && name == after.Name || wish == wishSome && len(s.holders(p)) == 0):
+			// It asked for this environment and never got in, for example over a
+			// conflict. It is dismissed too if the intake had seen it ask.
+			p.dismissed, p.dismissedTag = unsure, p.tag
 		}
 	}
 }
@@ -612,6 +625,20 @@ func (s *Sim) during(d time.Duration, begin, end func()) {
 			defer func() { <-s.turn }()
 			heal()
 		case <-s.ctx.Done():
+		}
+	})
+}
+
+// span is during for a fault that is on or off. Where two of one kind
+// overlap, it stays on until the longer one ends.
+func (s *Sim) span(key string, d time.Duration, set func(on bool)) {
+	s.during(d, func() {
+		if s.on[key]++; s.on[key] == 1 {
+			set(true)
+		}
+	}, func() {
+		if s.on[key]--; s.on[key] == 0 {
+			set(false)
 		}
 	})
 }
@@ -638,7 +665,7 @@ func (s *Sim) fault(st Step) {
 		s.restore("")
 	case CutRunner:
 		if l != nil {
-			s.during(st.D, func() { l.setCut(true) }, func() { l.setCut(false) })
+			s.span("cut "+string(l.id), st.D, l.setCut)
 		}
 	case LoseReply, Duplicate:
 		if l != nil {
@@ -677,15 +704,14 @@ func (s *Sim) fault(st Step) {
 			})
 		}
 	case GitDown, RejectToken:
-		set := s.git.SetDown
+		// Two faults of one kind can overlap, and the shorter one must not end both.
+		set, on := s.git.SetDown, &s.gitDown
 		if st.Kind == RejectToken {
-			set = s.git.RejectToken
+			set, on = s.git.RejectToken, &s.tokenBad
 		}
 		s.during(st.D, func() {
 			set(true)
-			if st.Kind == GitDown {
-				s.gitDown++
-			}
+			*on++
 			if s.gitGone++; s.gitGone == 1 {
 				// A poll that had read its lists already may still act on them.
 				synctest.Wait()
@@ -700,18 +726,17 @@ func (s *Sim) fault(st Step) {
 				s.out = nil
 			}
 			s.gitGone--
-			if st.Kind == GitDown {
-				s.gitDown--
+			if *on--; *on == 0 {
+				set(false)
 			}
-			set(false)
 		})
 	case GitStale:
-		s.during(st.D, func() { s.gitUp.setStale(true) }, func() { s.gitUp.setStale(false) })
+		s.span("stale lists", st.D, s.gitUp.setStale)
 	case RegistryDown:
-		s.during(st.D, func() { w.Registry.SetDown(true) }, func() { w.Registry.SetDown(false) })
+		s.span("registry", st.D, w.Registry.SetDown)
 	case ServerDown:
 		server := w.Servers.Server(st.Name)
-		s.during(st.D, func() { server.SetDown(true) }, func() { server.SetDown(false) })
+		s.span("server "+st.Name, st.D, server.SetDown)
 	case ServerFail:
 		server := w.Servers.Server(st.Name)
 		server.FailNext([]fake.Op{fake.OpCreate, fake.OpReset, fake.OpRemove, fake.OpRotate}[st.Alt%4], st.N)
@@ -753,7 +778,7 @@ func (s *Sim) fault(st Step) {
 			s.seen.hostGone(l.id)
 		}
 	case BlobsDown:
-		s.during(st.D, func() { s.blobs.setDown(true) }, func() { s.blobs.setDown(false) })
+		s.span("bucket", st.D, s.blobs.setDown)
 	}
 }
 
@@ -794,7 +819,22 @@ func (s *Sim) restore(snapshot string) {
 			s.out.envs[e.ID] = e
 		}
 	}
+	s.relapsed = snapshot != ""
 	s.resume()
+}
+
+// undrain ends a drain as an admin does. A control process that has just
+// started has not read its hosts yet and says so, and the admin tries again.
+func (s *Sim) undrain(id core.HostID) {
+	for range 5 {
+		_, err := call(s, func(ctx context.Context, ops *control.Service) (struct{}, error) {
+			return struct{}{}, ops.DrainHost(ctx, root, id, false)
+		})
+		if !core.IsReason(err, core.ReasonRunnerUnavailable) {
+			return
+		}
+		time.Sleep(time.Second)
+	}
 }
 
 // healAll ends every fault.
@@ -803,6 +843,15 @@ func (s *Sim) healAll() {
 	s.heals = nil
 	for _, heal := range heals {
 		heal()
+	}
+	if s.relapsed {
+		// The snapshot may be from before an admin ended a drain, who ends it again.
+		for _, id := range slices.Sorted(maps.Keys(s.links)) {
+			if !s.drained[id] && !s.links[id].host.Lost() {
+				s.undrain(id)
+			}
+		}
+		s.relapsed = false
 	}
 	for _, name := range s.w.Servers.Servers() {
 		s.w.Servers.Server(name).ClearFaults()

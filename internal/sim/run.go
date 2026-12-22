@@ -272,11 +272,13 @@ func (s *Sim) finish() {
 	s.late = true
 	s.vmu.Unlock()
 	if at := s.model.restoredAt; !at.IsZero() {
-		// After a restore the sweep only reports for a day. The server is
-		// switched off for that day, which costs the simulator less than a day
-		// of polls, and is one more thing to recover from.
+		// After a restore the sweep only reports for a day, which begins with
+		// the first sweep of a store that knows of none. The server is switched
+		// off for that day, which costs the simulator less than a day of polls,
+		// and is one more thing to recover from.
+		began := s.firstSweep(at)
 		s.halt()
-		time.Sleep(time.Until(at.Add(reportOnly + time.Minute)))
+		time.Sleep(time.Until(began.Add(reportOnly + time.Minute)))
 		s.resume()
 		if !s.settle() {
 			return
@@ -323,6 +325,21 @@ func (s *Sim) finish() {
 	}
 }
 
+// firstSweep waits for the first sweep since the store came back, as an admin
+// sees it on the dashboard, and returns its time.
+func (s *Sim) firstSweep(since time.Time) time.Time {
+	for range 16 {
+		if p := s.up(); p != nil {
+			if last, err := p.hygiene.LastSweep(p.ctx); err == nil && !last.At.Before(since) {
+				return last.At
+			}
+		}
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+	}
+	return time.Now()
+}
+
 // ---- breaking the world on purpose -------------------------------------------------
 
 // Sabotage is a world that misbehaves in one way, to prove that a check fails
@@ -340,6 +357,8 @@ type Sabotage struct {
 	noRestart bool
 	// staleGit: the Git host always answers with the first list of pull requests it gave.
 	staleGit bool
+	// deafGit: the Git host accepts every report and keeps none.
+	deafGit bool
 }
 
 func skipOp(op string) func(*Sim, *reconcilertest.Call) bool {
@@ -403,6 +422,7 @@ var Sabotages = map[string]Sabotage{
 	}},
 	"Capacity":       {Name: "a host that reports more memory than it has", bigHost: true},
 	"No lost intent": {Name: "a Git host that never shows a change", staleGit: true},
+	"Report agrees":  {Name: "a Git host that forgets what bento reports", deafGit: true},
 }
 
 // ---- reading a result ---------------------------------------------------------------
@@ -427,6 +447,49 @@ func (r Result) Report(keep []int) string {
 	fmt.Fprintf(&b, "the world at the end:\n%s", r.World)
 	fmt.Fprintf(&b, "the last lines of the control process:\n%s\n", r.Log)
 	return b.String()
+}
+
+// Detail adds every revision, every event and every status to the picture of a
+// failure.
+var Detail bool
+
+func (s *Sim) detail(b *strings.Builder) {
+	envs := s.everything()
+	for _, e := range envs {
+		for n := 1; n <= e.Revision; n++ {
+			rev, err := s.w.Store.Revision(outside(), e.ID, n)
+			if err != nil {
+				continue
+			}
+			var pins []string
+			for name, pin := range rev.Components {
+				pins = append(pins, fmt.Sprintf("%s at %s from %s", name, s.describe(s.w.Cat.Components[name].Repository, pin.Commit), pin.Source))
+			}
+			slices.Sort(pins)
+			fmt.Fprintf(b, "  %s, revision %d by %s for %q, a copy of revision %d: %s\n", e.Name, n, rev.Cause.Actor, rev.Cause.Intent, rev.RollbackOf, strings.Join(pins, ", "))
+		}
+		var held []string
+		for name, o := range e.Layers.Overrides {
+			held = append(held, fmt.Sprintf("%s at %s from %s, pinned %v", name, s.describe(s.w.Cat.Components[name].Repository, o.Commit), o.Source, o.Pinned))
+		}
+		slices.Sort(held)
+		fmt.Fprintf(b, "  %s, overrides now: %s\n", e.Name, strings.Join(held, ", "))
+	}
+	for _, e := range envs {
+		events, _ := s.w.Store.Events(outside(), e.ID, 0, 500)
+		for _, ev := range events {
+			fmt.Fprintf(b, "  %s %s: %s, state %q, revision %d, reason %q: %s\n", ev.At.Format("15:04:05"), e.Name, ev.Type, ev.State, ev.Revision, ev.Reason, ev.Message)
+		}
+	}
+	for _, p := range s.model.pulls {
+		pr, err := s.git.PullRequest(p.Repo, p.Number)
+		if err != nil {
+			continue
+		}
+		for _, st := range pr.Statuses {
+			fmt.Fprintf(b, "  a status of %s: %s %q\n", p.PRKey, st.State, st.Description)
+		}
+	}
 }
 
 // Procs is the number of processors of the process that plays a seed. With
@@ -471,6 +534,9 @@ func (s *Sim) picture() string {
 		}
 		fmt.Fprintf(&b, "  %s: %s, goal %s, revision %d (applied %d), host %q, owner %s, reason %q, conflict %q, queued %v, expires %v, orphaned %v, members %v\n",
 			e.Name, e.State, e.Goal, e.Revision, e.Applied.Revision, e.Host, owner, reason, e.Conflict, e.QueuedAt != nil, e.ExpiresAt != nil, e.OrphanedAt != nil, members)
+	}
+	if Detail {
+		s.detail(&b)
 	}
 	if state, ok, _ := s.w.Store.KV(outside(), "sweep"); ok {
 		fmt.Fprintf(&b, "  the state of the sweep: %s\n", state)

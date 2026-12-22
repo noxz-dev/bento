@@ -18,12 +18,13 @@ import (
 )
 
 var (
-	seedsFlag   = flag.String("sim.seeds", os.Getenv("BENTO_SIM_SEEDS"), "seeds to run, such as 7 or 1-300 or 3,9,20-40; the default is a short list")
+	seedsFlag   = flag.String("sim.seeds", os.Getenv("BENTO_SIM_SEEDS"), "seeds to run, such as 7 or 1-300 or 3,9,20-40; the default is a short list. A long list needs a longer -timeout")
 	keepFlag    = flag.String("sim.keep", "", "play only these steps of the seed, by index, as a failure report says")
 	workersFlag = flag.Int("sim.workers", envInt("BENTO_SIM_WORKERS", max(1, runtime.NumCPU()/2)), "seeds that run at once")
 	shrinkFlag  = flag.Duration("sim.shrink", 3*time.Minute, "real time to spend on making a failing scenario shorter; 0 leaves it as it is")
 	limitFlag   = flag.Duration("sim.limit", Limit, "real time one run may take before the test ends with the stacks of all goroutines")
 	procsFlag   = flag.Int("sim.procs", envInt("BENTO_SIM_PROCS", 1), "processors for each seed: 1 repeats exactly, more find races that need real parallelism and may not repeat")
+	detailFlag  = flag.Bool("sim.detail", false, "a failure also prints every revision, event and status")
 )
 
 func envInt(name string, otherwise int) int {
@@ -35,7 +36,7 @@ func envInt(name string, otherwise int) int {
 
 func TestMain(m *testing.M) {
 	flag.Parse()
-	Limit, Procs = *limitFlag, *procsFlag
+	Limit, Procs, Detail = *limitFlag, *procsFlag, *detailFlag
 	time.Local = time.UTC
 	// The runner end of the protocol logs to the default logger.
 	slog.SetDefault(slog.New(slog.DiscardHandler))
@@ -163,7 +164,7 @@ const virtualMark, traceMark = "simulated nanoseconds: ", "trace: "
 // child is this test binary again, for one seed and with Procs processors.
 func child(test string, seed uint64, keep string, shrink time.Duration) *exec.Cmd {
 	cmd := exec.Command(os.Args[0], "-test.run="+test, "-test.v", "-test.timeout=0", "-sim.child", fmt.Sprintf("-sim.seeds=%d", seed),
-		"-sim.keep="+keep, "-sim.shrink="+shrink.String(), "-sim.limit="+limitFlag.String(), fmt.Sprintf("-sim.procs=%d", Procs))
+		"-sim.keep="+keep, "-sim.shrink="+shrink.String(), "-sim.limit="+limitFlag.String(), fmt.Sprintf("-sim.procs=%d", Procs), fmt.Sprintf("-sim.detail=%v", Detail))
 	cmd.Env = append(os.Environ(), fmt.Sprintf("GOMAXPROCS=%d", Procs))
 	return cmd
 }
@@ -341,6 +342,40 @@ func TestTable(t *testing.T) {
 		}
 		seen[inv.Name] = true
 	}
+	// The table is checked against the design itself: every place it names is
+	// a section there, and every invariant the design lists has a line.
+	text, err := os.ReadFile("../../docs/DESIGN.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sections := map[string]bool{}
+	var chapter, section string
+	var listed []string
+	for _, line := range strings.Split(string(text), "\n") {
+		if rest, ok := strings.CutPrefix(line, "## "); ok {
+			chapter, section = rest, ""
+		} else if rest, ok := strings.CutPrefix(line, "### "); ok {
+			section = rest
+			sections[chapter+" / "+section] = true
+		} else if name, _, ok := strings.Cut(strings.TrimPrefix(line, "- "), ". "); ok && strings.HasPrefix(line, "- ") && chapter == "Simulation testing" && section == "Invariants" {
+			listed = append(listed, name)
+		}
+	}
+	for _, inv := range Invariants {
+		for _, place := range strings.Split(inv.Design, "; ") {
+			if !sections[place] {
+				t.Errorf("%s: the design has no section %q", inv.Name, place)
+			}
+		}
+	}
+	if len(listed) < 10 {
+		t.Fatalf("the list of invariants in the design was not found: %v", listed)
+	}
+	for _, name := range listed {
+		if !seen[name] {
+			t.Errorf("the design lists the invariant %q, and the table has no line for it", name)
+		}
+	}
 }
 
 // regressions are scenarios that once broke an invariant. Each stays here as
@@ -379,6 +414,58 @@ var regressions = map[string][]Step{
 		{Gap: 2 * time.Minute, Kind: Destroy, Who: 1, Name: "beta"},
 		{Gap: 2 * time.Minute, Kind: Create, Who: 2, Name: "gamma"},
 		{Gap: 6 * time.Minute, Kind: Settle},
+	},
+	// The store goes back to before a report that the pull request still shows,
+	// and the environment is again as the older report said. Nothing was written.
+	"restore to before the last report": {
+		{Gap: time.Second, Kind: Open, Who: 1, Repo: "web", Branch: "feature/login", Name: "[env]", Build: BuildOK},
+		{Gap: 4 * time.Minute, Kind: ServerDown, Name: "rabbitmq", D: 4 * time.Minute},
+		{Gap: 3 * time.Second, Kind: Restore, D: 5 * time.Minute},
+		{Gap: 2*time.Minute + 30*time.Second, Kind: GitDown, D: 4 * time.Minute},
+		{Gap: 5 * time.Minute, Kind: Settle},
+	},
+	// The store is lost just after a tag was taken away. The new store knows of
+	// no report, and the pull request kept the status of the environment.
+	"empty store after a tag was removed": {
+		{Gap: time.Second, Kind: Open, Who: 1, Repo: "jobs", Branch: "bugfix/login", Name: "[env:beta]", Build: BuildOK},
+		{Gap: 3 * time.Minute, Kind: Settle},
+		{Gap: 5 * time.Second, Kind: Retitle, N: 0, Name: ""},
+		{Gap: 13 * time.Second, Kind: Wipe},
+		{Gap: 3 * time.Minute, Kind: Settle},
+	},
+	// A command is written, the environment is destroyed two seconds later, and
+	// only then the comment is read. It was taken for new, and the tag counted again.
+	"a command from before the destroy": {
+		{Gap: time.Second, Kind: Open, Who: 0, Repo: "api", Branch: "feature/search", Name: "[env:beta]", Build: BuildOK},
+		{Gap: 3 * time.Minute, Kind: Settle},
+		{Gap: 5 * time.Second, Kind: Comment, N: 0, Name: "/bento up"},
+		{Gap: 2 * time.Second, Kind: Destroy, Who: 0, Name: "beta"},
+		{Gap: 5 * time.Minute, Kind: Settle},
+	},
+	// A rollback to a revision from before a pull request joined holds its
+	// component at the old commit of main. The hold has to end with the merge.
+	"rollback past a join, then merge": {
+		{Gap: time.Second, Kind: Open, Who: 0, Repo: "web", Branch: "feature/login", Name: "[env:alpha]", Build: BuildOK},
+		{Gap: 3 * time.Minute, Kind: Settle},
+		{Gap: time.Second, Kind: Open, Who: 0, Repo: "api", Branch: "feature/pay", Name: "[env:alpha]", Build: BuildOK},
+		{Gap: 3 * time.Minute, Kind: Settle},
+		{Gap: time.Second, Kind: Rollback, Who: 0, Name: "alpha", N: 0},
+		{Gap: 3 * time.Minute, Kind: Settle},
+		{Gap: time.Second, Kind: Merge, N: 1, Flag: true, Build: BuildOK},
+		{Gap: 3 * time.Minute, Kind: Settle},
+	},
+	// A conflicted environment keeps its members. One who took its tag away
+	// while the conflict lasted has to be out once the conflict is over.
+	"leave a conflicted environment": {
+		{Gap: time.Second, Kind: Open, Who: 0, Repo: "web", Branch: "feature/login", Name: "[env:beta]", Build: BuildOK},
+		{Gap: time.Second, Kind: Open, Who: 1, Repo: "worker", Branch: "feature/pay", Name: "[env:beta]", Build: BuildOK},
+		{Gap: 3 * time.Minute, Kind: Settle},
+		{Gap: time.Second, Kind: Open, Who: 2, Repo: "web", Branch: "feature/search", Name: "[env:beta]", Build: BuildOK},
+		{Gap: 3 * time.Minute, Kind: Settle},
+		{Gap: time.Second, Kind: Retitle, N: 1, Name: ""},
+		{Gap: 3 * time.Minute, Kind: Settle},
+		{Gap: time.Second, Kind: Retitle, N: 2, Name: ""},
+		{Gap: 3 * time.Minute, Kind: Settle},
 	},
 	// The store is lost while the newest commit of a main branch has no image.
 	// The environment that comes back pinned no commit for that component.

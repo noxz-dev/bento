@@ -34,6 +34,8 @@ test-e2e:
 # The simulation of docs/DESIGN.md, "Simulation testing": the control plane on a
 # simulated world, one scenario of actions and faults for each seed.
 # make sim SEEDS=1-2000 WORKERS=8 runs more of them, make sim SEEDS=417 one.
+# Each seed runs in a process with one processor, so that it repeats. PROCS=4
+# gives each more, which finds other races and does not always repeat.
 SEEDS ?= 1-300
 sim:
 	go test -count=1 -timeout 120m ./internal/sim -run 'TestSeeds$$' -sim.seeds=$(SEEDS) $(if $(WORKERS),-sim.workers=$(WORKERS)) $(if $(PROCS),-sim.procs=$(PROCS))

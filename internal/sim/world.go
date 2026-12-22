@@ -7,6 +7,18 @@
 // secret, store (SQLite), pool and the runner protocol over in-memory pipes,
 // and the Azure DevOps adapter against the fake Git host. Simulated: the Git
 // host, the registry, the database servers and the Docker hosts.
+//
+// How far a seed repeats: the scenario is a function of the seed alone, and
+// the clock is simulated. The order in which goroutines run at one instant is
+// Go's, and no seed controls it. With one processor it was the same from run
+// to run wherever it was measured, so every seed runs in a process of its own
+// with one processor. More processors (-sim.procs) find races that need two
+// things to happen at once, and such a failure may need several runs to show
+// again.
+//
+// To run it: go test ./internal/sim plays a few seeds, make sim SEEDS=1-300
+// many, and a failure prints the command that plays its shortest part again.
+// With -sim.detail the failure also shows every revision, event and status.
 package sim
 
 import (
@@ -124,13 +136,17 @@ type Sim struct {
 	// turn is held by whoever changes the world or the model: the steps, and
 	// the timers that end faults. It is a channel because a goroutine that
 	// waits for a mutex keeps the fake clock from moving.
-	turn    chan struct{}
-	heals   []func()
-	gitDown int // faults that keep everybody from the Git host
-	gitGone int // faults that keep the control process from it
-	out     *outage
-	blobs   *blobs
-	planted map[core.HostID]string // projects on the hosts that are not bento's
+	turn     chan struct{}
+	heals    []func()
+	drained  map[core.HostID]bool // hosts that an admin drains now
+	relapsed bool                 // a restore may have brought back a drain that had ended
+	gitDown  int                  // faults that keep everybody from the Git host
+	tokenBad int                  // faults that make the Git host refuse the token of the control process
+	on       map[string]int       // other faults that are on, by kind and target
+	gitGone  int                  // faults that keep the control process from it
+	out      *outage
+	blobs    *blobs
+	planted  map[core.HostID]string // projects on the hosts that are not bento's
 	// ownersMoved: an admin named another owner, which may put somebody over the quota.
 	ownersMoved bool
 
@@ -168,8 +184,8 @@ func minutes(n int) core.Duration { return core.Duration(time.Duration(n) * time
 // inside a synctest bubble.
 func newSim(t *testing.T, seed uint64, bad Sabotage) *Sim {
 	s := &Sim{
-		t: t, seed: seed, bad: bad, links: map[core.HostID]*link{}, mail: &mailbox{}, logs: &logBuffer{}, began: time.Now(),
-		down: 20 * time.Second, turn: make(chan struct{}, 1), starting: make(chan struct{}, 1), step: -1,
+		t: t, seed: seed, bad: bad, links: map[core.HostID]*link{}, drained: map[core.HostID]bool{}, mail: &mailbox{}, logs: &logBuffer{}, began: time.Now(),
+		down: 20 * time.Second, turn: make(chan struct{}, 1), starting: make(chan struct{}, 1), step: -1, on: map[string]int{},
 	}
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	s.log = slog.New(slog.NewTextHandler(s.logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -639,6 +655,9 @@ func (g *gitLink) Report(ctx context.Context, key core.PRKey, at core.Commit, r 
 	done, err := g.s.w.Effect(ctx, "report")
 	if err != nil {
 		return err
+	}
+	if g.s.bad.deafGit {
+		return done()
 	}
 	if err := g.Provider.Report(ctx, key, at, r); err != nil {
 		return err
