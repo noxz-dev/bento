@@ -221,21 +221,22 @@ Outside the base path: `/healthz`, `/readyz`, `/metrics`, `/mcp`, `/auth/*`, `/r
 
 ## Local mode
 
-`bento local` runs an environment on a developer's machine. It is the same control service, reconciler, renderer, runner and proxy in one background process, with other implementations behind four seams. No core package asks "am I local".
+`bento local` runs an environment on a developer's machine. It is the same control service, reconciler, renderer, runner and proxy in one background process, with other implementations behind four seams. No core package asks "am I local". Every environment has a `serve.System` and a runner of its own in that process, because each one keeps the catalog, limits and versions it was started with.
 
 | Seam | On the server | In local mode |
 | --- | --- | --- |
 | `core.Provider` | Azure DevOps | `provider/checkout`: working copies on disk. A working copy with changes gets a pseudo commit, the hash of its content. Every other repository answers from the bundle |
-| `core.Registry` | registry client | `local.Images`: builds the checkout with the local Docker and answers with the image ID; everything else asks the registry with the person's Docker login |
+| `core.Registry` | registry client | `local.Images`: the IDs of the images that `up` built from the checkouts, and the digests in the bundle. It asks nobody; Docker pulls with the person's login |
 | `core.Store`, `BlobStore`, `SecretSource` | data directory | the same implementations below the person's config directory; named secrets come from `bento local secret set` |
 | runner transport | WebSocket | `net.Pipe` with the same protocol |
 
-- **Bundle.** `GET /api/v1/local/bundle?from=<env>` returns the central catalog, the effective limits, the verified baseline with descriptors and digests (or the revision of `from`), the registry and nginx image, and the address of each shared service. `POST /api/v1/local/test-token` returns a token for the test identity. Without a server, `--catalog <file>` takes its place and the newest main images are used. The bundle is kept with the environment until `--refresh`.
+- **Bundle.** `GET /api/v1/local/bundle?from=<env>` returns the central catalog, the effective limits, the verified baseline with descriptors and digests (or the revision of `from`), the registry and nginx image, and the address of each shared service. `POST /api/v1/local/test-token` returns a token for the test identity. Without a server, `--catalog <file>` takes its place and the newest main images are used. The bundle is kept with the environment until `--refresh` or another `--from`. It holds a snapshot of every repository: the descriptors, the files they name, and the hashes of the migrations. The registry, limits and nginx image for `--catalog` come from a `bento.yaml` next to the file; without one, the registry is what the images have in common. The other repositories are found next to the checkout's `origin`.
 - **Renderer.** `render.Input.Local` renders without the gate: the project network is a normal bridge, there are no proxy variables, every dependency is dedicated, and exposed ports, health ports and server ports are published on random loopback ports. Hardening stays the same. The runner opens a stream to a published port when a project has no gate.
+- **Up.** The command does everything that needs the person: it asks the server, reads the working copies, asks for missing secrets, and runs `docker build`. Then it hands a finished description to the background process, which calls `control.Service.Arrange`. A component whose image and description did not change keeps its commit, so nothing about it is replaced.
 - **Selection.** `up api` starts the component, the services and dependencies it needs (transitively), the job stages those dependencies need, and the shared services by address.
-- **Stand-in container.** One nginx container carries the names of left-out services and of shared services. For a left-out service it answers 503 with a text and JSON naming the service and the command that starts it. For a shared service it forwards to the real address and sets `X-Bento-Environment`. It uses the nginx image the gateway needs anyway, so a Mac needs no Linux build of Bento.
-- **Addresses.** `http://<expose>-<env>.localhost:<port>`, one loopback port for all local environments, no sign-in at the edge.
-- **Process.** `up` starts `bento local daemon` when none runs, talks to it over a Unix socket in the config directory with the ordinary HTTP API, and the daemon ends when the last environment is removed. A crash leaves the containers running; the next command starts the daemon again on the same store.
+- **Stand-in container.** One nginx container carries the names of left-out services and of shared services. For a left-out service it answers 503 with a text and JSON naming the service and the command that starts it. For a shared service it forwards to the real address and sets `X-Bento-Environment`. It uses the nginx image the gateway needs anyway, so a Mac needs no Linux build of Bento. For the reconciler it takes the place of the gate (`reconciler.Deps.GateService`).
+- **Addresses.** `http://<expose>-<env>.localhost:<port>`, one loopback port for all local environments, no sign-in at the edge. The port serves environments only, never the API. `config.yaml` in the `local` folder of the config directory can set `port`, `prefix` and `network_pool`.
+- **Process.** `up` starts `bento local daemon` when none runs, talks to it over a Unix socket in the config directory (or in a private folder below `/tmp`, when that path is too long for a socket) with the ordinary HTTP API, and the daemon ends when the last environment is removed. A crash leaves the containers running; the next command starts the daemon again on the same store.
 - **Agents.** `bento mcp --local` serves the tools that make sense on one machine: list_components, list_environments, start_environment, get_environment, read_logs, run_job, redeploy, reset_data, destroy_environment.
 
 ## Reconciler
@@ -255,3 +256,12 @@ Order of a run with goal `running`: resolve, place, provision, render, start gat
 - The runner assigns project subnets itself, so the installer does not have to enlarge Docker's address pools.
 - Health checks run from the runner through the gate, so images need no HTTP client.
 - Config values and secrets travel with the apply message instead of a separate message.
+- An environment is never named after a work item. The design offers it as an option that is off by default; it waits until somebody wants it.
+- The project of the shared servers is named `<prefix>-platform`. External servers are described in the catalog, not in the config.
+- The control hostname defaults to `bento.<base_domain>`. Bento's cookies are bound to one host, so no environment receives them.
+- Job reports are stored under `logs/<environment>/reports/`, beside the logs of the same environment, so one prefix is deleted with it.
+- User-namespace remapping is recommended by `bento install` and `bento doctor`, but not required, because it hides the images and containers a host already has.
+- `/healthz`, `/readyz` and metrics exist on the control service only. A runner listens on nothing; it reports through its connection and raises its own alert when the control service is away.
+- Dependencies have the four engines of the drivers. Another engine needs a driver, not a Compose fragment in the catalog.
+- Free disk is measured on runner hosts. External database servers are only checked for an answer.
+- Bento takes the head of a pull request from the Git host's last trial merge, which Azure DevOps renews after each push. A push can so be seen one poll late.
