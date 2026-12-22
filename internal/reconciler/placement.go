@@ -125,6 +125,7 @@ func (m *Manager) reserve(ctx context.Context, e core.Environment, d demand, mov
 		return nil, err
 	}
 	hosts, running := m.loads(envs, e.ID)
+	usable := len(hosts)
 	stays := e.Reserved > 0 && !move
 	pinned := plan.Pinned(e) && !plan.ResetPending(e) && e.Host != ""
 
@@ -151,11 +152,24 @@ func (m *Manager) reserve(ctx context.Context, e core.Environment, d demand, mov
 		case pinned:
 			return nil, core.Errorf(core.ReasonNoCapacity, "the environment keeps data on host %s, which has no room or takes no environments; reset the data to move it", e.Host)
 		}
-		return nil, core.Errorf(core.ReasonNoCapacity, "no host has %d MiB free", d.reserve>>20)
+		return nil, m.noRoom(usable, d)
 	}
 	delete(m.queue, e.ID)
 	m.granted[e.ID] = grant{id, d}
 	return &reservation{m: m, env: e.ID, grant: grant{id, d}}, nil
+}
+
+// noRoom says why nothing was found: no host takes environments, or all are full.
+func (m *Manager) noRoom(usable int, d demand) error {
+	if usable > 0 {
+		return core.Errorf(core.ReasonNoCapacity, "no host has %d MiB free", d.reserve>>20)
+	}
+	for id, h := range m.hosts {
+		if _, connected := m.Pool.Runner(id); connected && h.Draining {
+			return core.Errorf(core.ReasonNoHost, "every connected host is draining and takes no environments")
+		}
+	}
+	return core.Errorf(core.ReasonNoHost, "no host is connected")
 }
 
 // ahead reports whether an environment that queued earlier waits for the same room.
@@ -327,15 +341,22 @@ func (m *Manager) jobsRunning(id core.EnvID) bool {
 // JobRunning reports whether an on-demand job runs in the environment.
 func (m *Manager) JobRunning(id core.EnvID) bool { return m.jobsRunning(id) }
 
-// WouldQueue reports whether an environment of this size would have to wait now.
-func (m *Manager) WouldQueue(ctx context.Context, e core.Environment, reserve, limit int64) (bool, error) {
+// WouldQueue gives the reason why an environment of this size would have to wait
+// now, or none.
+func (m *Manager) WouldQueue(ctx context.Context, e core.Environment, reserve, limit int64) (core.Reason, error) {
 	envs, err := m.Store.Environments(ctx, false)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	hosts, running := m.loads(envs, e.ID)
 	_, ok := choose(hosts, demand{reserve: reserve, limit: limit})
-	return !ok || running >= m.maxRunning() || m.ahead(envs, hosts, e), nil
+	switch {
+	case len(hosts) == 0:
+		return core.ReasonNoHost, nil
+	case !ok || running >= m.maxRunning() || m.ahead(envs, hosts, e):
+		return core.ReasonNoCapacity, nil
+	}
+	return "", nil
 }
 
 // mustLeave decides whether an environment has to go to another host: its host

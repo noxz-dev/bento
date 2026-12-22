@@ -47,6 +47,9 @@ func (s *stack) featureInTwoRepositories(t *testing.T) {
 		if err != nil || a.status != http.StatusFound || !strings.Contains(a.location, "/sign-in") {
 			t.Errorf("without a session: status %d to %q, %v", a.status, a.location, err)
 		}
+		if page := s.visit(t, st.URLs["app"]+"/?from=test"); !strings.Contains(page, "<title>Example shop") {
+			t.Errorf("after a sign-in in the browser the page is not the shop's:\n%s", page)
+		}
 		if a, err := s.request(t, http.MethodGet, st.URLs["app"]+"/api/orders", "", ""); err != nil || a.status != http.StatusUnauthorized {
 			t.Errorf("the API without a session: status %d, %v", a.status, err)
 		}

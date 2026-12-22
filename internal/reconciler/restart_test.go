@@ -385,6 +385,23 @@ func queued(t *testing.T, w *reconcilertest.World, id core.EnvID) {
 	}
 }
 
+func TestWithoutAHostTheProblemSaysSo(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		host, _ := w.Runner("h1")
+		host.(*reconcilertest.Host).SetConnected(false)
+		id := w.Create("shop")
+		queued(t, w, id)
+		if e := w.Env(id); e.Problem == nil || e.Problem.Reason != core.ReasonNoHost {
+			t.Errorf("without a connected host: %+v", e.Problem)
+		}
+		host.(*reconcilertest.Host).SetConnected(true)
+		if e := w.Await(id, time.Minute, core.StateReady); e.QueuedAt != nil || e.Problem != nil {
+			t.Errorf("after the host came: queued %v, problem %+v", e.QueuedAt, e.Problem)
+		}
+	})
+}
+
 func TestQueueKeepsItsOrder(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
 		m := w.Start()

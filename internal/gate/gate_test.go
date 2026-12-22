@@ -404,6 +404,26 @@ func TestSharedServices(t *testing.T) {
 	}
 }
 
+// A shared sign-in service builds the address a person returns to from these headers.
+func TestSharedServicesSeeTheAddressOfTheVisitor(t *testing.T) {
+	got := make(chan http.Header, 1)
+	up := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got <- r.Header }))
+	defer up.Close()
+	w := start(t, Config{Env: "login", Shared: []Shared{{Name: "auth", Port: 4000, Upstream: up.URL}}}, nil, nil)
+	c := w.conn(4000)
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	fmt.Fprint(c, "GET /start HTTP/1.1\r\nHost: auth\r\nX-Forwarded-Host: app-login.envs.example.test\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 6.6.6.6\r\nConnection: close\r\n\r\n")
+	if _, err := http.ReadResponse(bufio.NewReader(c), nil); err != nil {
+		t.Fatal(err)
+	}
+	h := <-got
+	for name, want := range map[string]string{"X-Forwarded-Host": "app-login.envs.example.test", "X-Forwarded-Proto": "https", "X-Forwarded-For": ""} {
+		if v := h.Get(name); v != want {
+			t.Errorf("%s: got %q, want %q", name, v, want)
+		}
+	}
+}
+
 // The service behind may read a path more loosely than the gate, and trusts the
 // environment header on these paths.
 func TestPathsOnlyControlMayCall(t *testing.T) {

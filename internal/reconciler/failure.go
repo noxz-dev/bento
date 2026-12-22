@@ -69,6 +69,7 @@ var retries = map[core.Reason]retry{
 	core.ReasonRefNotFound:            retryNever,
 
 	core.ReasonNoCapacity:          retryAlways,
+	core.ReasonNoHost:              retryAlways,
 	core.ReasonRunnerUnavailable:   retryAlways,
 	core.ReasonSharedServerDown:    retryAlways,
 	core.ReasonGitUnavailable:      retryAlways,

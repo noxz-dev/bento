@@ -210,12 +210,16 @@ func (s *Service) plan(ctx context.Context, e core.Environment, rev core.Revisio
 		out.MemoryBytes = e.Reserved
 	}
 	if p.Has(plan.Place) {
-		queued, err := s.Manager.WouldQueue(ctx, e, p.Reserve, p.Limit)
+		reason, err := s.Manager.WouldQueue(ctx, e, p.Reserve, p.Limit)
 		if err != nil {
 			return out, err
 		}
-		if queued {
-			out.Problems = append(out.Problems, core.Problem{Step: core.StepPlace, Reason: core.ReasonNoCapacity, Message: "there is no room now; the environment waits in the queue"})
+		if reason != "" {
+			message := "there is no room now; the environment waits in the queue"
+			if reason == core.ReasonNoHost {
+				message = "no host takes environments now; the environment waits in the queue"
+			}
+			out.Problems = append(out.Problems, core.Problem{Step: core.StepPlace, Reason: reason, Message: message})
 		}
 	}
 	return out, nil

@@ -628,7 +628,7 @@ A new revision sends a ready environment back through the same steps, and only t
 
 Step | Runs in | Done when | Fails with | 
 1. Resolve | Control service | Every component has a commit, the registry has its image, and the overrides pass the baseline check | image_timeout, image_build_failed, override_behind_baseline, data_reset_required | 
-2. Place | Control service | A runner has reserved memory for the environment | no_capacity (queued, not failed) | 
+2. Place | Control service | A runner has reserved memory for the environment | no_capacity or no_host (queued, not failed) | 
 3. Provision | Drivers | Databases, users, vhost and generated credentials exist | provision_failed | 
 4. Render | Control service | A hardened Compose project exists for this revision, holding variable names but no secret values | catalog_invalid, sandbox_violation | 
 5. Migrate | Runner | The migrate job exited with code 0 | job_exit_nonzero, job_timeout | 

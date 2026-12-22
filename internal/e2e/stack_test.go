@@ -486,6 +486,41 @@ func (s *stack) submit(t *testing.T, web *http.Client, address string) {
 	}
 }
 
+// visit opens an address as a person without a session: it is sent to the shop's
+// sign-in page, picks Ada there, and has to end up where it wanted to go.
+func (s *stack) visit(t *testing.T, address string) string {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := browser(jar)
+	res, err := web.Get(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	action := actionRE.FindSubmatch(page)
+	if err != nil || action == nil {
+		t.Fatalf("%s did not lead to a sign-in form (status %d, %v):\n%s", address, res.StatusCode, err, page)
+	}
+	target, err := res.Request.URL.Parse(html.UnescapeString(string(action[1])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"email": {lab.Email("ada")}, "return_to": {res.Request.URL.Query().Get("return_to")}}
+	if res, err = web.PostForm(target.String(), form); err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	page, err = io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != http.StatusOK || res.Request.URL.String() != address {
+		t.Fatalf("the sign-in ended at %s with status %d, %v, want %s", res.Request.URL, res.StatusCode, err, address)
+	}
+	return string(page)
+}
+
 // token is what bento login stored for the person.
 func (s *stack) token(t *testing.T) string {
 	t.Helper()

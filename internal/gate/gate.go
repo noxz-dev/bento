@@ -376,6 +376,13 @@ func (g *gate) shared(upstream *url.URL) http.Handler {
 				p.Out.Header.Del("Upgrade")
 				p.Out.Header.Del("Connection")
 			}
+			// ReverseProxy removes these two. A sign-in service needs them to send a
+			// person back to the environment. They are claims of the caller, as its body is.
+			for _, name := range []string{"X-Forwarded-Host", "X-Forwarded-Proto"} {
+				if v := p.In.Header.Values(name); len(v) > 0 {
+					p.Out.Header[name] = v
+				}
+			}
 			p.Out.Header.Set(envHeader, g.cfg.Env)
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {

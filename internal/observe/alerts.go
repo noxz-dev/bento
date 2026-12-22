@@ -172,8 +172,12 @@ func capacityLow(f Facts) ([]Finding, bool) {
 func queueLong(f Facts) (found []Finding, known bool) {
 	for _, e := range f.Environments {
 		if e.QueuedAt != nil && e.Goal == core.GoalRunning {
-			found = append(found, Finding{Key: string(e.ID), Since: *e.QueuedAt, Subject: "Environment " + e.Name + " waits for memory",
-				Body: fmt.Sprintf("%s has been queued since %s, because no host has room for it. Stop or destroy others, or add a host.", e.Name, clock(*e.QueuedAt))})
+			waits, why := "memory", "no host has room for it. Stop or destroy others, or add a host."
+			if e.Problem != nil && e.Problem.Reason == core.ReasonNoHost {
+				waits, why = "a host", "no connected host takes environments. Start bento runner on a host, or add one."
+			}
+			found = append(found, Finding{Key: string(e.ID), Since: *e.QueuedAt, Subject: "Environment " + e.Name + " waits for " + waits,
+				Body: fmt.Sprintf("%s has been queued since %s, because %s", e.Name, clock(*e.QueuedAt), why)})
 		}
 	}
 	return found, f.EnvironmentsErr == nil

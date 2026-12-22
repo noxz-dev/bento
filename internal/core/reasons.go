@@ -14,6 +14,7 @@ const (
 	ReasonOverrideBehindBaseline Reason = "override_behind_baseline"
 	ReasonDataResetRequired      Reason = "data_reset_required"
 	ReasonNoCapacity             Reason = "no_capacity"
+	ReasonNoHost                 Reason = "no_host"
 	ReasonProvisionFailed        Reason = "provision_failed"
 	ReasonCatalogInvalid         Reason = "catalog_invalid"
 	ReasonSandboxViolation       Reason = "sandbox_violation"
@@ -77,6 +78,7 @@ var reasons = map[Reason]ReasonInfo{
 	ReasonOverrideBehindBaseline: {409, "Merge main into the migrator branch or rebase it, then push.", []Action{ActionUpdateBranch}},
 	ReasonDataResetRequired:      {409, "The databases hold a migration this version does not have. Reset the data, or push a branch that contains it.", []Action{ActionResetData, ActionPushFix}},
 	ReasonNoCapacity:             {409, "The environment is queued and starts when memory frees up. Destroy or stop another one to make room.", []Action{ActionWait, ActionDestroyOther}},
+	ReasonNoHost:                 {409, "The environment is queued and starts when a host connects. An admin starts bento runner on a registered host, or registers one with bento token create runner and bento runner join.", []Action{ActionAskAdmin}},
 	ReasonProvisionFailed:        {502, "Creating databases or credentials failed. Run bento doctor to check the shared servers, then redeploy.", []Action{ActionRedeploy, ActionAskAdmin}},
 	ReasonCatalogInvalid:         {422, "Run bento lint in the repository and fix the descriptor.", []Action{ActionPushFix}},
 	ReasonSandboxViolation:       {422, "Remove the named field from the descriptor; the sandbox does not allow it.", []Action{ActionPushFix}},
@@ -106,6 +108,9 @@ var reasons = map[Reason]ReasonInfo{
 	ReasonSecretMissing:          {409, "An admin has to set the named secret and grant it to the component.", []Action{ActionAskAdmin}},
 	ReasonInternal:               {500, "Repeat the request. Ask an admin to read the control service log if it fails again.", []Action{ActionWait, ActionAskAdmin}},
 }
+
+// Queues reports whether the environment waits in line for a place on a host.
+func (r Reason) Queues() bool { return r == ReasonNoCapacity || r == ReasonNoHost }
 
 func (r Reason) Info() ReasonInfo {
 	if i, ok := reasons[r]; ok {

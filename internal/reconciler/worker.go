@@ -196,7 +196,7 @@ func (w *worker) conclude(ctx context.Context, r *run, err error) (time.Duration
 	if !ok {
 		f = &failure{plan.Resolve, core.StepResolve, err}
 	}
-	if core.ReasonOf(err) != core.ReasonNoCapacity {
+	if !core.ReasonOf(err).Queues() {
 		w.m.unqueue(w.id)
 	}
 	if retries[f.problem().Reason] == retryAlways {
@@ -211,14 +211,14 @@ func (w *worker) outage(ctx context.Context, r *run, f *failure) (time.Duration,
 	p := f.problem()
 	w.setActivity(Activity{Step: f.step, Message: p.Message})
 	next := checkEvery
-	if p.Reason != core.ReasonNoCapacity && p.Reason != core.ReasonRunnerUnavailable {
+	if !p.Reason.Queues() && p.Reason != core.ReasonRunnerUnavailable {
 		w.outages++
 		next = backoff(w.outages)
 		w.retryAt = time.Now().Add(next)
 	}
 	fallback := r.goal == core.GoalRunning && r.e.Revision != r.rev.Number && r.rev.Number != 0
 	err := r.transition(ctx, func(e *core.Environment) ([]core.Event, error) {
-		queues := p.Reason == core.ReasonNoCapacity && e.QueuedAt == nil
+		queues := p.Reason.Queues() && e.QueuedAt == nil
 		if queues {
 			now := time.Now()
 			e.QueuedAt = &now
@@ -238,7 +238,7 @@ func (w *worker) outage(ctx context.Context, r *run, f *failure) (time.Duration,
 	if errors.Is(err, errSuperseded) {
 		return again, nil
 	}
-	if err == nil && p.Reason == core.ReasonNoCapacity {
+	if err == nil && p.Reason.Queues() {
 		err = w.m.makeRoom(ctx, r.e, r.demand())
 	}
 	return next, err
