@@ -1,6 +1,6 @@
 import { effectScope, nextTick, ref } from 'vue'
 import { expect, test, vi } from 'vitest'
-import { useResource } from './ui.ts'
+import { useResource } from '../src/ui.ts'
 
 vi.stubGlobal('document', { hidden: false, addEventListener() {}, removeEventListener() {} })
 
