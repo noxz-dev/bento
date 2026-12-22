@@ -244,6 +244,49 @@ func TestHostLossCountsOnlyWhileControlRuns(t *testing.T) {
 	})
 }
 
+func TestAHostThatStaysAwayDoesNotFillTheHistory(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Start()
+		id := ready(t, w, "shop")
+		w.Hosts["h1"].SetConnected(false)
+		if _, err := w.Store.UpdateEnvironment(t.Context(), id, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+			e.Applied.StartedRev = 0
+			return nil, nil, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Minute)
+		count := func() int {
+			events, err := w.Store.Events(t.Context(), id, 0, 10000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return len(events)
+		}
+		before := count()
+		time.Sleep(time.Hour)
+		if more := count() - before; more > 0 {
+			t.Errorf("%d more events in an hour without news", more)
+		}
+		w.Hosts["h1"].SetConnected(true)
+		w.Await(id, 2*time.Minute, core.StateReady)
+		wantLog(t, w, "apply")
+	})
+}
+
+func TestDrainWhileStarting(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		if err := w.NewManager().SetDraining(t.Context(), "h1", true); !core.IsReason(err, core.ReasonRunnerUnavailable) {
+			t.Errorf("before the hosts are read: %v", err)
+		}
+		m := w.Start()
+		time.Sleep(time.Second)
+		if err := m.SetDraining(t.Context(), "nowhere", true); !core.IsReason(err, core.ReasonNotFound) {
+			t.Errorf("an unknown host: %v", err)
+		}
+	})
+}
+
 func TestOnlyHostLostWaitsForItsReturn(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
 		w.Start()

@@ -480,6 +480,32 @@ func TestWaitHonoursCommits(t *testing.T) {
 	})
 }
 
+// A command that was written before the destroy and that no pass had read by
+// then was there already. It does not bring the environment back.
+func TestACommandFromBeforeTheDestroyIsNotNew(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "a", nil)
+		key := p.pr("api", 1, anna, "a", "[env:shop]")
+		author := core.GitUser{ID: "DOM\\" + anna.Name, Email: anna.ID, Name: anna.Name}
+		back := func() bool {
+			e, err := p.Store.EnvironmentByName(t.Context(), "shop")
+			return err == nil && e.Goal != core.GoalDestroyed
+		}
+		p.poll()
+		p.Git.Comment(key, author, "/bento up")
+		time.Sleep(2 * time.Second)
+		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true}))
+		if p.poll(); back() {
+			t.Fatal("a comment from before the destroy brought the environment back")
+		}
+		time.Sleep(2 * time.Second)
+		p.Git.Comment(key, author, "/bento up")
+		if p.poll(); !back() {
+			t.Error("a command from after the destroy does not count")
+		}
+	})
+}
+
 func TestDestroyedStaysDestroyed(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		p.Push("api", "a", nil)

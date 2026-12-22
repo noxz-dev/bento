@@ -76,6 +76,9 @@ func (r *run) execute(ctx context.Context) error {
 	if r.rev, err = r.m.Store.Revision(ctx, r.e.ID, target(r.e)); err != nil {
 		return err
 	}
+	if err := r.stillAway(); err != nil {
+		return err
+	}
 	if r.goal == core.GoalRunning {
 		if err := r.enter(ctx, core.StateResolving, core.StepResolve); err != nil {
 			return err
@@ -111,6 +114,20 @@ func (r *run) execute(ctx context.Context) error {
 		if err := r.stillWanted(ctx); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// stillAway ends a repeated run at once while the host that stopped the last one
+// does not answer. Otherwise every repetition would go through the states again
+// and fill the history for as long as the host is away.
+func (r *run) stillAway() error {
+	p := r.e.Problem
+	if r.goal != core.GoalRunning || r.move || r.e.Host == "" || !current(r.e) || p.Reason != core.ReasonRunnerUnavailable {
+		return nil
+	}
+	if _, err := r.m.runner(r.e.Host); err != nil {
+		return &failure{plan.Resolve, p.Step, err}
 	}
 	return nil
 }

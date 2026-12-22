@@ -88,7 +88,8 @@ type meddling struct {
 type watched struct{} // context key of the calls to meddle with
 
 func (m *meddling) Revision(ctx context.Context, id core.EnvID, number int) (core.Revision, error) {
-	if do := m.before; do != nil && ctx.Value(watched{}) != nil {
+	if ctx.Value(watched{}) != nil && m.before != nil { // the workers call too, and must not look at it
+		do := m.before
 		m.before = nil
 		do()
 	}

@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"bento/internal/core"
 )
@@ -20,12 +22,13 @@ type Git struct {
 	branches map[core.RepoName]map[string][]core.Commit // oldest first
 	files    map[core.Commit]map[string][]byte
 	prs      map[core.PRKey]core.PullRequest
+	comments map[core.PRKey][]core.PRComment
 }
 
 func newGit() *Git {
 	return &Git{
 		branches: map[core.RepoName]map[string][]core.Commit{}, files: map[core.Commit]map[string][]byte{},
-		prs: map[core.PRKey]core.PullRequest{},
+		prs: map[core.PRKey]core.PullRequest{}, comments: map[core.PRKey][]core.PRComment{},
 	}
 }
 
@@ -193,8 +196,21 @@ func (g *Git) Compare(_ context.Context, repo core.RepoName, base, head core.Com
 	return core.Comparison{Contains: have[base], Behind: behind}, nil
 }
 
-func (g *Git) ListComments(context.Context, core.PRKey) ([]core.PRComment, error) { return nil, nil }
-func (g *Git) Reply(context.Context, core.PRKey, string, string) error            { return nil }
+// Comment writes a comment on a pull request, in a thread of its own.
+func (g *Git) Comment(key core.PRKey, by core.GitUser, text string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	id := fmt.Sprint(len(g.comments[key]) + 1)
+	g.comments[key] = append(g.comments[key], core.PRComment{ID: id, ThreadID: id, Author: by, Text: text, CreatedAt: time.Now()})
+}
+
+func (g *Git) ListComments(_ context.Context, key core.PRKey) ([]core.PRComment, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.comments[key]), nil
+}
+
+func (g *Git) Reply(context.Context, core.PRKey, string, string) error { return nil }
 func (g *Git) Report(context.Context, core.PRKey, core.Commit, core.PRReport) error {
 	return nil
 }

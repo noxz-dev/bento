@@ -54,6 +54,7 @@ type container struct {
 type job struct {
 	done chan struct{}
 	res  core.JobResult
+	of   string // project and component
 }
 
 const (
@@ -337,32 +338,67 @@ func (h *Host) RunJob(ctx context.Context, req core.JobRequest) (core.JobResult,
 	if err := h.available(ctx); err != nil {
 		return core.JobResult{}, err
 	}
-	h.mu.Lock()
-	j := h.jobs[req.RunID]
-	h.mu.Unlock()
-	if j == nil {
+	j, fresh, err := h.jobTurn(ctx, req)
+	if err != nil {
+		return core.JobResult{}, err
+	}
+	if fresh {
 		seen := Call{Op: "job", Env: req.Project.Env, Host: h.Info.ID, Name: req.Project.Name, Job: &req}
 		skip := h.w.before(&seen)
 		h.mu.Lock()
-		if j = h.jobs[req.RunID]; j == nil {
-			j = &job{done: make(chan struct{})}
-			h.jobs[req.RunID] = j
-			p := h.projects[req.Project.Name]
-			h.w.note("job", req.Project.Env, req.Component)
-			if skip {
-				j.res = core.JobResult{StartedAt: time.Now(), FinishedAt: time.Now(), Instance: "job-" + req.RunID}
-				close(j.done)
-			} else {
-				h.w.life.Go(func() { h.runJob(j, p, req) })
-			}
-		}
+		p := h.projects[req.Project.Name]
 		h.mu.Unlock()
+		h.w.note("job", req.Project.Env, req.Component)
+		if skip {
+			j.res = core.JobResult{StartedAt: time.Now(), FinishedAt: time.Now(), Instance: "job-" + req.RunID}
+			close(j.done)
+		} else {
+			h.w.life.Go(func() { h.runJob(j, p, req) })
+		}
 	}
 	select {
 	case <-j.done:
 		return j.res, done()
 	case <-ctx.Done():
 		return core.JobResult{}, ctx.Err()
+	}
+}
+
+// jobTurn returns the run of that ID. A new one is registered once no other
+// run of the same job is left on this host: the real runner makes a new run
+// wait for the one before, because both would work on the same data.
+func (h *Host) jobTurn(ctx context.Context, req core.JobRequest) (j *job, fresh bool, err error) {
+	of := req.Project.Name + " " + req.Component
+	for {
+		h.mu.Lock()
+		if j := h.jobs[req.RunID]; j != nil {
+			h.mu.Unlock()
+			return j, false, nil
+		}
+		var before *job
+		for _, other := range h.jobs {
+			select {
+			case <-other.done:
+				continue
+			default:
+			}
+			if other.of == of {
+				before = other
+				break
+			}
+		}
+		if before == nil {
+			j := &job{done: make(chan struct{}), of: of}
+			h.jobs[req.RunID] = j
+			h.mu.Unlock()
+			return j, true, nil
+		}
+		h.mu.Unlock()
+		select {
+		case <-before.done:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
 	}
 }
 

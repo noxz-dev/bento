@@ -1241,6 +1241,20 @@ func TestDestroyedStaysDestroyed(t *testing.T) {
 			w.want("x: api#1 web#2")
 		})
 	})
+	t.Run("a command from before that is read afterwards does not", func(t *testing.T) {
+		run(t, func(t *testing.T, w *world) {
+			tagged := w.open("api", "a", "[env:x]", anna)
+			w.poll()
+			w.comment(tagged, anna, "/bento up")
+			w.destroy("x")
+			w.poll()
+			w.poll()
+			w.want("")
+			w.comment(tagged, anna, "/bento up")
+			w.poll()
+			w.want("x: api#1")
+		})
+	})
 	t.Run("leave, status and redeploy do not", func(t *testing.T) {
 		run(t, func(t *testing.T, w *world) {
 			tagged, _ := setup(t, w)

@@ -61,6 +61,7 @@ func (s *Service) claim(ctx context.Context, e core.Environment) (map[core.PRKey
 // from. A title changed since then is already the new action that ends the
 // dismissal. Where no title is known, the intake does this with the present one.
 func (s *Service) dismiss(ctx context.Context, e core.Environment, keys map[core.PRKey]core.Member) {
+	now := intake.Until(time.Now())
 	for key, m := range keys {
 		if m.Title == "" {
 			continue
@@ -73,7 +74,7 @@ func (s *Service) dismiss(ctx context.Context, e core.Environment, keys map[core
 			if r.Env != e.ID {
 				return // it belongs somewhere else by now
 			}
-			r.Dismissed, r.DismissedTag, r.DismissedCmd = true, tag, r.LastCommentAt
+			r.Dismissed, r.DismissedTag, r.DismissedCmd = true, tag, max(r.LastCommentAt, now)
 			r.Env, r.StoreJoin, r.JoinedBy = "", "", ""
 		})
 		if err != nil {

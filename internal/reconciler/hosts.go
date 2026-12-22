@@ -154,11 +154,14 @@ func (m *Manager) saveHost(ctx context.Context, id core.HostID) error {
 // SetDraining starts or ends the drain of a host.
 func (m *Manager) SetDraining(ctx context.Context, id core.HostID, drain bool) error {
 	m.mu.Lock()
-	h := m.hosts[id]
+	h, reading := m.hosts[id], m.ctx == nil
 	if h != nil {
 		h.Draining = drain
 	}
 	m.mu.Unlock()
+	if h == nil && reading { // the API answers before Run has read the hosts
+		return core.Errorf(core.ReasonRunnerUnavailable, "host %s is not known yet, because the control service is starting", id)
+	}
 	if h == nil {
 		return core.Errorf(core.ReasonNotFound, "host %s does not exist", id)
 	}

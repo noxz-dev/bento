@@ -40,10 +40,17 @@ type recorded struct {
 	Name string `json:"name,omitempty"`
 }
 
+const stampTime = "2006-01-02T15:04:05.000000000Z"
+
 // stamp orders comments: by time, then by ID. It compares as a string.
 func stamp(c core.PRComment) string {
-	return c.CreatedAt.UTC().Format("2006-01-02T15:04:05.000000000Z") + " " + c.ID
+	return c.CreatedAt.UTC().Format(stampTime) + " " + c.ID
 }
+
+// Until is the stamp of a moment: every comment written up to then is below it,
+// and every later one above. A dismissal keeps it, because the comments that
+// were there count no longer, also those that no pass had read yet.
+func Until(t time.Time) string { return t.UTC().Format(stampTime) + "~" }
 
 // last returns the newest membership command after a stamp.
 func (m memory) last(after string) (recorded, bool) {

@@ -111,7 +111,7 @@ type PRRecord struct {
 	JoinedBy      JoinedBy `json:"joined_by,omitempty"`
 	Dismissed     bool     `json:"dismissed,omitempty"`
 	DismissedTag  string   `json:"dismissed_tag,omitempty"` // raw tag at dismissal; a different tag ends it
-	DismissedCmd  string   `json:"dismissed_cmd,omitempty"` // newest command comment at dismissal
+	DismissedCmd  string   `json:"dismissed_cmd,omitempty"` // stamp of the dismissal; a command above it ends it
 	StoreJoin     EnvID    `json:"store_join,omitempty"`    // joined by click or CLI
 	Suggested     bool     `json:"suggested,omitempty"`     // the one suggestion was posted
 	LastReport    string   `json:"last_report,omitempty"`   // hash of the last report posted

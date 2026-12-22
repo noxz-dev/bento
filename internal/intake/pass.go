@@ -468,7 +468,7 @@ func (p *pass) repoOf(e *core.Environment, component string) core.RepoName {
 // settle brings the record up to date: dismissals, new comments, and what ends a dismissal.
 func (p *pass) settle(pl *pull) {
 	if pl.rec.Dismissed && pl.rec.DismissedCmd == "" {
-		at := pl.rec.LastCommentAt
+		at := max(pl.rec.LastCommentAt, Until(p.now))
 		pl.change(func(r *core.PRRecord) { r.DismissedCmd = at })
 	}
 	if id := pl.rec.Env; id != "" && p.byID[id] == nil && !pl.rec.Dismissed {
@@ -481,7 +481,7 @@ func (p *pass) settle(pl *pull) {
 			if m, ok := e.Layers.Members[pl.PRKey.String()]; ok {
 				tag = tagKey(m.Title)
 			}
-			at := pl.rec.LastCommentAt
+			at := max(pl.rec.LastCommentAt, Until(p.now))
 			pl.change(func(r *core.PRRecord) {
 				r.Dismissed, r.DismissedTag, r.DismissedCmd, r.Env, r.StoreJoin = true, tag, at, "", ""
 			})
