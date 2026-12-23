@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { api, type SecretInfo } from '../api.ts'
-import { ago, exact } from '../format.ts'
+import { actor, ago, exact } from '../format.ts'
 import { generated, ungranted } from '../upkeep.ts'
 import { now, openDialog, useResource } from '../ui.ts'
 import AppIcon from '../components/AppIcon.vue'
@@ -45,7 +45,7 @@ const drop = (s: SecretInfo) => openDialog(ConfirmDialog, {
           </td>
           <td data-label="Changed" class="wrap-anywhere">
             <span v-if="s.missing" class="inline-flex items-center gap-1 font-medium text-warn-ink"><AppIcon name="alert" small />No value yet</span>
-            <template v-else><span :title="exact(s.updated_at)">{{ ago(s.updated_at, now) }}</span> <span class="quiet">by {{ s.updated_by }}</span></template>
+            <template v-else><span :title="exact(s.updated_at)">{{ ago(s.updated_at, now) }}</span> <span class="quiet">by {{ actor(s.updated_by).id }}</span></template>
           </td>
           <td class="buttons"><span class="inline-flex">
             <button v-if="s.missing" type="button" class="outline-button" @click="edit(s)">Set value<span class="sr-only"> of {{ s.name }}</span></button>
