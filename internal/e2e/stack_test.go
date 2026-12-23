@@ -42,6 +42,7 @@ const (
 
 // stack is one installation: a lab, a control process and two runners.
 type stack struct {
+	web     *http.Client    // signed in to the dashboard
 	ctx     context.Context // ends when the run is interrupted or its time is nearly over
 	dir     string
 	bento   string // binary for this machine
@@ -431,6 +432,7 @@ func (s *stack) signIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	web := browser(jar)
+	s.web = web
 	link := urlRE.FindString(s.cli(t, "admin-link", "--config", s.lab.Config))
 	s.submit(t, web, link)
 

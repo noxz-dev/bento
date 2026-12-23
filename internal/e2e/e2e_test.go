@@ -48,6 +48,7 @@ func TestBento(t *testing.T) {
 	// These stop processes and hosts that every environment uses.
 	t.Run("control dies", s.controlDies)
 	t.Run("a runner dies", s.runnerDies)
+	t.Run("a visit wakes it", s.visitWakes)
 	t.Run("drain and queue", s.drainAndQueue)
 	t.Run("restored from a snapshot", s.restoredFromSnapshot)
 	t.Run("restored from an older snapshot", s.restoredFromOlderSnapshot)

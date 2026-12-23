@@ -1,8 +1,12 @@
 package e2e_test
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"bento/internal/auth"
 	"bento/internal/core"
+	"bento/internal/store"
 )
 
 // reach waits until a change is in one of the states, in which the test then
@@ -251,4 +257,74 @@ func (s *stack) connected(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// visitWakes lets an environment fall asleep and opens its address in a browser
+// that is signed in to the dashboard only.
+func (s *stack) visitWakes(t *testing.T) {
+	const name = "phoenix"
+	s.watch(t, name)
+	st := s.ready(t, name, nil)
+	order := s.placeOrder(t, st)
+
+	// Nobody waits for hours here: the last use moves into the past instead.
+	s.control.kill()
+	db, err := store.Open(filepath.Join(s.lab.Loaded().DataDir, "bento.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.UpdateEnvironment(s.ctx, st.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+		e.LastUsed = e.LastUsed.Add(-24 * time.Hour)
+		return nil, nil, nil
+	})
+	if err := errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	s.startControl(t)
+	if st = s.reach(t, name, core.StateStopped); !st.Asleep {
+		t.Error("it is stopped but not asleep")
+	}
+
+	open := func(path string) (int, string) {
+		req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, st.URLs["app"]+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Accept", "text/html")
+		res, err := s.web.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.StatusCode, string(raw)
+	}
+	began := time.Now()
+	if code, page := open("/"); code != http.StatusServiceUnavailable || !strings.Contains(page, name+" is starting") || !strings.Contains(page, `id="box"`) {
+		t.Fatalf("the first visit: %d\n%s", code, page)
+	}
+	t.Logf("the page was there after %s", time.Since(began).Round(time.Millisecond))
+	var said []string
+	s.eventually(t, name+" wakes", settle, func() error {
+		_, raw := open(auth.ProgressPath)
+		var p auth.Progress
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return fmt.Errorf("%w: %s", err, raw)
+		}
+		if len(said) == 0 || said[len(said)-1] != p.Step {
+			said = append(said, p.Step)
+		}
+		if !p.Over {
+			return errors.New(p.Step)
+		}
+		return nil
+	})
+	t.Logf("awake after %s: %q", time.Since(began).Round(time.Millisecond), said)
+	if code, page := open("/"); code != http.StatusOK {
+		t.Errorf("the application after the wait: %d\n%s", code, page)
+	}
+	s.get(t, s.ready(t, name, nil), order) // its data is still there
 }
