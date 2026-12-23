@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"embed"
@@ -88,8 +90,8 @@ func schemaVersion(ctx context.Context, q queryer) (int, error) {
 func LatestSchema() int { return len(migrations()) }
 
 // SchemaVersion reads the version from the header of a database file. Opening the
-// database could leave files behind that belong to the wrong user. While bento
-// runs, a migration of the last moments may be missing here.
+// database could leave files behind that belong to the wrong user. The newest
+// header can still be in the write-ahead log, while bento runs or after a crash.
 func SchemaVersion(path string) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -100,5 +102,47 @@ func SchemaVersion(path string) (int, error) {
 	if _, err := io.ReadFull(f, header[:]); err != nil || string(header[:16]) != "SQLite format 3\x00" {
 		return 0, fmt.Errorf("%s is not a database", path)
 	}
-	return int(binary.BigEndian.Uint32(header[60:])), nil
+	version, err := schemaInLog(path + "-wal")
+	if version < 0 {
+		version = int(binary.BigEndian.Uint32(header[60:]))
+	}
+	return version, err
+}
+
+// schemaInLog is the version in the last committed copy of the first page, or -1.
+// The format is https://www.sqlite.org/fileformat2.html#the_write_ahead_log.
+func schemaInLog(path string) (int, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return -1, nil
+	}
+	if err != nil {
+		return -1, err
+	}
+	defer f.Close()
+	r := bufio.NewReader(f)
+	var head [32]byte
+	if _, err := io.ReadFull(r, head[:]); err != nil {
+		return -1, nil // empty after a checkpoint
+	}
+	page := make([]byte, binary.BigEndian.Uint32(head[8:]))
+	if len(page) < 512 || len(page) > 65536 {
+		return -1, fmt.Errorf("%s is not a write-ahead log", path)
+	}
+	written, committed := -1, -1
+	for {
+		var frame [24]byte
+		if _, err := io.ReadFull(r, frame[:]); err != nil {
+			return committed, nil
+		}
+		if _, err := io.ReadFull(r, page); err != nil || !bytes.Equal(frame[8:16], head[16:24]) {
+			return committed, nil // the rest is from before the last checkpoint
+		}
+		if binary.BigEndian.Uint32(frame[:]) == 1 {
+			written = int(binary.BigEndian.Uint32(page[60:]))
+		}
+		if binary.BigEndian.Uint32(frame[4:]) != 0 {
+			committed = written
+		}
+	}
 }
