@@ -130,6 +130,10 @@ type PRRecord struct {
 	ClosedAt time.Time `json:"closed_at,omitzero"`
 }
 
+// HostTokenLife is how long a runner can be away before it has to join again. A
+// running one renews its token every day.
+const HostTokenLife = 90 * 24 * time.Hour
+
 type Token struct {
 	ID       string   `json:"id"`
 	Hash     string   `json:"-"`

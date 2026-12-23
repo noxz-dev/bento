@@ -311,6 +311,40 @@ func (s *Store) DeleteSecrets(ctx context.Context, scope, name string) error {
 	return err
 }
 
+// RewriteSecrets replaces every ciphertext by what fn makes of it, in one
+// transaction. When fn fails, nothing changes.
+func (s *Store) RewriteSecrets(ctx context.Context, fn func(scope, name string, ciphertext []byte) ([]byte, error)) (int, error) {
+	type row struct {
+		scope, name string
+		ciphertext  []byte
+	}
+	var all []row
+	err := s.write(ctx, "rewrite secrets", func(w *writeTx) error {
+		err := scan(w.ctx, w, "read secrets", func(rows *sql.Rows) error {
+			var r row
+			if err := rows.Scan(&r.scope, &r.name, &r.ciphertext); err != nil {
+				return err
+			}
+			all = append(all, r)
+			return nil
+		}, `SELECT scope, name, ciphertext FROM secrets ORDER BY scope, name`)
+		if err != nil {
+			return err
+		}
+		for _, r := range all {
+			fresh, err := fn(r.scope, r.name, r.ciphertext)
+			if err != nil {
+				return err
+			}
+			if _, err := w.exec(`UPDATE secrets SET ciphertext = ? WHERE scope = ? AND name = ?`, blob(fresh), r.scope, r.name); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return len(all), err
+}
+
 // ---- key values -------------------------------------------------------------
 
 func (s *Store) SetKV(ctx context.Context, key string, v []byte) error {

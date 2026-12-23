@@ -556,3 +556,49 @@ func TestTheRegistryLoginTravelsOnlyInPrivate(t *testing.T) {
 		})
 	}
 }
+
+func TestRenewingAHostToken(t *testing.T) {
+	h1 := core.Identity{Kind: core.IdentityRunner, ID: "h1"}
+	ahead := time.Now().Add(time.Hour) // the clock was set back since then
+	st := &tokenStore{tokens: map[string]core.Token{
+		"now":   {ID: "now", Hash: pool.HashToken("now"), Purpose: "runner", Identity: h1, Platform: true, CreatedAt: ahead},
+		"other": {ID: "other", Hash: pool.HashToken("other"), Purpose: "runner", Identity: core.Identity{Kind: core.IdentityRunner, ID: "h2"}},
+		"usr":   {ID: "usr", Hash: pool.HashToken("user"), Purpose: "login", Identity: core.Identity{Kind: core.IdentityUser, ID: "h1"}},
+	}}
+	p := pool.New(st, newEvents(), "1.0.0", func(ctx context.Context, token string) (core.Identity, error) {
+		t, err := st.TokenByHash(ctx, pool.HashToken(token))
+		if err != nil {
+			return core.Identity{}, core.Errorf(core.ReasonUnauthorized, "unknown token")
+		}
+		return t.Identity, nil
+	})
+	renew := func(token string, stored bool, code int) string {
+		t.Helper()
+		b, _ := json.Marshal(protocol.RenewRequest{Stored: stored})
+		req := httptest.NewRequest("POST", protocol.RenewPath, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		p.Handler().ServeHTTP(w, req)
+		var out protocol.RenewResponse
+		json.NewDecoder(w.Body).Decode(&out)
+		if w.Code != code || (out.Token != "") != (code == 200 && !stored) {
+			t.Fatalf("status %d, want %d; token %v", w.Code, code, out.Token != "")
+		}
+		return out.Token
+	}
+	renew("nonsense", false, 401)
+	renew("user", false, 403)
+	lost := renew("now", false, 200) // the answer does not arrive
+	next := renew("now", false, 200) // so the present token still works
+	renew(lost, true, 401)
+	renew(next, true, 200)
+	renew("now", false, 401)
+	renew("other", true, 200)
+	stored, err := st.TokenByHash(t.Context(), pool.HashToken(next))
+	if err != nil || !stored.Platform || !stored.Identity.Same(h1) || stored.ExpiresAt == nil || !stored.CreatedAt.After(ahead) {
+		t.Errorf("%+v, %v", stored, err)
+	}
+	if len(st.tokens) != 3 {
+		t.Errorf("tokens left: %v", st.tokens)
+	}
+}

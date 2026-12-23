@@ -61,6 +61,7 @@ type Options struct {
 	Dial func(ctx context.Context, kind string) (net.Conn, error)
 	// SkipChecks starts without the host checks of Check.
 	SkipChecks bool
+	ownToken   bool // Dial uses TokenFile, so the runner renews it
 	// Update prepares another program for the next start; nil: not offered.
 	Update func(ctx context.Context, u protocol.Update) error
 	// UpdateProblem says why the last update is not in use; empty or nil for nothing.
@@ -123,6 +124,7 @@ func (o *Options) defaults() error {
 		o.Alive = func() {}
 	}
 	if o.Dial == nil {
+		o.ownToken = true
 		if err := checkControlURL(o.ControlURL, o.Insecure); err != nil {
 			return err
 		}
@@ -225,6 +227,9 @@ func Run(ctx context.Context, opts Options) error {
 		r.capture.upload, r.watchEvents, r.observe, r.probe, r.usage, r.housekeeping, r.alert.watch,
 	} {
 		wg.Go(func() { loop(ctx) })
+	}
+	if opts.ownToken {
+		wg.Go(func() { r.keepTokenFresh(ctx) })
 	}
 	slog.Info("runner is up", "host", opts.HostID, "version", opts.Version)
 	return agent.Run(ctx)

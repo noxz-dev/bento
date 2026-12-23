@@ -50,6 +50,7 @@ type backup struct {
 	Database string    `json:"database,omitempty"`
 	Schema   int       `json:"schema,omitempty"`    // of the copy
 	SchemaTo int       `json:"schema_to,omitempty"` // what the other program writes
+	Key      string    `json:"key,omitempty"`       // fingerprint of the key that the copy needs
 
 	dir string
 }
@@ -168,7 +169,7 @@ func (c *call) updateHere(services []service, dryRun bool) error {
 		if err != nil {
 			return advise("Correct the catalog. Nothing was changed.", core.Wrap(core.ReasonInvalidRequest, err, "bento %s does not accept %s", Version, cfg.Catalog))
 		}
-		b.Database = filepath.Join(cfg.DataDir, "bento.db")
+		b.Database, b.Key = databaseOf(cfg), keyOf(cfg)
 		switch b.Schema, err = store.SchemaVersion(b.Database); {
 		case errors.Is(err, fs.ErrNotExist):
 			b.Database = ""
@@ -246,6 +247,8 @@ func (c *call) updateHere(services []service, dryRun bool) error {
 	c.say("bento %s runs. Runners on other hosts get it from the page System, or with bento host update --all.\nWith bento update --rollback you return to %s.", Version, before)
 	return nil
 }
+
+func databaseOf(cfg *config.Config) string { return filepath.Join(cfg.DataDir, "bento.db") }
 
 func (c *call) versionOf(program string) string {
 	out, err := c.Exec(c.ctx, c.Root, program, "version", "--json")
@@ -402,6 +405,11 @@ func (c *call) rollbackUpdate(services []service, dryRun bool) error {
 	} else {
 		c.say("The database stays as it is.")
 	}
+	if database {
+		if err := c.checkKey(b, services); err != nil {
+			return err
+		}
+	}
 	if dryRun {
 		c.say("\nNothing was changed.")
 		return nil
@@ -415,6 +423,11 @@ func (c *call) rollbackUpdate(services []service, dryRun bool) error {
 		}
 	}
 	now := backup{From: c.versionOf(c.path(b.Binary)), To: b.From, Binary: b.Binary, Units: b.Units, Database: b.Database, SchemaTo: b.Schema}
+	if i := slices.IndexFunc(services, func(s service) bool { return s.name == "bento.service" }); i >= 0 {
+		if cfg, err := config.Load(services[i].unit.Config); err == nil {
+			now.Key = keyOf(cfg)
+		}
+	}
 	if err := c.keep(&now, c.path(b.Binary), services); err != nil {
 		return errors.Join(err, c.startServices(services))
 	}

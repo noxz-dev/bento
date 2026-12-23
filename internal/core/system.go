@@ -61,7 +61,7 @@ type Alert struct {
 
 // Notice is something an admin should do.
 type Notice struct {
-	Kind  string `json:"kind"`  // "config", "restart", "certificate", "git-token", "secret", "catalog", "version"
+	Kind  string `json:"kind"`  // "config", "restart", "certificate", "git-token", "secret", "key", "host-token", "catalog", "version"
 	Level string `json:"level"` // "error", "warning" or "info"
 	Title string `json:"title"`
 	Text  string `json:"text,omitempty"`

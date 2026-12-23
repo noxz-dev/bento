@@ -58,8 +58,10 @@ func AdoptLocalRunner(ctx context.Context, cfg *config.Config, store TokenStore)
 		return core.Wrap(core.ReasonInternal, err, "the local runner's registration is damaged; run bento install again")
 	}
 	id := core.Identity{Kind: core.IdentityRunner, ID: string(f.Host)}
+	now := time.Now()
+	end := now.Add(core.HostTokenLife)
 	tokenID := "local-" + f.Hash[:12]
-	err = store.SaveToken(ctx, core.Token{ID: tokenID, Hash: f.Hash, Identity: id, Purpose: string(core.IdentityRunner), Platform: true, CreatedAt: time.Now()})
+	err = store.SaveToken(ctx, core.Token{ID: tokenID, Hash: f.Hash, Identity: id, Purpose: string(core.IdentityRunner), Platform: true, CreatedAt: now, ExpiresAt: &end})
 	if err != nil {
 		return err
 	}

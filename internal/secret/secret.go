@@ -39,7 +39,7 @@ var nameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
 // store: it is what makes Generated create a value once.
 type Source struct {
 	store      core.Store
-	aead       cipher.AEAD
+	aeads      []cipher.AEAD // the first one seals, all of them open
 	versionKey []byte
 	rand       io.Reader
 	// lock guards rand and every read-then-write. It is a channel, not a mutex,
@@ -57,23 +57,32 @@ type namedMeta struct {
 	UpdatedBy string    `json:"updated_by"`
 }
 
-// New panics unless key has the 32 bytes that LoadKey returns. rand must be
+// New panics unless each key has the 32 bytes that LoadKeys returns. Values are
+// written with key and can also be read with the earlier ones. rand must be
 // crypto/rand.Reader outside of tests; it supplies values and nonces.
-func New(s core.Store, key []byte, rand io.Reader) *Source {
-	if len(key) != keySize {
-		panic(fmt.Sprintf("secret: the key has %d bytes, want %d", len(key), keySize))
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		panic(err)
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		panic(err)
-	}
+func New(s core.Store, key []byte, rand io.Reader, earlier ...[]byte) *Source {
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte("bento named secret version"))
-	return &Source{store: s, aead: aead, versionKey: mac.Sum(nil), rand: rand, lock: make(chan struct{}, 1)}
+	return &Source{store: s, aeads: ciphers(append([][]byte{key}, earlier...)), versionKey: mac.Sum(nil), rand: rand, lock: make(chan struct{}, 1)}
+}
+
+func ciphers(keys [][]byte) []cipher.AEAD {
+	var out []cipher.AEAD
+	for _, key := range keys {
+		if len(key) != keySize {
+			panic(fmt.Sprintf("secret: the key has %d bytes, want %d", len(key), keySize))
+		}
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			panic(err)
+		}
+		aead, err := cipher.NewGCM(block)
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, aead)
+	}
+	return out
 }
 
 // Generated returns 40 characters from A-Z, a-z, 0-9, "-" and "_".
@@ -238,13 +247,78 @@ func associated(scope, name string) []byte { return []byte(scope + "\x00" + name
 
 // put expects the lock, because it draws a nonce.
 func (s *Source) put(ctx context.Context, scope, name, value string, meta []byte) error {
-	sealed := make([]byte, 1+s.aead.NonceSize(), 1+s.aead.NonceSize()+len(value)+s.aead.Overhead())
+	sealed, err := seal(s.aeads[0], s.rand, scope, name, []byte(value))
+	if err != nil {
+		return err
+	}
+	return s.store.PutSecret(ctx, scope, name, sealed, meta)
+}
+
+func seal(aead cipher.AEAD, rand io.Reader, scope, name string, value []byte) ([]byte, error) {
+	sealed := make([]byte, 1+aead.NonceSize(), 1+aead.NonceSize()+len(value)+aead.Overhead())
 	sealed[0] = formatVersion
 	nonce := sealed[1:]
-	if _, err := io.ReadFull(s.rand, nonce); err != nil {
-		return core.Wrap(core.ReasonInternal, err, "draw a nonce for the secret %s", name)
+	if _, err := io.ReadFull(rand, nonce); err != nil {
+		return nil, core.Wrap(core.ReasonInternal, err, "draw a nonce for the secret %s", name)
 	}
-	return s.store.PutSecret(ctx, scope, name, s.aead.Seal(sealed, nonce, []byte(value), associated(scope, name)), meta)
+	return aead.Seal(sealed, nonce, value, associated(scope, name)), nil
+}
+
+func open(aeads []cipher.AEAD, scope, name string, sealed []byte) ([]byte, error) {
+	n := aeads[0].NonceSize()
+	if len(sealed) < 1+n || sealed[0] != formatVersion {
+		return nil, core.Errorf(core.ReasonInternal, "the stored secret %s has an unknown format", name)
+	}
+	for _, aead := range aeads {
+		if plain, err := aead.Open(nil, sealed[1:1+n], sealed[1+n:], associated(scope, name)); err == nil {
+			return plain, nil
+		}
+	}
+	return nil, core.Wrap(core.ReasonInternal, errors.New("authentication failed"),
+		"the stored secret %s does not decrypt; the key file does not belong to this database, or the row was changed", name)
+}
+
+// Rows is the part of the store that sees every encrypted value. It replaces all
+// of them in one transaction, or none when fn fails.
+type Rows interface {
+	RewriteSecrets(ctx context.Context, fn func(scope, name string, ciphertext []byte) ([]byte, error)) (int, error)
+}
+
+// Reseal encrypts every stored value with the first key and returns their number.
+// Each of the keys may read them. Nobody else may use the store meanwhile.
+func Reseal(ctx context.Context, rows Rows, keys [][]byte, rand io.Reader) (int, error) {
+	aeads := ciphers(keys)
+	return rows.RewriteSecrets(ctx, func(scope, name string, sealed []byte) ([]byte, error) {
+		plain, err := open(aeads, scope, name, sealed)
+		if err != nil {
+			return nil, err
+		}
+		return seal(aeads[0], rand, scope, name, plain)
+	})
+}
+
+var errStop = errors.New("nothing is to be written")
+
+// Fits fails when the store holds secrets and the keys read none of them. A
+// single unreadable value is no sign of a wrong key.
+func Fits(ctx context.Context, rows Rows, keys [][]byte) error {
+	aeads := ciphers(keys)
+	var some, readable bool
+	_, err := rows.RewriteSecrets(ctx, func(scope, name string, sealed []byte) ([]byte, error) {
+		some = true
+		if _, err := open(aeads, scope, name, sealed); err == nil {
+			readable = true
+			return nil, errStop
+		}
+		return sealed, nil
+	})
+	if err != nil && !readable {
+		return err
+	}
+	if some && !readable {
+		return errors.New("the key file does not belong to this database: its secrets were written with another key. Add that key to the key file as a second line")
+	}
+	return nil
 }
 
 func (s *Source) get(ctx context.Context, scope, name string) (value string, meta []byte, err error) {
@@ -252,14 +326,9 @@ func (s *Source) get(ctx context.Context, scope, name string) (value string, met
 	if err != nil {
 		return "", nil, err
 	}
-	n := s.aead.NonceSize()
-	if len(sealed) < 1+n || sealed[0] != formatVersion {
-		return "", nil, core.Errorf(core.ReasonInternal, "the stored secret %s has an unknown format", name)
-	}
-	plain, err := s.aead.Open(nil, sealed[1:1+n], sealed[1+n:], associated(scope, name))
+	plain, err := open(s.aeads, scope, name, sealed)
 	if err != nil {
-		return "", nil, core.Wrap(core.ReasonInternal, errors.New("authentication failed"),
-			"the stored secret %s does not decrypt; the key file does not belong to this database, or the row was changed", name)
+		return "", nil, err
 	}
 	return string(plain), meta, nil
 }

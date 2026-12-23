@@ -109,7 +109,7 @@ const sweep = () => openDialog(ConfirmDialog, {
           <p class="min-w-0 flex-1 basis-64 text-ui">Last snapshot <span :title="s.last_snapshot && exact(s.last_snapshot)">{{ s.last_snapshot ? ago(s.last_snapshot, now) : 'never' }}</span><span class="hint block wrap-anywhere">Bento’s own database, in {{ s.snapshot_to }}. Environments are not in it.<template v-if="s.snapshot_to.startsWith('/')"> That is on the server itself, so copy it elsewhere, or name a bucket in the config file.</template></span></p>
           <button type="button" class="outline-button" :disabled="snap.busy.value" @click="snapshot">Snapshot now</button>
         </div>
-        <div class="row"><p class="text-ui">Keep a copy of the key elsewhere<span class="hint block wrap-anywhere">Without <code class="code">{{ s.key_file }}</code> the secrets in a snapshot cannot be read.</span></p></div>
+        <div class="row"><p class="text-ui">Keep a copy of the key elsewhere<span class="hint block wrap-anywhere">Without <code class="code">{{ s.key_file }}</code> the secrets in a snapshot cannot be read. <code class="code">sudo bento secret rotate-key</code> on the server replaces it.</span></p></div>
         <div v-for="e in ends(s)" :key="e.what" class="row"><span class="text-ui">{{ e.what }}</span><span class="quiet pr-1.5 text-ui" :title="exact(e.at)">Ends {{ until(e.at, now) }}</span></div>
       </div>
       <div v-if="snap.error.value" class="p-3 pt-0"><ErrorNotice :error="snap.error.value" /></div>

@@ -53,7 +53,7 @@ func Control(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	st, key, err := openState(ctx, cfg, blobs)
+	st, keys, err := openState(ctx, cfg, blobs)
 	if err != nil {
 		return err
 	}
@@ -69,7 +69,7 @@ func Control(ctx context.Context, args []string) error {
 		return err
 	}
 	system, err := Assemble(Parts{
-		Config: files.config, Central: files.central, Store: st, Blobs: blobs, Secrets: secret.New(st, key, rand.Reader),
+		Config: files.config, Central: files.central, Store: st, Blobs: blobs, Secrets: secret.New(st, keys[0], rand.Reader, keys[1:]...),
 		Provider: git, Registry: registry.New(cfg.Registry, func() (string, error) { return config.Secret(cfg.Registry.TokenFile, cfg.Registry.TokenEnv) }),
 		Rand: rand.Reader, Version: cli.Version, WebDir: *webDir, Files: files.now,
 	})
@@ -134,18 +134,19 @@ func Control(ctx context.Context, args []string) error {
 
 // openState opens the database with the key of its secrets. Without a database
 // it restores the newest snapshot, or begins empty when there is none.
-func openState(ctx context.Context, cfg *config.Config, blobs core.BlobStore) (*store.Store, []byte, error) {
+func openState(ctx context.Context, cfg *config.Config, blobs core.BlobStore) (*store.Store, [][]byte, error) {
 	db := databasePath(cfg)
 	restored, at, err := blob.Restore(ctx, blobs, db, func(path string) error {
 		// Without the key the secrets of the snapshot are lost, and only the operator has it.
-		if _, err := secret.LoadKey(cfg.KeyFile, false); err != nil {
+		keys, err := secret.LoadKeys(cfg.KeyFile, false)
+		if err != nil {
 			return err
 		}
 		st, err := store.Open(path)
 		if err != nil {
 			return err
 		}
-		return errors.Join(hygiene.MarkRestored(ctx, st), st.Close())
+		return errors.Join(secret.Fits(ctx, st, keys), hygiene.MarkRestored(ctx, st), st.Close())
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("no local database, and the newest snapshot cannot be restored: %w", err)
@@ -154,12 +155,12 @@ func openState(ctx context.Context, cfg *config.Config, blobs core.BlobStore) (*
 		slog.Info("restored the newest snapshot", "taken", at)
 	}
 	// A new key would make every stored secret unreadable, so it is made only with a new database.
-	key, err := secret.LoadKey(cfg.KeyFile, !exists(db))
+	keys, err := secret.LoadKeys(cfg.KeyFile, !exists(db))
 	if err != nil {
 		return nil, nil, err
 	}
 	st, err := store.Open(db)
-	return st, key, err
+	return st, keys, err
 }
 
 // files are the config and the central catalog, read again when they change.

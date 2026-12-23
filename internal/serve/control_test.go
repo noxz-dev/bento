@@ -1,15 +1,18 @@
 package serve
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"bento/internal/blob"
 	"bento/internal/config"
 	"bento/internal/core"
+	"bento/internal/secret"
 )
 
 // A restore that cannot finish, here because the operator has not put the key
@@ -26,6 +29,9 @@ func TestRestoreWithoutTheKeyStartsOver(t *testing.T) {
 	old := machine()
 	st, key, err := openState(ctx, old, blobs)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secret.New(st, key[0], rand.Reader).Generated(ctx, "k3f9q2", "db"); err != nil {
 		t.Fatal(err)
 	}
 	e := core.Environment{ID: "k3f9q2", Name: "shop", Goal: core.GoalRunning, State: core.StateReady, Revision: 1,
@@ -53,7 +59,18 @@ func TestRestoreWithoutTheKeyStartsOver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(fresh.KeyFile, raw, 0o600); err != nil {
+	// A key made since then reads nothing, and says what is missing.
+	other, err := secret.NewKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secret.SaveKeys(fresh.KeyFile, other); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := openState(ctx, fresh, blobs); err == nil || !strings.Contains(err.Error(), "second line") || exists(databasePath(fresh)) {
+		t.Fatalf("restored with another key: %v", err)
+	}
+	if err := secret.WriteKeys(fresh.KeyFile, other, key[0]); err != nil {
 		t.Fatal(err)
 	}
 	st, again, err := openState(ctx, fresh, blobs)
@@ -61,7 +78,7 @@ func TestRestoreWithoutTheKeyStartsOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if string(again) != string(key) {
+	if len(again) != 2 || string(again[1]) != string(key[0]) {
 		t.Error("another key")
 	}
 	var sweep struct {

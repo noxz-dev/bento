@@ -307,7 +307,7 @@ func (c *call) controlSteps(cfg *config.Config, configPath, binary string) []ste
 		{"create the key " + cfg.KeyFile + ", unless it exists. Back it up: without it nobody can read the stored secrets", func() error {
 			// A new key next to an old database could not read it.
 			_, err := os.Stat(filepath.Join(cfg.DataDir, "bento.db"))
-			if _, err := secret.LoadKey(cfg.KeyFile, errors.Is(err, fs.ErrNotExist)); err != nil {
+			if _, err := secret.LoadKeys(cfg.KeyFile, errors.Is(err, fs.ErrNotExist)); err != nil {
 				return err
 			}
 			return c.system("chown", controlUser+":"+controlUser, cfg.KeyFile)

@@ -36,17 +36,14 @@ func Join(ctx context.Context, o JoinOptions) (out protocol.JoinResponse, err er
 	if err := os.MkdirAll(filepath.Dir(o.TokenFile), 0o700); err != nil {
 		return out, err
 	}
-	probe, err := os.CreateTemp(filepath.Dir(o.TokenFile), ".join-*")
-	if err != nil {
-		return out, fmt.Errorf("the host token could not be stored: %w", err)
+	if err := storable(o.TokenFile); err != nil {
+		return out, err
 	}
-	probe.Close()
-	os.Remove(probe.Name())
 	u, err := url.JoinPath(o.ControlURL, protocol.JoinPath)
 	if err != nil {
 		return out, err
 	}
-	body, err := json.Marshal(protocol.JoinRequest{Token: o.Token, Host: o.HostID, Platform: o.Platform, OwnLogin: o.OwnLogin})
+	body, err := json.Marshal(protocol.JoinRequest{Token: o.Token, Host: o.HostID, Platform: o.Platform, OwnLogin: o.OwnLogin, Renews: true})
 	if err != nil {
 		return out, err
 	}

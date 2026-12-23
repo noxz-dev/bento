@@ -205,6 +205,7 @@ func commands() []command {
 		{"secret ls", "", "List secret names and who may use them", (*call).secretList},
 		{"secret set", "<name>", "Set a secret; the value is read from standard input", (*call).secretSet},
 		{"secret grant", "<name> [components]", "Change which components may use a secret, separated by commas", (*call).secretGrant},
+		{"secret rotate-key", "", "Encrypt the stored secrets with a new key; run it on the server", (*call).secretRotateKey},
 		{"secret rm", "<name>", "Delete a secret", (*call).secretRemove},
 		{"egress ls", "", "List outbound calls that were refused", (*call).egressList},
 		{"egress allow", "<component|*> <host[:port]>", "Allow a component to call a host", (*call).egressAllow},

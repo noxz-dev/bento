@@ -97,6 +97,24 @@ func TestSystemSaysWhatNeedsAnAdmin(t *testing.T) {
 
 		hosts := ok[[]core.Host](t)(p.Store.Hosts(ctx))
 		h := hosts[0]
+		for _, c := range []struct {
+			left time.Duration
+			want string
+		}{{80 * 24 * time.Hour, ""}, {5 * 24 * time.Hour, "warning"}, {-time.Hour, "error"}} {
+			end, level := time.Now().Add(c.left), ""
+			token := core.Token{ID: "h", Hash: "h", Purpose: "runner", Identity: core.Identity{Kind: core.IdentityRunner, ID: string(h.ID)}, ExpiresAt: &end}
+			if err := p.Store.SaveToken(ctx, token); err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range ok[core.SystemView](t)(p.ops.System(ctx, root)).Notices {
+				if n.Kind == "host-token" {
+					level = n.Level
+				}
+			}
+			if level != c.want {
+				t.Errorf("a token that ends in %s: %q, want %q", c.left, level, c.want)
+			}
+		}
 		var asked core.HostID
 		p.ops.UpdateRunner = func(_ context.Context, id core.HostID) error { asked = id; return nil }
 		for _, c := range []struct {

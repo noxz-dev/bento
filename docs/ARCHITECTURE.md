@@ -83,8 +83,9 @@ func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Dige
 
 // store, secret, blob
 func store.Open(path string) (*store.Store, error)
-func secret.LoadKey(path string, create bool) ([]byte, error)
-func secret.New(s core.Store, key []byte, rand io.Reader) *secret.Source
+func secret.LoadKeys(path string, create bool) ([][]byte, error) // the first key writes, all of them read
+func secret.New(s core.Store, key []byte, rand io.Reader, earlier ...[]byte) *secret.Source
+func secret.Reseal(ctx, rows secret.Rows, keys [][]byte, rand io.Reader) (int, error) // bento secret rotate-key
 func secret.NewRedactor(values []string) *secret.Redactor    // (r) Redact(string) string; ignores values shorter than 8
 func blob.NewDir(dir string) core.BlobStore
 func blob.NewS3(config.Blob) (core.BlobStore, error)
@@ -209,6 +210,7 @@ type Allow struct { Host string; Port int; Private bool }
 - If the control connection drops during `apply` or `run_job`, the runner finishes the work. The repeated call finds it done. Job results are kept on disk for 24 hours by run ID.
 - `bento runner join <server>` exchanges a one-time token at `POST /runner/v1/join` for a host token. The answer also has what the host shares with the server: its name, its role, `prefix`, `network_pool`, `sandbox_runtime` and the registry with a login. The flags of `runner join` replace single values.
 - The registry login is the one under `registry.runners` in the server's config, else the server's own. It is sent only over TLS, or when the request comes from the same machine and asks for a loopback name. Otherwise the join is refused before the token is spent, unless the host brings its own login with `--registry-token-file`. The runner keeps it in `registry-token` in its data directory, readable by its user only. A new login reaches a host when it joins again.
+- `POST /runner/v1/renew` with the host token returns a new one. Both work until the runner uses the new one for anything, which deletes the older ones of that host; the runner does so at once with `{"stored": true}`. The runner renews when its token file is a day old. A host token lasts 90 days (`core.HostTokenLife`), except for runners that do not say `renews` when they join.
 - Whether a host may run the shared servers is decided by its join token (`bento token create runner <name> --platform`) and stored with the host token. The host takes the role from the answer; `bento runner join --platform` only refuses a token without it. A `hello` or heartbeat that claims another role is refused.
 - Every container gets all `bento.*` labels the runner reads from the renderer, empty when unused, because an image can bring labels of its own. Empty means absent.
 - What a program printed travels in `core.Error.Output`, apart from the message. Branch code controls it. It is redacted, `Error()` leaves it out, and every surface marks it as printed by a program: MCP puts it into a frame that says it is data, the CLI and the dashboard set it apart. MCP frames the messages of `catalog_invalid` and `sandbox_violation` as well, because they quote files of a branch.

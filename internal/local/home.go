@@ -222,7 +222,7 @@ func vault(dir string) (core.Store, core.SecretSource, error) {
 	}
 	db := filepath.Join(dir, "bento.db")
 	_, err := os.Stat(db)
-	key, err := secret.LoadKey(filepath.Join(dir, "secret.key"), errors.Is(err, fs.ErrNotExist))
+	keys, err := secret.LoadKeys(filepath.Join(dir, "secret.key"), errors.Is(err, fs.ErrNotExist))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -230,7 +230,7 @@ func vault(dir string) (core.Store, core.SecretSource, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return st, secret.New(st, key, rand.Reader), nil
+	return st, secret.New(st, keys[0], rand.Reader, keys[1:]...), nil
 }
 
 // hostOf reads the host name of an environment from its store. One that never got

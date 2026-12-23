@@ -686,6 +686,8 @@ Runner to control | State report | Per container: state, health, exit code, rest
 Control to runner | Deliver values | Config and secret values for one container start, held in memory only | 
 Control to runner | Open stream | Environment and service. Carries one proxied connection to that environment's gate | 
 
+- Host token. A runner joins with a one-time token and receives a token of its own. It renews that token every day, and the one before stops working as soon as the new one is used. A runner that was away for 90 days has to join again, and the System page warns three weeks earlier. The connection is always encrypted with TLS, so no VPN is needed between a runner and the control service.
+
 - Outbound only. The runner opens every connection to the control service itself. Runner hosts accept no inbound traffic at all: proxied requests to environments travel back through these connections.
 
 - Separate connections. Control messages and heartbeats have a connection of their own. Proxied traffic and logs use others, so a large download cannot delay a heartbeat and make a healthy host look lost.
@@ -1098,6 +1100,8 @@ Infrastructure credentials: admin logins of the shared servers, registry, S3, Gi
 - Encrypted at rest. Values are encrypted before they reach SQLite, so the snapshots in S3 hold ciphertext only. A restore needs both the snapshot and the key file.
 
 - Key file. The key lives outside the data directory and never enters a snapshot. The operator backs it up separately.
+
+- Changing the key. sudo bento secret rotate-key on the server encrypts every stored value with a new key. The control service is away for some seconds, and environments keep running. The key file holds both keys until the database has changed, so a crash at any point leaves a working installation, and running the command again finishes the change. The old key is kept beside the file, because snapshots from before need it: to restore one, add the old key to the key file as a second line. A new key protects what is stored from then on. Whoever has the old key and an old copy of the database can still read the values in it, so after a leak the secrets themselves are changed too.
 
 - Injection. The Compose file lists variable names. The runner supplies the values through the environment of its docker compose call. Docker stores them with the container, which is also what lets it restart containers after a reboot. The disk that holds Docker's data directory is encrypted for that reason.
 

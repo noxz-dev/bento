@@ -49,7 +49,7 @@ func wantReason(t *testing.T, err error, r core.Reason) {
 
 func TestLoadKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "etc", "secret.key")
-	if _, err := secret.LoadKey(path, false); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := secret.LoadKeys(path, false); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing key without create: %v", err)
 	}
 	const n = 8 // concurrent first starts agree on one key
@@ -57,17 +57,19 @@ func TestLoadKey(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range n {
 		wg.Go(func() {
-			var err error
-			if keys[i], err = secret.LoadKey(path, true); err != nil {
-				t.Error(err)
+			got, err := secret.LoadKeys(path, true)
+			if err != nil || len(got) != 1 {
+				t.Error(len(got), err)
+				return
 			}
+			keys[i] = got[0]
 		})
 	}
 	wg.Wait()
-	again, err := secret.LoadKey(path, false)
+	again, err := secret.LoadKeys(path, false)
 	must(t, err)
 	for _, k := range keys {
-		if len(k) != 32 || !bytes.Equal(k, again) {
+		if len(k) != 32 || !bytes.Equal(k, again[0]) {
 			t.Fatalf("keys differ: %x and %x", k, again)
 		}
 	}
@@ -81,7 +83,7 @@ func TestLoadKey(t *testing.T) {
 	}
 	for _, mode := range []fs.FileMode{0o640, 0o604, 0o620} {
 		must(t, os.Chmod(path, mode))
-		if _, err := secret.LoadKey(path, true); err == nil {
+		if _, err := secret.LoadKeys(path, true); err == nil {
 			t.Errorf("a key file with mode %o was accepted", mode)
 		}
 	}
@@ -89,9 +91,9 @@ func TestLoadKey(t *testing.T) {
 
 func TestLoadKeyRefusesDamagedFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "secret.key")
-	for _, content := range []string{"", "not base64!", "c2hvcnQ="} {
+	for _, content := range []string{"", "not base64!", "c2hvcnQ=", strings.Repeat("A", 43) + "=\nc2hvcnQ="} {
 		must(t, os.WriteFile(path, []byte(content), 0o600))
-		if _, err := secret.LoadKey(path, true); err == nil {
+		if _, err := secret.LoadKeys(path, true); err == nil {
 			t.Errorf("key file with content %q was accepted", content)
 		}
 		if b, _ := os.ReadFile(path); string(b) != content {
@@ -269,4 +271,48 @@ func TestStoredFormIsBoundToKeyScopeAndName(t *testing.T) {
 	if v, err := src.Generated(ctx, "aaaaaa", "db"); err == nil {
 		t.Errorf("a changed ciphertext decrypts to %q", v)
 	}
+}
+
+func TestReseal(t *testing.T) {
+	ctx := t.Context()
+	st := openStore(t)
+	before, after := bytes.Repeat([]byte{7}, 32), bytes.Repeat([]byte{9}, 32)
+	src := secret.New(st, before, seeded(1))
+	must(t, src.SetNamed(ctx, "license", "a long licence", []string{"api"}, "ada"))
+	made, err := src.Generated(ctx, "aaaaaa", "db")
+	must(t, err)
+	version, err := src.NamedVersion(ctx, "license")
+	must(t, err)
+
+	read := func(what string, src *secret.Source, ok bool) {
+		t.Helper()
+		v, err := src.Named(ctx, "license", "api")
+		g, gerr := src.Generated(ctx, "aaaaaa", "db")
+		if got := err == nil && gerr == nil && v == "a long licence" && g == made; got != ok {
+			t.Errorf("%s: %q, %v, %v", what, v, err, gerr)
+		}
+	}
+	read("both keys, before", secret.New(st, after, seeded(2), before), true) // a crash before the database changed
+	if n, err := secret.Reseal(ctx, st, [][]byte{after, before}, seeded(3)); n != 2 || err != nil {
+		t.Fatal(n, err)
+	}
+	read("the new key", secret.New(st, after, seeded(2)), true)
+	read("the old key", secret.New(st, before, seeded(2)), false)
+	read("both keys, after", secret.New(st, after, seeded(2), before), true)
+	if v, err := secret.New(st, after, seeded(2)).NamedVersion(ctx, "license"); v != version || err != nil {
+		t.Errorf("components would be deployed again: %s, %v", v, err)
+	}
+	if err := secret.Fits(ctx, st, [][]byte{after}); err != nil {
+		t.Error(err)
+	}
+	if secret.Fits(ctx, st, [][]byte{before}) == nil {
+		t.Error("the old key fits")
+	}
+
+	// One value that nobody can read stops everything.
+	must(t, st.PutSecret(ctx, "named", "zz", []byte("damaged"), nil))
+	if _, err := secret.Reseal(ctx, st, [][]byte{before, after}, seeded(4)); err == nil {
+		t.Error("a damaged value was passed over")
+	}
+	read("after the failure", secret.New(st, after, seeded(2)), true)
 }

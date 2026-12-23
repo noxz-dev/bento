@@ -12,6 +12,7 @@ import (
 
 	"bento/internal/build"
 	"bento/internal/core"
+	"bento/internal/secret"
 )
 
 const endsSoon = 21 * 24 * time.Hour
@@ -102,6 +103,12 @@ func (s *Service) System(ctx context.Context, actor core.Identity) (core.SystemV
 	if len(refused) > 0 {
 		note("secret", "warning", "Components may not read their secrets", "These use a secret that is not granted to them, so they cannot start: %s.", strings.Join(refused, ", "))
 	}
+	if keys, err := secret.LoadKeys(cfg.KeyFile, false); err == nil && len(keys) > 1 {
+		note("key", "warning", "The key file holds more than one key", "Run sudo bento secret rotate-key on the server. It encrypts every secret with the first key and removes the others.")
+	}
+	if err := s.hostTokens(ctx, out.Hosts, note); err != nil {
+		return out, err
+	}
 	envs, err := s.Store.Environments(ctx, false)
 	if err != nil {
 		return out, err
@@ -126,6 +133,30 @@ func (s *Service) System(ctx context.Context, actor core.Identity) (core.SystemV
 		note("version", "info", "Runners differ from the control service", "%s: another build of bento than the control service, which is %s.", strings.Join(old, ", "), s.Version)
 	}
 	return out, nil
+}
+
+// hostTokens reports runners that cannot renew their token or have none any more.
+func (s *Service) hostTokens(ctx context.Context, hosts []core.HostVersion, note func(kind, level, title, format string, a ...any)) error {
+	tokens, err := s.Store.Tokens(ctx)
+	if err != nil {
+		return err
+	}
+	for _, h := range hosts {
+		var last *core.Token
+		for i, t := range tokens {
+			if t.Purpose == string(core.IdentityRunner) && t.Identity.ID == string(h.ID) && (last == nil || last.CreatedAt.Before(t.CreatedAt)) {
+				last = &tokens[i]
+			}
+		}
+		again := fmt.Sprintf("Run bento token create runner %s, and then bento runner join on the host. If the host is gone, remove it with bento host rm %s.", h.ID, h.ID)
+		switch {
+		case last == nil && !h.Connected:
+			note("host-token", "warning", "The host "+string(h.ID)+" has no token", "Its runner cannot connect. %s", again)
+		case last != nil && last.ExpiresAt != nil:
+			ending(note, "host-token", "The token of the host "+string(h.ID), *last.ExpiresAt, "Its runner renews it every day while it is connected. After that date it has to join again. "+again)
+		}
+	}
+	return nil
 }
 
 func ending(note func(kind, level, title, format string, a ...any), kind, what string, end time.Time, fix string) {

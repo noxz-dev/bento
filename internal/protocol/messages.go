@@ -71,6 +71,20 @@ type JoinRequest struct {
 	Platform bool `json:"platform,omitempty"`
 	// OwnLogin says that the host has a registry login, so none is sent.
 	OwnLogin bool `json:"own_registry_login,omitempty"`
+	// Renews says that the runner renews its token, so the token may expire.
+	Renews bool `json:"renews,omitempty"`
+}
+
+// RenewRequest goes to RenewPath with the host token. The first request returns a
+// new token. When the runner has stored it, it sends Stored with the new one, and
+// the token before stops working. Any other use of the new token has that effect
+// too, so a lost request costs nothing.
+type RenewRequest struct {
+	Stored bool `json:"stored,omitempty"`
+}
+
+type RenewResponse struct {
+	Token string `json:"token,omitempty"`
 }
 
 type JoinResponse struct {
@@ -99,6 +113,7 @@ type JoinRegistry struct {
 const (
 	ConnectPath   = "/runner/v1/connect"
 	JoinPath      = "/runner/v1/join"
+	RenewPath     = "/runner/v1/renew"
 	ProgramPath   = "/runner/v1/program"
 	VersionHeader = "X-Bento-Version"
 )
