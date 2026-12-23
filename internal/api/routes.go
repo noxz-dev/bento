@@ -56,7 +56,8 @@ type Me struct {
 	Quota        Quota         `json:"quota"`
 	Environments int           `json:"environments"` // that count against the quota
 	// Password: the person signs in with one and can change it at /auth/password.
-	Password bool `json:"password,omitempty"`
+	Password bool   `json:"password,omitempty"`
+	Version  string `json:"version,omitempty"` // of the control service
 }
 
 type Quota struct {
@@ -107,7 +108,7 @@ func (s *server) routes(mux *http.ServeMux) {
 		if err != nil {
 			return nil, err
 		}
-		me := Me{Identity: actor, Password: s.Passwords && actor.Kind == core.IdentityUser}
+		me := Me{Identity: actor, Password: s.Passwords && actor.Kind == core.IdentityUser, Version: s.Version}
 		if s.Quota != nil {
 			me.Quota = quota(s.Quota(actor.Kind))
 		}

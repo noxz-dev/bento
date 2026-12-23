@@ -35,7 +35,8 @@
 | `reconciler` | loop, steps, placement, teardown | F |
 | `api`, `client` | HTTP handlers; `client.Client` implements `core.Operations` | G |
 | `mcp` | MCP server over any `core.Operations` | G |
-| `auth` | admin link, OIDC, shared service, sessions, tokens | G |
+| `auth` | admin link, passwords, OIDC, shared service, people, sessions, tokens | G |
+| `selfupdate`, `build` | the runner's downloaded program and its way back; version and checksum of the running program | lead |
 | `proxy` | edge proxy | G |
 | `cli` | every command except the bodies of `serve`, `runner`, `gate` | G |
 | `web` | embedded dashboard, source in `/web` | H |
@@ -220,7 +221,7 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 
 | Method and path | Operation |
 | --- | --- |
-| `GET /me` | `{identity, quota, environments}` |
+| `GET /me` | `{identity, quota, environments, password, version}` |
 | `GET, POST /environments` | List, Create |
 | `GET, PATCH, DELETE /environments/{env}` | Describe, Update, Destroy (`?confirm=true&dry_run=true`) |
 | `POST /environments/{env}/wait` | Wait |
@@ -233,7 +234,9 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 | `POST /environments/{env}/redeploy, refresh, rollback, stop, start, reset-data, extend, owners, join` | the operation; bodies `RedeployRequest`, `{dry_run}`, `{revision, confirm, dry_run}`, `{dry_run}`, `{dry_run}`, `ConfirmRequest`, `{by, dry_run}`, `{owners, dry_run}`, `PRKey` and `{dry_run}` |
 | `GET /catalog`, `GET /capacity`, `GET /schema` | Catalog, Capacity, JSON schema of requests and descriptors |
 | `POST /hosts/{host}/drain` `{drain}`, `DELETE /hosts/{host}` | DrainHost, RemoveHost |
-| `GET /secrets`, `PUT, DELETE /secrets/{name}` | Secrets |
+| `GET /system`, `POST /hosts/{host}/update`, `POST /snapshot` | System, UpdateHost, Snapshot |
+| `GET, POST /users`, `PATCH, DELETE /users/{id}`, `POST /users/{id}/link, sign-out`, `PUT /access` `{invited_only}` | Users, InviteUser, ChangeUser, RemoveUser, UserLink, SignOutUser, SetAccess |
+| `GET /secrets`, `PUT, DELETE /secrets/{name}` | Secrets; a `PUT` without `value` changes the grants only |
 | `GET, POST /tokens`, `DELETE /tokens/{id}` | Tokens |
 | `GET, POST /egress` | RefusedEgress, AllowEgress |
 | `POST /sweep/confirm`, `POST /baseline/verify` | ConfirmSweep, VerifyBaseline |

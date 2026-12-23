@@ -76,7 +76,7 @@ export function act(
     case 'refresh':
       return propose({
         title: `Refresh the baseline of ${name}?`,
-        intro: 'Components without an override move to the newest set of main images that passed together.',
+        intro: 'Components without an override move to the newest set of main images that passed together. Changes of the central catalog are taken over as well.',
         verb: 'Refresh baseline',
         preview: () => api.refresh(name, true),
         apply: () => api.refresh(name),

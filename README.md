@@ -66,6 +66,22 @@ sudo bento install --role runner            # on Linux; elsewhere run bento runn
 
 The host gets its settings and a registry login from the server. Set `registry.runners` in `bento.yaml` to a read-only login, or the hosts get the server's own.
 
+## Keep it running
+
+```
+bento user invite anna@example.com                 # prints a link; they choose a password with it
+bento secret set oauth-client-secret --grant web   # asks for the value; it is the same in every environment
+bento system                                       # versions, alerts, what expires or is missing
+```
+
+The dashboard has the same under Settings. To update Bento, build it for the server and let it replace itself. It checks the config, keeps a copy, and returns to the old version when the new one does not stay up:
+
+```
+make web linux LINUX_ARCH=amd64
+bento update myserver --file bin/bento-linux       # --dry-run only checks, --rollback goes back
+bento host update --all                            # then the runners
+```
+
 A component describes itself in the `.bento` folder of its repository. `bento init` inside a repository drafts it and `bento lint` checks it.
 
 ## Agents

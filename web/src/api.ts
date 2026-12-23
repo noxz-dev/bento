@@ -39,7 +39,15 @@ export interface Quota {
   idle_stop?: Duration
   changes_per_minute?: number
 }
-export interface Me { identity: Identity; quota: Quota; environments: number }
+export interface Me {
+  identity: Identity
+  quota: Quota
+  environments: number
+  /** The person signs in with a password of Bento's own. */
+  password?: boolean
+  /** Of the control service. */
+  version?: string
+}
 
 export interface Problem {
   step?: Step
@@ -66,6 +74,8 @@ export interface Summary {
   urls: Record<string, string>
   problem?: Problem
   behind: string[]
+  /** Components that the central catalog describes differently by now. */
+  old_catalog: string[]
   created_at: Time
   expires_at?: Time
   last_used: Time
@@ -336,7 +346,74 @@ export interface CapacityView {
   last_snapshot?: Time
 }
 
-export interface SecretInfo { name: string; grants: string[]; updated_at: Time; updated_by: string }
+export interface SecretInfo {
+  name: string
+  grants: string[]
+  /** The catalog names it, and nobody has set it. It has no time and no author then. */
+  missing?: boolean
+  used_by: string[]
+  /** That run a component using it. */
+  environments: string[]
+  updated_at: Time
+  updated_by: string
+}
+
+export type UserRole = 'admin' | 'member'
+export interface UserInfo {
+  id: string
+  name?: string
+  role: UserRole
+  provider_admin?: boolean
+  blocked?: boolean
+  created_at: Time
+  created_by?: string
+  /** With everything counted: the role, the provider and the config file. */
+  admin: boolean
+  /** The config file names the person as an admin. */
+  fixed?: boolean
+  has_password?: boolean
+  invited_until?: Time
+  last_seen?: Time
+  environments: number
+  agents: number
+}
+export interface UsersView { users: UserInfo[]; sign_in: 'admin-link' | 'oidc' | 'shared'; invited_only: boolean }
+export interface InviteRequest { email: string; name?: string; role?: UserRole }
+export interface Invitation { user: UserInfo; link?: string; expires_at?: Time }
+export interface UserPatch { name?: string; role?: UserRole; blocked?: boolean }
+
+export interface HostVersion {
+  id: string
+  version: string
+  build?: string
+  platform?: string
+  docker_version: string
+  connected: boolean
+  started_at: Time
+  state: 'current' | 'outdated' | 'same_version' | 'unknown'
+  can_update: boolean
+  /** What to do when Bento cannot update it from here. */
+  manual?: string
+  problem?: string
+}
+export interface Alert { rule: string; title: string; text?: string; since: Time; environment?: string; delivered: boolean }
+export interface Notice { kind: string; level: 'error' | 'warning' | 'info'; title: string; text?: string }
+export interface SystemView {
+  version: string
+  build: string
+  platform: string
+  started_at: Time
+  hosts: HostVersion[]
+  alerts: Alert[]
+  notices: Notice[]
+  last_snapshot?: Time
+  snapshot_to: string
+  key_file: string
+  config_file?: string
+  catalog_file: string
+  certificate_ends?: Time
+  git_token_ends?: Time
+}
 export interface Token {
   id: string
   identity: Identity
@@ -430,7 +507,7 @@ const map = <T>(v: Record<string, T> | null | undefined): Record<string, T> => v
 /** Go sorts the keys of a map. The address people want most is the one of the application itself. */
 export const mainFirst = (urls: Record<string, string>) => Object.fromEntries(
   Object.entries(urls).sort(([a], [b]) => Number(/^(app|www|web)$/.test(b)) - Number(/^(app|www|web)$/.test(a)) || a.localeCompare(b)))
-const summary = <T extends Summary>(s: T): T => ({ ...s, branches: map(s.branches), urls: mainFirst(map(s.urls)), behind: list(s.behind) })
+const summary = <T extends Summary>(s: T): T => ({ ...s, branches: map(s.branches), urls: mainFirst(map(s.urls)), behind: list(s.behind), old_catalog: list(s.old_catalog) })
 const status = (s: Status): Status => ({
   ...summary(s),
   next_actions: list(s.next_actions),
@@ -508,9 +585,21 @@ export const api = {
   drainHost: (host: string, drain: boolean) => call<void>('POST', `/hosts/${enc(host)}/drain`, { drain }),
   removeHost: (host: string) => call<void>('DELETE', `/hosts/${enc(host)}`),
 
-  secrets: () => get<SecretInfo[] | null>('/secrets').then((l) => list(l).map((s) => ({ ...s, grants: list(s.grants) }))),
+  secrets: () => get<SecretInfo[] | null>('/secrets').then((l) => list(l).map((s) => ({ ...s, grants: list(s.grants), used_by: list(s.used_by), environments: list(s.environments) }))),
+  /** An empty value keeps the one that is set. */
   setSecret: (name: string, value: string, grants: string[]) => call<void>('PUT', `/secrets/${enc(name)}`, { value, grants }),
   deleteSecret: (name: string) => call<void>('DELETE', `/secrets/${enc(name)}`),
+  users: () => get<UsersView>('/users').then((v) => ({ ...v, users: list(v.users) })),
+  invite: (req: InviteRequest) => call<Invitation>('POST', '/users', req),
+  changeUser: (id: string, patch: UserPatch) => call<UserInfo>('PATCH', `/users/${enc(id)}`, patch),
+  removeUser: (id: string) => call<void>('DELETE', `/users/${enc(id)}`),
+  userLink: (id: string) => call<Invitation>('POST', `/users/${enc(id)}/link`, {}),
+  signOutUser: (id: string) => call<void>('POST', `/users/${enc(id)}/sign-out`, {}),
+  setAccess: (invited_only: boolean) => call<void>('PUT', '/access', { invited_only }),
+
+  system: () => get<SystemView>('/system').then((v) => ({ ...v, hosts: list(v.hosts), alerts: list(v.alerts), notices: list(v.notices) })),
+  updateHost: (host: string) => call<void>('POST', `/hosts/${enc(host)}/update`, {}),
+  snapshot: () => call<void>('POST', '/snapshot', {}),
   tokens: () => get<Token[] | null>('/tokens').then(list),
   createToken: (req: TokenRequest) => call<{ token: string; info: Token }>('POST', '/tokens', req),
   deleteToken: (id: string) => call<void>('DELETE', `/tokens/${enc(id)}`),

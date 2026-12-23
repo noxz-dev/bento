@@ -32,8 +32,8 @@ const seen = (e: Status, who: Identity): Status => {
 
 /** The list holds less than the detail, exactly as core.Summary does. */
 function summary(e: Status, who: Identity): Summary {
-  const { id, name, state, owner, host, reserved_bytes, revision, branches, urls, problem, behind, created_at, expires_at, last_used } = e
-  return { id, name, state, owner, role: roleOf(e, who), host, reserved_bytes, revision, branches, urls, problem, behind, created_at, expires_at, last_used }
+  const { id, name, state, owner, host, reserved_bytes, revision, branches, urls, problem, behind, old_catalog, created_at, expires_at, last_used } = e
+  return { id, name, state, owner, role: roleOf(e, who), host, reserved_bytes, revision, branches, urls, problem, behind, old_catalog, created_at, expires_at, last_used }
 }
 
 /** Walks an environment through its steps, so that the live view has something to show. */
@@ -223,7 +223,7 @@ function route(method: string, path: string, q: URLSearchParams, body: any, who:
     if (method === 'POST') return change(e, p[2]!, body, who)
   }
   switch (key) {
-    case 'GET /me': return { identity: who, quota: { environments: 3, lifetime: '72h0m0s', max_lifetime: '336h0m0s', idle_stop: '4h0m0s', changes_per_minute: 30 }, environments: environments.filter((e) => e.owner.id === who.id).length }
+    case 'GET /me': return { password: true, version: data.system.version, identity: who, quota: { environments: 3, lifetime: '72h0m0s', max_lifetime: '336h0m0s', idle_stop: '4h0m0s', changes_per_minute: 30 }, environments: environments.filter((e) => e.owner.id === who.id).length }
     case 'GET /environments': return mode === 'empty' ? null : environments.map((e) => summary(e, who))
     case 'POST /environments': return create(body, who)
     case 'GET /audit': {
@@ -237,7 +237,7 @@ function route(method: string, path: string, q: URLSearchParams, body: any, who:
     case 'GET /egress': return mode === 'empty' ? [] : data.refused
     case 'POST /egress': admin(); data.refused.splice(0, data.refused.length, ...data.refused.filter((c) => c.host !== body.host)); return undefined
     case 'GET /secrets': admin(); return mode === 'empty' ? [] : data.secrets
-    case 'PUT /secrets': admin(); data.secrets.splice(0, data.secrets.length, { name: p[1]!, grants: body.grants, updated_at: new Date().toISOString(), updated_by: who.id }, ...data.secrets.filter((s) => s.name !== p[1])); return undefined
+    case 'PUT /secrets': admin(); data.secrets.splice(0, data.secrets.length, { used_by: [], environments: [], ...data.secrets.find((s) => s.name === p[1]), missing: undefined, name: p[1]!, grants: body.grants, updated_at: new Date().toISOString(), updated_by: who.id }, ...data.secrets.filter((s) => s.name !== p[1])); return undefined
     case 'DELETE /secrets': admin(); data.secrets.splice(data.secrets.findIndex((s) => s.name === p[1]), 1); return undefined
     case 'GET /tokens': return mode === 'empty' ? [] : who.admin ? data.tokens : data.tokens.filter((t) => t.identity.id === who.id || t.identity.responsible === who.id)
     case 'POST /tokens': {
@@ -246,7 +246,26 @@ function route(method: string, path: string, q: URLSearchParams, body: any, who:
       return { token: `bento_${data.sha(info.id)}`, info }
     }
     case 'DELETE /tokens': data.tokens.splice(data.tokens.findIndex((t) => t.id === p[1]), 1); return undefined
-    case 'POST /hosts': admin(); data.hostChanges[p[1]!] = { draining: body.drain }; return undefined
+    case 'GET /system': admin(); return mode === 'empty' ? { ...data.system, hosts: null, alerts: null, notices: null, last_snapshot: undefined } : data.system
+    case 'POST /snapshot': admin(); data.system.last_snapshot = new Date().toISOString(); return undefined
+    case 'GET /users': admin(); return data.users
+    case 'PUT /access': admin(); data.users.invited_only = body.invited_only; return undefined
+    case 'POST /users': {
+      const link = { link: `https://bento.example.internal/auth/invite?token=${data.sha('i' + Date.now())}`, expires_at: new Date(Date.now() + 7 * 86_400_000).toISOString() }
+      if (p[2] === 'sign-out') return undefined
+      admin()
+      if (p[2] === 'link') return { user: data.users.users.find((u) => u.id === p[1]), ...link }
+      if (data.users.users.some((u) => u.id === body.email)) throw new Refused(409, 'conflict', `${body.email} has an account already`, 'Read the current state and repeat the request.')
+      const user = { id: body.email, name: body.name, role: body.role, admin: body.role === 'admin', created_at: new Date().toISOString(), invited_until: link.expires_at, environments: 0, agents: 0 }
+      data.users.users.push(user)
+      return { user, ...link }
+    }
+    case 'PATCH /users': { admin(); const u = data.users.users.find((u) => u.id === p[1])!; Object.assign(u, body); u.admin = !!u.fixed || u.role === 'admin'; return u }
+    case 'DELETE /users': admin(); data.users.users = data.users.users.filter((u) => u.id !== p[1]); return undefined
+    case 'POST /hosts':
+      admin()
+      if (p[2] === 'update') { const h = data.system.hosts.find((h) => h.id === p[1])!; Object.assign(h, { version: data.system.version, build: data.system.build, state: 'current', can_update: false, problem: undefined, started_at: new Date().toISOString() }); return undefined }
+      data.hostChanges[p[1]!] = { draining: body.drain }; return undefined
     case 'DELETE /hosts': case 'POST /baseline': admin(); return undefined
     case 'POST /sweep': admin(); return { at: new Date().toISOString(), orphans: null, removed: null, report_only: false, halted: false }
   }

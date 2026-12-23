@@ -1,6 +1,6 @@
 import type {
   BentoEvent, CapacityView, CatalogView, ComponentState, ComponentStatus, Descriptor, Identity, JobRun, LogLine,
-  Member, NextAction, Pin, Problem, RefusedCall, Revision, SecretInfo, State, Status, Step, Token,
+  Member, NextAction, Pin, Problem, RefusedCall, Revision, SecretInfo, State, Status, Step, SystemView, Token, UserInfo, UsersView,
 } from '../src/api.ts'
 
 const MB = 1024 * 1024
@@ -33,8 +33,8 @@ type Row = [name: string, repo: string, reserve: number, limit: number, extra?: 
 const pg = (...databases: string[]) => ({ postgres: { databases } })
 const rows: Row[] = [
   ['gateway', 'platform', 32, 64, { nginx: 'nginx/gateway.conf', expose: { name: 'app', port: 8080, auth: 'self' }, needs: { services: ['api', 'web'], shared: ['auth'] } }],
-  ['web', 'web', 128, 256, { needs: { services: ['api'] } }],
-  ['admin', 'web', 128, 256, { expose: { name: 'admin', port: 3000, auth: 'edge' }, needs: { services: ['api'] } }],
+  ['web', 'web', 128, 256, { needs: { services: ['api'] }, config: { NUXT_SESSION_PASSWORD: '{{ generated.web-session }}' } }],
+  ['admin', 'web', 128, 256, { config: { SESSION_PASSWORD: '{{ generated.web-session }}', INTERNAL_KEY: '{{generated.internal-key.base64}}' }, expose: { name: 'admin', port: 3000, auth: 'edge' }, needs: { services: ['api'] } }],
   ['api', 'api', 512, 768, { needs: { dependencies: { ...pg('app'), rabbitmq: {} }, shared: ['auth'] }, expose: { name: 'api', port: 8000, auth: 'edge', public_paths: ['/webhooks/payments'] } }],
   ['worker', 'api', 256, 512, { needs: { dependencies: { ...pg('app'), rabbitmq: {} } }, egress: [{ host: 'api.stripe.com' }] }],
   ['scheduler', 'api', 128, 256, { needs: { dependencies: { rabbitmq: {} } } }],
@@ -117,7 +117,7 @@ export function build(s: Spec): Status {
     id: s.id, name: s.name, state: s.state, owner: s.owner, role: 'reader', host: s.host, reserved_bytes: reserved, revision: s.revision,
     branches: Object.fromEntries(Object.entries(overrides).map(([c, o]) => [c, o.ref])),
     urls: live ? Object.fromEntries(['app', 'admin', 'api'].map((x) => [x, `https://${x}-${s.name}.envs.example.internal`])) : {},
-    problem, behind: s.behind ?? [], created_at: ago(s.age), expires_at: s.expires ? inMinutes(s.expires) : undefined, last_used: ago(s.used ?? 6),
+    problem, behind: s.behind ?? [], old_catalog: s.name === 'checkout-v2' ? ['reports'] : [], created_at: ago(s.age), expires_at: s.expires ? inMinutes(s.expires) : undefined, last_used: ago(s.used ?? 6),
     step: s.step ?? problem?.step, reason: problem?.reason, message: problem?.message, hint, next_actions,
     components, dependencies: Object.fromEntries((s.dedicated ?? []).map((d) => [d, 'dedicated'])), applied_revision: s.applied ?? (running ? s.revision : 0),
     queue_position: s.queue, waiting_for: s.waiting ?? [], members: s.members ?? [], owners: [s.owner],
@@ -274,10 +274,38 @@ export function capacity(): CapacityView {
 }
 export const hostChanges: Record<string, { draining?: boolean }> = {}
 export const secrets: SecretInfo[] = [
-  { name: 'STRIPE_KEY', grants: ['billing', 'worker'], updated_at: ago(200), updated_by: 'mira.solberg@example.com' },
-  { name: 'MAILTRAP_PASSWORD', grants: ['notifications'], updated_at: ago(60 * 24 * 33), updated_by: 'mira.solberg@example.com' },
-  { name: 'MAPS_KEY', grants: [], updated_at: ago(60 * 24 * 2), updated_by: 'mira.solberg@example.com' },
+  { name: 'oauth-client-secret', grants: [], missing: true, used_by: ['auth'], environments: [], updated_at: '0001-01-01T00:00:00Z', updated_by: '' },
+  { name: 'STRIPE_KEY', used_by: ['billing', 'worker'], environments: ['checkout-v2', 'invoice-pdf'], grants: ['billing', 'worker'], updated_at: ago(200), updated_by: 'mira.solberg@example.com' },
+  { name: 'MAILTRAP_PASSWORD', used_by: ['notifications', 'worker'], environments: ['checkout-v2'], grants: ['notifications'], updated_at: ago(60 * 24 * 33), updated_by: 'mira.solberg@example.com' },
+  { name: 'MAPS_KEY', used_by: [], environments: [], grants: [], updated_at: ago(60 * 24 * 2), updated_by: 'mira.solberg@example.com' },
 ]
+const user = (p: { id: string; name: string }, more: Partial<UserInfo> = {}): UserInfo => ({
+  id: p.id, name: p.name, role: 'member', admin: more.role === 'admin', created_at: ago(60 * 24 * 60), has_password: true, last_seen: ago(12), environments: environments.filter((e) => e.owner.id === p.id).length, agents: 0, ...more,
+})
+export const users: UsersView = {
+  sign_in: 'admin-link', invited_only: false,
+  users: [
+    user(people.admin, { role: 'admin', fixed: true, last_seen: ago(0) }), user(anna, { agents: 1 }), user(jonas, { last_seen: ago(60 * 26) }),
+    user(priya, { has_password: false, last_seen: undefined, invited_until: inMinutes(60 * 24 * 5) }), user(tomas, { blocked: true, last_seen: ago(60 * 24 * 19) }),
+  ],
+}
+const build2 = sha('0.2.0') + sha('b').slice(0, 24)
+export const system: SystemView = {
+  version: '0.2.0+61be516', build: build2, platform: 'linux/amd64', started_at: ago(50), last_snapshot: ago(3), snapshot_to: '/var/backups/bento', key_file: '/etc/bento/secret.key',
+  config_file: '/etc/bento/bento.yaml', catalog_file: '/etc/bento/catalog.yaml', certificate_ends: inMinutes(60 * 24 * 11), git_token_ends: inMinutes(60 * 24 * 120),
+  hosts: [
+    { id: 'host-1', version: '0.2.0+61be516', build: build2, platform: 'linux/amd64', docker_version: '29.1.0', connected: true, started_at: ago(48), state: 'current', can_update: false },
+    { id: 'host-2', version: '0.1.0+e15a9fb', build: sha('0.1.0'), platform: 'linux/amd64', docker_version: '28.1.1', connected: true, started_at: ago(60 * 24 * 21), state: 'outdated', can_update: true, problem: 'bento 0.2.0 did not reach the control service in 3 starts' },
+    { id: 'host-3', version: '0.1.0', docker_version: '28.1.1', connected: false, started_at: ago(60 * 24 * 40), state: 'unknown', can_update: false, manual: 'It is not connected. Start its runner first.' },
+    { id: 'host-4', version: '0.1.0+e15a9fb', build: sha('0.1.0'), platform: 'linux/amd64', docker_version: '29.1.0', connected: true, started_at: ago(60 * 24 * 21), state: 'outdated', can_update: true },
+  ],
+  alerts: [{ rule: 'host_silent', title: 'Host host-3 does not answer', text: 'The last heartbeat came 47 minutes ago.', since: ago(44), delivered: false }],
+  notices: [
+    { kind: 'certificate', level: 'warning', title: 'The certificate expires soon', text: 'It ends on 2027-01-03. Replace /etc/bento/tls.crt and restart the control service.' },
+    { kind: 'secret', level: 'warning', title: 'Secrets are missing', text: 'The catalog uses oauth-client-secret, and nobody has set a value. The components that need them cannot start.' },
+    { kind: 'version', level: 'info', title: 'Runners differ from the control service', text: 'host-2, host-3, host-4: another build of bento than the control service, which is 0.2.0+61be516.' },
+  ],
+}
 export const tokens: Token[] = [
   { id: 't1', identity: { ...bot }, purpose: 'agent', created_at: ago(60 * 24 * 12), expires_at: inMinutes(60 * 24 * 78) },
   { id: 't2', identity: { kind: 'pipeline', id: 'api' }, purpose: 'pipeline', created_at: ago(60 * 24 * 40) },

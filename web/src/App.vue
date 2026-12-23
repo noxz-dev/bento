@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { api } from './api.ts'
 import { person } from './format.ts'
 import { connection, follow } from './live.ts'
 import { hasSession, loadMe, me, signedOut, signInUrl, signOut } from './session.ts'
@@ -13,7 +12,6 @@ import ToastHost from './components/ToastHost.vue'
 
 const route = useRoute()
 const failed = ref<ApiError>()
-const version = ref('')
 
 async function begin() {
   failed.value = undefined
@@ -31,7 +29,6 @@ watch(hasSession, (yes) => {
   if (!yes) return closeDialog()
   stop = new AbortController()
   void follow(stop.signal)
-  api.capacity().then((c) => { version.value = c.hosts[0]?.version ?? '' }, () => {})
 })
 watch(() => route.path, closeDialog)
 
@@ -78,7 +75,8 @@ const leave = () => signOut().catch(notifyError)
           <p class="font-medium wrap-anywhere">{{ person(me.identity) }} <span v-if="me.identity.admin" class="tag">Admin</span></p>
           <p class="hint wrap-anywhere">{{ me.identity.id }}</p>
         </div>
-        <p v-if="me.quota.environments" class="hint">Owns {{ me.environments }} of {{ me.quota.environments }} environments<template v-if="version"><br>Runner {{ version }}</template></p>
+        <p v-if="me.quota.environments || me.version" class="hint"><template v-if="me.quota.environments">Owns {{ me.environments }} of {{ me.quota.environments }} environments<br></template><template v-if="me.version">Bento {{ me.version }}</template></p>
+        <a v-if="me.password" class="outline-button" href="/auth/password">Change password</a>
         <button type="button" class="outline-button" @click="leave">Sign out</button>
       </div>
     </template>

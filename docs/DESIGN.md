@@ -126,7 +126,7 @@ Descriptors | One central catalog file, written by the import. No repository has
 Runners | One, on the same server | Memory runs out | 
 Shared servers | Created and managed by bento | Suitable servers already exist | 
 Snapshots and logs | A local directory | A bucket is available | 
-Dashboard sign-in | One admin, through a one-time link printed by the install command | Entra ID is connected | 
+Dashboard sign-in | The first admin, through a one-time link printed by the install command. That admin adds people, who choose a password through a link | Entra ID is connected | 
 Memory limits | One default for every component | The capacity view shows that a component needs more or less | 
 Outbound calls | Refused, and listed in the dashboard with a button for admins to allow the host | A component’s needs are known and go into its descriptor | 
 Webhooks and .env.schema files | Not needed | Faster reactions or checked config are wanted | 
@@ -1090,7 +1090,7 @@ Varlock is a command-line tool and library built around the .env.schema file. Th
 Kind | Created by | Reaches | 
 Generated credentials: database users, vhost users, bootstrap credentials | The orchestrator, per environment | The components of that one environment. Deleted at teardown | 
 Generated values: a session secret, an encryption key, a password between two components. Written as {{ generated.NAME }} | The orchestrator, per environment | The components of that one environment that name it. Kept over redeploys, replaced by a data reset, deleted at teardown | 
-Named secrets, the same in every environment: sandbox keys for payment or email providers | An admin, with bento secret set | Only components that an admin has granted that name. Asking for it in the repository is not enough | 
+Named secrets, the same in every environment: sandbox keys for payment or email providers | An admin, with bento secret set or in the dashboard | Only components that an admin has granted that name. Asking for it in the repository is not enough | 
 Infrastructure credentials: admin logins of the shared servers, registry, S3, Git host token | Install-time config, from files or environment variables | The control process, except for the read-only registry login and the alert address, which runners need too. Never an environment, a runner's disk or an agent | 
 
 ### Rules
@@ -1107,9 +1107,11 @@ Infrastructure credentials: admin logins of the shared servers, registry, S3, Gi
 
 - Write-only API. Named secrets can be set, listed by name and deleted. No API call, tool or dashboard view returns a value.
 
+- Missing or refused. The list also names secrets that the catalog uses and nobody has set, which components use each one, which of those have no grant, and the environments that run with it. So a gap shows before an environment fails, and deleting says what stops working.
+
 - Same or own. A value that has to match something outside, such as the client secret of a sign-in provider, is a named secret: {{ secret.NAME }}. A value that only the environment itself has to agree on is generated: {{ generated.NAME }} is 40 random characters, and {{ generated.NAME.base64 }} is a key of 32 bytes in Base64. Components that use the same name get the same value, and nobody has to set it.
 
-- Rotation. Generated credentials are replaced on every data reset. Changing a named secret redeploys the components that use it, and the plan shows which.
+- Rotation. Generated credentials are replaced on every data reset. Changing a named secret redeploys the components that use it. Value and grants can be changed apart from each other.
 
 - Replaceable store. An external secret manager can take the place of the built-in store behind SecretSource without touching delivery.
 
@@ -1234,11 +1236,23 @@ Every caller has its own identity, and rights follow the role in an environment:
 ### Identities
 
 Identity | Authenticates with | Can do | 
-Person | Entra ID sign-in | By role: owner, member or reader | 
+Person | Entra ID sign-in, or a password of Bento's own when no provider is connected | By role: owner, member or reader | 
 Agent | A token issued per agent, linked to a responsible person or team. bento mcp gets a short-lived one through the person’s login | By role: owner of environments it created, reader of others | 
 Pipeline | A token per repository | Post image hints for its own repository only | 
 Host runner | A token per host | Receive projects for its host, report state | 
-Admin | Entra ID sign-in with an admin role | Everything, plus hosts, quotas and the catalog's dependency entries | 
+Admin | Like a person, with the admin role from the provider, from auth.admins in the config, or from another admin | Everything, plus hosts, people, secrets, versions and the catalog's dependency entries | 
+
+### People
+
+Admins see everyone who may use Bento, with role, state, environments, agents and the time they were last seen.
+
+- Without a provider. An admin adds a person and sends them a link, which works once and for seven days. The person chooses a password of at least 12 characters. Bento sends no mail. A forgotten password needs a new link; an admin who is locked out gets one on the server with bento admin-link.
+
+- With a provider. Everyone the provider lets through is added at the first sign-in. A switch admits only people on the list.
+
+- At once. Every request reads the person's record, so taking a role away, blocking or removing counts for sessions that are open already. Blocking stops the person's agents too. Removing deletes their sessions and the tokens of their agents; their environments stay.
+
+- No lock-out. Nobody can block, demote or remove themselves, and what auth.admins names can only be changed there. So one admin always remains.
 
 ### Roles in an environment
 
@@ -1538,6 +1552,10 @@ Environments | Every environment with state, owner, age, host and reserved memor
 Environment detail | Per-component state and commit, revision history, plan preview, URLs | Change overrides, redeploy, refresh baseline, reset data, extend lifetime | 
 Logs and jobs | Live and archived logs per component, job runs and their reports | Run a job | 
 Capacity | Hosts, reserved and used memory, the queue | Drain a host (admin) | 
+Settings, People | Who may use Bento, their role and state | Add, new link, change role, block, sign out, remove (admin) | 
+Settings, Tokens | Tokens of agents, pipelines and hosts | Create, revoke | 
+Settings, Secrets | Named secrets with grants, use and gaps; the names of generated values | Set, change access, delete (admin) | 
+Settings, System | Versions of the control service and every runner, open alerts, what waits for an admin, snapshots, expiry dates | Update runners, take a snapshot, check the baseline (admin) | 
 Catalog | Components, kinds and dependencies | Read-only | 
 Audit | Who changed what, and when | Read-only | 
 
@@ -1580,11 +1598,31 @@ Two rules keep the first alternative open. Every write goes through Store as an 
 - Run the install command and start both units. The first start creates the data directory and the shared servers. It restores the latest SQLite snapshot if the bucket holds one, and begins empty only if the bucket answers that there is none. If the bucket cannot be read, it refuses to start.
 
 Task | Procedure | 
-Upgrade | Replace the binary and restart the control process, then the runners. A snapshot is taken first, so going back means the old binary and that snapshot. Service containers are not touched, gates are replaced at the next deployment, and the store's schema migrates at start | 
+Update | bento update on the server, or bento update <ssh host> from a computer, then the runners from the dashboard. See below | 
 Back up | Automatic: a snapshot of the SQLite file goes to the S3 bucket every five minutes. Keep the config file with your other infrastructure config | 
 Restore | On a fresh server, start the service with the same config. It fetches the latest snapshot from the bucket, and the reconciler recreates whatever is missing | 
 Add a host | Install Docker there and run bento runner with the control address and a host token | 
 Remove the system | Destroy all environments, stop the service, remove the platform project | 
+
+### Update Bento itself
+
+The new program updates the old one: copy it to the server and run sudo ./bento update. With an SSH host as argument, bento does the copying. --dry-run only checks.
+
+- Check first. The new program reads the config and the catalog of the server. If it would not start with them, nothing changes.
+
+- Way back. The program, the units and the database are copied to /var/backups/bento, which keeps the last five. If the service does not answer or does not stay up, the update takes itself back. bento update --rollback does it later, including the database when its schema is newer; what happened since the update is lost then, and the command says so.
+
+- Runners after it. The System page compares each runner's program with the control service's by checksum. An update makes the runner download the program over its own connection, check the checksum and start it. After three starts without a connection, or five minutes of silence, the runner returns to the program that is installed on its host and reports why. A runner for another processor or system than the control service's is updated by hand, and so is one more than a minor version behind, because it is refused.
+
+- Containers keep running. Neither step touches environments. Gates are replaced at the next deployment.
+
+- No search for new versions. There is no release server, so Bento does not know of newer versions.
+
+### What waits for an admin
+
+The System page lists the open alerts and what nobody is alerted about: a changed config or catalog that is not valid and therefore not used, settings that count only after a restart, a certificate or Git token that ends soon, secrets that are missing or not granted, environments on an older catalog, and runners of another build.
+
+Environments keep the catalog they were created with. An edit of the central catalog reaches them with a refresh, and an environment that differs says so.
 
 The binary runs on the host under systemd, not in a container. A containerised runner would need the Docker socket and identical file paths inside and outside the container, which adds failure modes without a benefit.
 

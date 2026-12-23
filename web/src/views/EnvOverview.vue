@@ -31,7 +31,7 @@ const joined: Record<Member['joined_by'], string> = {
   tag: 'by its title tag', comment: 'by a comment', suggestion: 'by a suggested join', cli: 'from the command line',
 }
 const prState: Record<Member['state'], string> = { open: 'Open', completed: 'Merged', abandoned: 'Abandoned' }
-const why = (a: 'redeploy' | 'extend' | 'owners') => blocked(a, env.value, me.value.identity)
+const why = (a: 'refresh' | 'redeploy' | 'extend' | 'owners') => blocked(a, env.value, me.value.identity)
 const updating = computed(() => env.value.applied_revision > 0 && env.value.applied_revision !== env.value.revision)
 /** The answer names what is not shared; the sizes name every database. */
 const dependencies = computed(() => [...new Set([...Object.keys(env.value.dependencies), ...Object.keys(env.value.data_bytes)])].sort()
@@ -51,6 +51,11 @@ const idle = computed(() => goDuration(env.value.policy?.idle_stop_after))
           <p v-if="env.queue_position" class="notice"><AppIcon name="history" /><span>Number {{ env.queue_position }} in the queue. It starts when memory frees up.</span></p>
           <p v-if="env.waiting_for.length" class="notice"><AppIcon name="history" /><span>Waiting for the pipeline to push {{ env.waiting_for.length === 1 ? 'the image' : 'the images' }} of <span class="font-medium">{{ env.waiting_for.join(', ') }}</span>.</span></p>
           <p v-if="env.behind.includes('baseline')" class="notice notice-warn"><AppIcon name="alert" /><span>The baseline refresh was skipped, because it would put the migrator branch behind main. Merge main into that branch.</span></p>
+          <div v-if="env.old_catalog.length && env.state !== 'destroying'" class="notice flex-wrap">
+            <AppIcon name="info" />
+            <span class="min-w-0 flex-1 basis-60">The catalog now describes <span class="font-medium">{{ env.old_catalog.join(', ') }}</span> differently. This environment keeps the old description until it is refreshed.</span>
+            <button v-if="!why('refresh')" type="button" class="outline-button" @click="act('refresh', env, { after: refresh })">Refresh</button>
+          </div>
         </div>
       </AppPanel>
 

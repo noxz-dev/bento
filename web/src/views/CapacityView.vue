@@ -61,7 +61,7 @@ const marks = { warn: 'alert', info: 'info', ok: 'check', none: undefined } as c
 
       <AppPanel title="Hosts" :hint="c.hosts.length ? 'The upright line is what environments may reserve. Memory behind it is kept for the system and the shared servers.' : undefined">
         <template v-if="noAdmin" #actions><span class="hint">Admins can drain hosts here.</span></template>
-        <EmptyState v-if="!c.hosts.length" title="No host is connected">Run <code class="code">bento runner join</code> on a server with Docker. Create its token under <RouterLink class="link" to="/settings">Settings</RouterLink>.</EmptyState>
+        <EmptyState v-if="!c.hosts.length" title="No host is connected">Run <code class="code">bento runner join</code> on a server with Docker. Create its token under <RouterLink class="link" to="/settings/tokens">Settings, Tokens</RouterLink>.</EmptyState>
         <div class="divided">
           <article v-for="h in c.hosts" :key="h.id" class="space-y-3 p-3.5" :aria-label="h.id">
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-ui">
@@ -70,7 +70,7 @@ const marks = { warn: 'alert', info: 'info', ok: 'check', none: undefined } as c
               <StateMark v-if="!h.connected" state="failed" label="Not connected" />
               <StateMark v-else-if="h.draining" state="starting" label="Draining" />
               <StateMark v-else state="ready" label="Connected" />
-              <span class="hint">Heartbeat <span :title="exact(h.last_heartbeat)">{{ ago(h.last_heartbeat, now) }}</span>, runner {{ h.version }}, Docker {{ h.docker_version }}</span>
+              <span class="hint">Heartbeat <span :title="exact(h.last_heartbeat)">{{ ago(h.last_heartbeat, now) }}</span>, bento {{ h.version }}, Docker {{ h.docker_version }}</span>
               <span class="hint inline-flex items-center gap-1" :class="h.disk_free < h.disk_total * 0.15 && 'font-medium text-warn-ink dark:text-warn-ink'"><AppIcon v-if="h.disk_free < h.disk_total * 0.15" name="alert" small />{{ bytes(h.disk_free) }} of {{ bytes(h.disk_total) }} disk free</span>
               <span v-if="!noAdmin" class="ml-auto flex gap-1.5">
                 <button v-if="(h.draining || !h.connected) && !h.environments.length" type="button" class="outline-button" @click="remove(h)">Remove<span class="sr-only"> {{ h.id }}</span></button>

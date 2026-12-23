@@ -117,16 +117,3 @@ const tabs = [
     </LoadState>
   </div>
 </template>
-
-<style scoped>
-@reference '../style.css';
-/* The bar that marks the current entry of an outline, lying down. */
-.tab {
-  @apply focus-ring quiet relative flex h-8 items-center rounded-md px-2.5 text-ui transition-colors duration-150 hover:text-zinc-800 dark:hover:text-zinc-200 pointer-coarse:h-10;
-}
-.tab[aria-current] { @apply font-medium text-zinc-900 dark:text-zinc-50; }
-.tab[aria-current]::after {
-  content: '';
-  @apply absolute inset-x-2 -bottom-0.5 h-[3px] rounded-full bg-accent-500 dark:bg-accent-400;
-}
-</style>

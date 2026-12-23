@@ -4,7 +4,7 @@ import { applyToList, follow, SseParser } from '../src/live.ts'
 
 const env = (id: string, over: Partial<Summary> = {}): Summary => ({
   id, name: `env-${id}`, state: 'ready', owner: { kind: 'user', id: 'a@x' }, role: 'owner', reserved_bytes: 0, revision: 1,
-  branches: {}, urls: {}, behind: [], created_at: '', last_used: '', ...over,
+  branches: {}, urls: {}, behind: [], old_catalog: [], created_at: '', last_used: '', ...over,
 })
 const event = (over: Partial<BentoEvent>): BentoEvent => ({ seq: 1, at: '2026-01-01T00:00:00Z', type: 'state', actor: 'system:bento', message: 'm', ...over })
 

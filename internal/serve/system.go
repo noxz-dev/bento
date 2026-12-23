@@ -201,7 +201,7 @@ func Assemble(p Parts) (*System, error) {
 	s.Proxy = proxy.New(proxy.Deps{
 		Config: cfg, Store: p.Store, Pool: s.Pool, Auth: edge, Start: s.Control.Start, Metrics: s.Observer.Registerer(), Log: p.Log,
 		Control: api.New(api.Deps{
-			Ops: s.Control, Auth: s.Auth, Quota: cfg.Quota, Passwords: cfg.Auth.Kind != "oidc" && cfg.Auth.Kind != "shared", ImageHint: s.imageHint, Static: web.Handler(p.WebDir),
+			Ops: s.Control, Auth: s.Auth, Quota: cfg.Quota, Passwords: cfg.Auth.Kind != "oidc" && cfg.Auth.Kind != "shared", Version: p.Version, ImageHint: s.imageHint, Static: web.Handler(p.WebDir),
 			Webhook: func(r *http.Request) error {
 				repo, err := p.Provider.ParseWebhook(r)
 				if err == nil {
