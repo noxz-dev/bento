@@ -121,6 +121,38 @@ func TestClickHouse(t *testing.T) {
 		}
 	})
 
+	t.Run("FullAccess", func(t *testing.T) {
+		own, err := driver.NewFactory(core.Naming{}).Open(t.Context(), core.Dependency{Name: "clickhouse", Engine: core.EngineClickHouse, Ports: []int{8123, 9000}, FullAccess: true}, server.Target())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer own.Close()
+		tenant := core.Tenant{Env: "dddddd", Databases: []string{"app"}, Password: "pd"}
+		defer d.Remove(context.WithoutCancel(t.Context()), tenant.Env)
+		// The setting may come to an environment that exists.
+		if err := errors.Join(d.Create(t.Context(), tenant), own.Create(t.Context(), tenant)); err != nil {
+			t.Fatal(err)
+		}
+		s, err := login(t.Context(), d.Outputs("clickhouse", tenant)["app.native_url"].V)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		for _, statement := range []string{
+			"SELECT * FROM cluster('default', 'system', 'one')", "SELECT count() FROM system.processes", "SYSTEM FLUSH LOGS",
+			"CREATE TABLE b (a Int32) ENGINE = Buffer('env_dddddd_app', 'x', 1, 1, 1, 1, 1, 1, 1)",
+		} {
+			if err := s.Exec(t.Context(), statement); err != nil {
+				t.Errorf("%s: %v", statement, err)
+			}
+		}
+		// Without a keeper it cannot succeed, but it may no longer be a missing right.
+		err = s.Exec(t.Context(), "CREATE TABLE r (a Int32) ENGINE = ReplicatedMergeTree('/x', 'r') ORDER BY a")
+		if e, ok := errors.AsType[*clickhouse.Exception](err); ok && e.Code == 497 {
+			t.Error(err)
+		}
+	})
+
 	// The shared server sits outside every gate, so a statement that makes it
 	// connect somewhere is a way out of the environment.
 	t.Run("NoWayOutOfTheServer", func(t *testing.T) {

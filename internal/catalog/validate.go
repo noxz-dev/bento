@@ -145,6 +145,9 @@ func (v *validator) dependency(name string, d core.Dependency) {
 	if len(d.Extensions) > 0 && d.Engine != core.EnginePostgres {
 		v.invalid(name, "extensions exist for postgres only")
 	}
+	if d.FullAccess && (d.Engine != core.EngineClickHouse || !slices.Equal(d.Modes, []core.Mode{core.ModeDedicated})) {
+		v.invalid(name, "full_access is for clickhouse with modes: [dedicated] only; on a shared server it would open the data of every environment")
+	}
 	if d.Server != nil && d.Server.Host == "" {
 		v.invalid(name, "server.host is missing")
 	}

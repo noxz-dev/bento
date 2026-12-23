@@ -202,6 +202,10 @@ type Dependency struct {
 	// Compose rights the official image needs in dedicated mode.
 	Capabilities []string `yaml:"capabilities,omitempty" json:"capabilities,omitempty"`
 	WritableRoot bool     `yaml:"writable_root,omitempty" json:"writable_root,omitempty"`
+	// FullAccess gives an environment's login every right on its server, for
+	// migrations that create replicated tables or work on a cluster. Only for
+	// ClickHouse that is always dedicated: nobody else's data is there.
+	FullAccess bool `yaml:"full_access,omitempty" json:"full_access,omitempty"`
 }
 
 // SharedServer points at an existing server instead of a managed one.

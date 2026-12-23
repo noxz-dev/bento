@@ -32,7 +32,11 @@ type Tenant struct {
 
 // Fingerprint is the value kept in Applied.Provisioned.
 func (t Tenant) Fingerprint() string {
-	return string(t.Mode) + "|" + strings.Join(t.Databases, ",")
+	fp := string(t.Mode) + "|" + strings.Join(t.Databases, ",")
+	if t.Dependency.FullAccess {
+		fp += "|full"
+	}
+	return fp
 }
 
 // ModeOf is the mode a fingerprint was written with.
@@ -44,6 +48,7 @@ func ModeOf(fingerprint string) core.Mode {
 // DatabasesOf lists the databases that a fingerprint was written for.
 func DatabasesOf(fingerprint string) []string {
 	_, names, _ := strings.Cut(strings.TrimSuffix(fingerprint, stale), "|")
+	names, _, _ = strings.Cut(names, "|")
 	if names == "" {
 		return nil
 	}

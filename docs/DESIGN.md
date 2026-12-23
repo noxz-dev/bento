@@ -813,7 +813,7 @@ Reset stops all services, drops and recreates the environment's databases and vh
 
 In dedicated mode the dependency runs as a container with a named volume inside the environment's Compose project. The catalog entry for the dependency carries the Compose fragment. Everything else is unchanged: same config keys, same migrator run, same reset.
 
-A dependency whose catalog entry lists only dedicated runs that way in every environment, without a request.
+A dependency whose catalog entry lists only dedicated runs that way in every environment, without a request. For such a ClickHouse, full_access: true gives the environment's generated login every right on its server, which replicated tables and cluster queries need. The catalog refuses it for a server that environments could share.
 
 ## Config and routing
 

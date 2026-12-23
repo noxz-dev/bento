@@ -144,6 +144,7 @@ components:
 dependencies:
   postgres: { engine: postgres, image: "postgres:16", extensions: [pgcrypto] }
   newer: { engine: postgres, image: "postgres:18.1-alpine", ports: [5433], modes: [dedicated] }
+  cluster: { engine: clickhouse, image: "clickhouse:25.8", modes: [dedicated], full_access: true }
   rabbitmq: { engine: rabbitmq, image: "rabbitmq:4.1-management", writable_root: false, capabilities: [] }
   clickhouse:
     engine: clickhouse
@@ -292,6 +293,21 @@ func TestClickHouseNeedsBothPorts(t *testing.T) {
 		errs := catalog.Validate(nil, cat, registry, "envs.example.internal")
 		if want == "" && len(errs) > 0 || want != "" && (len(errs) != 1 || !strings.Contains(errs[0].Message, want)) {
 			t.Errorf("ports %s: got %v, want %q", ports, errs, want)
+		}
+	}
+}
+
+func TestFullAccessIsForServersOfOneEnvironment(t *testing.T) {
+	for entry, ok := range map[string]bool{
+		"engine: clickhouse, modes: [dedicated]": true, "engine: clickhouse, modes: [shared, dedicated]": false,
+		"engine: clickhouse": false, "engine: postgres, modes: [dedicated]": false,
+	} {
+		cat, err := catalog.ParseCentral([]byte(`dependencies: { db: { image: "db:1", full_access: true, ` + entry + " } }"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if errs := catalog.Validate(nil, cat, registry, "envs.example.internal"); (len(errs) == 0) != ok {
+			t.Errorf("%s: %v", entry, errs)
 		}
 	}
 }

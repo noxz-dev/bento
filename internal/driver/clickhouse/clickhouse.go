@@ -108,6 +108,10 @@ func (d *driver) Create(ctx context.Context, t core.Tenant) error {
 			fmt.Sprintf("GRANT %s ON `%s`.* TO `%s`", grants, name, user),
 			fmt.Sprintf("REVOKE CREATE DICTIONARY ON `%s`.* FROM `%s`", name, user))
 	}
+	if d.Dep.FullAccess {
+		// ClickHouse refuses GRANT ALL when the admin itself lacks a single right.
+		statements = append(statements, fmt.Sprintf("GRANT CURRENT GRANTS ON *.* TO `%s`", user))
+	}
 	for _, statement := range statements {
 		if err := d.conn.Exec(ctx, statement); err != nil {
 			return d.Fail(err, "create the databases")
