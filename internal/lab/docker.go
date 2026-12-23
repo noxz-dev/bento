@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -48,8 +49,11 @@ func (l *Lab) startRegistry(ctx context.Context) error {
 			}
 		}
 	}
-	name := "bento-lab-" + l.ID + "-registry"
-	if _, err := docker(ctx, "run", "-d", "--name", name, "--label", label+"="+l.ID, "-p", "127.0.0.1::5000", registryImage); err != nil {
+	name, port := "bento-lab-"+l.ID+"-registry", ""
+	if l.opts.RegistryPort != 0 {
+		port = strconv.Itoa(l.opts.RegistryPort)
+	}
+	if _, err := docker(ctx, "run", "-d", "--restart", "unless-stopped", "--name", name, "--label", label+"="+l.ID, "-p", "127.0.0.1:"+port+":5000", registryImage); err != nil {
 		return err
 	}
 	out, err := docker(ctx, "port", name, "5000")

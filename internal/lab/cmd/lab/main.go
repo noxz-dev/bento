@@ -17,7 +17,7 @@ import (
 
 const usage = `Usage: lab [--dir folder] <command>
 
-  up [--git-port n] [--listen n] [--shared-sign-in]
+  up [--git-port n] [--registry-port n] [--listen n] [--shared-sign-in]
                                            start a lab and keep it running (default command)
   compose                                  run the shop without Bento, from examples/shop/compose.yaml
   clean                                    remove what a crashed lab left behind
@@ -53,6 +53,7 @@ func run(ctx context.Context) error {
 		o := lab.Options{Dir: *dir, Log: slog.New(slog.NewTextHandler(os.Stderr, nil))}
 		up := flag.NewFlagSet(args[0], flag.ExitOnError)
 		up.IntVar(&o.GitPort, "git-port", 0, "port of the Git host; 0 picks one")
+		up.IntVar(&o.RegistryPort, "registry-port", 0, "port of the registry; 0 lets Docker pick one")
 		up.IntVar(&o.Listen, "listen", 0, "port Bento will listen on; 0 picks one")
 		up.BoolVar(&o.SharedSignIn, "shared-sign-in", false, "Bento's dashboard uses the shop's auth service")
 		_ = up.Parse(args[1:])

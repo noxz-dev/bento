@@ -243,6 +243,9 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		}
 		body := map[string]func(context.Context, []string) error{"serve": Serve, "runner": Runner, "gate": Gate}[args[0]]
 		err := body(ctx, args[1:])
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return 0 // systemd asked it to stop, and would count another code as a failure
+		}
 		if wrong, ok := errors.AsType[roleUsage](err); ok {
 			return a.explain(wrong)
 		}

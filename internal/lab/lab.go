@@ -54,6 +54,8 @@ type Options struct {
 	Examples string // default the examples folder of this source tree
 	GitPort  int    // 0 picks a free port, also for the next one
 	Listen   int    // the port Bento will listen on
+	// RegistryPort stays the same over restarts for a Bento that outlives the lab.
+	RegistryPort int
 	// SharedSignIn makes Bento's own dashboard use the shop's auth service.
 	SharedSignIn bool
 	Edit         func(*config.Config) // last change to the config before it is written

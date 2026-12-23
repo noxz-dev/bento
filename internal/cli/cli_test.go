@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -558,5 +559,34 @@ func TestLocalModeUsesTheOrdinaryCommands(t *testing.T) {
 	LocalMCP = func(context.Context, *App) error { called = true; return nil }
 	if f.run(0, "mcp", "--local"); !called {
 		t.Error("bento mcp --local did not reach local mode")
+	}
+}
+
+func TestAServerRoleThatIsStoppedHasNotFailed(t *testing.T) {
+	before := Runner
+	t.Cleanup(func() { Runner = before })
+	for name, tc := range map[string]struct {
+		stopped bool
+		err     error
+		code    int
+	}{
+		"stopped":                     {true, fmt.Errorf("the connection ended: %w", context.Canceled), 0},
+		"failed while it was stopped": {true, errors.New("the disk is full"), 130},
+		"failed by itself":            {false, errors.New("the disk is full"), 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			Runner = func(context.Context, []string) error {
+				if tc.stopped {
+					cancel()
+				}
+				return tc.err
+			}
+			if code := f.app.Run(ctx, []string{"runner"}); code != tc.code {
+				t.Errorf("exit code %d, want %d", code, tc.code)
+			}
+		})
 	}
 }
