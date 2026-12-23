@@ -184,9 +184,20 @@ func TestRestoreRefusesADamagedSnapshot(t *testing.T) {
 	z := gzip.NewWriter(&notDB)
 	z.Write([]byte("a text that is not a database"))
 	z.Close()
+	// One other byte of the database under the checksum of the right one. Changing the
+	// packed bytes is not enough: within a run of zeros they can mean the same.
+	r, err := gzip.NewReader(strings.NewReader(good))
+	must(t, err)
+	raw, err := io.ReadAll(r)
+	must(t, err)
+	raw[len(raw)/2] ^= 1
+	var changed bytes.Buffer
+	z = gzip.NewWriter(&changed)
+	z.Write(raw)
+	z.Close()
 	for name, content := range map[string]string{
 		"cut off":        good[:len(good)/2],
-		"changed":        good[:len(good)/2] + "\x00\x00\x00\x00" + good[len(good)/2+4:],
+		"changed":        changed.String()[:changed.Len()-8] + good[len(good)-8:],
 		"empty":          "",
 		"not a database": notDB.String(),
 	} {

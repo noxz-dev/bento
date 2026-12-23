@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"bento/internal/auth"
 	"bento/internal/build"
@@ -74,6 +75,7 @@ func second[T any](_ T, err error) error { return err }
 func TestSystemSaysWhatNeedsAnAdmin(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		ctx := t.Context()
+		time.Sleep(time.Second) // the host registers
 		p.ops.Version = "0.2.0"
 		if _, err := p.ops.System(ctx, anna); !core.IsReason(err, core.ReasonForbidden) {
 			t.Errorf("a member: %v", err)
