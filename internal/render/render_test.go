@@ -2,7 +2,9 @@ package render_test
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -110,6 +112,7 @@ func input(t *testing.T, edit ...func(cat *core.Catalog)) render.Input {
 			}
 			return "", core.Errorf(core.ReasonSecretMissing, "no secret %s for %s", name, component)
 		},
+		Generated:  func(name string) (string, error) { return "random-" + name, nil },
 		AdminLogin: &core.Login{Username: "admin@bento", Password: "bootstrapsecret"},
 	}
 	for name, d := range cat.Components {
@@ -169,6 +172,33 @@ func TestValues(t *testing.T) {
 		t.Errorf("bootstrap login: %q, sensitive %v", v.V, v.Sensitive)
 	} else if !slices.Equal(v.Pieces, []string{"bootstrapsecret"}) {
 		t.Errorf("a program that prints the password alone is not redacted; pieces %q", v.Pieces)
+	}
+}
+
+func TestGeneratedValues(t *testing.T) {
+	values := func(env string) map[string]core.Value {
+		in := input(t)
+		in.Generated = func(name string) (string, error) { return env + "-" + name, nil }
+		for _, name := range []string{"api", "worker"} {
+			d := in.Revision.Descriptors[name]
+			d.Config = maps.Clone(d.Config)
+			d.Config["SESSION"], d.Config["KEY"] = "{{ generated.session }}", "{{ generated.key.base64 }}"
+			in.Revision.Descriptors[name], in.Catalog.Components[name] = d, d
+		}
+		out, _ := mustRender(t, in)
+		for _, name := range []string{"SESSION", "KEY"} {
+			if a, b := out.Values["api"][name], out.Values["worker"][name]; !reflect.DeepEqual(a, b) || !a.Sensitive {
+				t.Errorf("%s: %+v and %+v", name, a, b)
+			}
+		}
+		return out.Values["api"]
+	}
+	one, two := values("one"), values("two")
+	if one["SESSION"].V != "one-session" {
+		t.Errorf("session %q", one["SESSION"].V)
+	}
+	if raw, err := base64.StdEncoding.DecodeString(one["KEY"].V); err != nil || len(raw) != 32 || one["KEY"].V == two["KEY"].V {
+		t.Errorf("key %q, %v; the other environment has %q", one["KEY"].V, err, two["KEY"].V)
 	}
 }
 

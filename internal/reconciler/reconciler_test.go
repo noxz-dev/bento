@@ -1,6 +1,7 @@
 package reconciler_test
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -165,6 +166,47 @@ func TestResetData(t *testing.T) {
 		if e.Applied.DataEpoch != 1 {
 			t.Errorf("epoch %d", e.Applied.DataEpoch)
 		}
+	})
+}
+
+func TestGeneratedValues(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		api := w.Cat.Components["api"]
+		api.Config = maps.Clone(api.Config)
+		api.Config["SESSION"] = "{{ generated.session }}"
+		w.Cat.Components["api"] = api
+		w.Start()
+		session := func(id core.EnvID) string {
+			for _, h := range w.Hosts {
+				for _, p := range h.Truth() {
+					for _, c := range p.Containers {
+						if p.Env == id && c.Service == "api" {
+							return c.Values["SESSION"].V
+						}
+					}
+				}
+			}
+			t.Fatalf("%s has no api", id)
+			return ""
+		}
+		one, two := ready(t, w, "one"), ready(t, w, "two")
+		first := session(one)
+		if len(first) < 32 || first == session(two) {
+			t.Errorf("the environments have %q and %q", first, session(two))
+		}
+		w.Change(one, func(e *core.Environment) { e.Redeploy = map[string]int{"*": 1} })
+		w.Await(one, 5*time.Minute, core.StateReady)
+		if again := session(one); again != first {
+			t.Errorf("a redeploy made %q of %q", again, first)
+		}
+		w.Change(one, func(e *core.Environment) { e.ResetWanted = e.Applied.DataEpoch + 1 })
+		w.Await(one, 5*time.Minute, core.StateReady)
+		if reset := session(one); len(reset) < 32 || reset == first {
+			t.Errorf("after a reset it is %q, before %q", reset, first)
+		}
+		w.Change(one, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
+		w.Await(one, 5*time.Minute, core.StateDestroyed)
+		nothingLeft(t, w, one)
 	})
 }
 

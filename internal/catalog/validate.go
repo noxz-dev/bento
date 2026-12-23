@@ -517,6 +517,11 @@ func (v *validator) template(d core.Descriptor, key string) error {
 		if secretRE.MatchString(rest) {
 			return nil
 		}
+	case "generated":
+		if _, _, ok := Generated(rest); ok {
+			return nil
+		}
+		return fmt.Errorf("{{ %s }} is not generated.NAME or generated.NAME.base64", key)
 	case "shared":
 		if n, ok := strings.CutSuffix(rest, ".url"); ok {
 			if !slices.Contains(d.Needs.Shared, n) {

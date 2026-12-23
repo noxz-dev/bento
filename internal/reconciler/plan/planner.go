@@ -266,6 +266,7 @@ type secrets interface {
 	admin(ctx context.Context, env core.EnvID, dependency string) (string, error)
 	login(ctx context.Context, e core.Environment) (*core.Login, error)
 	named(ctx context.Context, name, component string) (string, error)
+	value(ctx context.Context, e core.Environment, name string) (string, error)
 }
 
 type real struct{ Credentials }
@@ -284,6 +285,9 @@ func (r real) login(ctx context.Context, e core.Environment) (*core.Login, error
 func (r real) named(ctx context.Context, name, component string) (string, error) {
 	return r.Secrets.Named(ctx, name, component)
 }
+func (r real) value(ctx context.Context, e core.Environment, name string) (string, error) {
+	return r.Value(ctx, e, name)
+}
 
 // sketch replaces every secret by a constant, so a plan neither creates nor
 // holds one. A named secret keeps its version, so a new value shows as a difference.
@@ -293,6 +297,9 @@ func (sketch) tenant(context.Context, core.EnvID, string) (string, error) { retu
 func (sketch) admin(context.Context, core.EnvID, string) (string, error)  { return "generated", nil }
 func (sketch) login(context.Context, core.Environment) (*core.Login, error) {
 	return &core.Login{Username: LoginName, Password: "generated"}, nil
+}
+func (sketch) value(_ context.Context, _ core.Environment, name string) (string, error) {
+	return "generated " + name, nil
 }
 func (s sketch) named(ctx context.Context, name, component string) (string, error) {
 	if _, err := s.source.Named(ctx, name, component); err != nil {
@@ -307,7 +314,8 @@ func (p *Planner) compose(ctx context.Context, e core.Environment, rev core.Revi
 	in := render.Input{
 		Config: cfg, Env: e, Revision: rev, Catalog: cat, Digests: digests, GateImage: p.GateImage,
 		DriverOutputs: map[string]map[string]core.Value{}, DependencyAdmin: map[string]string{},
-		Secrets: func(name, component string) (string, error) { return from.named(ctx, name, component) },
+		Secrets:   func(name, component string) (string, error) { return from.named(ctx, name, component) },
+		Generated: func(name string) (string, error) { return from.value(ctx, e, name) },
 	}
 	var err error
 	for _, t := range tenants {

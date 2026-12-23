@@ -10,6 +10,19 @@ import (
 
 var templateRE = regexp.MustCompile(`\{\{\s*([^{}]*?)\s*\}\}`)
 
+var generatedRE = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_-]*)(\.base64)?$`)
+
+// Generated reads the part of a key after "generated.": the name of a random
+// value that every environment has for itself, and whether the component wants
+// it as the Base64 form of 32 bytes, as encryption keys usually are.
+func Generated(rest string) (name string, key, ok bool) {
+	m := generatedRE.FindStringSubmatch(rest)
+	if m == nil {
+		return "", false, false
+	}
+	return m[1], m[2] != "", true
+}
+
 // ExpandTemplate replaces every {{ key }} of s with what lookup returns. The
 // result is sensitive when one of the parts is, and names those parts.
 func ExpandTemplate(s string, lookup func(key string) (core.Value, error)) (core.Value, error) {

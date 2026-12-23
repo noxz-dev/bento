@@ -312,6 +312,21 @@ func TestFullAccessIsForServersOfOneEnvironment(t *testing.T) {
 	}
 }
 
+func TestGeneratedName(t *testing.T) {
+	for key, ok := range map[string]bool{
+		"generated.app-secret": true, "generated.app-secret.base64": true,
+		"generated": false, "generated.": false, "generated.app.hex": false, "generated.9": false,
+	} {
+		cat, err := catalog.ParseCentral([]byte(`components: { api: { repository: api, image: ` + registry + `/api, config: { X: "{{ ` + key + ` }}" } } }`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if errs := catalog.Validate(cat.Components, cat, registry, "envs.example.internal"); (len(errs) == 0) != ok {
+			t.Errorf("%s: %v", key, errs)
+		}
+	}
+}
+
 func TestCheckSignIn(t *testing.T) {
 	whole := core.SharedSpec{Port: 80, Authorize: "/check", SignIn: "https://sso.example.test/start", Redeem: "/redeem"}
 	check := func(change func(*core.SharedSpec)) error {

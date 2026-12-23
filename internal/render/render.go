@@ -4,6 +4,8 @@ package render
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -48,8 +50,9 @@ type Input struct {
 	GateImage       string                           // full reference of the gate image on the runner
 	DriverOutputs   map[string]map[string]core.Value // dependency -> outputs
 	Secrets         func(name, component string) (string, error)
-	AdminLogin      *core.Login       // nil when a shared authentication service exists
-	DependencyAdmin map[string]string // dedicated dependency -> generated admin password
+	Generated       func(name string) (string, error) // random values of this environment
+	AdminLogin      *core.Login                       // nil when a shared authentication service exists
+	DependencyAdmin map[string]string                 // dedicated dependency -> generated admin password
 	ExtraEgress     []config.AdminEgress
 	Local           *Local // nil on a server
 }
@@ -625,6 +628,17 @@ func (r *renderer) lookup(name string, d core.Descriptor, key string) (core.Valu
 		return core.Value{V: r.in.AdminLogin.Password, Sensitive: true}, nil
 	case "secret":
 		return secretValue(r.in.Secrets, rest, name)
+	case "generated":
+		n, key, ok := catalog.Generated(rest)
+		if !ok || r.in.Generated == nil {
+			return core.Value{}, unknown
+		}
+		v, err := r.in.Generated(n)
+		if key {
+			sum := sha256.Sum256([]byte("bento generated key\x00" + v))
+			v = base64.StdEncoding.EncodeToString(sum[:])
+		}
+		return core.Value{V: v, Sensitive: true}, err
 	case "shared":
 		n := strings.TrimSuffix(rest, ".url")
 		if s := r.in.Catalog.Components[n].Shared; s != nil {

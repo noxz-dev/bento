@@ -1089,7 +1089,8 @@ Varlock is a command-line tool and library built around the .env.schema file. Th
 
 Kind | Created by | Reaches | 
 Generated credentials: database users, vhost users, bootstrap credentials | The orchestrator, per environment | The components of that one environment. Deleted at teardown | 
-Named secrets: sandbox keys for payment or email providers | An admin, with bento secret set | Only components that an admin has granted that name. Asking for it in the repository is not enough | 
+Generated values: a session secret, an encryption key, a password between two components. Written as {{ generated.NAME }} | The orchestrator, per environment | The components of that one environment that name it. Kept over redeploys, replaced by a data reset, deleted at teardown | 
+Named secrets, the same in every environment: sandbox keys for payment or email providers | An admin, with bento secret set | Only components that an admin has granted that name. Asking for it in the repository is not enough | 
 Infrastructure credentials: admin logins of the shared servers, registry, S3, Git host token | Install-time config, from files or environment variables | The control process, except for the read-only registry login and the alert address, which runners need too. Never an environment, a runner's disk or an agent | 
 
 ### Rules
@@ -1105,6 +1106,8 @@ Infrastructure credentials: admin logins of the shared servers, registry, S3, Gi
 - Redaction. The runner replaces every sensitive value it injected in captured logs before they are stored or returned, including the URL-encoded and Base64 forms. After a restart it reads the values back from Docker, so redaction never pauses. Generated passwords are long and random; a named secret shorter than eight characters is refused, because replacing it would garble ordinary text.
 
 - Write-only API. Named secrets can be set, listed by name and deleted. No API call, tool or dashboard view returns a value.
+
+- Same or own. A value that has to match something outside, such as the client secret of a sign-in provider, is a named secret: {{ secret.NAME }}. A value that only the environment itself has to agree on is generated: {{ generated.NAME }} is 40 random characters, and {{ generated.NAME.base64 }} is a key of 32 bytes in Base64. Components that use the same name get the same value, and nobody has to set it.
 
 - Rotation. Generated credentials are replaced on every data reset. Changing a named secret redeploys the components that use it, and the plan shows which.
 

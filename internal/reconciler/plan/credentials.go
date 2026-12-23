@@ -28,6 +28,12 @@ func (c Credentials) Login(ctx context.Context, e core.Environment) (*core.Login
 	return &core.Login{Username: LoginName, Password: password}, nil
 }
 
+// Value is a random value that the catalog asks for with {{ generated.NAME }}.
+// It may protect stored data, so it lives exactly as long as the data does.
+func (c Credentials) Value(ctx context.Context, e core.Environment, name string) (string, error) {
+	return c.Secrets.Generated(ctx, fixedScope(e.ID), "value/"+strconv.Itoa(e.Applied.DataEpoch)+"/"+name)
+}
+
 // LoginName is the user name of the generated administrator.
 const LoginName = "admin"
 
