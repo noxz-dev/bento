@@ -1489,6 +1489,7 @@ bento ls, bento logs, bento rm, bento catalog, bento host | Command-line client 
 bento lint | Validates the .bento folder, on a developer's machine or in a pipeline | 
 bento gate | The environment gate. Runs as a container inside each environment | 
 bento install | Creates the systemd units for the control process, a runner or both | 
+bento open | Opens the dashboard and environments of a server through SSH, in a separate browser window, for the time before DNS and the certificate are in place. For admins only; it changes no address and exposes nothing | 
 bento secret | Sets and lists named secrets. Values can be written but not read back | 
 bento up | Creates or joins an environment from the current checkout, reading repository and branch from Git | 
 bento login | Signs a person in through the browser and stores a short-lived token. Agents and pipelines use their own tokens | 

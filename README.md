@@ -46,6 +46,14 @@ bento doctor    # checks the installation and names the fix for each problem
 bento install   # creates the systemd units; --dry-run shows them first
 ```
 
+Until DNS and the certificate are in place, or when a firewall is in the way, open the dashboard from your machine through SSH:
+
+```
+bento open myserver       # what you would type after ssh; needs Chrome or a browser built on it
+```
+
+It is for the people who run the server: it signs in as admin and needs sudo there. Everyone else needs the addresses to work by themselves, because Bento puts them into pull requests.
+
 Add another machine as a host:
 
 ```

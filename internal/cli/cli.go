@@ -70,7 +70,7 @@ func Main(args []string) int {
 	app := &App{
 		In: os.Stdin, Out: os.Stdout, Err: os.Stderr, Dir: dir, ConfigDir: filepath.Join(configDir, "bento"), Root: "/",
 		Getenv: os.Getenv, GOOS: runtime.GOOS, Interactive: isTerminal(os.Stdin), Terminal: isTerminal(os.Stdout),
-		Exec: runCommand, OpenBrowser: openBrowser, Euid: os.Geteuid(), Docker: runner.CLI{}, Lookup: net.DefaultResolver.LookupHost,
+		Exec: runCommand, Start: startCommand, OpenBrowser: openBrowser, Euid: os.Geteuid(), Docker: runner.CLI{}, Lookup: net.DefaultResolver.LookupHost,
 	}
 	return app.Run(ctx, args)
 }
@@ -88,6 +88,7 @@ type App struct {
 	Interactive bool // someone can answer questions
 	Terminal    bool // output is read by a person
 	Exec        func(ctx context.Context, dir, name string, args ...string) (string, error)
+	Start       func(ctx context.Context, stderr io.Writer, name string, args ...string) (wait func() error, err error)
 	OpenBrowser func(ctx context.Context, url string) error
 	Docker      runner.Docker
 	Lookup      func(ctx context.Context, host string) ([]string, error)
@@ -208,6 +209,7 @@ func commands() []command {
 		{"doctor", "", "Check the installation and name the fix for each problem", (*call).doctor},
 		{"install", "", "Create the systemd units on this server", (*call).install},
 		{"admin-link", "", "Print a new one-time sign-in link for the admin", (*call).adminLink},
+		{"open", "<ssh-host>", "Open the dashboard of a server through SSH, without DNS or a trusted certificate", (*call).open},
 		{"runner join", "<server>", "Register this machine as a host", (*call).runnerJoin},
 		{"version", "", "Print the version", (*call).version},
 	}

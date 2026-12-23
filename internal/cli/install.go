@@ -481,7 +481,7 @@ func (c *call) printAdminLink(cfg *config.Config) error {
 		return err
 	}
 	if c.json {
-		c.printJSON(map[string]string{"link": link})
+		c.printJSON(c.access(cfg, link))
 		return nil
 	}
 	fmt.Fprintln(c.Err, "Open this link to sign in as admin. It works once, within a day:")
