@@ -30,6 +30,10 @@ type Pool struct {
 	// update; nil or ok false when there is none.
 	Program func(platform string) (f *os.File, ok bool, err error)
 
+	// DialShared connects to a shared server for an environment of a host, or
+	// refuses; nil refuses everything.
+	DialShared func(ctx context.Context, host core.HostID, d protocol.DialShared) (net.Conn, error)
+
 	store   core.Store
 	events  core.RunnerEvents
 	version string
@@ -63,6 +67,7 @@ type host struct {
 	mu       sync.Mutex
 	control  *link
 	data     *link
+	tunnel   *link
 	changed  chan struct{} // closed and replaced when control or data changes
 	projects map[core.EnvID]core.ProjectState
 
@@ -112,7 +117,7 @@ func (p *Pool) Update(ctx context.Context, id core.HostID, u protocol.Update) er
 func (p *Pool) Disconnect(id core.HostID) {
 	h := p.host(id)
 	h.mu.Lock()
-	links := []*link{h.control, h.data}
+	links := []*link{h.control, h.data, h.tunnel}
 	h.mu.Unlock()
 	for _, l := range links {
 		if l != nil {
@@ -138,7 +143,10 @@ func (p *Pool) serve(ctx context.Context, id core.HostID, platform *bool, kind s
 		defer p.controlEnded(h, s)
 	case protocol.KindData:
 		handlers = p.dataHandlers(h, s)
-		defer h.dataEnded(s)
+		defer h.ended(&h.data, s)
+	case protocol.KindTunnel:
+		handlers = p.tunnelHandlers(h, s)
+		defer h.ended(&h.tunnel, s)
 	default:
 		s.Close()
 		return core.Errorf(core.ReasonInvalidRequest, "unknown connection kind %q", kind)
@@ -233,17 +241,37 @@ func (h *host) current(s *link, reported core.HostID, f func()) error {
 	return nil
 }
 
+// hello accepts a connection that needs no report to the reconciler.
+func (p *Pool) hello(h *host, slot **link, s *link) protocol.Handler {
+	return protocol.Unary(func(_ context.Context, hello protocol.Hello) (protocol.Welcome, error) {
+		if err := p.accept(h, s, hello); err != nil {
+			return protocol.Welcome{}, err
+		}
+		if old := h.install(slot, s, hello.Session); old != nil {
+			old.Close()
+		}
+		return protocol.Welcome{Version: p.version}, nil
+	})
+}
+
+func (p *Pool) tunnelHandlers(h *host, s *link) map[string]protocol.Handler {
+	return map[string]protocol.Handler{
+		protocol.MethodHello: p.hello(h, &h.tunnel, s),
+		protocol.MethodDialShared: protocol.Pipe(func(ctx context.Context, d protocol.DialShared) (net.Conn, error) {
+			h.mu.Lock()
+			ok := h.tunnel == s
+			h.mu.Unlock()
+			if !ok || p.DialShared == nil {
+				return nil, core.Errorf(core.ReasonForbidden, "this connection may not reach the shared servers")
+			}
+			return p.DialShared(ctx, h.id, d)
+		}),
+	}
+}
+
 func (p *Pool) dataHandlers(h *host, s *link) map[string]protocol.Handler {
 	return map[string]protocol.Handler{
-		protocol.MethodHello: protocol.Unary(func(_ context.Context, hello protocol.Hello) (protocol.Welcome, error) {
-			if err := p.accept(h, s, hello); err != nil {
-				return protocol.Welcome{}, err
-			}
-			if old := h.install(&h.data, s, hello.Session); old != nil {
-				old.Close()
-			}
-			return protocol.Welcome{Version: p.version}, nil
-		}),
+		protocol.MethodHello: p.hello(h, &h.data, s),
 		protocol.MethodLogChunk: protocol.Unary(func(ctx context.Context, c protocol.LogChunk) (struct{}, error) {
 			if err := h.owns(c.Instance.Host); err != nil {
 				return struct{}{}, err
@@ -296,11 +324,11 @@ func (h *host) signal() {
 	h.changed = make(chan struct{})
 }
 
-func (h *host) dataEnded(s *link) {
+func (h *host) ended(slot **link, s *link) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.data == s {
-		h.data = nil
+	if *slot == s {
+		*slot = nil
 		h.signal()
 	}
 }

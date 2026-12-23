@@ -14,6 +14,7 @@ const (
 	cookieSession = "bento_session"
 	cookieState   = "bento_state"
 	cookieSignIn  = "bento_signin_"
+	cookieAsked   = "bento_asked"
 )
 
 func (s Sites) cookieName(name string) string {
@@ -43,9 +44,20 @@ func (s Sites) cookie(r *http.Request, name string) string {
 	return c.Value
 }
 
+// MayAsk reports whether this browser was not sent to the sign-in by a page of
+// this hostname within the last minute, and remembers that it is now. Without
+// that, a sign-in that gives no session would send it in circles.
+func (s Sites) MayAsk(w http.ResponseWriter, r *http.Request) bool {
+	if s.cookie(r, cookieAsked) != "" {
+		return false
+	}
+	s.setCookie(w, cookieAsked, "1", time.Minute)
+	return true
+}
+
 func isBentoCookie(name string) bool {
 	name = strings.TrimPrefix(name, hostPrefix)
-	return name == cookieSession || name == cookieState || strings.HasPrefix(name, cookieSignIn)
+	return name == cookieSession || name == cookieState || name == cookieAsked || strings.HasPrefix(name, cookieSignIn)
 }
 
 // StripCredentials removes everything that proves an identity to Bento, before a

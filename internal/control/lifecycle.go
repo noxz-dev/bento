@@ -38,11 +38,11 @@ func always(do edit) func(context.Context, core.Environment, core.Revision) (edi
 func (s *Service) Stop(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error) {
 	return s.on(ctx, env, change{
 		actor: actor, need: core.RoleMember, cause: core.Cause{Intent: "stop"}, say: "Stopped", dryRun: dryRun,
-		prepare: always(func(e *core.Environment) { e.Goal = core.GoalStopped }),
+		prepare: always(func(e *core.Environment) { e.Goal, e.Asleep = core.GoalStopped, false }),
 	})
 }
 
-// End stops or destroys an environment because its time is over. due is asked
+// End puts an environment to sleep or destroys it because its time is over. due is asked
 // again in the transaction that ends it: somebody may have joined, extended or
 // used the environment since the caller looked. Then nothing happens.
 func (s *Service) End(ctx context.Context, id core.EnvID, goal core.Goal, due func(core.Environment) bool) error {
@@ -51,8 +51,8 @@ func (s *Service) End(ctx context.Context, id core.EnvID, goal core.Goal, due fu
 		return err
 	}
 	_, _, err := s.change(ctx, id, change{
-		actor: core.SystemIdentity, cause: core.Cause{Actor: core.SystemIdentity.String(), Intent: "stop"}, say: "Stopped", noPlan: true, due: due,
-		prepare: always(func(e *core.Environment) { e.Goal = goal }),
+		actor: core.SystemIdentity, cause: core.Cause{Actor: core.SystemIdentity.String(), Intent: "stop"}, say: "Stopped because nobody used it", noPlan: true, due: due,
+		prepare: always(func(e *core.Environment) { e.Goal, e.Asleep = goal, true }),
 	})
 	return err
 }
@@ -60,7 +60,7 @@ func (s *Service) End(ctx context.Context, id core.EnvID, goal core.Goal, due fu
 func (s *Service) Start(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error) {
 	return s.on(ctx, env, change{
 		actor: actor, need: core.RoleMember, cause: core.Cause{Intent: "start"}, say: "Started", dryRun: dryRun,
-		prepare: always(func(e *core.Environment) { e.Goal = core.GoalRunning }),
+		prepare: always(func(e *core.Environment) { e.Goal, e.Asleep = core.GoalRunning, false }),
 	})
 }
 

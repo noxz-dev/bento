@@ -708,6 +708,31 @@ func TestJobsRunOnDemand(t *testing.T) {
 	})
 }
 
+func TestAsleepIsNotStopped(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "shop", nil)
+		id := p.up(anna, branch("api", "shop"))
+		end := func() {
+			t.Helper()
+			if err := p.ops.End(t.Context(), id, core.GoalStopped, func(core.Environment) bool { return true }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		end()
+		if !p.describe(anna, "shop").Asleep {
+			t.Error("an idle environment is not asleep")
+		}
+		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), anna, "shop", false))
+		if p.describe(anna, "shop").Asleep {
+			t.Error("asleep although a person stopped it")
+		}
+		ok[core.ChangeResult](t)(p.ops.Start(t.Context(), anna, "shop", false))
+		if p.describe(anna, "shop").Asleep {
+			t.Error("asleep while it runs")
+		}
+	})
+}
+
 func TestEventsReplayAndFollow(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		p.Push("api", "shop", nil)

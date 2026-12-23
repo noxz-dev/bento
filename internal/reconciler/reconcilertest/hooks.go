@@ -306,3 +306,6 @@ func (h *Host) Plant(name string, env core.EnvID, values map[string]core.Value) 
 func (w *World) Drivers() *reconciler.Drivers {
 	return &reconciler.Drivers{Factory: counted{w}, Config: func() *config.Config { return w.Config }, Secrets: w.Secrets}
 }
+
+// Manager is the one that runs now.
+func (w *World) Manager() *reconciler.Manager { return w.current() }

@@ -79,6 +79,8 @@ export interface Summary {
   created_at: Time
   expires_at?: Time
   last_used: Time
+  /** Stopped because nobody used it. A visit starts it. */
+  asleep?: boolean
 }
 
 export interface ComponentStatus {

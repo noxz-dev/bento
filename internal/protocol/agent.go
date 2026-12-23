@@ -36,8 +36,13 @@ type Agent struct {
 	// OnLink is called when a connection is up (err nil) and when it, or an attempt, failed.
 	OnLink func(kind string, err error)
 
-	mu   sync.Mutex
-	data *Session
+	// Tunnel keeps a third connection for DialShared: this host does not run the
+	// shared servers.
+	Tunnel bool
+
+	mu     sync.Mutex
+	data   *Session
+	tunnel *Session
 }
 
 // Run connects and reconnects until ctx ends.
@@ -45,6 +50,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	wg.Go(func() { a.keep(ctx, KindControl, a.control) })
 	wg.Go(func() { a.keep(ctx, KindData, a.dataLink) })
+	if a.Tunnel {
+		wg.Go(func() { a.keep(ctx, KindTunnel, a.tunnelLink) })
+	}
 	wg.Wait()
 	return ctx.Err()
 }
@@ -62,6 +70,36 @@ func (a *Agent) SendLogs(ctx context.Context, inst core.LogInstance, from int64,
 		return ErrNoData
 	}
 	return s.Call(ctx, MethodLogChunk, LogChunk{From: from, Instance: inst, Lines: lines}, nil)
+}
+
+// DialShared connects to a shared server through the control service. It waits
+// for the connection to control as long as ctx allows.
+func (a *Agent) DialShared(ctx context.Context, d DialShared) (net.Conn, error) {
+	for {
+		a.mu.Lock()
+		s := a.tunnel
+		a.mu.Unlock()
+		if s != nil {
+			return s.Open(ctx, MethodDialShared, d)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.New("this host is not connected to Bento")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func (a *Agent) tunnelLink(ctx context.Context, s *Session) error {
+	a.mu.Lock()
+	a.tunnel = s
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.tunnel = nil
+		a.mu.Unlock()
+	}()
+	return s.Serve(ctx, nil)
 }
 
 func (a *Agent) keep(ctx context.Context, kind string, run func(context.Context, *Session) error) {

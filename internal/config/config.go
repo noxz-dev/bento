@@ -4,10 +4,12 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -185,6 +187,26 @@ type SharedServers struct {
 	Bind    string                 `yaml:"bind,omitempty"`    // host address the platform project publishes on; default 127.0.0.1 on macOS, 172.17.0.1 on Linux
 	Address string                 `yaml:"address,omitempty"` // address gates use; default host.docker.internal
 	Ports   map[string]map[int]int `yaml:"ports,omitempty"`   // dependency -> container port -> host port, to avoid clashes
+}
+
+// HostAlias is how a container reaches the machine it runs on.
+const HostAlias = "host.docker.internal"
+
+// BindAddress is where the platform project publishes the managed servers, and
+// where the control service, on the same machine, reaches them.
+func (s SharedServers) BindAddress() string {
+	switch {
+	case s.Bind != "":
+		return s.Bind
+	case runtime.GOOS == "darwin":
+		return "127.0.0.1"
+	}
+	return "172.17.0.1"
+}
+
+// Published is the port on that address for a port of a managed server.
+func (s SharedServers) Published(name string, port int) int {
+	return cmp.Or(s.Ports[name][port], port)
 }
 
 type AdminEgress struct {

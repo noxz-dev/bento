@@ -3,6 +3,8 @@ package proxy_test
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -519,6 +521,154 @@ func TestStartButton(t *testing.T) {
 	f.startErr = core.Errorf(core.ReasonForbidden, "only owners and members may start it")
 	if res := post("Cookie", "session=anna", "Origin", app); res.StatusCode != 403 {
 		t.Errorf("refused start: %d", res.StatusCode)
+	}
+}
+
+// asleep makes the environment one that Bento stopped because nobody used it,
+// and lets Start work as the real one does.
+func (f *fixture) asleep() (core.Environment, core.Revision) {
+	env, rev := environment()
+	env.Goal, env.State, env.Asleep, env.Applied.StartedRev, env.Revision = core.GoalStopped, core.StateStopped, true, 0, 1
+	f.store.set(env, rev)
+	return env, rev
+}
+
+func TestAVisitWakesAnEnvironment(t *testing.T) {
+	var f *fixture
+	f = setup(t, func(d *proxy.Deps) {
+		d.Start = func(_ context.Context, actor core.Identity, _ string, _ bool) (core.ChangeResult, error) {
+			if f.startErr != nil {
+				return core.ChangeResult{}, f.startErr
+			}
+			f.started = append(f.started, actor)
+			e, rev := environment()
+			e.State, e.Applied.StartedRev, e.Revision = core.StateRequested, 0, 1
+			f.store.set(e, rev)
+			return core.ChangeResult{}, nil
+		}
+	})
+	env, rev := f.asleep()
+
+	for name, h := range map[string][]string{
+		"a program":  {"Accept", "application/json"},
+		"a prefetch": {"Accept", html, "Sec-Purpose", "prefetch;prerender"},
+		"a frame":    {"Accept", html, "Sec-Fetch-Mode", "navigate", "Sec-Fetch-Dest", "iframe"},
+		"a script":   {"Accept", html, "Sec-Fetch-Mode", "cors"},
+	} {
+		if res, _ := f.do("GET", app+"/", "", append(h, "Cookie", "session=anna")...); res.StatusCode != 503 || len(f.started) != 0 {
+			t.Fatalf("%s: %d, started by %v", name, res.StatusCode, f.started)
+		}
+	}
+
+	// Signed out: to the sign-in once, then a page instead of a circle.
+	res, _ := f.do("GET", app+"/orders?a=1", "", "Accept", html)
+	if res.StatusCode != 302 || res.Header.Get("Location") != "/challenge?return_to="+app+"/orders?a=1" || len(res.Cookies()) != 1 {
+		t.Fatalf("signed out: %d %v", res.StatusCode, res.Header)
+	}
+	asked := res.Cookies()[0]
+	if res, body := f.do("GET", app+"/", "", "Accept", html, "Cookie", asked.Name+"="+asked.Value); res.StatusCode != 503 || !strings.Contains(body, "shop is asleep") || !strings.Contains(body, "Sign in to start it") {
+		t.Errorf("signed out again: %d %s", res.StatusCode, body)
+	}
+
+	f.startErr = core.Errorf(core.ReasonForbidden, "only owners and members may start it")
+	if res, body := f.do("GET", app+"/", "", "Accept", html, "Cookie", "session=anna"); res.StatusCode != 403 || !strings.Contains(body, "only owners") || strings.Contains(body, "http-equiv") {
+		t.Errorf("not a member: %d %s", res.StatusCode, body)
+	}
+	f.startErr = nil
+
+	res, body := f.do("GET", app+"/orders", "", "Accept", html, "Cookie", "session=anna")
+	if res.StatusCode != 503 || len(f.started) != 1 || f.started[0].ID != "anna" {
+		t.Fatalf("a visit: %d, started by %v", res.StatusCode, f.started)
+	}
+	for _, s := range []string{"shop is starting", `id="box"`, "gate_way", "<script>", `<noscript><meta http-equiv="refresh"`} {
+		if !strings.Contains(body, s) {
+			t.Errorf("the page lacks %q", s)
+		}
+	}
+	csp := res.Header.Get("Content-Security-Policy")
+	_, script, _ := strings.Cut(body, "<script>")
+	script, _, _ = strings.Cut(script, "</script>")
+	sum := sha256.Sum256([]byte(script))
+	if !strings.Contains(csp, "script-src 'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'") || !strings.Contains(csp, "connect-src 'self'") {
+		t.Errorf("the policy does not allow the script: %s", csp)
+	}
+
+	// Somebody pressed stop: only the button starts it.
+	env.Asleep = false
+	f.store.set(env, rev)
+	if res, body := f.do("GET", app+"/", "", "Accept", html, "Cookie", "session=anna"); res.StatusCode != 503 || len(f.started) != 1 || !strings.Contains(body, "Start environment") {
+		t.Errorf("stopped by a person: %d, started %d times", res.StatusCode, len(f.started))
+	}
+}
+
+// observed is a pool whose host reports the state of the containers.
+type observed struct {
+	pool
+	state *core.ProjectState
+}
+
+func (o observed) Observed(core.HostID, core.EnvID) (core.ProjectState, bool) { return *o.state, true }
+
+func TestTheBoxFillsUntilTheEnvironmentIsReady(t *testing.T) {
+	report := &core.ProjectState{Containers: []core.ContainerState{{Service: "api", State: "running", Health: "healthy"}}}
+	f := setup(t, func(d *proxy.Deps) { d.Pool = observed{d.Pool.(pool), report} })
+	env, rev := f.asleep()
+	progress := func(url string, headers ...string) auth.Progress {
+		t.Helper()
+		res, body := f.do("GET", url+"/.bento/status", "", headers...)
+		var p auth.Progress
+		if err := json.Unmarshal([]byte(body), &p); err != nil || res.StatusCode != 200 {
+			t.Fatalf("%d %s", res.StatusCode, body)
+		}
+		return p
+	}
+	states := func(p auth.Progress) string {
+		var out []string
+		for _, part := range p.Parts {
+			out = append(out, part.Name+":"+part.State)
+		}
+		return strings.Join(out, " ")
+	}
+	anna := []string{"Cookie", "session=anna"}
+
+	env.Goal, env.State = core.GoalRunning, core.StateMigrating
+	f.store.set(env, rev)
+	// The report is still about the containers from before the stop.
+	if p := progress(app, anna...); p.Over || p.Step != "Updating the databases." || states(p) != "admin:waiting api:waiting gate_way:waiting" {
+		t.Errorf("migrating: %+v", p)
+	}
+	env.State, env.Applied.StartedRev = core.StateStarting, 1
+	f.store.set(env, rev)
+	report.Containers = append(report.Containers, core.ContainerState{Service: "gate_way", State: "running", Health: "starting"})
+	if p := progress(app, anna...); p.Over || !strings.Contains(p.Step, "1 of 3") || states(p) != "admin:waiting api:ready gate_way:starting" {
+		t.Errorf("starting: %+v", p)
+	}
+	if p := progress(app); states(p) != ":waiting :ready :starting" {
+		t.Errorf("a stranger sees %+v", p)
+	}
+	if res, _ := f.do("GET", admin+"/.bento/status", ""); res.StatusCode != 401 {
+		t.Errorf("a stranger at an address for signed-in people: %d", res.StatusCode)
+	}
+	// Half an application is no use to people; programs decide for themselves.
+	if res, body := f.do("GET", app+"/", "", "Accept", html); res.StatusCode != 503 || !strings.Contains(body, `id="box"`) {
+		t.Errorf("a person while it starts: %d", res.StatusCode)
+	}
+	if res, _ := f.do("GET", app+"/", ""); res.StatusCode != 200 {
+		t.Errorf("a program while it starts: %d", res.StatusCode)
+	}
+	env.State = core.StateReady
+	f.store.set(env, rev)
+	if res, body := f.do("GET", app+"/", "", "Accept", html); res.StatusCode != 200 || body != "backend /" {
+		t.Errorf("ready: %d %s", res.StatusCode, body)
+	}
+	if p := progress(app, anna...); !p.Over || p.Step != "Ready. Opening it." {
+		t.Errorf("ready: %+v", p)
+	}
+	// An update leaves the old containers running, so nobody waits.
+	env.State = core.StateStarting
+	f.store.set(env, rev)
+	if res, _ := f.do("GET", app+"/", "", "Accept", html); res.StatusCode != 200 {
+		t.Errorf("during an update: %d", res.StatusCode)
 	}
 }
 

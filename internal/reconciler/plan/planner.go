@@ -72,6 +72,7 @@ type Planner struct {
 	Outputs   Outputs
 	Secrets   core.SecretSource
 	Settings  Settings
+	Remote    func(core.HostID) bool // a host other than that of the shared servers
 }
 
 func (p *Planner) credentials() Credentials { return Credentials{p.Secrets} }
@@ -267,6 +268,7 @@ type secrets interface {
 	login(ctx context.Context, e core.Environment) (*core.Login, error)
 	named(ctx context.Context, name, component string) (string, error)
 	value(ctx context.Context, e core.Environment, name string) (string, error)
+	tunnel(ctx context.Context, env core.EnvID) (string, error)
 }
 
 type real struct{ Credentials }
@@ -298,6 +300,8 @@ func (sketch) admin(context.Context, core.EnvID, string) (string, error)  { retu
 func (sketch) login(context.Context, core.Environment) (*core.Login, error) {
 	return &core.Login{Username: LoginName, Password: "generated"}, nil
 }
+func (r real) tunnel(ctx context.Context, env core.EnvID) (string, error) { return r.Tunnel(ctx, env) }
+func (sketch) tunnel(context.Context, core.EnvID) (string, error)         { return "generated", nil }
 func (sketch) value(_ context.Context, _ core.Environment, name string) (string, error) {
 	return "generated " + name, nil
 }
@@ -316,6 +320,9 @@ func (p *Planner) compose(ctx context.Context, e core.Environment, rev core.Revi
 		DriverOutputs: map[string]map[string]core.Value{}, DependencyAdmin: map[string]string{},
 		Secrets:   func(name, component string) (string, error) { return from.named(ctx, name, component) },
 		Generated: func(name string) (string, error) { return from.value(ctx, e, name) },
+	}
+	if p.Remote != nil && p.Remote(e.Host) {
+		in.TunnelKey = func() (string, error) { return from.tunnel(ctx, e.ID) }
 	}
 	var err error
 	for _, t := range tenants {

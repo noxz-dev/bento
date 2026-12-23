@@ -46,7 +46,7 @@ const idle = computed(() => goDuration(env.value.policy?.idle_stop_after))
       <AppPanel :title="env.state === 'stopped' ? 'Stopped' : env.state === 'destroying' ? 'Being destroyed' : `Revision ${env.revision}`" :hint="updating ? `Revision ${env.applied_revision} is the last one that was ready.` : undefined">
         <div class="space-y-3 p-3.5 text-ui">
           <LifecycleSteps :env="env" />
-          <p v-if="env.state === 'stopped'">The containers are stopped and hold no memory. The data is kept. Start it, or push to one of its branches.</p>
+          <p v-if="env.state === 'stopped'">The containers are stopped and hold no memory. The data is kept. <template v-if="env.asleep">Nobody used it for a while. Open its address to start it again, or push</template><template v-else>Start it, or push</template> to one of its branches.</p>
           <p v-if="env.state === 'destroying'">Routes, containers, databases and credentials are being removed.</p>
           <p v-if="env.queue_position" class="notice"><AppIcon name="history" /><span>Number {{ env.queue_position }} in the queue. It starts when memory frees up.</span></p>
           <p v-if="env.waiting_for.length" class="notice"><AppIcon name="history" /><span>Waiting for the pipeline to push {{ env.waiting_for.length === 1 ? 'the image' : 'the images' }} of <span class="font-medium">{{ env.waiting_for.join(', ') }}</span>.</span></p>

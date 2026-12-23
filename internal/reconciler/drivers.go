@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -60,18 +59,8 @@ func (d *Drivers) Shared(ctx context.Context, dep core.Dependency) (core.Driver,
 		return nil, err
 	}
 	shared := d.Config().Shared
-	bind := shared.Bind
-	if bind == "" { // where the platform project publishes the servers
-		bind = "172.17.0.1"
-		if runtime.GOOS == "darwin" {
-			bind = "127.0.0.1"
-		}
-	}
 	target.Addr = func(port int) string {
-		if published := shared.Ports[dep.Name][port]; published != 0 {
-			port = published
-		}
-		return net.JoinHostPort(bind, strconv.Itoa(port))
+		return net.JoinHostPort(shared.BindAddress(), strconv.Itoa(shared.Published(dep.Name, port)))
 	}
 	target.AdminUser, target.AdminPass = render.AdminUser, password
 	return d.Factory.Open(ctx, dep, target)

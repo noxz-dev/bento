@@ -166,6 +166,7 @@ func Assemble(p Parts) (*System, error) {
 		f, err := build.Open()
 		return f, err == nil, err
 	}
+	s.Pool.DialShared = s.Manager.DialShared
 	s.Manager.UsePool(s.Pool)
 	s.Platform = platform.New(platform.Deps{
 		Store: p.Store, Pool: s.Pool, Resolver: s.Resolver, Loader: loader, Drivers: drivers, Secrets: p.Secrets,

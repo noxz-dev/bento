@@ -255,6 +255,47 @@ func TestReplacedConnection(t *testing.T) {
 	})
 }
 
+func TestTunnelConnection(t *testing.T) {
+	bubble(t, func(t *testing.T, ctx context.Context, n *network, ev *events) {
+		n.pool.DialShared = func(_ context.Context, host core.HostID, d protocol.DialShared) (net.Conn, error) {
+			if d.Name != "postgres" {
+				return nil, core.Errorf(core.ReasonForbidden, "no access")
+			}
+			a, b := net.Pipe()
+			go func() { fmt.Fprintf(b, "%s %s", host, d.Env); b.Close() }()
+			return a, nil
+		}
+		a := agent("h1", "p1", &fakeRunner{}, n.dial("h1"))
+		a.Tunnel = true
+		go a.Run(ctx)
+		// More at once than calls are allowed.
+		var open []net.Conn
+		for range 100 {
+			c, err := a.DialShared(ctx, protocol.DialShared{Env: "k3f9q2", Name: "postgres"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			open = append(open, c)
+		}
+		for _, c := range open {
+			if b, _ := io.ReadAll(c); string(b) != "h1 k3f9q2" {
+				t.Errorf("the stream carried %q", b)
+			}
+			c.Close()
+		}
+		if _, err := a.DialShared(ctx, protocol.DialShared{Env: "k3f9q2", Name: "mongodb"}); !core.IsReason(err, core.ReasonForbidden) {
+			t.Errorf("a refused server: %v", err)
+		}
+		n.pool.Disconnect("h1")
+		n.cut(true)
+		short, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		if _, err := a.DialShared(short, protocol.DialShared{Name: "postgres"}); err == nil {
+			t.Error("a disconnected host reached a shared server")
+		}
+	})
+}
+
 func TestHostMustMatchItsToken(t *testing.T) {
 	bubble(t, func(t *testing.T, ctx context.Context, n *network, ev *events) {
 		a, b := net.Pipe()

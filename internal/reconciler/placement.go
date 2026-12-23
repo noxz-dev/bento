@@ -308,7 +308,7 @@ func (m *Manager) makeRoom(ctx context.Context, self core.Environment, d demand)
 			if e.Goal != core.GoalRunning || !m.idle(*e) {
 				return nil, nil, core.ErrNoChange
 			}
-			e.Goal, e.Problem = core.GoalStopped, nil
+			e.Goal, e.Asleep, e.Problem = core.GoalStopped, true, nil
 			return nil, []core.Event{{Type: "action", Actor: actor, Message: "Stopped because it is idle and " + self.Name + " needs the memory"}}, nil
 		})
 		if err != nil {

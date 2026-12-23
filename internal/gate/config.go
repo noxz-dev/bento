@@ -11,13 +11,16 @@ const (
 	ProxyPort   = 3128
 )
 
-// Config is what one environment may reach. It holds no secret.
+// Config is what one environment may reach.
 type Config struct {
 	Env      string    `json:"env"`
 	Ingress  []Target  `json:"ingress"`  // services and ports a runner stream may reach
 	Forwards []Forward `json:"forwards"` // TCP by listen port
 	Shared   []Shared  `json:"shared"`   // HTTP by Host header
 	Egress   []Allow   `json:"egress"`   // HTTP proxy allowlist
+	// TunnelKey is set on a host without the shared servers: the runner that knows
+	// it may offer connections to them. It is the only secret here.
+	TunnelKey string `json:"tunnel_key,omitempty"`
 }
 
 type Target struct {
@@ -25,12 +28,14 @@ type Target struct {
 	Port    int    `json:"port"`
 }
 
-// Forward listens on Port and connects to Upstream (host:port).
+// Forward listens on Port and connects to Upstream (host:port), or through the
+// runner to what the control service knows as Name and Port.
 type Forward struct {
 	Name     string `json:"name"`
 	Port     int    `json:"port"`
 	Upstream string `json:"upstream"`
 	Private  bool   `json:"private"` // Upstream may be a private address
+	Tunnel   bool   `json:"tunnel,omitempty"`
 }
 
 // Shared is an HTTP service outside the environment, known inside as Name.
@@ -38,6 +43,7 @@ type Shared struct {
 	Name     string `json:"name"`
 	Port     int    `json:"port"`
 	Upstream string `json:"upstream"` // URL
+	Tunnel   bool   `json:"tunnel,omitempty"`
 	// Refuse are paths that only the control service may call, each with everything
 	// below it. They begin with / and are written as the caller inside sends them,
 	// without the path of Upstream.

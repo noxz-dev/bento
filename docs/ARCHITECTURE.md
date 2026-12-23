@@ -180,7 +180,7 @@ The platform project has two networks.
 
 ## Gate
 
-`gate.Config` is JSON in the environment variable `BENTO_GATE_CONFIG`. It is not secret.
+`gate.Config` is JSON in the environment variable `BENTO_GATE_CONFIG`. It is not secret, except for `tunnel_key`.
 
 ```go
 type Config struct {
@@ -199,6 +199,7 @@ type Allow struct { Host string; Port int; Private bool }
 - Ingress listens on 19000. A stream starts with one line `CONNECT <service> <port>\n`, the gate answers `OK\n` or `ERR <message>\n`, then bytes are copied both ways with half-close.
 - The HTTP proxy listens on 3128: `CONNECT` and absolute-form requests. A refused call is logged to stdout as one JSON line `{"bento":"refused","host":"...","port":443}`; the runner's log capture makes them visible and the control service counts them.
 - Two TCP forwards may not share a port in one environment; the renderer reports `catalog_invalid`. Shared HTTP services may share a port.
+- On a host without the shared servers, which is any runner that did not join with `--platform`, the gate has no way to them and the runner lends its own. The runner keeps four connections parked at the ingress port of each gate: `TUNNEL <key>\n`, answered with `OK\n`. When a service connects to a shared server, the gate takes one and writes `DIAL <name> <port>\n`; the runner opens `dial_shared` to the control service, answers `OK\n` or `ERR <message>\n`, and parks another. The key is a generated secret of the environment, because its services reach the same port. The renderer sets this up when `shared.address` is the default; an address of its own there, and external servers, are reached directly.
 - Outbound names are resolved by the gate; it dials the address it checked, so a second lookup cannot change it. Loopback, link-local, private, CGNAT and unique-local addresses are refused unless allowed.
 
 ## Runner protocol
@@ -207,6 +208,7 @@ type Allow struct { Host string; Port int; Private bool }
 - Every call is one yamux stream: a 4-byte big-endian length and a JSON frame `{"method": "...", "body": {...}}`, then a reply frame `{"body": {...}}` or `{"error": {core.Error}}`. `open_stream` answers and then turns into a raw byte pipe. Large replies stay within 8 MiB.
 - Control to runner on the control connection: `apply`, `run_job`, `stop`, `remove`, `projects`. On the data connection: `logs`, `open_stream`.
 - Runner to control on the control connection: `hello`, `heartbeat` (every 10 s), `state` (on change, at most once a second, and every 30 s). On the data connection: `log_chunk`.
+- A runner without the shared servers keeps a third connection with `kind=tunnel`. On it the runner opens `dial_shared` streams with an environment, a name and a port. The control service connects only when that environment is placed on that host, its present or started revision uses that managed server or shared service, and the port is one of its ports. The address comes from the config, never from the runner. Raw streams have a limit of their own, 4096 for each connection.
 - If the control connection drops during `apply` or `run_job`, the runner finishes the work. The repeated call finds it done. Job results are kept on disk for 24 hours by run ID.
 - `bento runner join <server>` exchanges a one-time token at `POST /runner/v1/join` for a host token. The answer also has what the host shares with the server: its name, its role, `prefix`, `network_pool`, `sandbox_runtime` and the registry with a login. The flags of `runner join` replace single values.
 - The registry login is the one under `registry.runners` in the server's config, else the server's own. It is sent only over TLS, or when the request comes from the same machine and asks for a loopback name. Otherwise the join is refused before the token is spent, unless the host brings its own login with `--registry-token-file`. The runner keeps it in `registry-token` in its data directory, readable by its user only. A new login reaches a host when it joins again.
@@ -250,6 +252,8 @@ Outside the base path: `/healthz`, `/readyz`, `/metrics`, `/mcp`, `/auth/*`, `/r
 ## Edge proxy
 
 - Environments are sibling sites under one domain, so `SameSite` does not keep the page of one from sending requests to another with the visitor's cookies. A request that can change something, or that opens a WebSocket, needs an `Origin` of the same environment. Without `Origin`, `Sec-Fetch-Site` must be missing, `same-origin` or `none`. A bearer token replaces the check, because a page cannot send one to another site unasked. An environment therefore cannot accept a form or a WebSocket from a page of another site.
+- An environment that Bento stopped because nobody used it is `Asleep`. The next visit starts it: a top-level navigation, no prefetch, frame, script or program, by somebody signed in to Bento who may start it. Others are sent through the sign-in once a minute at most. One that a person stopped keeps the button.
+- While an environment starts from nothing, visitors get a page with a box that has one compartment per service. It asks `/.bento/status` every 1.5 seconds and loads the address again when the environment is ready. Names of services are for signed-in people only. Its script is allowed by its hash. Programs reach the services as soon as they answer.
 - The start button of a stopped environment accepts only a session or token of Bento itself. Every environment sees what its visitors send to the shared authentication service, and could use that on another environment.
 - Only WebSockets become tunnels. The proxy drops every other `Upgrade` header, and a service that answers 101 anyway gives a 502.
 
@@ -342,7 +346,7 @@ Order of a run with goal `running`: resolve, place, provision, render, start gat
 
 ## Deviations from the design
 
-- Bento's managed shared servers speak plain TCP. External servers support TLS with a CA file. A second runner on another machine needs external servers with TLS, or a private network, until managed TLS exists.
+- Bento's managed shared servers speak plain TCP. External servers support TLS with a CA file. On another machine they are reached through the tunnel of the runner, which runs inside its TLS connection.
 - The runner assigns project subnets itself, so the installer does not have to enlarge Docker's address pools.
 - Health checks run from the runner through the gate, so images need no HTTP client.
 - Config values and secrets travel with the apply message instead of a separate message.

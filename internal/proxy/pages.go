@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"cmp"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -58,6 +60,9 @@ func (p *Proxy) status(w http.ResponseWriter, r *http.Request, s site) {
 		err = core.Errorf(core.ReasonConflict, "environment %q is stopped; start it with bento start %s", env.Name, env.Name)
 		page.Badge, page.Title, page.Lead = "stopped", env.Name+" is stopped", "Its data is kept. Start it to continue where you left off."
 		page.Text = "Owners and members can start it here or with bento start " + env.Name + "."
+		if env.Asleep {
+			page.Badge, page.Title, page.Lead = "asleep", env.Name+" is asleep", "Nobody used it for a while, so Bento stopped it. Its data is kept."
+		}
 		to := auth.LocalPath(r.URL.RequestURI())
 		if mayStart {
 			page.Form = &auth.Form{Action: startPath, Button: "Start environment", Fields: map[string]string{"to": to}}
@@ -84,9 +89,112 @@ func (p *Proxy) status(w http.ResponseWriter, r *http.Request, s site) {
 		if env.QueuedAt != nil {
 			page.Title, page.Lead = env.Name+" is waiting for memory", "It starts as soon as another environment stops or is removed."
 		}
+		if s.starting() {
+			page.Badge, page.Progress = "", p.box(s, known) // the box shows the state as it changes
+		}
 	}
 	p.count(env.Name, code)
 	p.answer(w, r, code, err, page)
+}
+
+// wake starts an environment that sleeps because nobody used it, for a visitor
+// who may start it.
+func (p *Proxy) wake(w http.ResponseWriter, r *http.Request, s site) {
+	id, ok, err := p.Auth.AuthenticateBento(r)
+	if err != nil {
+		p.refuse(w, r, err)
+		return
+	}
+	if !ok {
+		// Whoever is signed in to the dashboard comes back at once.
+		if p.sites.MayAsk(w, r) {
+			p.Auth.Challenge(w, r, p.sites.URL(r, auth.Hostname(r), r.URL.RequestURI()))
+			return
+		}
+		p.status(w, r, s)
+		return
+	}
+	name := s.env.Name
+	if _, err := p.Start(r.Context(), id, name, false); err != nil {
+		p.notStarted(w, r, name, auth.Link{Text: "Try again", URL: auth.LocalPath(r.URL.RequestURI()), Main: true}, err)
+		return
+	}
+	p.Log.InfoContext(r.Context(), "a visit started an environment", "env", name, "by", id.String())
+	if s, err = p.table.fresh(r.Context(), name); err != nil {
+		p.refuse(w, r, err)
+		return
+	}
+	p.status(w, r, s)
+}
+
+func (p *Proxy) notStarted(w http.ResponseWriter, r *http.Request, name string, back auth.Link, err error) {
+	body := wire.Of(err)
+	p.answer(w, r, body.Reason.Info().HTTP, err, auth.Page{Title: name + " was not started", Lead: body.Message, Text: body.Hint,
+		Links: []auth.Link{back, {Text: "Open in the dashboard", URL: p.dashboard(r, name, "")}}})
+}
+
+// box is how far a starting environment is.
+func (p *Proxy) box(s site, named bool) *auth.Progress {
+	out := &auth.Progress{Over: !s.starting(), Parts: []auth.Part{}}
+	health := map[string]string{}
+	if s.forwards() { // before that, a report is about the containers of last time
+		seen, _ := p.Pool.Observed(s.env.Host, s.env.ID)
+		for _, c := range seen.Containers {
+			health[c.Service] = "starting"
+			if c.State == "running" && c.Health == "healthy" {
+				health[c.Service] = "ready"
+			}
+		}
+	}
+	ready := 0
+	for _, name := range s.parts {
+		part := auth.Part{Name: name, State: cmp.Or(health[name], "waiting")}
+		if out.Over && s.env.State.Settled() && s.env.State != core.StateFailed {
+			part.State = "ready"
+		}
+		if part.State == "ready" {
+			ready++
+		}
+		if !named {
+			part.Name = ""
+		}
+		out.Parts = append(out.Parts, part)
+	}
+	switch state := s.env.State; {
+	case out.Over && s.env.State.Settled() && state != core.StateFailed:
+		out.Step = "Ready. Opening it."
+	case out.Over:
+		out.Step = "One moment."
+	case s.env.QueuedAt != nil:
+		out.Step = "Waiting for free memory."
+	case state == core.StateProvisioning:
+		out.Step = "Preparing the databases."
+	case state == core.StateMigrating:
+		out.Step = "Updating the databases."
+	case state == core.StateStarting && ready == len(out.Parts):
+		out.Step = "All services are ready. Running the last checks."
+	case state == core.StateStarting:
+		out.Step = fmt.Sprintf("Starting the services. %d of %d are ready.", ready, len(out.Parts))
+	default:
+		out.Step = "Getting everything ready."
+	}
+	return out
+}
+
+// progress answers the script of the page that people wait on. It is no use of
+// the environment.
+func (p *Proxy) progress(w http.ResponseWriter, r *http.Request, s site, rt route) {
+	_, known, err := p.Auth.Authenticate(r)
+	if err != nil {
+		p.refuse(w, r, err)
+		return
+	}
+	if !known && rt.auth != core.AuthSelf {
+		p.refuse(w, r, core.Errorf(core.ReasonUnauthorized, "sign in to Bento to see this environment"))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	wire.WriteJSON(w, http.StatusOK, p.box(s, known))
 }
 
 // silent is the page of a running environment whose component does not answer.
@@ -142,9 +250,7 @@ func (p *Proxy) start(w http.ResponseWriter, r *http.Request, name string) {
 		http.Redirect(w, r, to, http.StatusSeeOther)
 	default:
 		if _, err := p.Start(r.Context(), id, name, false); err != nil {
-			body := wire.Of(err)
-			p.answer(w, r, body.Reason.Info().HTTP, err, auth.Page{Title: name + " was not started", Lead: body.Message, Text: body.Hint,
-				Links: []auth.Link{{Text: "Back", URL: to}, {Text: "Open in the dashboard", URL: p.dashboard(r, name, "")}}})
+			p.notStarted(w, r, name, auth.Link{Text: "Back", URL: to}, err)
 			return
 		}
 		http.Redirect(w, r, to, http.StatusSeeOther)

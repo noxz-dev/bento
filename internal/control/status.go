@@ -46,7 +46,7 @@ func (s *Service) summary(ctx context.Context, e core.Environment, actor core.Id
 	sum := core.Summary{
 		ID: e.ID, Name: e.Name, State: e.State, Role: e.RoleOf(actor), Host: e.Host, Reserved: e.Reserved, Revision: e.Revision,
 		Branches: map[string]string{}, URLs: map[string]string{}, Problem: e.Problem, Behind: e.Behind, OldCatalog: s.oldCatalog(rev),
-		CreatedAt: e.CreatedAt, ExpiresAt: e.ExpiresAt, LastUsed: e.LastUsed,
+		CreatedAt: e.CreatedAt, ExpiresAt: e.ExpiresAt, LastUsed: e.LastUsed, Asleep: e.Asleep && e.Goal == core.GoalStopped,
 	}
 	if len(e.Owners) > 0 {
 		sum.Owner = e.Owners[0]

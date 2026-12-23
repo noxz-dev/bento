@@ -3,7 +3,6 @@ package render
 import (
 	"maps"
 	"net"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,13 +35,7 @@ func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Dige
 	}
 	p := newProject(cfg, "", core.PlatformProject)
 	p.networks = m{core.PlatformProject: m{}}
-	bind := cfg.Shared.Bind
-	if bind == "" {
-		bind = "172.17.0.1"
-		if runtime.GOOS == "darwin" {
-			bind = "127.0.0.1"
-		}
-	}
+	bind := cfg.Shared.BindAddress()
 	taken := map[int]string{}
 	publish := func(name string, ports []int) ([]string, error) {
 		var out []string

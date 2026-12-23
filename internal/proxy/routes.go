@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -22,6 +23,14 @@ type route struct {
 type site struct {
 	env    core.Environment
 	routes map[string]route
+	parts  []string // the services, sorted
+	// cold: it has containers again but was not ready since it had none.
+	cold bool
+}
+
+// starting reports whether people should wait instead of seeing half an application.
+func (s site) starting() bool {
+	return s.env.Goal == core.GoalRunning && s.env.State != core.StateFailed && (s.cold || !s.forwards())
 }
 
 // forwards reports whether containers should be there to answer. They also are
@@ -94,13 +103,17 @@ func (t *table) put(ctx context.Context, env core.Environment) (site, error) {
 	t.mu.RUnlock()
 	s := site{env: env}
 	if ok && old.env.ID == env.ID && old.revision() == number { // revisions never change
-		s.routes = old.routes
+		s.routes, s.parts = old.routes, old.parts
 	} else {
 		rev, err := t.store.Revision(ctx, env.ID, number)
 		if err != nil {
 			return site{}, err
 		}
-		s.routes = routesOf(rev)
+		s.routes, s.parts = routesOf(rev), partsOf(rev)
+	}
+	if s.forwards() && !env.State.Settled() {
+		same := ok && old.env.ID == env.ID
+		s.cold = env.Applied.Revision == 0 || same && (old.cold || !old.forwards())
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -155,6 +168,17 @@ func (t *table) all(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func partsOf(rev core.Revision) []string {
+	var out []string
+	for name, d := range rev.Descriptors {
+		if d.Kind != core.KindJob && (d.Scope != core.ScopeShared || rev.Dependencies[name] == core.ModeDedicated) {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func routesOf(rev core.Revision) map[string]route {

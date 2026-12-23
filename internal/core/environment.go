@@ -250,10 +250,13 @@ type Environment struct {
 	CreatedAt time.Time  `json:"created_at"`
 	UpdatedAt time.Time  `json:"updated_at"`
 	// ExpiresAt is the lifetime set through the API; nil means pull requests alone keep it alive.
-	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
-	OrphanedAt  *time.Time `json:"orphaned_at,omitempty"` // last reason to exist ended; grace period runs
-	WarnedAt    *time.Time `json:"warned_at,omitempty"`
-	StoppedAt   *time.Time `json:"stopped_at,omitempty"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	OrphanedAt *time.Time `json:"orphaned_at,omitempty"` // last reason to exist ended; grace period runs
+	WarnedAt   *time.Time `json:"warned_at,omitempty"`
+	StoppedAt  *time.Time `json:"stopped_at,omitempty"`
+	// Asleep: nobody stopped it, Bento did because nobody used it. The next visit
+	// starts it. It means nothing while Goal is running.
+	Asleep      bool       `json:"asleep,omitempty"`
 	DestroyedAt *time.Time `json:"destroyed_at,omitempty"`
 	LastUsed    time.Time  `json:"last_used"`
 	// RedeployNonce changes when a caller asks for containers to be recreated on the same revision.

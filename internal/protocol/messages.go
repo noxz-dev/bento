@@ -25,6 +25,8 @@ const (
 	MethodHeartbeat = "heartbeat"
 	MethodState     = "state"
 	MethodLogChunk  = "log_chunk" // data connection
+	// MethodDialShared opens a raw stream to a shared server, on the tunnel connection.
+	MethodDialShared = "dial_shared"
 )
 
 type Hello struct {
@@ -53,6 +55,15 @@ type OpenStream struct {
 	Env     core.EnvID `json:"env"`
 	Service string     `json:"service"`
 	Port    int        `json:"port"`
+}
+
+// DialShared asks for a server or service that all environments share, on behalf
+// of one environment of this host. Name and Port are the ones it has inside. The
+// control service decides whether the environment may reach it, and where it is.
+type DialShared struct {
+	Env  core.EnvID `json:"env"`
+	Name string     `json:"name"`
+	Port int        `json:"port"`
 }
 
 // LogChunk is delivered at least once. From is how many lines of the instance

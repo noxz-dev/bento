@@ -197,6 +197,7 @@ type Summary struct {
 	CreatedAt  time.Time  `json:"created_at"`
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 	LastUsed   time.Time  `json:"last_used"`
+	Asleep     bool       `json:"asleep,omitempty"` // stopped because nobody used it; a visit starts it
 }
 
 type ComponentStatus struct {

@@ -55,7 +55,7 @@ type Deps struct {
 	Auth   Authenticator
 	// Control serves the control hostname; api.New builds it.
 	Control http.Handler
-	// Start is Operations.Start, for the button on the page of a stopped environment.
+	// Start is Operations.Start, for visits to a stopped environment.
 	Start   func(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error)
 	Metrics prometheus.Registerer // nil for none
 	Log     *slog.Logger
@@ -196,7 +196,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) environment(w http.ResponseWriter, r *http.Request, expose, name string) {
 	s, ok := p.table.cached(name)
 	rt, routed := s.routes[expose]
-	if !ok || !routed || !s.forwards() {
+	if !ok || !routed || s.cold || !s.forwards() {
 		var err error
 		if s, err = p.table.fresh(r.Context(), name); err != nil && !core.IsReason(err, core.ReasonNotFound) {
 			p.Log.ErrorContext(r.Context(), "route not read", "env", name, "error", err)
@@ -215,6 +215,10 @@ func (p *Proxy) environment(w http.ResponseWriter, r *http.Request, expose, name
 			p.start(w, r, name)
 			return
 		}
+		if path == auth.ProgressPath {
+			p.progress(w, r, s, rt)
+			return
+		}
 		p.Auth.Routes().ServeHTTP(w, r)
 		return
 	}
@@ -227,7 +231,11 @@ func (p *Proxy) environment(w http.ResponseWriter, r *http.Request, expose, name
 			return
 		}
 	}
-	if !s.forwards() {
+	if s.env.Goal == core.GoalStopped && s.env.Asleep && isVisit(r) {
+		p.wake(w, r, s)
+		return
+	}
+	if !s.forwards() || s.cold && isNavigation(r) {
 		p.status(w, r, s)
 		return
 	}
@@ -364,6 +372,13 @@ func (p *Proxy) refuse(w http.ResponseWriter, r *http.Request, err error) {
 func isNavigation(r *http.Request) bool {
 	mode := r.Header.Get("Sec-Fetch-Mode")
 	return wantsHTML(r) && r.Method == http.MethodGet && r.Header.Get("Upgrade") == "" && (mode == "" || mode == "navigate")
+}
+
+// isVisit: somebody opens an address. A frame, or a browser that loads a page in
+// case it is wanted, is none.
+func isVisit(r *http.Request) bool {
+	dest := r.Header.Get("Sec-Fetch-Dest")
+	return isNavigation(r) && (dest == "" || dest == "document") && r.Header.Get("Sec-Purpose") == "" && r.Header.Get("Purpose") == ""
 }
 
 func wantsHTML(r *http.Request) bool { return strings.Contains(r.Header.Get("Accept"), "text/html") }

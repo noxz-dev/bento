@@ -180,6 +180,9 @@ func (r *runner) refresh(ctx context.Context) error {
 			r.capture.End(id, time.Time{})
 		}
 	}
+	if r.tunnels != nil {
+		r.tunnels.sync(r.ctx, r.wg, list)
+	}
 	o.mu.Lock()
 	o.containers = list
 	for id := range o.health {

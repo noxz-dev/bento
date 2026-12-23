@@ -349,6 +349,30 @@ func TestGateConfig(t *testing.T) {
 	}
 }
 
+// On another host than the shared servers the gate goes through the runner.
+func TestGateOnAnotherHost(t *testing.T) {
+	in := input(t)
+	here, _ := mustRender(t, in)
+	in.TunnelKey = func() (string, error) { return "tunnelsecret", nil }
+	there, _ := mustRender(t, in)
+	for _, f := range there.Gate.Forwards {
+		if managed := f.Name != "smtp.example.com"; f.Tunnel != managed {
+			t.Errorf("%s: tunnel %v", f.Name, f.Tunnel)
+		}
+	}
+	value := there.Values["gate"][gate.ConfigEnv]
+	if !there.Gate.Shared[0].Tunnel || there.Gate.TunnelKey == "" || !value.Sensitive || !slices.Equal(value.Pieces, []string{there.Gate.TunnelKey}) {
+		t.Errorf("gate %+v, sensitive %v", there.Gate, value.Sensitive)
+	}
+	if here.ValueHash["gate"] != there.ValueHash["gate"] {
+		t.Error("the place of an environment looks like a change of its gate")
+	}
+	in.Config.Shared.Address = "10.0.0.5"
+	if direct, _ := mustRender(t, in); direct.Gate.TunnelKey != "" || direct.Gate.Forwards[0].Tunnel || direct.Values["gate"][gate.ConfigEnv].Sensitive {
+		t.Errorf("servers with an address of their own: %+v", direct.Gate)
+	}
+}
+
 func TestDedicatedMode(t *testing.T) {
 	in := input(t)
 	in.Revision.Dependencies = map[string]core.Mode{"postgres": core.ModeDedicated, "auth": core.ModeDedicated}

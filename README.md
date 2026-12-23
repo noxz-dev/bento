@@ -64,7 +64,9 @@ bento runner join https://bento.example.com # on the new host; asks for the toke
 sudo bento install --role runner            # on Linux; elsewhere run bento runner
 ```
 
-The host gets its settings and a registry login from the server. Set `registry.runners` in `bento.yaml` to a read-only login, or the hosts get the server's own.
+The host gets its settings and a registry login from the server. Set `registry.runners` in `bento.yaml` to a read-only login, or the hosts get the server's own. The registry needs an address that the new host reaches, and the images have to fit its processor.
+
+Environments there use the databases of the server through the host's connection to Bento. No database port has to be open on the network.
 
 ## Keep it running
 

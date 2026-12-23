@@ -666,7 +666,7 @@ Stopping an idle environment stops its containers and releases its memory reserv
 
 - What counts as idle. No request through the edge proxy, no deployment, no job and no change through the API within the idle time. An open browser tab that only holds a connection, and reading the status, do not count as use.
 
-- What starts it again. A button on the page that a stopped environment shows, the start operation, or a push to a member branch. The nightly refresh does not.
+- What starts it again. Opening its address, the start operation, or a push to a member branch. The visitor sees which services are up until it opens. An environment that a person stopped shows a button instead. The nightly refresh does not.
 
 - Forgotten environments. One that stays stopped for 14 days is destroyed after a warning, even if its pull request is still open. /bento up brings it back with fresh data.
 
@@ -685,6 +685,7 @@ Control to runner | Fetch logs | Environment, component, time window or line cou
 Runner to control | State report | Per container: state, health, exit code, restart count, memory use, and the gate's loopback port | 
 Control to runner | Deliver values | Config and secret values for one container start, held in memory only | 
 Control to runner | Open stream | Environment and service. Carries one proxied connection to that environment's gate | 
+Runner to control | Dial shared server | Only from a host without the shared servers. Carries one connection of an environment to a server that it uses | 
 
 - Host token. A runner joins with a one-time token and receives a token of its own. It renews that token every day, and the one before stops working as soon as the new one is used. A runner that was away for 90 days has to join again, and the System page warns three weeks earlier. The connection is always encrypted with TLS, so no VPN is needed between a runner and the control service.
 
@@ -842,7 +843,7 @@ Internal addresses are identical in every environment because each environment h
 
 - Routes. The routing driver writes one route per exposed service to the edge proxy: hostname to runner, environment and service. The proxy opens a stream through the runner's connection, and the gate forwards it to the service.
 
-- Stopped environments. Routes of a stopped environment return a page that names the environment and how to start it.
+- Stopped environments. Opening the address of one that was stopped for being idle starts it and shows the progress. Otherwise the page names the environment and how to start it.
 
 ### Requirements on services
 

@@ -162,6 +162,7 @@ type runner struct {
 	jobs     jobs
 	observer *observer
 	alert    *alert
+	tunnels  *tunnels // nil on the host of the shared servers
 }
 
 // Run serves one Docker host until ctx ends.
@@ -208,10 +209,13 @@ func Run(ctx context.Context, opts Options) error {
 				if err == nil {
 					opts.Connected()
 				}
-			} else if err == nil {
+			} else if kind == protocol.KindData && err == nil {
 				r.capture.wake()
 			}
 		},
+	}
+	if !opts.Platform {
+		agent.Tunnel, r.tunnels = true, &tunnels{dial: agent.DialShared, gates: map[string]context.CancelFunc{}}
 	}
 	r.capture = &capture{
 		docker: opts.Docker, dir: filepath.Join(opts.DataDir, "logs"), host: opts.HostID,

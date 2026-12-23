@@ -43,6 +43,11 @@ func (c Credentials) Admin(ctx context.Context, env core.EnvID, dependency strin
 	return c.Secrets.Generated(ctx, fixedScope(env), "admin/"+dependency)
 }
 
+// Tunnel is what the runner shows the gate of an environment, see gate.Park.
+func (c Credentials) Tunnel(ctx context.Context, env core.EnvID) (string, error) {
+	return c.Secrets.Generated(ctx, fixedScope(env), "tunnel")
+}
+
 // PlatformAdmin is the administrator of a managed shared server.
 func (c Credentials) PlatformAdmin(ctx context.Context, dependency string) (string, error) {
 	return c.Secrets.Generated(ctx, core.PlatformProject, "admin/"+dependency)

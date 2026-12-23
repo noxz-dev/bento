@@ -51,6 +51,7 @@ type gate struct {
 	listen func(network, addr string) (net.Listener, error)
 	dialer dialer
 	inside func(netip.Addr) bool
+	tunnel *tunnel
 
 	outMu sync.Mutex
 	out   io.Writer
@@ -62,6 +63,7 @@ type service struct {
 }
 
 func (g *gate) services() ([]service, error) {
+	g.tunnel = newTunnel(g.cfg.TunnelKey)
 	list := []service{
 		{IngressPort, g.accept(g.ingress)},
 		{ProxyPort, g.http(http.HandlerFunc(g.proxy))},
@@ -73,7 +75,7 @@ func (g *gate) services() ([]service, error) {
 			return nil, fmt.Errorf("forward %s: upstream %q is not host:port", f.Name, f.Upstream)
 		}
 		list = append(list, service{f.Port, g.accept(func(ctx context.Context, c net.Conn) {
-			up, err := g.dialer.connect(ctx, host, int(port), outside(f.Private))
+			up, err := g.forward(ctx, f, host, int(port))
 			if err != nil {
 				g.failed(host, int(port), err)
 				return
@@ -90,7 +92,7 @@ func (g *gate) services() ([]service, error) {
 		if byPort[s.Port] == nil {
 			byPort[s.Port] = map[string]http.Handler{}
 		}
-		if byPort[s.Port][normalHost(s.Name)], err = refuse(s.Refuse, g.shared(u)); err != nil {
+		if byPort[s.Port][normalHost(s.Name)], err = refuse(s.Refuse, g.shared(s, u)); err != nil {
 			return nil, fmt.Errorf("shared service %s: %w", s.Name, err)
 		}
 	}
@@ -105,6 +107,13 @@ func (g *gate) services() ([]service, error) {
 		seen[s.port] = true
 	}
 	return list, nil
+}
+
+func (g *gate) forward(ctx context.Context, f Forward, host string, port int) (net.Conn, error) {
+	if f.Tunnel {
+		return g.tunnel.dial(ctx, f.Name, f.Port)
+	}
+	return g.dialer.connect(ctx, host, port, outside(f.Private))
 }
 
 func (g *gate) run(ctx context.Context) error {
@@ -181,7 +190,8 @@ func (g *gate) http(h http.Handler) func(context.Context, net.Listener) error {
 	}
 }
 
-// ingress answers one stream of the runner: "CONNECT <service> <port>".
+// ingress answers one stream of the runner: "CONNECT <service> <port>", or
+// "TUNNEL <key>".
 func (g *gate) ingress(ctx context.Context, c net.Conn) {
 	c.SetReadDeadline(time.Now().Add(dialTimeout))
 	r := bufio.NewReaderSize(c, 1024)
@@ -190,9 +200,14 @@ func (g *gate) ingress(ctx context.Context, c net.Conn) {
 		return
 	}
 	c.SetReadDeadline(time.Time{})
-	up, err := g.target(ctx, strings.Fields(string(line)))
+	f := strings.Fields(string(line))
+	if len(f) == 2 && f[0] == "TUNNEL" {
+		g.tunnel.park(ctx, c, f[1])
+		return
+	}
+	up, err := g.target(ctx, f)
 	if err != nil {
-		fmt.Fprintf(c, "ERR %s\n", strings.ReplaceAll(err.Error(), "\n", " "))
+		fmt.Fprintf(c, "ERR %s\n", oneLine(err))
 		return
 	}
 	if _, err := io.WriteString(c, "OK\n"); err != nil {
@@ -208,25 +223,36 @@ func Connect(c net.Conn, service string, port int) error {
 	if _, err := fmt.Fprintf(c, "CONNECT %s %d\n", service, port); err != nil {
 		return err
 	}
-	// Byte by byte: what follows the line belongs to the service.
-	var line []byte
-	for b := make([]byte, 1); ; {
-		if _, err := io.ReadFull(c, b); err != nil {
-			return fmt.Errorf("gate did not answer: %w", err)
-		}
-		if b[0] == '\n' {
-			break
-		}
-		if line = append(line, b[0]); len(line) > 1024 {
-			return errors.New("gate sent an endless line")
-		}
+	return answer(c)
+}
+
+func answer(c net.Conn) error {
+	line, err := readLine(c)
+	if err != nil {
+		return err
 	}
-	if msg, failed := strings.CutPrefix(string(line), "ERR "); failed {
+	if msg, failed := strings.CutPrefix(line, "ERR "); failed {
 		return &ConnectError{msg}
-	} else if string(line) != "OK" {
+	} else if line != "OK" {
 		return fmt.Errorf("gate sent %q", line)
 	}
 	return nil
+}
+
+// readLine reads byte by byte: what follows the line belongs to the service.
+func readLine(c net.Conn) (string, error) {
+	var line []byte
+	for b := make([]byte, 1); ; {
+		if _, err := io.ReadFull(c, b); err != nil {
+			return "", fmt.Errorf("gate did not answer: %w", err)
+		}
+		if b[0] == '\n' {
+			return string(line), nil
+		}
+		if line = append(line, b[0]); len(line) > 1024 {
+			return "", errors.New("gate sent an endless line")
+		}
+	}
 }
 
 // ConnectError is the gate's own refusal, as opposed to a broken connection to it.
@@ -352,10 +378,14 @@ func splitTarget(target string, defaultPort int) (string, int, error) {
 
 const envHeader = "X-Bento-Environment"
 
-func (g *gate) shared(upstream *url.URL) http.Handler {
+func (g *gate) shared(s Shared, upstream *url.URL) http.Handler {
+	dial := (&net.Dialer{Timeout: dialTimeout}).DialContext
+	if s.Tunnel {
+		dial = func(ctx context.Context, _, _ string) (net.Conn, error) { return g.tunnel.dial(ctx, s.Name, s.Port) }
+	}
 	return &httputil.ReverseProxy{
 		Transport: &http.Transport{
-			DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
+			DialContext:         dial,
 			MaxIdleConnsPerHost: 8, IdleConnTimeout: time.Minute, DisableCompression: true,
 		},
 		FlushInterval: -1,

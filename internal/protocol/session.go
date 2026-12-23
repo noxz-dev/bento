@@ -26,6 +26,8 @@ import (
 const (
 	KindControl = "control"
 	KindData    = "data"
+	// KindTunnel carries the database traffic of a host without the shared servers.
+	KindTunnel = "tunnel"
 )
 
 // MaxFrame bounds one JSON message.
@@ -38,6 +40,9 @@ const (
 	helloFrame     = 64 << 10
 	controlStreams = 32
 	runnerStreams  = 1 << 14
+	// Raw streams are counted apart, because they last. Control opens one for a
+	// runner only when the runner has said hello.
+	controlPipes = 1 << 12
 )
 
 type request struct {
@@ -54,18 +59,19 @@ type reply struct {
 type Session struct {
 	mux     *yamux.Session
 	request atomic.Uint32 // the largest request it accepts
-	streams chan struct{} // a slot for each stream it serves
+	streams chan struct{} // a slot for each call it serves
+	pipes   chan struct{} // a slot for each raw stream it serves
 }
 
 // Client wraps the control end of a connection, Server the runner end.
 func Client(conn net.Conn) *Session {
-	return newSession(conn, yamux.Client, helloFrame, controlStreams)
+	return newSession(conn, yamux.Client, helloFrame, controlStreams, controlPipes)
 }
 func Server(conn net.Conn) *Session {
-	return newSession(conn, yamux.Server, MaxFrame, runnerStreams)
+	return newSession(conn, yamux.Server, MaxFrame, runnerStreams, runnerStreams)
 }
 
-func newSession(conn net.Conn, wrap func(io.ReadWriteCloser, *yamux.Config) (*yamux.Session, error), request uint32, streams int) *Session {
+func newSession(conn net.Conn, wrap func(io.ReadWriteCloser, *yamux.Config) (*yamux.Session, error), request uint32, streams, pipes int) *Session {
 	cfg := yamux.DefaultConfig()
 	cfg.KeepAliveInterval = 10 * time.Second
 	cfg.ConnectionWriteTimeout = 20 * time.Second
@@ -78,7 +84,7 @@ func newSession(conn net.Conn, wrap func(io.ReadWriteCloser, *yamux.Config) (*ya
 	if err != nil {
 		panic(err) // only an invalid configuration, which is the constant one above
 	}
-	s := &Session{mux: mux, streams: make(chan struct{}, streams)}
+	s := &Session{mux: mux, streams: make(chan struct{}, streams), pipes: make(chan struct{}, pipes)}
 	s.request.Store(request)
 	return s
 }
@@ -257,13 +263,14 @@ func (s *Session) Serve(ctx context.Context, handlers map[string]Handler) error 
 			return net.ErrClosed
 		}
 		wg.Go(func() {
-			defer func() { <-s.streams }()
-			s.serveStream(ctx, &Conn{Stream: st}, handlers)
+			release := sync.OnceFunc(func() { <-s.streams })
+			defer release()
+			s.serveStream(ctx, &Conn{Stream: st}, handlers, release)
 		})
 	}
 }
 
-func (s *Session) serveStream(ctx context.Context, c *Conn, handlers map[string]Handler) {
+func (s *Session) serveStream(ctx context.Context, c *Conn, handlers map[string]Handler, release func()) {
 	defer c.CloseWrite()
 	c.SetReadDeadline(time.Now().Add(time.Minute))
 	var req request
@@ -283,6 +290,15 @@ func (s *Session) serveStream(ctx context.Context, c *Conn, handlers map[string]
 		}
 		stop := context.AfterFunc(ctx, func() { up.Close() })
 		defer stop()
+		select {
+		case s.pipes <- struct{}{}:
+			defer func() { <-s.pipes }()
+			release()
+		default:
+			up.Close()
+			writeReply(c, nil, core.Errorf(core.ReasonConflict, "this connection carries too many streams already"))
+			return
+		}
 		if writeReply(c, nil, nil) != nil {
 			up.Close()
 			return

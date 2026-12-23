@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -58,18 +57,7 @@ func address(cfg *config.Config, name string, d core.Descriptor) string {
 	if d.Shared.URL != "" {
 		return strings.TrimSuffix(d.Shared.URL, "/")
 	}
-	bind := cfg.Shared.Bind
-	if bind == "" {
-		bind = "172.17.0.1"
-		if runtime.GOOS == "darwin" {
-			bind = "127.0.0.1"
-		}
-	}
-	port := d.Shared.Port
-	if published := cfg.Shared.Ports[name][port]; published != 0 {
-		port = published
-	}
-	return "http://" + net.JoinHostPort(bind, strconv.Itoa(port))
+	return "http://" + net.JoinHostPort(cfg.Shared.BindAddress(), strconv.Itoa(cfg.Shared.Published(name, d.Shared.Port)))
 }
 
 // check asks everything shared once, all at the same time. After an apply it

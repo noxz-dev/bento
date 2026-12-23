@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"bento/internal/catalog"
+	"bento/internal/config"
 	"bento/internal/core"
 )
 
@@ -131,7 +132,7 @@ func (r *renderer) standIn() error {
 	c := container{
 		name: StandIn, image: r.cfg.Nginx, trusted: true, limit: core.Limit{Reserve: 16 << 20, Memory: 128 << 20, CPUs: 1}, pids: 256,
 		// The ports below 1024 need no right in the network of a container on Docker 20.10 or newer.
-		fields: m{"networks": networks, "ports": published(commonPorts[0]), "extra_hosts": []string{hostAlias + ":host-gateway"}},
+		fields: m{"networks": networks, "ports": published(commonPorts[0]), "extra_hosts": []string{config.HostAlias + ":host-gateway"}},
 		values: map[string]core.Value{},
 	}
 	if r.in.Local.CA != "" {
@@ -182,7 +183,7 @@ func (r *renderer) standInConf(ports []int, missing map[string]core.Descriptor, 
 		}
 		host := u.Host
 		if loopback(u.Hostname()) {
-			host = hostAlias
+			host = config.HostAlias
 			if u.Port() != "" {
 				host += ":" + u.Port()
 			}

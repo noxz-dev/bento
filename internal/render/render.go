@@ -33,7 +33,6 @@ const (
 
 	insideNetwork  = "inside"
 	outsideNetwork = "outside"
-	hostAlias      = "host.docker.internal"
 	sharedServices = "the shared services"
 
 	dependencyPIDs    = 4096 // ClickHouse alone starts several hundred threads
@@ -54,7 +53,11 @@ type Input struct {
 	AdminLogin      *core.Login                       // nil when a shared authentication service exists
 	DependencyAdmin map[string]string                 // dedicated dependency -> generated admin password
 	ExtraEgress     []config.AdminEgress
-	Local           *Local // nil on a server
+	// TunnelKey is set when the environment runs on another host than the managed
+	// shared servers. Its gate then reaches them through the runner, unless the
+	// config gives them an address of their own.
+	TunnelKey func() (string, error)
+	Local     *Local // nil on a server
 }
 
 type Output struct {
@@ -113,6 +116,9 @@ func Render(in Input) (Output, error) {
 	for service, values := range r.p.values {
 		out.ValueHash[service] = valueHash(values)
 	}
+	if r.gateHash != "" {
+		out.ValueHash[core.GateService] = r.gateHash
+	}
 	out.Reserve, out.Limit = r.size()
 	return out, nil
 }
@@ -125,6 +131,7 @@ type renderer struct {
 	shared       []string                   // shared services reached through the gate, sorted
 	p            *project
 	gateConfig   gate.Config
+	gateHash     string
 	notes        []string
 }
 
@@ -182,6 +189,7 @@ func (r *renderer) dependencyNames() []string { return slices.Sorted(maps.Keys(r
 
 func (r *renderer) gate() error {
 	g := gate.Config{Env: r.in.Env.Name, Ingress: []gate.Target{}, Forwards: []gate.Forward{}, Shared: []gate.Shared{}, Egress: []gate.Allow{}}
+	tunnel := r.in.TunnelKey != nil && r.cfg.Shared.Address == config.HostAlias
 	var aliases []string
 	listens := map[int]string{gate.IngressPort: "the gate itself", gate.ProxyPort: "the gate itself"}
 	forward := func(component string, f gate.Forward) error {
@@ -206,7 +214,7 @@ func (r *renderer) gate() error {
 			if dep.Server != nil {
 				host, hostPort = dep.Server.Host, port
 			}
-			f := gate.Forward{Name: name, Port: port, Upstream: net.JoinHostPort(host, strconv.Itoa(hostPort)), Private: true}
+			f := gate.Forward{Name: name, Port: port, Upstream: net.JoinHostPort(host, strconv.Itoa(hostPort)), Private: true, Tunnel: tunnel && dep.Server == nil}
 			if err := forward(name, f); err != nil {
 				return err
 			}
@@ -227,7 +235,7 @@ func (r *renderer) gate() error {
 			upstream = "http://" + net.JoinHostPort(r.cfg.Shared.Address, strconv.Itoa(publishedPort(r.cfg, name, port)))
 		}
 		aliases = append(aliases, name)
-		g.Shared = append(g.Shared, gate.Shared{Name: name, Port: port, Upstream: upstream, Refuse: controlOnly(s)})
+		g.Shared = append(g.Shared, gate.Shared{Name: name, Port: port, Upstream: upstream, Tunnel: tunnel && s.URL == "", Refuse: controlOnly(s)})
 	}
 	if err := r.egress(&g, forward); err != nil {
 		return err
@@ -254,12 +262,26 @@ func (r *renderer) gate() error {
 			return invalid(u, "the server's address may not be the bare name %q; write its full host name", u)
 		}
 	}
+	value := core.Value{}
+	if slices.ContainsFunc(g.Forwards, func(f gate.Forward) bool { return f.Tunnel }) || slices.ContainsFunc(g.Shared, func(s gate.Shared) bool { return s.Tunnel }) {
+		var err error
+		if g.TunnelKey, err = r.in.TunnelKey(); err != nil {
+			return err
+		}
+		value.Sensitive, value.Pieces = true, []string{g.TunnelKey}
+	}
 	r.gateConfig = g
-
 	raw, err := json.Marshal(g)
 	if err != nil {
 		return core.Wrap(core.ReasonInternal, err, "cannot write the gate config")
 	}
+	value.V = string(raw)
+	// A plan is made before the environment has a host, so its place may not look
+	// like a change of the gate.
+	if raw, err = json.Marshal(anywhere(g)); err != nil {
+		return core.Wrap(core.ReasonInternal, err, "cannot write the gate config")
+	}
+	r.gateHash = valueHash(map[string]core.Value{gate.ConfigEnv: {V: string(raw)}})
 	fields := m{
 		"ports": []string{"127.0.0.1::" + strconv.Itoa(gate.IngressPort)},
 		"networks": m{
@@ -270,15 +292,28 @@ func (r *renderer) gate() error {
 	if len(aliases) == 0 {
 		fields["networks"] = m{insideNetwork: m{}, outsideNetwork: m{}}
 	}
-	if r.cfg.Shared.Address == hostAlias {
-		fields["extra_hosts"] = []string{hostAlias + ":host-gateway"}
+	if r.cfg.Shared.Address == config.HostAlias {
+		fields["extra_hosts"] = []string{config.HostAlias + ":host-gateway"}
 	}
 	r.p.entries = append(r.p.entries, core.ProjectEntry{Service: core.GateService, Kind: core.KindService})
 	return r.p.add(container{
 		name: core.GateService, image: r.in.GateImage, trusted: true,
 		limit: r.cfg.Limit(core.GateService), pids: r.cfg.PIDs(core.GateService), fields: fields,
-		values: map[string]core.Value{gate.ConfigEnv: {V: string(raw)}},
+		values: map[string]core.Value{gate.ConfigEnv: value},
 	})
+}
+
+// anywhere is the config without what depends on the host.
+func anywhere(g gate.Config) gate.Config {
+	g.TunnelKey = ""
+	g.Forwards, g.Shared = slices.Clone(g.Forwards), slices.Clone(g.Shared)
+	for i := range g.Forwards {
+		g.Forwards[i].Tunnel = false
+	}
+	for i := range g.Shared {
+		g.Shared[i].Tunnel = false
+	}
+	return g
 }
 
 func upstreamHosts(g gate.Config) []string {
@@ -372,7 +407,7 @@ func sharedPort(s *core.SharedSpec) int { return cmp.Or(s.Port, 80) }
 
 // publishedPort is the host port of a managed shared server or service.
 func publishedPort(cfg *config.Config, name string, port int) int {
-	return cmp.Or(cfg.Shared.Ports[name][port], port)
+	return cfg.Shared.Published(name, port)
 }
 
 // ---- dedicated servers ------------------------------------------------------

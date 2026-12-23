@@ -318,7 +318,7 @@ func (h *Hygiene) stopMain(ctx context.Context, id core.EnvID) error {
 		if e.Goal != core.GoalRunning {
 			return nil, nil, core.ErrNoChange
 		}
-		e.Goal, e.Problem = core.GoalStopped, nil
+		e.Goal, e.Asleep, e.Problem = core.GoalStopped, false, nil
 		return nil, []core.Event{{Type: "action", Actor: actor, Message: "Stopped after the check of the baseline"}}, nil
 	})
 	h.Reconciler.Notify(id)

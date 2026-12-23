@@ -2,7 +2,9 @@ package e2e_test
 
 import (
 	"fmt"
+	"os/exec"
 	"slices"
+	"strings"
 	"testing"
 
 	"bento/internal/core"
@@ -28,6 +30,11 @@ func (s *stack) drainAndQueue(t *testing.T) {
 		return err
 	})
 	s.get(t, s.ready(t, name, nil), order) // its data did not move
+	// The first check was on one host and this is the other, so the databases
+	// answered through the tunnel and directly.
+	if raw := s.gateConfig(t, other, st.ID); strings.Contains(raw, "tunnel_key") != (other == secondHost) {
+		t.Errorf("the gate on %s has the wrong way to the shared servers", other)
+	}
 	s.alone(t, st)
 
 	at := s.push(t, "frontend", branch, map[string]string{".bento/" + hog + ".yaml": "kind: service\nimage: " + s.lab.Loaded().Registry.URL + `/frontend
@@ -59,4 +66,17 @@ health: { http: /healthz, port: 8080 }
 		t.Errorf("the queued environment went to %s", two.Host)
 	}
 	s.cli(t, "host", "drain", string(drained), "--undo")
+}
+
+func (s *stack) gateConfig(t *testing.T, host core.HostID, env core.EnvID) string {
+	t.Helper()
+	ids, err := exec.Command("docker", "ps", "-q", "--filter", "label=bento.host="+string(host), "--filter", "label=bento.env="+string(env), "--filter", "label=com.docker.compose.service="+core.GateService).Output()
+	if err != nil || len(strings.Fields(string(ids))) != 1 {
+		t.Fatalf("gates of %s on %s: %q, %v", env, host, ids, err)
+	}
+	raw, err := exec.Command("docker", "inspect", "--format", "{{json .Config.Env}}", strings.TrimSpace(string(ids))).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
