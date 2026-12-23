@@ -4,12 +4,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"bento/internal/lab"
@@ -21,6 +23,8 @@ const usage = `Usage: lab [--dir folder] <command>
                                            start a lab and keep it running (default command)
   compose                                  run the shop without Bento, from examples/shop/compose.yaml
   clean                                    remove what a crashed lab left behind
+  repos <folder> [--listen address] [--token-file file]
+                                           no lab: be the Git host of the bare repositories in a folder
 
 With a running lab:
 `
@@ -47,6 +51,8 @@ func run(ctx context.Context) error {
 	case "help":
 		flags.Usage()
 		return nil
+	case "repos":
+		return repos(ctx, args[1:])
 	case "clean":
 		return lab.Clean(*dir)
 	case "up", "compose":
@@ -60,6 +66,21 @@ func run(ctx context.Context) error {
 		return start(ctx, o, args[0] == "compose")
 	}
 	return lab.Call(ctx, *dir, args, os.Stdout)
+}
+
+func repos(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errors.New("name the folder with the repositories")
+	}
+	flags := flag.NewFlagSet("repos", flag.ExitOnError)
+	addr := flags.String("listen", "127.0.0.1:34580", "")
+	tokenFile := flags.String("token-file", filepath.Join(args[0], "token"), "")
+	_ = flags.Parse(args[1:])
+	token, err := os.ReadFile(*tokenFile)
+	if err != nil {
+		return err
+	}
+	return lab.ServeBare(ctx, args[0], *addr, strings.TrimSpace(string(token)), slog.New(slog.NewTextHandler(os.Stderr, nil)))
 }
 
 func start(ctx context.Context, o lab.Options, compose bool) (err error) {

@@ -813,6 +813,8 @@ Reset stops all services, drops and recreates the environment's databases and vh
 
 In dedicated mode the dependency runs as a container with a named volume inside the environment's Compose project. The catalog entry for the dependency carries the Compose fragment. Everything else is unchanged: same config keys, same migrator run, same reset.
 
+A dependency whose catalog entry lists only dedicated runs that way in every environment, without a request.
+
 ## Config and routing
 
 Services stay configured through environment variables, as they are today. The config driver computes the values per service and revision, and the runner injects them when a container starts. No env files are written, and no service discovery system is added.

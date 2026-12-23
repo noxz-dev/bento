@@ -25,6 +25,8 @@ go run ./internal/lab/cmd/lab up
 
 It writes a config for Bento and prints the next steps: start `bento serve`, register a runner, then play a developer with `lab feature gift-wrap --tag "[env]"`, `lab push`, `lab comment` and `lab merge`.
 
+To try Bento with a platform of your own before it may use your Git host, `lab repos <folder>` serves the bare Git repositories in a folder the way Azure DevOps Server does. Push to them as usual.
+
 `examples/features` holds one change that works and two that have to fail: a broken migration and a worker that crashes.
 
 ## Run an environment from your checkout

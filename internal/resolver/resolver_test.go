@@ -342,6 +342,16 @@ func TestDependencyModes(t *testing.T) {
 	w.refused(e, core.ReasonInvalidRequest)
 }
 
+func TestADependencyThatIsOnlyDedicatedNeedsNoRequest(t *testing.T) {
+	w := newWorld(t)
+	d := w.cat.Dependencies["postgres"]
+	d.Modes = []core.Mode{core.ModeDedicated}
+	w.cat.Dependencies["postgres"] = d
+	if m := w.compose(w.env()).Dependencies["postgres"]; m != core.ModeDedicated {
+		t.Errorf("mode = %s", m)
+	}
+}
+
 func TestTwoPullRequestsOfOneRepository(t *testing.T) {
 	w := newWorld(t)
 	a, b := w.commit("api", "a", map[string]string{"a": "a"}), w.commit("api", "b", map[string]string{"b": "b"})

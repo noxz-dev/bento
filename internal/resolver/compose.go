@@ -296,6 +296,9 @@ func (c *composer) dependencies() error {
 		if m := c.layers.Dependencies[name]; m != "" {
 			return m
 		}
+		if d := c.central.Dependencies[name]; len(d.Modes) > 0 && !slices.Contains(d.Modes, core.ModeShared) {
+			return d.Modes[0] // the platform team allows nothing else, so nobody has to ask for it
+		}
 		return core.ModeShared
 	}
 	for _, name := range sortedKeys(c.described) {
