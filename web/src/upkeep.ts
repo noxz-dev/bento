@@ -6,7 +6,7 @@ export const shortVersion = (v: string) => v.split('+')[0]!
 
 export function updateText(hosts: Pick<HostVersion, 'id'>[], to: string): string {
   const who = hosts.length === 1 ? `The runner on ${hosts[0]!.id} downloads` : `The runners on ${hosts.map((h) => h.id).join(', ')} download, one after the other,`
-  return `${who} bento ${to} from the control service and ${hosts.length === 1 ? 'starts' : 'start'} again. Environments keep running. A runner that cannot connect with the new program returns to the old one.`
+  return `${who} bento ${to} from the control service and ${hosts.length === 1 ? 'starts' : 'start'} again. Environments keep running. A runner that cannot connect with the new program returns to the one that worked before.`
 }
 
 /** What the server accepts as a name. */

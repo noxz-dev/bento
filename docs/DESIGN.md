@@ -1612,7 +1612,7 @@ The new program updates the old one: copy it to the server and run sudo ./bento 
 
 - Way back. The program, the units and the database are copied to /var/backups/bento, which keeps the last five. If the service does not answer or does not stay up, the update takes itself back. bento update --rollback does it later, including the database when its schema is newer; what happened since the update is lost then, and the command says so.
 
-- Runners after it. The System page compares each runner's program with the control service's by checksum. An update makes the runner download the program over its own connection, check the checksum and start it. After three starts without a connection, or five minutes of silence, the runner returns to the program that is installed on its host and reports why. A runner for another processor or system than the control service's is updated by hand, and so is one more than a minor version behind, because it is refused.
+- Runners after it. The System page compares each runner's program with the control service's by checksum. An update makes the runner download the program over its own connection, check the checksum and start it. After three starts without a connection, or five minutes of silence, the runner returns to the last program that worked and reports why. A runner for another processor or system than the control service's is updated by hand, and so is one more than a minor version behind, because it is refused.
 
 - Containers keep running. Neither step touches environments. Gates are replaced at the next deployment.
 

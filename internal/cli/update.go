@@ -190,9 +190,11 @@ func (c *call) updateHere(services []service, dryRun bool) error {
 		}
 	}
 	steps = append(steps, "start "+strings.Join(b.Units, " and ")+", and return to bento "+before+" when that fails")
-	c.say("bento update will go from %s to %s:", before, Version)
-	for _, s := range steps {
-		c.say("  - %s", s)
+	if dryRun || !c.yes { // through SSH, the person has read it already
+		c.say("bento update will go from %s to %s:", before, Version)
+		for _, s := range steps {
+			c.say("  - %s", s)
+		}
 	}
 	if dryRun {
 		c.say("\nThe config and the catalog fit. Nothing was changed.")
@@ -241,7 +243,7 @@ func (c *call) updateHere(services []service, dryRun bool) error {
 		return core.Errorf(core.ReasonInternal, "the update was taken back, and bento %s runs again; journalctl -u bento -u bento-runner has the details", before)
 	}
 	c.pruneBackups()
-	c.say("\nbento %s runs. Runners on other hosts get it from the page System, or with bento host update --all.\nWith bento update --rollback you return to %s.", Version, before)
+	c.say("bento %s runs. Runners on other hosts get it from the page System, or with bento host update --all.\nWith bento update --rollback you return to %s.", Version, before)
 	return nil
 }
 
@@ -501,7 +503,7 @@ func (c *call) updateRemote(host, file string, dryRun, back bool) error {
 		if err != nil {
 			return c.remoteFailed(host, err)
 		}
-		c.say("On %s, %s", host, strings.TrimSuffix(strings.TrimSpace(out), "Nothing was changed."))
+		c.say("On %s, %s", host, strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(out), "Nothing was changed.")))
 		if strings.Contains(out, "is installed already") {
 			return nil
 		}

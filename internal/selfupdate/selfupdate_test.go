@@ -28,15 +28,15 @@ func prepare(t *testing.T, u *Updater, base string) string {
 	if err := os.MkdirAll(filepath.Join(u.Dir, "update"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	const program = "a new program"
-	sum, err := build.Sum(strings.NewReader(program))
+	const text = "a new program"
+	sum, err := build.Sum(strings.NewReader(text))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(u.path(sum), []byte(program), 0o700); err != nil {
+	if err := os.WriteFile(u.path(sum), []byte(text), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := u.save(state{Build: sum, Version: "0.2.0", Base: base}); err != nil {
+	if err := u.save(state{program: program{sum, "0.2.0"}, Base: base}); err != nil {
 		t.Fatal(err)
 	}
 	return sum
@@ -82,6 +82,30 @@ func TestAGoodUpdateStays(t *testing.T) {
 		if _, ok, err := u.next(); err != nil || !ok {
 			t.Fatalf("%v, %v", ok, err)
 		}
+	}
+}
+
+func TestAFailedUpdateReturnsToTheLastOneThatWorked(t *testing.T) {
+	u := setup(t)
+	before := prepare(t, u, build.ID())
+	s := u.must(t)
+	s.Previous, s.program = s.program, program{strings.Repeat("a", 64), "0.3.0"}
+	if err := u.save(s); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // the new file is missing, which is found at once; the old one stays in use
+		if s, ok, err := u.next(); err != nil || !ok || s.Build != before {
+			t.Fatalf("%+v, %v, %v", s, ok, err)
+		}
+	}
+	if !strings.Contains(u.Problem(), "0.3.0") {
+		t.Errorf("problem %q", u.Problem())
+	}
+	if err := os.Remove(u.path(before)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := u.next(); err != nil || ok {
+		t.Errorf("without either: %v, %v", ok, err)
 	}
 }
 

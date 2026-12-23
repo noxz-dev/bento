@@ -3,8 +3,9 @@
 // The runner has no right to replace the installed program, and does not need
 // it: it keeps the new one in its data directory. The installed program starts
 // first, finds the new one there and becomes it. When the new one does not reach
-// the control service in a few starts, the installed one runs again. An installed
-// program that somebody replaced by hand always wins.
+// the control service in a few starts, the one before it runs again: the last
+// update that worked, or else the installed program. An installed program that
+// somebody replaced by hand always wins.
 package selfupdate
 
 import (
@@ -50,14 +51,19 @@ type Updater struct {
 	gaveUp    atomic.Bool
 }
 
+type program struct {
+	Build   string `json:"build"` // SHA-256 of the program, and its file name
+	Version string `json:"version"`
+}
+
 // state is Dir/update/state.json.
 type state struct {
-	Build   string `json:"build"` // SHA-256 of the new program, and its file name
-	Version string `json:"version"`
-	Base    string `json:"base"` // SHA-256 of the installed program it takes the place of
-	Tries   int    `json:"tries"`
-	Good    bool   `json:"good"`             // it reached the control service once
-	Failed  string `json:"failed,omitempty"` // why it is not used any more
+	program          // to run; without a build, the installed one runs
+	Previous program `json:"previous,omitzero"` // that worked, for the way back
+	Base     string  `json:"base"`              // SHA-256 of the installed program it takes the place of
+	Tries    int     `json:"tries"`
+	Good     bool    `json:"good"`             // it reached the control service once
+	Failed   string  `json:"failed,omitempty"` // why the last update is not in use
 }
 
 func New(dataDir string) (*Updater, error) {
@@ -106,14 +112,18 @@ func (u *Updater) Become() error {
 	if os.Getenv(installedEnv) != "" {
 		return nil // this is the new one
 	}
-	s, ok, err := u.next()
-	if err != nil || !ok {
-		return err
+	for { // ends: whatever does not start is given up
+		s, ok, err := u.next()
+		if err != nil || !ok {
+			return err
+		}
+		path := u.path(s.Build)
+		slog.Info("continuing as the updated bento", "version", s.Version)
+		err = syscall.Exec(path, append([]string{path}, os.Args[1:]...), append(os.Environ(), installedEnv+"="+u.installed))
+		if err := u.giveUp(s, fmt.Sprintf("bento %s does not start: %s", s.Version, err)); err != nil {
+			return err
+		}
 	}
-	program := u.path(s.Build)
-	slog.Info("continuing as the updated bento", "version", s.Version)
-	err = syscall.Exec(program, append([]string{program}, os.Args[1:]...), append(os.Environ(), installedEnv+"="+u.installed))
-	return u.giveUp(s, "the downloaded program does not start: "+err.Error())
 }
 
 // next is the update to start, if any. It counts the start.
@@ -123,16 +133,16 @@ func (u *Updater) next() (state, bool, error) {
 	case err != nil:
 		slog.Warn("the record of the last update cannot be read, so the installed bento runs", "error", err)
 		return s, false, nil
-	case !ok || s.Failed != "":
+	case !ok || s.Build == "":
 		return s, false, nil
 	case s.Base != build.ID():
 		slog.Info("the installed bento was replaced, so it runs instead of the update", "update", s.Version)
 		return s, false, os.RemoveAll(filepath.Join(u.Dir, "update"))
 	case !s.Good && s.Tries >= maxTries:
-		return s, false, u.giveUp(s, fmt.Sprintf("bento %s did not reach the control service in %d starts", s.Version, maxTries))
+		return u.back(s, fmt.Sprintf("bento %s did not reach the control service in %d starts", s.Version, maxTries))
 	}
 	if sum, err := build.SumFile(u.path(s.Build)); err != nil || sum != s.Build {
-		return s, false, u.giveUp(s, "the downloaded program is damaged")
+		return u.back(s, "the downloaded bento "+s.Version+" is damaged")
 	}
 	if !s.Good {
 		s.Tries++
@@ -143,8 +153,15 @@ func (u *Updater) next() (state, bool, error) {
 	return s, true, nil
 }
 
+func (u *Updater) back(s state, why string) (state, bool, error) {
+	if err := u.giveUp(s, why); err != nil {
+		return s, false, err
+	}
+	return u.next()
+}
+
 func (u *Updater) giveUp(s state, why string) error {
-	s.Failed = why
+	s = state{program: s.Previous, Base: s.Base, Good: true, Failed: why}
 	slog.Error("the update is taken back", "error", why)
 	return u.save(s)
 }
@@ -235,11 +252,22 @@ func (u *Updater) Fetch(ctx context.Context, client *http.Client, control, token
 	if err := os.Rename(f.Name(), u.path(sum)); err != nil {
 		return core.Wrap(core.ReasonInternal, err, "store the program")
 	}
-	if err := u.save(state{Build: sum, Version: want.Version, Base: base}); err != nil {
+	if err := u.save(state{program: program{sum, want.Version}, Previous: u.running(), Base: base}); err != nil {
 		return core.Wrap(core.ReasonInternal, err, "record the update")
 	}
 	u.tidy(sum)
 	return nil
+}
+
+// running is this program when it is a downloaded one.
+func (u *Updater) running() program {
+	s, _, _ := u.load()
+	for _, p := range []program{s.program, s.Previous} {
+		if p.Build == build.ID() {
+			return p
+		}
+	}
+	return program{}
 }
 
 func (u *Updater) forget() error {
