@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"bento/internal/build"
 	"bento/internal/config"
 	"bento/internal/core"
 )
@@ -208,7 +209,7 @@ func (m *images) buildGate(ctx context.Context) (built gateImage, err error) {
 		return built, err
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
-	tag := gateRepository + ":" + strings.NewReplacer("+", "_", "/", "_").Replace(m.version)
+	tag := gateRepository + ":" + build.Tag(m.version)
 	if have, err := m.gateAt(ctx, tag); err == nil && have.sum == sum {
 		return have, nil
 	}

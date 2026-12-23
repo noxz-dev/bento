@@ -207,6 +207,15 @@ func (o *Ops) RefusedEgress(_ ctx, a ident) ([]core.RefusedCall, error) {
 func (o *Ops) ConfirmSweep(_ ctx, a ident) (core.SweepReport, error) {
 	return call[core.SweepReport](o, "ConfirmSweep", a)
 }
+func (o *Ops) System(_ ctx, a ident) (core.SystemView, error) {
+	return call[core.SystemView](o, "System", a)
+}
+func (o *Ops) UpdateHost(_ ctx, a ident, h core.HostID) error {
+	return only(call[struct{}](o, "UpdateHost", a, h))
+}
+func (o *Ops) Snapshot(_ ctx, a ident) error {
+	return only(call[struct{}](o, "Snapshot", a))
+}
 func (o *Ops) Users(_ ctx, a ident) (core.UsersView, error) {
 	return call[core.UsersView](o, "Users", a)
 }

@@ -333,6 +333,18 @@ func (c *Client) VerifyBaseline(ctx context.Context, _ core.Identity) error {
 	return do(ctx, c, "POST", "/baseline/verify", nil)
 }
 
+func (c *Client) System(ctx context.Context, _ core.Identity) (core.SystemView, error) {
+	return call[core.SystemView](ctx, c, "GET", "/system", nil, nil)
+}
+
+func (c *Client) UpdateHost(ctx context.Context, _ core.Identity, host core.HostID) error {
+	return do(ctx, c, "POST", "/hosts/"+url.PathEscape(string(host))+"/update", nil)
+}
+
+func (c *Client) Snapshot(ctx context.Context, _ core.Identity) error {
+	return do(ctx, c, "POST", "/snapshot", nil)
+}
+
 func user(id, rest string) string { return "/users/" + url.PathEscape(id) + rest }
 
 func (c *Client) Users(ctx context.Context, _ core.Identity) (core.UsersView, error) {

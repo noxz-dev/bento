@@ -21,6 +21,7 @@ import (
 	"syscall"
 
 	"bento/internal/api/wire"
+	"bento/internal/build"
 	"bento/internal/core"
 	"bento/internal/runner"
 )
@@ -187,6 +188,7 @@ func commands() []command {
 
 		{"host ls", "", "List hosts with their memory", (*call).hostList},
 		{"host drain", "<host>", "Stop placing environments on a host", (*call).hostDrain},
+		{"host update", "[host]", "Let a runner, or with --all every one, continue as the bento of the control service", (*call).hostUpdate},
 		{"host rm", "<host>", "Forget a host", (*call).hostRemove},
 		{"user ls", "", "List who may use Bento", (*call).userList},
 		{"user invite", "<e-mail>", "Add a person and print the link to choose a password", (*call).userInvite},
@@ -207,6 +209,8 @@ func commands() []command {
 		{"egress ls", "", "List outbound calls that were refused", (*call).egressList},
 		{"egress allow", "<component|*> <host[:port]>", "Allow a component to call a host", (*call).egressAllow},
 		{"egress revoke", "<component|*> <host[:port]>", "Take that back", (*call).egressRevoke},
+		{"system", "", "Show versions, open alerts and what an admin should look at", (*call).showSystem},
+		{"snapshot", "", "Save the database to the snapshot store now", (*call).snapshot},
 		{"audit", "", "Print who did what, newest first", (*call).audit},
 		{"sweep confirm", "", "Let a halted sweep remove many leftovers at once", (*call).confirmSweep},
 		{"baseline verify", "", "Check the newest main now instead of tonight", (*call).verifyBaseline},
@@ -218,6 +222,7 @@ func commands() []command {
 		{"init", "", "Draft the config and catalog, or the .bento folder inside a repository", (*call).init},
 		{"doctor", "", "Check the installation and name the fix for each problem", (*call).doctor},
 		{"install", "", "Create the systemd units on this server", (*call).install},
+		{"update", "[ssh-host]", "Put this program in the place of the installed one, on this server or through SSH", (*call).update},
 		{"admin-link", "", "Print a new one-time sign-in link for the admin", (*call).adminLink},
 		{"open", "<ssh-host>", "Open the dashboard of a server through SSH, without DNS or a trusted certificate", (*call).open},
 		{"runner join", "<server>", "Register this machine as a host", (*call).runnerJoin},
@@ -505,7 +510,7 @@ func (c *call) version() error {
 		return err
 	}
 	if c.json {
-		c.printJSON(map[string]string{"version": Version})
+		c.printJSON(map[string]string{"version": Version, "build": build.ID(), "platform": build.Platform})
 		return nil
 	}
 	fmt.Fprintln(c.Out, "bento", Version)

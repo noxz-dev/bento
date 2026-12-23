@@ -57,6 +57,13 @@ type Operations interface {
 	ConfirmSweep(ctx context.Context, actor Identity) (SweepReport, error)
 	VerifyBaseline(ctx context.Context, actor Identity) error // start the check now
 
+	// Admin only: how this installation is doing, and its upkeep.
+	System(ctx context.Context, actor Identity) (SystemView, error)
+	// UpdateHost lets a runner continue as the program of the control service. It
+	// returns when the runner has the program and is about to restart.
+	UpdateHost(ctx context.Context, actor Identity, host HostID) error
+	Snapshot(ctx context.Context, actor Identity) error // save the database now
+
 	// People who may use Bento. Admin only, except SignOutUser for oneself.
 	Users(ctx context.Context, actor Identity) (UsersView, error)
 	InviteUser(ctx context.Context, actor Identity, req InviteRequest) (Invitation, error)

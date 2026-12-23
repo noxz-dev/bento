@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -24,6 +25,10 @@ type Pool struct {
 	Rand io.Reader
 	// Settings is what a host gets when it joins; nil for nothing.
 	Settings func() (protocol.HostSettings, error)
+
+	// Program opens the program a runner on a platform can continue as, for an
+	// update; nil or ok false when there is none.
+	Program func(platform string) (f *os.File, ok bool, err error)
 
 	store   core.Store
 	events  core.RunnerEvents
@@ -91,6 +96,16 @@ func (p *Pool) Observed(id core.HostID, env core.EnvID) (core.ProjectState, bool
 	defer h.mu.Unlock()
 	s, ok := h.projects[env]
 	return s, ok
+}
+
+// Update tells a runner to continue as the program of this process. It returns
+// when the runner has downloaded it and is about to restart.
+func (p *Pool) Update(ctx context.Context, id core.HostID, u protocol.Update) error {
+	l, err := (remote{p.host(id)}).control()
+	if err != nil {
+		return err
+	}
+	return l.Call(ctx, protocol.MethodUpdate, u, nil)
 }
 
 // Disconnect drops a host's connections, for a host whose token was removed.

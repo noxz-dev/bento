@@ -1,4 +1,6 @@
-VERSION ?= dev
+# 0.1.0+491d05e, with .dirty for a build that no commit describes. A runner may be
+# one minor version older than the control service, not more.
+VERSION ?= $(shell cat VERSION)+$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)$(shell test -z "$$(git status --porcelain 2>/dev/null)" || echo .dirty)
 LDFLAGS := -s -w -X bento/internal/cli.Version=$(VERSION)
 LINUX_ARCH ?= $(shell go env GOARCH)
 

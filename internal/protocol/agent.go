@@ -31,6 +31,8 @@ type Agent struct {
 	State func(ctx context.Context) (core.StateReport, error)
 	// Changed signals that State has something new.
 	Changed <-chan struct{}
+	// Update prepares the runner's restart as another program. nil: it cannot.
+	Update func(ctx context.Context, u Update) error
 	// OnLink is called when a connection is up (err nil) and when it, or an attempt, failed.
 	OnLink func(kind string, err error)
 
@@ -135,6 +137,12 @@ func (a *Agent) control(ctx context.Context, s *Session) error {
 		}),
 		MethodProjects: Unary(func(ctx context.Context, _ struct{}) ([]core.ProjectState, error) {
 			return a.Runner.Projects(ctx)
+		}),
+		MethodUpdate: Unary(func(ctx context.Context, u Update) (struct{}, error) {
+			if a.Update == nil {
+				return struct{}{}, core.Errorf(core.ReasonInvalidRequest, "this runner cannot update itself")
+			}
+			return struct{}{}, a.Update(ctx, u)
 		}),
 	})
 	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {

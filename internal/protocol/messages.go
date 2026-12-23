@@ -15,6 +15,7 @@ const (
 	MethodStop     = "stop"
 	MethodRemove   = "remove"
 	MethodProjects = "projects"
+	MethodUpdate   = "update"
 	// Control to runner, on the data connection.
 	MethodLogs       = "logs"
 	MethodOpenStream = "open_stream"
@@ -35,6 +36,13 @@ type Hello struct {
 
 type Welcome struct {
 	Version string `json:"version"`
+}
+
+// Update asks a runner to continue as the program that the control service runs,
+// which it downloads from ProgramPath.
+type Update struct {
+	Version string `json:"version"`
+	Build   string `json:"build"` // SHA-256
 }
 
 type ProjectName struct {
@@ -91,6 +99,7 @@ type JoinRegistry struct {
 const (
 	ConnectPath   = "/runner/v1/connect"
 	JoinPath      = "/runner/v1/join"
+	ProgramPath   = "/runner/v1/program"
 	VersionHeader = "X-Bento-Version"
 )
 

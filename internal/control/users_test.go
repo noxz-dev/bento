@@ -1,11 +1,13 @@
 package control_test
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
 
 	"bento/internal/auth"
+	"bento/internal/build"
 	"bento/internal/core"
 )
 
@@ -68,3 +70,48 @@ func TestPeopleAreManaged(t *testing.T) {
 }
 
 func second[T any](_ T, err error) error { return err }
+
+func TestSystemSaysWhatNeedsAnAdmin(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		ctx := t.Context()
+		p.ops.Version = "0.2.0"
+		if _, err := p.ops.System(ctx, anna); !core.IsReason(err, core.ReasonForbidden) {
+			t.Errorf("a member: %v", err)
+		}
+		web := p.Cat.Components["web"]
+		web.Config = map[string]string{"KEY": "{{ secret.payment-key }}"}
+		p.Cat.Components["web"] = web
+		p.ops.Files = func() core.FileState {
+			return core.FileState{Path: "bento.yaml", Error: "line 3", Restart: []string{"listen"}}
+		}
+		view := ok[core.SystemView](t)(p.ops.System(ctx, root))
+		kinds := map[string]bool{}
+		for _, n := range view.Notices {
+			kinds[n.Kind] = true
+		}
+		if !kinds["config"] || !kinds["restart"] || !kinds["secret"] || view.Version != "0.2.0" {
+			t.Errorf("%+v", view)
+		}
+
+		hosts := ok[[]core.Host](t)(p.Store.Hosts(ctx))
+		h := hosts[0]
+		var asked core.HostID
+		p.ops.UpdateRunner = func(_ context.Context, id core.HostID) error { asked = id; return nil }
+		for _, c := range []struct {
+			build, arch string
+			self, can   bool
+		}{
+			{"", "", false, false}, {build.ID(), build.Platform, true, false},
+			{"other", build.Platform, true, true}, {"other", build.Platform, false, false}, {"other", "plan9/mips", true, false},
+		} {
+			h.Build, h.Arch, h.SelfUpdate, asked = c.build, c.arch, c.self, ""
+			if err := p.Store.SaveHost(ctx, h); err != nil {
+				t.Fatal(err)
+			}
+			err := p.ops.UpdateHost(ctx, root, h.ID)
+			if (err == nil) != c.can || (asked == h.ID) != c.can {
+				t.Errorf("%+v: %v, asked %q", c, err, asked)
+			}
+		}
+	})
+}

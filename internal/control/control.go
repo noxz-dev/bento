@@ -48,6 +48,12 @@ type Deps struct {
 	// PokePlatform makes the platform project take up a change now, see
 	// platform.Platform.Poke. nil: its next pass does.
 	PokePlatform func()
+	Version      string // of this program
+	// UpdateRunner makes a connected runner continue as this program.
+	UpdateRunner func(ctx context.Context, host core.HostID) error
+	Alerts       func(ctx context.Context) ([]core.Alert, error) // that are out
+	Files        func() core.FileState
+	TakeSnapshot func(ctx context.Context) error
 }
 
 // Hygiene is the part of hygiene.Hygiene that admins start by hand.
@@ -60,6 +66,7 @@ type Hygiene interface {
 type Service struct {
 	Deps
 	hygiene Hygiene
+	started time.Time
 
 	// naming is held while an environment comes to life or ends: from the check of
 	// its name, the owner's quota and the dismissals to the commit.
@@ -81,7 +88,7 @@ func New(d Deps) *Service {
 		d.Refused = &logs.Refused{}
 	}
 	return &Service{
-		Deps: d, naming: make(chan struct{}, 1), egress: make(chan struct{}, 1),
+		Deps: d, started: time.Now(), naming: make(chan struct{}, 1), egress: make(chan struct{}, 1),
 		limits: map[string]*rate.Limiter{}, tokens: map[string]core.Login{},
 	}
 }

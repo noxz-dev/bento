@@ -31,6 +31,7 @@ func (p *Pool) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+protocol.ConnectPath, p.connect)
 	mux.HandleFunc("POST "+protocol.JoinPath, p.join)
+	mux.HandleFunc("GET "+protocol.ProgramPath, p.program)
 	return mux
 }
 
@@ -63,6 +64,37 @@ func (p *Pool) connect(w http.ResponseWriter, r *http.Request) {
 	// NetConn's context closes the socket, which ends the session.
 	err = p.serve(r.Context(), core.HostID(id.ID), &stored.Platform, kind, websocket.NetConn(r.Context(), c, websocket.MessageBinary))
 	slog.Info("runner connection ended", "host", id.ID, "kind", kind, "error", err)
+}
+
+// program sends the running program to a host that has a token.
+func (p *Pool) program(w http.ResponseWriter, r *http.Request) {
+	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	id, err := p.tokens(r.Context(), token)
+	if err == nil && id.Kind != core.IdentityRunner {
+		err = core.Errorf(core.ReasonForbidden, "the token is not a host token")
+	}
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	platform := r.URL.Query().Get("platform")
+	if p.Program == nil {
+		writeError(w, core.Errorf(core.ReasonNotFound, "this control service hands out no program"))
+		return
+	}
+	f, ok, err := p.Program(platform)
+	if err != nil {
+		writeError(w, core.Wrap(core.ReasonInternal, err, "read the program"))
+		return
+	}
+	if !ok {
+		writeError(w, core.Errorf(core.ReasonNotFound, "the control service has no program for %s", platform))
+		return
+	}
+	defer f.Close()
+	slog.Info("sending the program to a runner", "host", id.ID)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	http.ServeContent(w, r, "", time.Time{}, f)
 }
 
 func (p *Pool) join(w http.ResponseWriter, r *http.Request) {

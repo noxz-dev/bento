@@ -61,6 +61,12 @@ type Options struct {
 	Dial func(ctx context.Context, kind string) (net.Conn, error)
 	// SkipChecks starts without the host checks of Check.
 	SkipChecks bool
+	// Update prepares another program for the next start; nil: not offered.
+	Update func(ctx context.Context, u protocol.Update) error
+	// UpdateProblem says why the last update is not in use; empty or nil for nothing.
+	UpdateProblem func() string
+	// Connected is called when the control connection is up.
+	Connected func()
 	// Alive is called whenever the main loop has made progress, for a watchdog.
 	Alive func()
 }
@@ -106,6 +112,12 @@ func (o *Options) defaults() error {
 	}
 	if o.HostRoutes == nil {
 		o.HostRoutes = hostRoutes
+	}
+	if o.UpdateProblem == nil {
+		o.UpdateProblem = func() string { return "" }
+	}
+	if o.Connected == nil {
+		o.Connected = func() {}
 	}
 	if o.Alive == nil {
 		o.Alive = func() {}
@@ -187,10 +199,13 @@ func Run(ctx context.Context, opts Options) error {
 	r.alert = newAlert(opts.AlertWebhook, opts.HTTPClient, opts.HostID)
 	agent := &protocol.Agent{
 		Session: rand.Text(), Dial: opts.Dial, Runner: r,
-		Info: r.info, State: r.report, Changed: r.observer.changed,
+		Info: r.info, State: r.report, Changed: r.observer.changed, Update: opts.Update,
 		OnLink: func(kind string, err error) {
 			if kind == protocol.KindControl {
 				r.alert.link(err)
+				if err == nil {
+					opts.Connected()
+				}
 			} else if err == nil {
 				r.capture.wake()
 			}

@@ -17,8 +17,10 @@ import (
 	"bento/internal/config"
 	"bento/internal/gate"
 	"bento/internal/observe"
+	"bento/internal/protocol"
 	"bento/internal/runner"
 	"bento/internal/secret"
+	"bento/internal/selfupdate"
 	"bento/internal/urls"
 )
 
@@ -56,16 +58,50 @@ func Runner(ctx context.Context, args []string) error {
 	if webhook == "" {
 		webhook = c.AlertWebhook
 	}
+	client := &http.Client{Transport: urls.Transport}
+	updater, err := selfupdate.New(c.DataDir)
+	if err != nil {
+		return err
+	}
+	var update func(context.Context, protocol.Update) error
+	var updated atomic.Bool
+	asked := ctx // ends when systemd or a person stops the runner
+	ctx, again := context.WithCancel(ctx)
+	defer again()
+	go updater.Watch(ctx, again)
+	if selfupdate.Supported() {
+		if err := updater.Become(); err != nil {
+			slog.Warn("the update of this runner is not used", "error", err)
+		}
+		update = func(ctx context.Context, u protocol.Update) error {
+			token, err := config.Secret(c.TokenFile, "")
+			if err != nil {
+				return err
+			}
+			if err := updater.Fetch(ctx, client, c.Server, token, u); err != nil {
+				return err
+			}
+			slog.Info("restarting as another bento", "version", u.Version)
+			updated.Store(true)
+			time.AfterFunc(time.Second, again) // the answer goes out first
+			return nil
+		}
+	}
 	alive, stopping := signs(ctx, observe.SystemdFromEnv())
 	defer stopping()
-	return runner.Run(ctx, runner.Options{
+	err = runner.Run(ctx, runner.Options{
+		Update: update, UpdateProblem: updater.Problem, Connected: updater.Connected,
 		Alive:      alive,
 		ControlURL: c.Server, TokenFile: c.TokenFile, DataDir: c.DataDir, HostID: c.Host, Version: cli.Version,
 		Platform: c.Platform, Prefix: c.Prefix, Registry: c.Registry, AlertWebhook: webhook,
-		NetworkPool: c.NetworkPool, HTTPClient: &http.Client{Transport: urls.Transport},
+		NetworkPool: c.NetworkPool, HTTPClient: client,
 		SandboxRuntime: c.SandboxRuntime, Insecure: c.Insecure, GateBinary: *gateBinary,
 		NewRedactor: func(values []string) runner.Redactor { return secret.NewRedactor(values) },
 	})
+	if asked.Err() == nil && (updated.Load() || updater.GaveUp()) {
+		return updater.Restart()
+	}
+	return err
 }
 
 // gateBuild finds the Linux build that make build puts beside this program.

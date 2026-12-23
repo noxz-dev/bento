@@ -16,6 +16,7 @@ import (
 	"bento/internal/api"
 	"bento/internal/auth"
 	"bento/internal/blob"
+	"bento/internal/build"
 	"bento/internal/catalog"
 	"bento/internal/config"
 	"bento/internal/control"
@@ -50,7 +51,8 @@ type Parts struct {
 	Drivers  core.DriverFactory // nil: the real engines
 	Rand     io.Reader
 	Version  string
-	WebDir   string // serve the dashboard from here instead of the embedded copy
+	Files    func() core.FileState // of Config and Central; nil when they are no files
+	WebDir   string                // serve the dashboard from here instead of the embedded copy
 	Log      *slog.Logger
 
 	// The rest has the server's parts as default.
@@ -150,13 +152,20 @@ func Assemble(p Parts) (*System, error) {
 	refused := &logs.Refused{}
 
 	s.Manager = reconciler.New(reconciler.Deps{
-		Store: p.Store, Resolver: s.Resolver, Render: p.Render, GateImage: render.GateImage + ":" + p.Version, GateService: p.GateService,
+		Store: p.Store, Resolver: s.Resolver, Render: p.Render, GateImage: render.GateImage + ":" + build.Tag(p.Version), GateService: p.GateService,
 		Drivers: drivers, Secrets: p.Secrets, Prober: prober{s}, Hook: shared, Blobs: p.Blobs, Config: p.Config,
 		Central: p.Central, Rand: p.Rand, Log: p.Log, Observe: s.Observer.StepDone,
 		SharedServices: func() map[string]core.SharedHealth { return s.Platform.Health() },
 	})
 	s.Pool = pool.New(p.Store, events{s.Manager, &logs.Archive{Store: p.Store, Blobs: p.Blobs, Refused: refused}, func() { s.Platform.Poke() }}, p.Version, s.Auth.Tokens.Runner)
 	s.Pool.Settings = func() (protocol.HostSettings, error) { return hostSettings(p.Config()) }
+	s.Pool.Program = func(platform string) (*os.File, bool, error) {
+		if platform != build.Platform {
+			return nil, false, nil
+		}
+		f, err := build.Open()
+		return f, err == nil, err
+	}
 	s.Manager.UsePool(s.Pool)
 	s.Platform = platform.New(platform.Deps{
 		Store: p.Store, Pool: s.Pool, Resolver: s.Resolver, Loader: loader, Drivers: drivers, Secrets: p.Secrets,
@@ -171,6 +180,10 @@ func Assemble(p Parts) (*System, error) {
 			return hygiene.DataBytes(ctx, p.Store, id)
 		},
 		SharedHealth: s.Platform.Health, LastSnapshot: s.snapshot.Last, PokePlatform: s.Platform.Poke,
+		Version: p.Version, Files: p.Files, Alerts: s.Observer.Open, TakeSnapshot: s.snapshot.Now,
+		UpdateRunner: func(ctx context.Context, host core.HostID) error {
+			return s.Pool.Update(ctx, host, protocol.Update{Version: p.Version, Build: build.ID()})
+		},
 	})
 	s.Hygiene = hygiene.New(hygiene.Deps{
 		Store: p.Store, Pool: s.Pool, Control: s.Control, Reconciler: s.Manager, Resolver: s.Resolver, Drivers: drivers,

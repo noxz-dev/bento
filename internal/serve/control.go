@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -69,7 +71,7 @@ func Control(ctx context.Context, args []string) error {
 	system, err := Assemble(Parts{
 		Config: files.config, Central: files.central, Store: st, Blobs: blobs, Secrets: secret.New(st, key, rand.Reader),
 		Provider: git, Registry: registry.New(cfg.Registry, func() (string, error) { return config.Secret(cfg.Registry.TokenFile, cfg.Registry.TokenEnv) }),
-		Rand: rand.Reader, Version: cli.Version, WebDir: *webDir,
+		Rand: rand.Reader, Version: cli.Version, WebDir: *webDir, Files: files.now,
 	})
 	if err != nil {
 		return err
@@ -165,10 +167,45 @@ type files struct {
 	path string
 	cfg  atomic.Pointer[config.Config]
 	cat  atomic.Pointer[core.Catalog]
+
+	mu    sync.Mutex
+	state core.FileState // what the last look at the files found
+}
+
+// now is for the page System, because nobody reads the log after an edit.
+func (f *files) now() core.FileState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.state
+}
+
+func (f *files) found(problem string, restart []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if problem != "" && f.state.Error == "" {
+		f.state.Since = time.Now()
+	}
+	f.state.Error = problem
+	if problem == "" {
+		f.state.Restart = restart
+	}
+}
+
+// changedSettings names the settings that differ, as they are written in the file.
+func changedSettings(a, b *config.Config) []string {
+	var out []string
+	x, y := reflect.ValueOf(*a), reflect.ValueOf(*b)
+	for i := range x.NumField() {
+		if !reflect.DeepEqual(x.Field(i).Interface(), y.Field(i).Interface()) {
+			name, _, _ := strings.Cut(x.Type().Field(i).Tag.Get("yaml"), ",")
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func openFiles(path string) (*files, error) {
-	f := &files{path: path}
+	f := &files{path: path, state: core.FileState{Path: path}}
 	cfg, err := config.Load(path)
 	if err != nil {
 		return nil, err
@@ -210,15 +247,18 @@ func (f *files) watch(ctx context.Context, changed func()) {
 			fresh, err := openFiles(f.path)
 			if err != nil {
 				slog.Error("the changed config is not used", "error", err)
+				f.found(err.Error(), nil)
 			} else {
 				next := *f.config()
 				next.Limits = fresh.config().Limits
 				next.Quotas = fresh.config().Quotas
 				next.Egress = fresh.config().Egress
 				next.Git.TokenExpires = fresh.config().Git.TokenExpires
-				if after := *fresh.config(); !reflect.DeepEqual(next, after) {
-					slog.Warn("some changed settings are used after a restart only")
+				restart := changedSettings(&next, fresh.config())
+				if len(restart) > 0 {
+					slog.Warn("some changed settings are used after a restart only", "settings", restart)
 				}
+				f.found("", restart)
 				f.cfg.Store(&next)
 				f.cat.Store(fresh.cat.Load())
 				slog.Info("limits, quotas, egress and catalog reloaded")

@@ -128,6 +128,14 @@ type HostInfo struct {
 	DiskFree      int64     `json:"disk_free"`
 	Platform      bool      `json:"platform"` // runs on the server of the shared servers and the control process
 	StartedAt     time.Time `json:"started_at"`
+	// Build is the SHA-256 of the runner's program and Arch what it was built for,
+	// such as linux/amd64. Older runners send neither.
+	Build string `json:"build,omitempty"`
+	Arch  string `json:"arch,omitempty"`
+	// SelfUpdate: the runner can continue as the program of the control service.
+	SelfUpdate bool `json:"self_update,omitempty"`
+	// UpdateProblem is why the runner went back to its installed program.
+	UpdateProblem string `json:"update_problem,omitempty"`
 }
 
 type StateReport struct {

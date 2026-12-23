@@ -397,6 +397,13 @@ func (f *fleet) ConfirmSweep(context.Context, core.Identity) (core.SweepReport, 
 }
 func (f *fleet) VerifyBaseline(context.Context, core.Identity) error { return only(refused[any]()) }
 
+func (f *fleet) System(context.Context, core.Identity) (core.SystemView, error) {
+	return refused[core.SystemView]()
+}
+func (f *fleet) UpdateHost(context.Context, core.Identity, core.HostID) error {
+	return only(refused[any]())
+}
+func (f *fleet) Snapshot(context.Context, core.Identity) error { return only(refused[any]()) }
 func (f *fleet) Users(context.Context, core.Identity) (core.UsersView, error) {
 	return refused[core.UsersView]()
 }

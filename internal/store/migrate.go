@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"os"
 )
 
 //go:embed migrations/*.sql
@@ -79,4 +82,23 @@ func applyMigration(ctx context.Context, db *sql.DB, version int, script string)
 func schemaVersion(ctx context.Context, q queryer) (int, error) {
 	v, _, err := value[int](ctx, q, "read schema version", "PRAGMA user_version")
 	return v, err
+}
+
+// LatestSchema is the schema version that this program writes.
+func LatestSchema() int { return len(migrations()) }
+
+// SchemaVersion reads the version from the header of a database file. Opening the
+// database could leave files behind that belong to the wrong user. While bento
+// runs, a migration of the last moments may be missing here.
+func SchemaVersion(path string) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	var header [100]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil || string(header[:16]) != "SQLite format 3\x00" {
+		return 0, fmt.Errorf("%s is not a database", path)
+	}
+	return int(binary.BigEndian.Uint32(header[60:])), nil
 }

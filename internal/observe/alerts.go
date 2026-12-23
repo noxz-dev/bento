@@ -1,6 +1,7 @@
 package observe
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -275,6 +276,7 @@ type alert struct {
 	Audience string     `json:"audience,omitempty"`
 	To       []string   `json:"to,omitempty"`
 	Subject  string     `json:"subject,omitempty"`
+	Body     string     `json:"body,omitempty"`
 	Env      core.EnvID `json:"env,omitempty"`
 }
 
@@ -317,6 +319,35 @@ func (o *Observer) Evaluate(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// Open lists the alerts that are out, the oldest first. One that could not be
+// delivered is among them.
+func (o *Observer) Open(ctx context.Context) ([]core.Alert, error) {
+	raw, ok, err := o.Store.KV(ctx, alertsKey)
+	if err != nil || !ok || len(raw) == 0 {
+		return nil, err
+	}
+	known := map[string]alert{}
+	if err := json.Unmarshal(raw, &known); err != nil {
+		return nil, core.Wrap(core.ReasonInternal, err, "read the open alerts")
+	}
+	var out []core.Alert
+	for key, a := range known {
+		if a.Subject == "" { // not long enough yet
+			continue
+		}
+		rule, _, _ := strings.Cut(key, "/")
+		x := core.Alert{Rule: rule, Title: a.Subject, Text: a.Body, Since: a.Since, Delivered: a.Raised}
+		if a.Env != "" {
+			x.Environment = a.Audience
+		}
+		out = append(out, x)
+	}
+	slices.SortFunc(out, func(a, b core.Alert) int {
+		return cmp.Or(a.Since.Compare(b.Since), cmp.Compare(a.Rule+a.Title, b.Rule+b.Title))
+	})
+	return out, nil
+}
+
 func (o *Observer) evaluate(ctx context.Context, r Rule, f Facts, before, after map[string]alert) error {
 	var errs []error
 	found, known := r.Check(f)
@@ -352,12 +383,12 @@ func (o *Observer) evaluate(ctx context.Context, r Rule, f Facts, before, after 
 			open[key] = a
 			continue
 		case holds && !a.Raised:
-			a.Audience, a.Subject = string(Operators), n.Subject
+			a.Audience, a.Subject, a.Body = string(Operators), n.Subject, strings.TrimSpace(n.Body)
 			if r.Audience == Owners {
 				a.Audience, a.To, a.Env = n.Env.Name, hygiene.Recipients(*n.Env), n.Env.ID
 			}
 			o.Log.Warn("alert", "rule", r.Name, "subject", n.Subject)
-			err := o.send(ctx, core.Notification{Audience: a.Audience, To: a.To, Subject: n.Subject, Body: strings.TrimSpace(n.Body)})
+			err := o.send(ctx, core.Notification{Audience: a.Audience, To: a.To, Subject: n.Subject, Body: a.Body})
 			a.Raised = err == nil
 			errs = append(errs, err)
 		}

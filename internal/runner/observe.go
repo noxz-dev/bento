@@ -23,6 +23,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"bento/internal/build"
 	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/gate"
@@ -568,6 +569,8 @@ func (r *runner) info(ctx context.Context) core.HostInfo {
 		}
 	}
 	info.ID, info.Version, info.Platform, info.StartedAt = r.opts.HostID, r.opts.Version, r.opts.Platform, r.started
+	info.Build, info.Arch, info.SelfUpdate = build.ID(), build.Platform, r.opts.Update != nil
+	info.UpdateProblem = r.opts.UpdateProblem()
 	info.MemoryUsed = used
 	if n, ok := memoryInUse(); ok {
 		info.MemoryUsed = n

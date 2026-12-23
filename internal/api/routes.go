@@ -352,6 +352,28 @@ func (s *server) routes(mux *http.ServeMux) {
 		return nil, ops.VerifyBaseline(r.Context(), actor)
 	})
 
+	s.handle(mux, "GET /system", admin, func(actor core.Identity, r *http.Request) (any, error) {
+		return result(ops.System(r.Context(), actor))
+	})
+	s.handleRaw(mux, "POST /hosts/{host}/update", admin, func(w http.ResponseWriter, r *http.Request, actor core.Identity) error {
+		if _, err := body[emptyRequest](r); err != nil {
+			return err
+		}
+		// The runner downloads the program before it answers.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(maxWait * 2))
+		if err := ops.UpdateHost(r.Context(), actor, core.HostID(r.PathValue("host"))); err != nil {
+			return err
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	})
+	s.handle(mux, "POST /snapshot", admin, func(actor core.Identity, r *http.Request) (any, error) {
+		if _, err := body[emptyRequest](r); err != nil {
+			return nil, err
+		}
+		return nil, ops.Snapshot(r.Context(), actor)
+	})
 	s.handle(mux, "GET /users", admin, func(actor core.Identity, r *http.Request) (any, error) {
 		return result(ops.Users(r.Context(), actor))
 	})
