@@ -130,6 +130,9 @@ func (s *Service) redeemLoginCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok, ok, err := s.Tokens.redeem(r.Context(), req.Code, purposeLoginCode, CodeChallenge(req.Verifier))
+	if err == nil && ok {
+		tok.Identity, ok, err = s.present(r.Context(), tok.Identity)
+	}
 	if err != nil {
 		wire.WriteError(w, err)
 		return

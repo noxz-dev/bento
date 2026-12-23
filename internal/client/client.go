@@ -333,6 +333,36 @@ func (c *Client) VerifyBaseline(ctx context.Context, _ core.Identity) error {
 	return do(ctx, c, "POST", "/baseline/verify", nil)
 }
 
+func user(id, rest string) string { return "/users/" + url.PathEscape(id) + rest }
+
+func (c *Client) Users(ctx context.Context, _ core.Identity) (core.UsersView, error) {
+	return call[core.UsersView](ctx, c, "GET", "/users", nil, nil)
+}
+
+func (c *Client) InviteUser(ctx context.Context, _ core.Identity, req core.InviteRequest) (core.Invitation, error) {
+	return call[core.Invitation](ctx, c, "POST", "/users", nil, req)
+}
+
+func (c *Client) UserLink(ctx context.Context, _ core.Identity, id string) (core.Invitation, error) {
+	return call[core.Invitation](ctx, c, "POST", user(id, "/link"), nil, nil)
+}
+
+func (c *Client) ChangeUser(ctx context.Context, _ core.Identity, id string, patch core.UserPatch) (core.UserInfo, error) {
+	return call[core.UserInfo](ctx, c, "PATCH", user(id, ""), nil, patch)
+}
+
+func (c *Client) RemoveUser(ctx context.Context, _ core.Identity, id string) error {
+	return do(ctx, c, "DELETE", user(id, ""), nil)
+}
+
+func (c *Client) SignOutUser(ctx context.Context, _ core.Identity, id string) error {
+	return do(ctx, c, "POST", user(id, "/sign-out"), nil)
+}
+
+func (c *Client) SetAccess(ctx context.Context, _ core.Identity, req core.AccessRequest) error {
+	return do(ctx, c, "PUT", "/access", req)
+}
+
 // ---- events -----------------------------------------------------------------
 
 const (

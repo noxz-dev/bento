@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"bento/internal/catalog"
 	"bento/internal/core"
 	"bento/internal/reconciler"
 	"bento/internal/reconciler/plan"
@@ -44,7 +45,7 @@ func (s *Service) summary(ctx context.Context, e core.Environment, actor core.Id
 	}
 	sum := core.Summary{
 		ID: e.ID, Name: e.Name, State: e.State, Role: e.RoleOf(actor), Host: e.Host, Reserved: e.Reserved, Revision: e.Revision,
-		Branches: map[string]string{}, URLs: map[string]string{}, Problem: e.Problem, Behind: e.Behind,
+		Branches: map[string]string{}, URLs: map[string]string{}, Problem: e.Problem, Behind: e.Behind, OldCatalog: s.oldCatalog(rev),
 		CreatedAt: e.CreatedAt, ExpiresAt: e.ExpiresAt, LastUsed: e.LastUsed,
 	}
 	if len(e.Owners) > 0 {
@@ -59,6 +60,27 @@ func (s *Service) summary(ctx context.Context, e core.Environment, actor core.Id
 		sum.URLs[x.Name] = urls.Environment(s.Config(), x.Name, e.Name)
 	}
 	return sum, rev, nil
+}
+
+// oldCatalog lists the components that run with a description the central catalog
+// no longer has. What a branch or a .bento folder describes moves with its commit.
+func (s *Service) oldCatalog(rev core.Revision) []string {
+	bare := func(d core.Descriptor) core.Descriptor { // without what the loader read at a commit
+		d.Origin, d.NginxConf, d.SchemaVars = "", "", nil
+		return catalog.WithDefaults(d)
+	}
+	var out []string
+	central := s.Central().Components
+	for _, name := range slices.Sorted(maps.Keys(rev.Descriptors)) {
+		d := rev.Descriptors[name]
+		if d.Origin != core.OriginCentral {
+			continue
+		}
+		if now, has := central[name]; !has || !same(bare(now), bare(d)) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func (s *Service) Describe(ctx context.Context, actor core.Identity, env string) (core.Status, error) {

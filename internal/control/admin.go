@@ -172,9 +172,6 @@ func (s *Service) SetSecret(ctx context.Context, actor core.Identity, name strin
 	if !secretRE.MatchString(name) {
 		return invalid("the secret name %q may hold letters, digits, dots, hyphens and underscores", name)
 	}
-	if req.Value == "" {
-		return invalid("the secret %s has no value", name)
-	}
 	grants := slices.Clone(req.Grants)
 	for _, g := range grants {
 		if !core.ValidComponentName(g) {
@@ -183,20 +180,92 @@ func (s *Service) SetSecret(ctx context.Context, actor core.Identity, name strin
 	}
 	slices.Sort(grants)
 	grants = slices.Compact(grants)
-	if err := s.Deps.Secrets.SetNamed(ctx, name, req.Value, grants, actor.String()); err != nil {
+	to := cmp.Or(strings.Join(grants, ", "), "no component")
+	if req.Value != "" {
+		if err := s.Deps.Secrets.SetNamed(ctx, name, req.Value, grants, actor.String()); err != nil {
+			return err
+		}
+		if err := s.note(ctx, actor, "Set the secret %s for %s", name, to); err != nil {
+			return err
+		}
+		return s.renewUsers(ctx, actor, name, nil)
+	}
+	all, err := s.Deps.Secrets.ListNamed(ctx)
+	if err != nil {
 		return err
 	}
-	if err := s.note(ctx, actor, "Set the secret %s for %s", name, cmp.Or(strings.Join(grants, ", "), "no component")); err != nil {
+	i := slices.IndexFunc(all, func(x core.SecretInfo) bool { return x.Name == name })
+	if i < 0 {
+		return invalid("the secret %s does not exist yet, so it needs a value", name)
+	}
+	before := all[i].Grants
+	if slices.Equal(before, grants) {
+		return nil
+	}
+	if err := s.Deps.Secrets.GrantNamed(ctx, name, grants, actor.String()); err != nil {
 		return err
 	}
-	return s.renewUsers(ctx, actor, name)
+	if err := s.note(ctx, actor, "Granted the secret %s to %s", name, to); err != nil {
+		return err
+	}
+	return s.renewUsers(ctx, actor, name, func(component string) bool {
+		return slices.Contains(before, component) != slices.Contains(grants, component)
+	})
 }
 
+// Secrets lists the named secrets with what uses them, and the names that
+// something uses although they have no value.
 func (s *Service) Secrets(ctx context.Context, actor core.Identity) ([]core.SecretInfo, error) {
 	if err := admin(actor); err != nil {
 		return nil, err
 	}
-	return s.Deps.Secrets.ListNamed(ctx)
+	out, err := s.Deps.Secrets.ListNamed(ctx)
+	if err != nil {
+		return nil, err
+	}
+	envs, err := s.Store.Environments(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	type use struct{ components, environments map[string]bool }
+	uses := map[string]use{}
+	add := func(ds map[string]core.Descriptor, env string) {
+		for component, d := range ds {
+			for _, name := range namedSecrets(d) {
+				u, seen := uses[name]
+				if !seen {
+					u = use{map[string]bool{}, map[string]bool{}}
+					uses[name] = u
+				}
+				u.components[component] = true
+				if env != "" {
+					u.environments[env] = true
+				}
+			}
+		}
+	}
+	add(s.Central().Components, "")
+	for _, e := range envs {
+		if e.State == core.StateDestroyed {
+			continue
+		}
+		rev, err := s.Store.Revision(ctx, e.ID, e.Revision)
+		if err != nil {
+			return nil, err
+		}
+		add(rev.Descriptors, e.Name)
+	}
+	for name := range uses {
+		if !slices.ContainsFunc(out, func(x core.SecretInfo) bool { return x.Name == name }) {
+			out = append(out, core.SecretInfo{Name: name, Grants: []string{}, Missing: true})
+		}
+	}
+	for i, x := range out {
+		out[i].UsedBy = append([]string{}, slices.Sorted(maps.Keys(uses[x.Name].components))...)
+		out[i].Environments = append([]string{}, slices.Sorted(maps.Keys(uses[x.Name].environments))...)
+	}
+	slices.SortFunc(out, func(a, b core.SecretInfo) int { return cmp.Compare(a.Name, b.Name) })
+	return out, nil
 }
 
 func (s *Service) DeleteSecret(ctx context.Context, actor core.Identity, name string) error {
@@ -209,7 +278,7 @@ func (s *Service) DeleteSecret(ctx context.Context, actor core.Identity, name st
 	if err := s.note(ctx, actor, "Deleted the secret %s", name); err != nil {
 		return err
 	}
-	return s.renewUsers(ctx, actor, name)
+	return s.renewUsers(ctx, actor, name, nil)
 }
 
 func (s *Service) ConfirmSweep(ctx context.Context, actor core.Identity) (core.SweepReport, error) {
@@ -354,14 +423,15 @@ func (s *Service) renewGates(ctx context.Context, actor core.Identity, component
 
 // renewUsers replaces the containers that have the value of a named secret. A
 // stopped environment gets the present value when it starts, and a job when it runs.
-func (s *Service) renewUsers(ctx context.Context, actor core.Identity, secret string) error {
+// which limits it to some components; nil means all of them.
+func (s *Service) renewUsers(ctx context.Context, actor core.Identity, secret string, which func(component string) bool) error {
 	if s.PokePlatform != nil {
 		s.PokePlatform()
 	}
 	return s.renew(ctx, core.Cause{Actor: actor.String(), Intent: "secret"}, "The secret "+secret+" changed", func(rev core.Revision) []string {
 		var out []string
 		for _, name := range slices.Sorted(maps.Keys(rev.Descriptors)) {
-			if d := rev.Descriptors[name]; d.Kind != core.KindJob && usesSecret(d, secret) {
+			if d := rev.Descriptors[name]; d.Kind != core.KindJob && slices.Contains(namedSecrets(d), secret) && (which == nil || which(name)) {
 				out = append(out, name)
 			}
 		}
@@ -369,12 +439,15 @@ func (s *Service) renewUsers(ctx context.Context, actor core.Identity, secret st
 	})
 }
 
-func usesSecret(d core.Descriptor, secret string) bool {
-	found := false
+// namedSecrets are the named secrets that the configuration of a component refers to.
+func namedSecrets(d core.Descriptor) []string {
+	var found []string
 	for _, value := range d.Config {
 		// A template that is not valid is reported where it is rendered.
 		_, _ = catalog.ExpandTemplate(value, func(key string) (core.Value, error) {
-			found = found || key == "secret."+secret
+			if name, ok := strings.CutPrefix(key, "secret."); ok && !slices.Contains(found, name) {
+				found = append(found, name)
+			}
 			return core.Value{}, nil
 		})
 	}

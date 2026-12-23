@@ -29,6 +29,10 @@ type change struct {
 	// due is asked inside the transaction. When it says no, nothing is stored.
 	due func(core.Environment) bool
 
+	// recompose reads the descriptions again although the layers stay the same, so
+	// that an edited central catalog reaches the environment.
+	recompose bool
+
 	again  bool // run the plan once more, also without a difference
 	unseen bool // does not count as use of the environment
 	dryRun bool
@@ -105,7 +109,7 @@ func (s *Service) propose(ctx context.Context, e core.Environment, c change) (pr
 	next := clone(e)
 	p.edit(&next)
 	rev := newest
-	if !same(layers(e), layers(next)) {
+	if c.recompose || !same(layers(e), layers(next)) {
 		var composed core.Revision
 		if c.revision != nil {
 			composed = c.revision(next)

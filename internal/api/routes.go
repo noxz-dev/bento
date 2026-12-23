@@ -55,6 +55,8 @@ type Me struct {
 	Identity     core.Identity `json:"identity"`
 	Quota        Quota         `json:"quota"`
 	Environments int           `json:"environments"` // that count against the quota
+	// Password: the person signs in with one and can change it at /auth/password.
+	Password bool `json:"password,omitempty"`
 }
 
 type Quota struct {
@@ -105,7 +107,7 @@ func (s *server) routes(mux *http.ServeMux) {
 		if err != nil {
 			return nil, err
 		}
-		me := Me{Identity: actor}
+		me := Me{Identity: actor, Password: s.Passwords && actor.Kind == core.IdentityUser}
 		if s.Quota != nil {
 			me.Quota = quota(s.Quota(actor.Kind))
 		}
@@ -348,6 +350,46 @@ func (s *server) routes(mux *http.ServeMux) {
 			return nil, err
 		}
 		return nil, ops.VerifyBaseline(r.Context(), actor)
+	})
+
+	s.handle(mux, "GET /users", admin, func(actor core.Identity, r *http.Request) (any, error) {
+		return result(ops.Users(r.Context(), actor))
+	})
+	s.handle(mux, "POST /users", admin, func(actor core.Identity, r *http.Request) (any, error) {
+		req, err := body[core.InviteRequest](r)
+		if err != nil {
+			return nil, err
+		}
+		return result(ops.InviteUser(r.Context(), actor, req))
+	})
+	s.handle(mux, "PATCH /users/{id}", admin, func(actor core.Identity, r *http.Request) (any, error) {
+		req, err := body[core.UserPatch](r)
+		if err != nil {
+			return nil, err
+		}
+		return result(ops.ChangeUser(r.Context(), actor, r.PathValue("id"), req))
+	})
+	s.handle(mux, "DELETE /users/{id}", admin, func(actor core.Identity, r *http.Request) (any, error) {
+		return nil, ops.RemoveUser(r.Context(), actor, r.PathValue("id"))
+	})
+	s.handle(mux, "POST /users/{id}/link", admin, func(actor core.Identity, r *http.Request) (any, error) {
+		if _, err := body[emptyRequest](r); err != nil {
+			return nil, err
+		}
+		return result(ops.UserLink(r.Context(), actor, r.PathValue("id")))
+	})
+	s.handle(mux, "POST /users/{id}/sign-out", person, func(actor core.Identity, r *http.Request) (any, error) {
+		if _, err := body[emptyRequest](r); err != nil {
+			return nil, err
+		}
+		return nil, ops.SignOutUser(r.Context(), actor, r.PathValue("id"))
+	})
+	s.handle(mux, "PUT /access", admin, func(actor core.Identity, r *http.Request) (any, error) {
+		req, err := body[core.AccessRequest](r)
+		if err != nil {
+			return nil, err
+		}
+		return nil, ops.SetAccess(r.Context(), actor, req)
 	})
 
 	s.handle(mux, "POST /images", pipeline, func(actor core.Identity, r *http.Request) (any, error) {

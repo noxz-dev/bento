@@ -207,6 +207,27 @@ func (o *Ops) RefusedEgress(_ ctx, a ident) ([]core.RefusedCall, error) {
 func (o *Ops) ConfirmSweep(_ ctx, a ident) (core.SweepReport, error) {
 	return call[core.SweepReport](o, "ConfirmSweep", a)
 }
+func (o *Ops) Users(_ ctx, a ident) (core.UsersView, error) {
+	return call[core.UsersView](o, "Users", a)
+}
+func (o *Ops) InviteUser(_ ctx, a ident, r core.InviteRequest) (core.Invitation, error) {
+	return call[core.Invitation](o, "InviteUser", a, r)
+}
+func (o *Ops) UserLink(_ ctx, a ident, id string) (core.Invitation, error) {
+	return call[core.Invitation](o, "UserLink", a, id)
+}
+func (o *Ops) ChangeUser(_ ctx, a ident, id string, p core.UserPatch) (core.UserInfo, error) {
+	return call[core.UserInfo](o, "ChangeUser", a, id, p)
+}
+func (o *Ops) RemoveUser(_ ctx, a ident, id string) error {
+	return only(call[struct{}](o, "RemoveUser", a, id))
+}
+func (o *Ops) SignOutUser(_ ctx, a ident, id string) error {
+	return only(call[struct{}](o, "SignOutUser", a, id))
+}
+func (o *Ops) SetAccess(_ ctx, a ident, r core.AccessRequest) error {
+	return only(call[struct{}](o, "SetAccess", a, r))
+}
 func (o *Ops) VerifyBaseline(_ ctx, a ident) error {
 	return only(call[struct{}](o, "VerifyBaseline", a))
 }

@@ -397,4 +397,26 @@ func (f *fleet) ConfirmSweep(context.Context, core.Identity) (core.SweepReport, 
 }
 func (f *fleet) VerifyBaseline(context.Context, core.Identity) error { return only(refused[any]()) }
 
+func (f *fleet) Users(context.Context, core.Identity) (core.UsersView, error) {
+	return refused[core.UsersView]()
+}
+func (f *fleet) InviteUser(context.Context, core.Identity, core.InviteRequest) (core.Invitation, error) {
+	return refused[core.Invitation]()
+}
+func (f *fleet) UserLink(context.Context, core.Identity, string) (core.Invitation, error) {
+	return refused[core.Invitation]()
+}
+func (f *fleet) ChangeUser(context.Context, core.Identity, string, core.UserPatch) (core.UserInfo, error) {
+	return refused[core.UserInfo]()
+}
+func (f *fleet) RemoveUser(context.Context, core.Identity, string) error {
+	return only(refused[any]())
+}
+func (f *fleet) SignOutUser(context.Context, core.Identity, string) error {
+	return only(refused[any]())
+}
+func (f *fleet) SetAccess(context.Context, core.Identity, core.AccessRequest) error {
+	return only(refused[any]())
+}
+
 var _ core.Operations = (*fleet)(nil)

@@ -327,6 +327,7 @@ func TestBearerTokens(t *testing.T) {
 	}
 	agent := core.Identity{Kind: core.IdentityAgent, ID: "review-bot", Admin: true}
 	runner := core.Identity{Kind: core.IdentityRunner, ID: "host-1"}
+	addUser(t, store, "anna@example.test", core.RoleAdmin)
 	user := core.Identity{Kind: core.IdentityUser, ID: "anna@example.test", Admin: true}
 	for _, c := range []struct {
 		name, token string

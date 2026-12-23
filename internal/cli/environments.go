@@ -78,6 +78,9 @@ func (c *call) describe() error {
 	}
 	c.say("  Owners: %s", strings.Join(owners, ", "))
 	c.say("  Created %s, expires %s", since(st.CreatedAt), until(st.ExpiresAt))
+	if len(st.OldCatalog) > 0 {
+		c.say("  Older catalog: %s (bento refresh %s takes the present one)", strings.Join(st.OldCatalog, ", "), st.Name)
+	}
 	if len(st.Behind) > 0 {
 		c.say("  Behind main: %s", strings.Join(st.Behind, ", "))
 	}

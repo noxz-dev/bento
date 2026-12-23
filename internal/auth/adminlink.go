@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"cmp"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -65,16 +66,6 @@ func leaveForService(path string, content []byte) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-func (a *adminLink) begin(w http.ResponseWriter, _ *http.Request, _ string) {
-	WritePage(w, http.StatusUnauthorized, Page{
-		Title: "Sign in to Bento",
-		Lead:  "Open the one-time link that bento install printed.",
-		Text:  "The link works once. Run bento admin-link on the server to get a new one.",
-	})
-}
-
-func (a *adminLink) register(*http.ServeMux) {}
-
 func (a *adminLink) routes(mux *http.ServeMux) {
 	// Opening the link only shows a button, so a chat client that previews links does not use it up.
 	mux.HandleFunc("GET /auth/admin", func(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +91,19 @@ func (a *adminLink) redeem(w http.ResponseWriter, r *http.Request) {
 	id := core.Identity{Kind: core.IdentityUser, ID: "admin", Name: "Admin", Admin: true}
 	if len(a.cfg.Auth.Admins) > 0 {
 		id = a.user(a.cfg.Auth.Admins[0], "", nil)
+	}
+	// Whoever can write to the data directory rules the installation, so the link
+	// also undoes a block or a lost role.
+	_, err = a.people.UpdateUser(r.Context(), id.ID, func(u *core.User, exists bool) error {
+		if !exists {
+			*u = core.User{CreatedAt: time.Now(), CreatedBy: "admin-link"}
+		}
+		u.Name, u.Role, u.Blocked = cmp.Or(u.Name, id.Name), core.RoleAdmin, false
+		return nil
+	})
+	if err != nil {
+		a.fail(w, r, err)
+		return
 	}
 	a.openSession(w, r, id, adminSessionTTL, "/")
 }

@@ -56,6 +56,15 @@ type Operations interface {
 	RefusedEgress(ctx context.Context, actor Identity) ([]RefusedCall, error)
 	ConfirmSweep(ctx context.Context, actor Identity) (SweepReport, error)
 	VerifyBaseline(ctx context.Context, actor Identity) error // start the check now
+
+	// People who may use Bento. Admin only, except SignOutUser for oneself.
+	Users(ctx context.Context, actor Identity) (UsersView, error)
+	InviteUser(ctx context.Context, actor Identity, req InviteRequest) (Invitation, error)
+	UserLink(ctx context.Context, actor Identity, id string) (Invitation, error) // a new link to choose a password
+	ChangeUser(ctx context.Context, actor Identity, id string, patch UserPatch) (UserInfo, error)
+	RemoveUser(ctx context.Context, actor Identity, id string) error
+	SignOutUser(ctx context.Context, actor Identity, id string) error
+	SetAccess(ctx context.Context, actor Identity, req AccessRequest) error
 }
 
 type CreateRequest struct {
@@ -163,21 +172,24 @@ type ChangeResult struct {
 // ---- views ------------------------------------------------------------------
 
 type Summary struct {
-	ID        EnvID             `json:"id"`
-	Name      string            `json:"name"`
-	State     State             `json:"state"`
-	Owner     Identity          `json:"owner"`
-	Role      Role              `json:"role"` // of the caller
-	Host      HostID            `json:"host,omitempty"`
-	Reserved  int64             `json:"reserved_bytes"`
-	Revision  int               `json:"revision"`
-	Branches  map[string]string `json:"branches"` // overridden component -> ref
-	URLs      map[string]string `json:"urls"`     // expose name -> URL
-	Problem   *Problem          `json:"problem,omitempty"`
-	Behind    []string          `json:"behind,omitempty"`
-	CreatedAt time.Time         `json:"created_at"`
-	ExpiresAt *time.Time        `json:"expires_at,omitempty"`
-	LastUsed  time.Time         `json:"last_used"`
+	ID       EnvID             `json:"id"`
+	Name     string            `json:"name"`
+	State    State             `json:"state"`
+	Owner    Identity          `json:"owner"`
+	Role     Role              `json:"role"` // of the caller
+	Host     HostID            `json:"host,omitempty"`
+	Reserved int64             `json:"reserved_bytes"`
+	Revision int               `json:"revision"`
+	Branches map[string]string `json:"branches"` // overridden component -> ref
+	URLs     map[string]string `json:"urls"`     // expose name -> URL
+	Problem  *Problem          `json:"problem,omitempty"`
+	Behind   []string          `json:"behind,omitempty"`
+	// OldCatalog are components that the central catalog describes differently by
+	// now. A refresh takes the present description over.
+	OldCatalog []string   `json:"old_catalog,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	LastUsed   time.Time  `json:"last_used"`
 }
 
 type ComponentStatus struct {
@@ -274,7 +286,7 @@ type SharedHealth struct {
 }
 
 type SecretRequest struct {
-	Value  string   `json:"value"`
+	Value  string   `json:"value,omitempty"` // empty: a secret that exists keeps its value
 	Grants []string `json:"grants"`
 }
 

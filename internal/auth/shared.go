@@ -109,6 +109,9 @@ func (m *shared) callback(w http.ResponseWriter, r *http.Request) {
 	if err == nil && !ok { // sending the browser back would loop
 		err = core.Errorf(core.ReasonUnauthorized, "the authentication service did not confirm the sign-in")
 	}
+	if err == nil {
+		id, err = m.admit(r.Context(), id)
+	}
 	if err != nil {
 		m.fail(w, r, err)
 		return

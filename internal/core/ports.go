@@ -159,8 +159,16 @@ type BlobStore interface {
 type SecretInfo struct {
 	Name      string    `json:"name"`
 	Grants    []string  `json:"grants"` // components
-	UpdatedAt time.Time `json:"updated_at"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
 	UpdatedBy string    `json:"updated_by"`
+
+	// Missing: something uses the name, but nobody has set a value.
+	Missing bool `json:"missing,omitempty"`
+	// UsedBy are the components whose configuration names the secret, in the
+	// central catalog or in an environment that exists. One that is not in Grants
+	// cannot start.
+	UsedBy       []string `json:"used_by"`
+	Environments []string `json:"environments"` // whose components use it now
 }
 
 type SecretSource interface {
@@ -173,6 +181,8 @@ type SecretSource interface {
 	// NamedVersion changes whenever the value changes; "" if absent. Never the value.
 	NamedVersion(ctx context.Context, name string) (string, error)
 	SetNamed(ctx context.Context, name, value string, grants []string, actor string) error
+	// GrantNamed changes who gets a secret and keeps its value.
+	GrantNamed(ctx context.Context, name string, grants []string, actor string) error
 	ListNamed(ctx context.Context) ([]SecretInfo, error)
 	DeleteNamed(ctx context.Context, name string) error
 }

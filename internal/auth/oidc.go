@@ -127,7 +127,7 @@ func (m *oidcMethod) identify(r *http.Request, code string, f flow) (core.Identi
 	if email == "" {
 		return core.Identity{}, core.Errorf(core.ReasonForbidden, "the identity provider sent no e-mail address")
 	}
-	return m.user(email, c.Name, append(c.Roles, c.Groups...)), nil
+	return m.admit(ctx, m.user(email, c.Name, append(c.Roles, c.Groups...)))
 }
 
 // stringList reads a claim that some providers send as one string.

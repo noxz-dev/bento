@@ -2,7 +2,9 @@
 // core.Authenticator for the control hostname and for environment hostnames.
 //
 // A person signs in on the control hostname only: with a one-time admin link,
-// with OpenID Connect, or through the platform's shared authentication service.
+// with a password, with OpenID Connect, or through the platform's shared
+// authentication service. A record of each person says what the person may do, and
+// every request looks it up.
 // The browser then holds an opaque session token in a host-only cookie. An
 // environment's hostname gets a session of its own through a one-time code, so
 // no cookie is ever valid on two hostnames.
@@ -38,7 +40,7 @@ const EnvPath = "/.bento/"
 
 type Options struct {
 	Config *config.Config
-	Store  TokenStore
+	Store  Store
 	// Central is needed for auth.kind shared.
 	Central func() core.Catalog
 	// SharedURL says where the control process reaches a shared service. Default:
@@ -59,6 +61,7 @@ type method interface {
 type Service struct {
 	Sites
 	Tokens  *Tokens
+	people  PeopleStore
 	cfg     *config.Config
 	rand    io.Reader
 	log     *slog.Logger
@@ -78,7 +81,7 @@ func New(o Options) (*Service, error) {
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
-	s := &Service{Sites: SitesOf(o.Config), Tokens: NewTokens(o.Store, o.Rand), cfg: o.Config, rand: o.Rand, log: o.Log}
+	s := &Service{Sites: SitesOf(o.Config), Tokens: NewTokens(o.Store, o.Rand), people: o.Store, cfg: o.Config, rand: o.Rand, log: o.Log}
 	s.admin = &adminLink{Service: s}
 	switch o.Config.Auth.Kind {
 	case "oidc":
@@ -91,7 +94,11 @@ func New(o Options) (*Service, error) {
 		s.shared = newShared(s, o)
 		s.method = s.shared
 	default:
-		s.method = s.admin
+		m, err := newPasswords(s)
+		if err != nil {
+			return nil, err
+		}
+		s.method = m
 	}
 	s.handler = s.routes()
 	return s, nil
@@ -107,7 +114,11 @@ func (s *Service) Authenticate(r *http.Request) (core.Identity, bool, error) {
 		return id, ok, err
 	}
 	if _, env, ok := s.Environment(Hostname(r)); ok && s.shared != nil {
-		return s.shared.authorize(r, env)
+		id, ok, err := s.shared.authorize(r, env)
+		if err != nil || !ok {
+			return id, false, err
+		}
+		return s.allowed(r.Context(), id)
 	}
 	return core.Identity{}, false, nil
 }
@@ -122,11 +133,15 @@ func isBentoBearer(r *http.Request) bool {
 func (s *Service) AuthenticateBento(r *http.Request) (core.Identity, bool, error) {
 	if isBentoBearer(r) {
 		token, _ := BearerToken(r)
-		return s.Tokens.Bearer(r.Context(), token)
+		id, ok, err := s.Tokens.Bearer(r.Context(), token)
+		if err != nil || !ok {
+			return id, false, err
+		}
+		return s.present(r.Context(), id)
 	}
 	if secret := s.cookie(r, cookieSession); secret != "" {
 		purpose, bind := s.sessionScope(Hostname(r))
-		tok, ok, err := s.Tokens.find(r.Context(), secret, []string{purpose}, bind...)
+		tok, ok, err := s.find(r.Context(), secret, []string{purpose}, bind...)
 		if err != nil || ok {
 			return tok.Identity, ok, err
 		}
@@ -213,7 +228,7 @@ func (s *Service) session(r *http.Request) (core.Token, bool, error) {
 	if secret == "" {
 		return core.Token{}, false, nil
 	}
-	return s.Tokens.find(r.Context(), secret, []string{PurposeSession})
+	return s.find(r.Context(), secret, []string{PurposeSession})
 }
 
 // openSession ends a successful sign-in on the control hostname.
@@ -243,11 +258,10 @@ func (s *Service) signOut(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/auth/signed-out", http.StatusSeeOther)
 }
 
-// user builds the identity of a signed-in person.
+// user builds the identity of a person as a sign-in provider describes one.
 func (s *Service) user(email, name string, roles []string) core.Identity {
 	email = strings.ToLower(strings.TrimSpace(email))
-	admin := slices.Contains(roles, s.cfg.Auth.AdminRole) ||
-		slices.ContainsFunc(s.cfg.Auth.Admins, func(a string) bool { return strings.EqualFold(strings.TrimSpace(a), email) })
+	admin := slices.Contains(roles, s.cfg.Auth.AdminRole) || FixedAdmin(s.cfg, email)
 	return core.Identity{Kind: core.IdentityUser, ID: email, Name: name, Admin: admin}
 }
 

@@ -59,7 +59,7 @@ func TestOpenIDConnect(t *testing.T) {
 	}
 	cfg := testConfig(t)
 	cfg.Auth = config.Auth{Kind: "oidc", Issuer: idp.URL, ClientID: "bento", ClientSecretFile: secretFile, AdminRole: "bento-admin", Admins: []string{"Boss@example.test"}}
-	s, _ := newService(t, cfg)
+	s, store := newService(t, cfg)
 
 	begin := func(b *browser, start string) url.Values {
 		t.Helper()
@@ -138,6 +138,31 @@ func TestOpenIDConnect(t *testing.T) {
 			}
 		})
 	}
+	t.Run("only invited people", func(t *testing.T) {
+		if err := auth.SetInvitedOnly(t.Context(), store, true); err != nil {
+			t.Fatal(err)
+		}
+		defer auth.SetInvitedOnly(t.Context(), store, false)
+		enter := func(email string) *http.Response {
+			b := newBrowser(t, site(s))
+			q := begin(b, control+"/")
+			idp.claims["email"] = email
+			return callback(b, q.Get("state"))
+		}
+		if res := enter("eve@example.test"); res.StatusCode != http.StatusForbidden {
+			t.Errorf("a stranger: %d", res.StatusCode)
+		}
+		addUser(t, store, "carl@example.test", core.RoleUser)
+		for _, known := range []string{"carl@example.test", "anna@example.test", "boss@example.test"} {
+			if res := enter(known); res.StatusCode >= 400 {
+				t.Errorf("%s: %d", known, res.StatusCode)
+			}
+		}
+		_, _ = store.UpdateUser(t.Context(), "carl@example.test", func(u *core.User, _ bool) error { u.Blocked = true; return nil })
+		if res := enter("carl@example.test"); res.StatusCode != http.StatusForbidden {
+			t.Errorf("a blocked person: %d", res.StatusCode)
+		}
+	})
 	t.Run("state belongs to one browser", func(t *testing.T) {
 		attacker, victim := newBrowser(t, site(s)), newBrowser(t, site(s))
 		q := begin(attacker, control+"/")

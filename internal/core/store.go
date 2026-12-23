@@ -71,6 +71,15 @@ type Store interface {
 	Tokens(ctx context.Context) ([]Token, error)
 	DeleteToken(ctx context.Context, id string) error // ReasonNotFound when gone; one-time tokens are redeemed by deleting
 
+	// People who may sign in.
+	Users(ctx context.Context) ([]User, error)
+	User(ctx context.Context, id string) (User, error) // ReasonNotFound when unknown
+	// UpdateUser changes a record, or creates it, in one transaction. fn must not
+	// use the store; ErrNoChange from it writes nothing.
+	UpdateUser(ctx context.Context, id string, fn func(u *User, exists bool) error) (User, error)
+	TouchUser(ctx context.Context, id string, at time.Time) error
+	DeleteUser(ctx context.Context, id string) error
+
 	// Encrypted secret rows, used only by the secret package.
 	PutSecret(ctx context.Context, scope, name string, ciphertext []byte, meta []byte) error
 	GetSecret(ctx context.Context, scope, name string) (ciphertext, meta []byte, err error)

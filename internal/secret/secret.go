@@ -174,6 +174,28 @@ func (s *Source) SetNamed(ctx context.Context, name, value string, grants []stri
 	return s.put(ctx, namedScope, name, value, meta)
 }
 
+// GrantNamed changes the grants alone, so nobody has to know the value for it.
+func (s *Source) GrantNamed(ctx context.Context, name string, grants []string, actor string) error {
+	unlock, err := s.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	sealed, rawMeta, err := s.store.GetSecret(ctx, namedScope, name)
+	if err != nil {
+		return err
+	}
+	meta, err := decodeMeta(name, rawMeta)
+	if err != nil {
+		return err
+	}
+	meta.Grants, meta.UpdatedAt, meta.UpdatedBy = slices.Compact(slices.Sorted(slices.Values(grants))), time.Now(), actor
+	if rawMeta, err = json.Marshal(meta); err != nil {
+		return core.Wrap(core.ReasonInternal, err, "encode secret %s", name)
+	}
+	return s.store.PutSecret(ctx, namedScope, name, sealed, rawMeta)
+}
+
 // ListNamed returns them in order of their names.
 func (s *Source) ListNamed(ctx context.Context) ([]core.SecretInfo, error) {
 	all, err := s.store.ListSecrets(ctx, namedScope)

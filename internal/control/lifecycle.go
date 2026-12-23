@@ -194,7 +194,7 @@ func (s *Service) Redeploy(ctx context.Context, actor core.Identity, env string,
 	}
 	plain := c.prepare
 	c.say += " with a newer baseline"
-	c.guard = s.passesSchema
+	c.guard, c.recompose = s.passesSchema, true
 	c.prepare = func(ctx context.Context, e core.Environment, rev core.Revision) (edit, error) {
 		again, err := plain(ctx, e, rev)
 		if err != nil {
@@ -213,7 +213,7 @@ func (s *Service) Redeploy(ctx context.Context, actor core.Identity, env string,
 			return core.ChangeResult{}, err
 		}
 	}
-	c.prepare, c.guard, c.say = plain, nil, say
+	c.prepare, c.guard, c.say, c.recompose = plain, nil, say, false
 	if res, err = s.on(ctx, env, c); err == nil {
 		res.Plan.Problems = append(res.Plan.Problems, plan.Problems(skipped.why)...)
 	}
@@ -259,14 +259,15 @@ func asSkipped(err error) (skipped, bool) {
 	return s, ok
 }
 
-// Refresh moves the baseline to the verified one. When the migrator's branch
+// Refresh moves the baseline to the verified one and takes over what the central
+// catalog says now. When the migrator's branch
 // would lack migrations of it, nothing changes and the environment is marked as
 // behind. The nightly refresh, which acts as the system, also leaves alone what
 // would cost data, what runs a job, and what does not want updates.
 func (s *Service) Refresh(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error) {
 	system := actor.Kind == core.IdentitySystem
 	c := change{
-		actor: actor, need: core.RoleOwner, cause: core.Cause{Intent: "refresh"}, say: "Moved to a newer baseline", dryRun: dryRun, guard: s.passesSchema,
+		actor: actor, need: core.RoleOwner, cause: core.Cause{Intent: "refresh"}, say: "Moved to a newer baseline", dryRun: dryRun, guard: s.passesSchema, recompose: true,
 		prepare: func(ctx context.Context, e core.Environment, rev core.Revision) (edit, error) {
 			if system && e.Name != core.MainEnvName && (!e.Layers.Policy.AutoUpdate || s.Manager.JobRunning(e.ID)) {
 				return func(*core.Environment) {}, nil

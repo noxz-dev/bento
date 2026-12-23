@@ -21,6 +21,7 @@ var schemas = sync.OnceValues(func() (any, error) {
 		"JoinRequest": reflect.TypeFor[joinRequest](), "StopRequest": reflect.TypeFor[dryRunRequest](), "StartRequest": reflect.TypeFor[dryRunRequest](), "WaitRequest": reflect.TypeFor[core.WaitRequest](),
 		"RunJobRequest": reflect.TypeFor[core.RunJobRequest](), "TokenRequest": reflect.TypeFor[core.TokenRequest](),
 		"SecretRequest": reflect.TypeFor[core.SecretRequest](), "EgressRequest": reflect.TypeFor[core.EgressRequest](),
+		"InviteRequest": reflect.TypeFor[core.InviteRequest](), "UserPatch": reflect.TypeFor[core.UserPatch](), "AccessRequest": reflect.TypeFor[core.AccessRequest](),
 		"ImageHint": reflect.TypeFor[ImageHint](), "Descriptor": reflect.TypeFor[core.Descriptor](),
 	}
 	out := map[string]*jsonschema.Schema{}

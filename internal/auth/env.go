@@ -73,7 +73,10 @@ func (s *Service) redeemEnvCode(w http.ResponseWriter, r *http.Request) {
 	ok := stateRE.MatchString(state) && state == s.cookie(r, cookieState)
 	if ok {
 		var err error
-		if tok, ok, err = s.Tokens.redeem(r.Context(), q.Get("code"), purposeEnvCode, host, state); err != nil {
+		if tok, ok, err = s.Tokens.redeem(r.Context(), q.Get("code"), purposeEnvCode, host, state); err == nil && ok {
+			tok.Identity, ok, err = s.present(r.Context(), tok.Identity)
+		}
+		if err != nil {
 			s.fail(w, r, err)
 			return
 		}

@@ -17,7 +17,14 @@ type Link struct {
 type Form struct {
 	Action string
 	Button string
-	Fields map[string]string
+	Fields map[string]string // hidden
+	Inputs []Input
+	Error  string // why the form is shown again
+}
+
+type Input struct {
+	Name, Label, Type, Value, Autocomplete, Hint string
+	ReadOnly                                     bool
 }
 
 // Page is a complete small HTML page without scripts, for the moments when the
@@ -31,12 +38,21 @@ type Page struct {
 	Details []Detail
 	Form    *Form
 	Links   []Link
-	Refresh int // seconds; 0 for never
+	Foot    string // small print at the end
+	Refresh int    // seconds; 0 for never
 
 	formTargets []string
 }
 
 type Detail struct{ Name, Value string }
+
+// PlainForm is a form that is only a button. It stands beside the links.
+func (p Page) PlainForm() *Form {
+	if p.Form == nil || len(p.Form.Inputs) > 0 {
+		return nil
+	}
+	return p.Form
+}
 
 func (p Page) CSS() template.CSS { return pageCSS }
 
@@ -59,6 +75,15 @@ dl div{display:flex;gap:16px;justify-content:space-between;padding:6px 0;border-
 dd{margin:0;text-align:right;overflow-wrap:anywhere}
 .actions{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-top:16px}
 form{margin:0}
+.fields{margin-top:16px}
+.fields label{display:block;margin:0 0 12px;font-weight:500}
+.fields input{display:block;width:100%;height:36px;margin-top:4px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--page);color:var(--ink);font:inherit;font-weight:400}
+.fields input:read-only{border-color:transparent;padding:0;background:none;color:var(--soft)}
+.fields input:focus-visible{outline:2px solid var(--focus);outline-offset:0;border-radius:8px}
+.hint{display:block;margin-top:4px;font-size:12px;font-weight:400;color:var(--soft)}
+.error{margin:16px 0 0;padding:8px 10px;border-radius:8px;background:var(--bad-bg);color:var(--bad)}
+.foot{margin-top:16px;padding-top:12px;border-top:1px solid var(--line);font-size:12px;color:var(--soft)}
+@media (pointer:coarse){.fields input{height:44px;font-size:16px}}
 button,.main{display:inline-flex;align-items:center;min-height:32px;padding:0 14px;border:0;border-radius:8px;background:#84cc16;color:#1a2e05;font:inherit;font-weight:500;text-decoration:none;cursor:pointer}
 @media (hover:hover){button:hover,.main:hover{background:#a3e635}}
 @media (pointer:coarse){button,.main{min-height:44px}}
@@ -67,7 +92,7 @@ button,.main{display:inline-flex;align-items:center;min-height:32px;padding:0 14
 button:focus-visible,.main:focus-visible{border-radius:8px}
 `
 
-var pageTemplate = template.Must(template.New("page").Parse(`<!doctype html>
+var pageTemplate = template.Must(template.New("page").Parse(`{{define "hidden"}}{{range $name, $value := .}}<input type="hidden" name="{{$name}}" value="{{$value}}">{{end}}{{end}}<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -84,10 +109,15 @@ var pageTemplate = template.Must(template.New("page").Parse(`<!doctype html>
 <p>{{.Lead}}</p>
 {{if .Text}}<p class="soft">{{.Text}}</p>
 {{end}}{{if .Details}}<dl>{{range .Details}}<div><dt>{{.Name}}</dt><dd>{{.Value}}</dd></div>{{end}}</dl>
-{{end}}{{if or .Form .Links}}<div class="actions">
-{{with .Form}}<form method="post" action="{{.Action}}">{{range $name, $value := .Fields}}<input type="hidden" name="{{$name}}" value="{{$value}}">{{end}}<button type="submit">{{.Button}}</button></form>
+{{end}}{{with .Form}}{{if .Error}}<p class="error" role="alert">{{.Error}}</p>
+{{end}}{{if .Inputs}}<form method="post" action="{{.Action}}" class="fields">{{template "hidden" .Fields}}{{range .Inputs}}
+<label>{{.Label}}<input name="{{.Name}}" type="{{.Type}}" value="{{.Value}}" autocomplete="{{.Autocomplete}}"{{if .ReadOnly}} readonly{{else}} required{{end}}>{{if .Hint}}<span class="hint">{{.Hint}}</span>{{end}}</label>{{end}}
+<button type="submit">{{.Button}}</button></form>
+{{end}}{{end}}{{if or .PlainForm .Links}}<div class="actions">
+{{with .PlainForm}}<form method="post" action="{{.Action}}">{{template "hidden" .Fields}}<button type="submit">{{.Button}}</button></form>
 {{end}}{{range .Links}}<a class="{{if .Main}}main{{else}}quiet{{end}}" href="{{.URL}}">{{.Text}}</a>
 {{end}}</div>
+{{end}}{{if .Foot}}<p class="foot">{{.Foot}}</p>
 {{end}}</main>
 </body>
 </html>

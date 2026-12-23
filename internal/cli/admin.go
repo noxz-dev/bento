@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"maps"
@@ -244,14 +245,18 @@ func (c *call) secretList() error {
 	}
 	var rows [][]string
 	for _, s := range secrets {
-		rows = append(rows, []string{s.Name, orDash(strings.Join(s.Grants, ", ")), since(s.UpdatedAt), s.UpdatedBy})
+		changed := "not set"
+		if !s.Missing {
+			changed = since(s.UpdatedAt)
+		}
+		rows = append(rows, []string{s.Name, orDash(strings.Join(s.Grants, ", ")), orDash(strings.Join(s.UsedBy, ", ")), changed, orDash(s.UpdatedBy)})
 	}
-	c.table([]string{"NAME", "COMPONENTS", "CHANGED", "BY"}, rows)
+	c.table([]string{"NAME", "GRANTED TO", "USED BY", "CHANGED", "BY"}, rows)
 	return nil
 }
 
 func (c *call) secretSet() error {
-	grants := c.flags.String("grant", "", "`components` that may use it, separated by commas")
+	grants := c.flags.String("grant", "", "`components` that may use it, separated by commas; default: those that may now")
 	args, err := c.parse(1, 1)
 	if err != nil {
 		return err
@@ -267,13 +272,57 @@ func (c *call) secretSet() error {
 	if value == "" {
 		return core.Errorf(core.ReasonInvalidRequest, "the value is empty")
 	}
-	req := core.SecretRequest{Value: value, Grants: []string{}}
-	for g := range strings.SplitSeq(*grants, ",") {
-		if g = strings.TrimSpace(g); g != "" {
-			req.Grants = append(req.Grants, g)
+	req := core.SecretRequest{Value: value, Grants: splitList(*grants)}
+	if *grants == "" { // a new value alone takes nothing away
+		if known, err := findSecret(c.ctx, cl, args[0]); err != nil {
+			return err
+		} else if known != nil && !known.Missing {
+			req.Grants = known.Grants
+		} else if known != nil {
+			req.Grants = known.UsedBy
 		}
 	}
 	return c.done(cl.SetSecret(c.ctx, nobody, args[0], req), "%s is set. Components that may use it: %s.", args[0], orDash(strings.Join(req.Grants, ", ")))
+}
+
+// secretGrant changes who may use a secret without asking for its value.
+func (c *call) secretGrant() error {
+	args, err := c.parse(1, 2)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	req := core.SecretRequest{Grants: []string{}}
+	if len(args) > 1 {
+		req.Grants = splitList(args[1])
+	}
+	return c.done(cl.SetSecret(c.ctx, nobody, args[0], req), "Components that may use %s: %s.", args[0], orDash(strings.Join(req.Grants, ", ")))
+}
+
+func splitList(s string) []string {
+	out := []string{}
+	for part := range strings.SplitSeq(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func findSecret(ctx context.Context, cl core.Operations, name string) (*core.SecretInfo, error) {
+	all, err := cl.Secrets(ctx, nobody)
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		if all[i].Name == name {
+			return &all[i], nil
+		}
+	}
+	return nil, nil
 }
 
 // readSecret never takes a value from the command line, where every process on
@@ -299,7 +348,13 @@ func (c *call) secretRemove() error {
 	if err != nil {
 		return err
 	}
-	if err := c.confirm("Delete the secret " + args[0] + "? Components that need it stop deploying."); err != nil {
+	effect := "Nothing uses it."
+	if known, err := findSecret(c.ctx, cl, args[0]); err != nil {
+		return err
+	} else if known != nil && len(known.UsedBy) > 0 {
+		effect = "Without it these cannot start: " + strings.Join(known.UsedBy, ", ") + "."
+	}
+	if err := c.confirm("Delete the secret " + args[0] + "? " + effect); err != nil {
 		return err
 	}
 	return c.done(cl.DeleteSecret(c.ctx, nobody, args[0]), "%s is deleted.", args[0])

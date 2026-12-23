@@ -59,6 +59,9 @@ func Control(ctx context.Context, args []string) error {
 	if err := auth.AdoptLocalRunner(ctx, cfg, st); err != nil {
 		return err
 	}
+	if err := auth.AdoptPeople(ctx, cfg, st); err != nil {
+		return err
+	}
 	git, err := azuredevops.New(cfg.Git, func() (string, error) { return config.Secret(cfg.Git.TokenFile, cfg.Git.TokenEnv) })
 	if err != nil {
 		return err

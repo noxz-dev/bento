@@ -37,6 +37,8 @@ type Deps struct {
 	Fixed *core.Identity
 	// Quota is what GET /me shows. nil shows none.
 	Quota func(core.IdentityKind) config.Quota
+	// Passwords: people sign in with a password of Bento's own.
+	Passwords bool
 	// Webhook handles POST /webhooks/git. It may only trigger a poll.
 	Webhook func(*http.Request) error
 	// ImageHint handles POST /images. The caller's repository is checked already.
