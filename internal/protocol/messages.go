@@ -58,14 +58,33 @@ type LogChunk struct {
 // JoinRequest exchanges a one-time token for a host token.
 type JoinRequest struct {
 	Token string      `json:"token"`
-	Host  core.HostID `json:"host"`
-	// Platform is the role the host is set up for. It has to be the token's.
+	Host  core.HostID `json:"host,omitempty"` // empty: the one the token names
+	// Platform is what the operator expects of the token. The token decides.
 	Platform bool `json:"platform,omitempty"`
+	// OwnLogin says that the host has a registry login, so none is sent.
+	OwnLogin bool `json:"own_registry_login,omitempty"`
 }
 
 type JoinResponse struct {
-	Host  core.HostID `json:"host"`
-	Token string      `json:"token"`
+	Host     core.HostID `json:"host"`
+	Token    string      `json:"token"`
+	Platform bool        `json:"platform,omitempty"`
+	HostSettings
+}
+
+// HostSettings is what a host has to share with the control process.
+type HostSettings struct {
+	Prefix         string       `json:"prefix,omitempty"`
+	NetworkPool    string       `json:"network_pool,omitempty"`
+	SandboxRuntime string       `json:"sandbox_runtime,omitempty"`
+	Registry       JoinRegistry `json:"registry,omitzero"`
+}
+
+type JoinRegistry struct {
+	URL      string `json:"url,omitempty"`
+	Insecure bool   `json:"insecure,omitempty"`
+	User     string `json:"user,omitempty"`
+	Password string `json:"password,omitempty"`
 }
 
 // HTTP surface of the control process for runners.

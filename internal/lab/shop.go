@@ -83,6 +83,7 @@ func (s *Shop) Stop() error {
 // Guide tells a person what to do with a new lab.
 func (l *Lab) Guide() string {
 	port := l.BentoAddr[strings.LastIndex(l.BentoAddr, ":")+1:]
+	server := "http://" + l.cfg.ControlHost + ":" + port
 	return fmt.Sprintf(`The lab runs until Ctrl-C, which also removes everything it made.
 
   Git host   %s
@@ -94,10 +95,15 @@ Next steps, in another terminal:
   1. Start Bento
      go run ./cmd/bento serve --config %s
 
-  2. Open the admin link it prints. The dashboard is http://%s:%s
+  2. Open the dashboard with a one-time link
+     go run ./cmd/bento admin-link --config %s
 
-  3. Let the pipelines report to Bento, with an admin token (bento login, then bento token create)
-     go run ./internal/lab/cmd/lab connect <token>
+  3. Add this machine as a host; the join asks for the token
+     make go linux
+     bin/bento login %s
+     bin/bento token create runner host1 --platform
+     bin/bento runner join %s
+     bin/bento runner
 
   4. Play a feature over two repositories
      go run ./internal/lab/cmd/lab feature gift-wrap
@@ -113,6 +119,9 @@ Next steps, in another terminal:
   6. Work from a checkout
      go run ./internal/lab/cmd/lab checkout /tmp/shop
 
+  7. Let the pipelines report to Bento, with an admin token. Without this, Bento looks for new images by itself
+     go run ./internal/lab/cmd/lab connect <token>
+
 All commands: go run ./internal/lab/cmd/lab help
-`, l.GitURL, l.Registry, l.Config, l.Config, l.cfg.ControlHost, port, port)
+`, l.GitURL, l.Registry, l.Config, l.Config, l.Config, server, server, port)
 }

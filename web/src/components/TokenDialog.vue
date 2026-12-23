@@ -15,6 +15,9 @@ const kinds: { value: TokenRequest['kind']; label: string; id: string; example: 
   { value: 'pipeline', label: 'Pipeline', id: 'Repository', example: 'api', text: 'Reports finished image builds of one repository. It can do nothing else.' },
   { value: 'runner', label: 'Host', id: 'Host name', example: 'host-2', text: 'Joins one new host, once.' },
 ]
+const { protocol, hostname, origin } = window.location
+const ownMachine = hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.startsWith('127.')
+const joinCommand = `bento runner join ${origin}${protocol === 'http:' && !ownMachine ? ' --insecure-http' : ''}`
 const admin = me.value.identity.admin
 const kind = ref<TokenRequest['kind']>('agent')
 const about = computed(() => kinds.find((k) => k.value === kind.value)!)
@@ -46,7 +49,7 @@ async function create() {
     <template v-if="token">
       <p class="font-medium">Copy it now. It is not shown again.</p>
       <div class="card py-1.5 pr-1.5 pl-3.5"><SecretText :value="token" what="the token" /></div>
-      <p v-if="kind === 'runner'" class="hint">On the new server, run <code class="code">bento runner join --host {{ name }}{{ platform ? ' --platform' : '' }}</code> with it. The token works once.</p>
+      <p v-if="kind === 'runner'" class="hint">On the new server, run <code class="code">{{ joinCommand }}</code> and enter the token. It works once.</p>
       <p v-else class="hint">{{ about.text }}</p>
     </template>
     <form v-else id="token" class="space-y-4" novalidate @submit.prevent="create">

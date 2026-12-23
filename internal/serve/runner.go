@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,8 +40,8 @@ func Gate(ctx context.Context, args []string) error {
 // Runner runs the runner of this Docker host until ctx ends.
 func Runner(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("bento runner", flag.ContinueOnError)
-	path := flags.String("config", cli.DefaultRunnerConfig, "the runner's config `file`")
-	gateBinary := flags.String("gate-binary", os.Getenv("BENTO_GATE_BINARY"), "a Linux build of bento for the gate, when this host is not Linux")
+	path := flags.String("config", cli.RunnerConfigPath(), "the runner's config `file`")
+	gateBinary := flags.String("gate-binary", gateBuild(), "a Linux build of bento for the gate, when this host is not Linux")
 	if err := cli.ParseRole(flags, args); err != nil {
 		return err
 	}
@@ -65,6 +66,21 @@ func Runner(ctx context.Context, args []string) error {
 		SandboxRuntime: c.SandboxRuntime, Insecure: c.Insecure, GateBinary: *gateBinary,
 		NewRedactor: func(values []string) runner.Redactor { return secret.NewRedactor(values) },
 	})
+}
+
+// gateBuild finds the Linux build that make build puts beside this program.
+func gateBuild() string {
+	if path := os.Getenv("BENTO_GATE_BINARY"); path != "" || runtime.GOOS == "linux" {
+		return path
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if _, err := os.Stat(exe + "-linux"); err != nil {
+		return ""
+	}
+	return exe + "-linux"
 }
 
 // stuckAfter is how long the runner's main loop may take for one round. A round

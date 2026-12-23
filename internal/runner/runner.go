@@ -23,6 +23,7 @@ import (
 	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/protocol"
+	"bento/internal/urls"
 )
 
 type Options struct {
@@ -125,7 +126,7 @@ func checkControlURL(raw string, insecure bool) error {
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return fmt.Errorf("control address %q must be a URL like https://bento.example.com", raw)
 	}
-	if u.Scheme == "http" && !insecure {
+	if u.Scheme == "http" && !insecure && !urls.OwnMachine(u.Hostname()) {
 		return fmt.Errorf("control address %s is not encrypted and would expose the host token; use https", raw)
 	}
 	return nil

@@ -3,11 +3,14 @@ package cli
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -18,11 +21,25 @@ import (
 	"bento/internal/urls"
 )
 
-// DefaultRunnerConfig is the file bento runner reads. bento install and bento
-// runner join write it.
+// DefaultRunnerConfig is the file bento runner reads on a server. bento install
+// and bento runner join write it.
 const DefaultRunnerConfig = "/etc/bento/runner.yaml"
 
-const runnerDataDir = "/var/lib/bento-runner"
+const (
+	runnerDataDir     = "/var/lib/bento-runner"
+	registryLoginFile = "registry-token" // in the data directory
+)
+
+// RunnerConfigPath is the file bento runner reads when none is named. A machine
+// without Linux is somebody's own, so there it is among the person's settings.
+func RunnerConfigPath() string {
+	if dir, err := os.UserConfigDir(); err == nil && runtime.GOOS != "linux" {
+		return personalRunnerConfig(filepath.Join(dir, "bento"))
+	}
+	return DefaultRunnerConfig
+}
+
+func personalRunnerConfig(configDir string) string { return filepath.Join(configDir, "runner.yaml") }
 
 // RunnerConfig is everything a runner host has to know. The token itself is in
 // TokenFile.
@@ -76,69 +93,101 @@ func hostID() core.HostID {
 	return core.HostID(name)
 }
 
-// runnerJoin registers another machine as a host. bento install --role runner
-// creates the unit afterwards.
+// runnerJoin registers another machine as a host. The server knows the rest; the
+// flags are for hosts that differ. bento install --role runner creates the unit
+// afterwards.
 func (c *call) runnerJoin() error {
-	host := c.flags.String("host", string(hostID()), "`name` of this host")
-	registry := c.flags.String("registry", "", "`address` of the registry, such as registry.internal/platform")
-	registryUser := c.flags.String("registry-user", "", "`user` of the registry")
-	registryToken := c.flags.String("registry-token-file", "", "`file` with a read-only registry token")
+	defaultConfig, defaultData := c.path(DefaultRunnerConfig), runnerDataDir
+	if c.GOOS != "linux" {
+		defaultConfig, defaultData = personalRunnerConfig(c.ConfigDir), filepath.Join(c.ConfigDir, "runner")
+	}
+	host := c.flags.String("host", "", "`name` of this host; the token names it when left out")
+	registry := c.flags.String("registry", "", "`address` of the registry, when this host reaches it under another one than the server")
+	registryUser := c.flags.String("registry-user", "", "`user` of the registry, for a login of this host's own")
+	registryToken := c.flags.String("registry-token-file", "", "`file` with a read-only registry token of this host's own; the server sends none then")
 	registryInsecure := c.flags.Bool("registry-insecure", false, "the registry speaks plain HTTP")
-	configPath := c.flags.String("config", c.path(DefaultRunnerConfig), "`file` to write")
-	dataDir := c.flags.String("data-dir", runnerDataDir, "`directory` for the host token, projects and logs")
-	networkPool := c.flags.String("network-pool", runner.DefaultNetworkPool, "address `range` for project networks, free on this host")
+	configPath := c.flags.String("config", defaultConfig, "`file` to write")
+	dataDir := c.flags.String("data-dir", defaultData, "`directory` for the host token, projects and logs")
+	networkPool := c.flags.String("network-pool", "", "address `range` for project networks, free on this host; the server's when left out")
 	alertFile := c.flags.String("alert-webhook-file", "", "`file` with the address that gets the alerts of this host, as when the control service does not answer")
-	platform := c.flags.Bool("platform", false, "this host also runs the shared servers; its token needs --platform, too")
-	prefix := c.flags.String("prefix", "", "`prefix` of the server's config, when it sets one")
-	insecure := c.flags.Bool("insecure-http", false, "allow a server address with http, for development")
+	platform := c.flags.Bool("platform", false, "refuse a token that does not make this the host of the shared servers")
+	prefix := c.flags.String("prefix", "", "`prefix` of the server's config; the server sends it")
+	insecure := c.flags.Bool("insecure-http", false, "allow http to a server on another machine, for development")
 	args, err := c.parse(1, 1)
 	if err != nil {
 		return err
 	}
-	if *registry == "" {
-		return c.wrong("--registry is required")
-	}
-	if p, err := netip.ParsePrefix(*networkPool); err != nil || !p.Addr().Is4() || p.Bits() > 26 {
+	if p, err := netip.ParsePrefix(*networkPool); *networkPool != "" && (err != nil || !p.Addr().Is4() || p.Bits() > 26) {
 		return c.wrong("--network-pool %q is not an IPv4 range such as %s", *networkPool, runner.DefaultNetworkPool)
 	}
 	server, err := serverURL(args[0])
 	if err != nil {
 		return err
 	}
+	// The config names the directory as the runner sees it, without Root.
+	onDisk := c.path(*dataDir)
 	if *dataDir != runnerDataDir {
 		*dataDir = c.local(*dataDir)
+		onDisk = *dataDir
 	}
-	if *alertFile != "" {
-		*alertFile = c.local(*alertFile)
-		if _, err := os.Stat(*alertFile); err != nil {
-			return c.wrong("--alert-webhook-file: %s", err)
+	for name, file := range map[string]*string{"--alert-webhook-file": alertFile, "--registry-token-file": registryToken} {
+		if *file == "" {
+			continue
+		}
+		*file = c.local(*file)
+		if _, err := os.Stat(*file); err != nil {
+			return c.wrong("%s: %s", name, err)
 		}
 	}
-	create := "bento token create runner " + *host
-	if *platform {
-		create += " --platform"
-	}
-	token, err := c.readSecret("Token from " + create + ":")
+	token, err := c.readSecret("Token from bento token create runner:")
 	if err != nil {
 		return err
 	}
-	rc := RunnerConfig{Server: server, Host: core.HostID(*host), TokenFile: *dataDir + "/token", DataDir: *dataDir, Insecure: *insecure,
-		Platform: *platform, Prefix: *prefix, NetworkPool: *networkPool, AlertFile: *alertFile,
-		Registry: config.Registry{URL: *registry, User: *registryUser, TokenFile: *registryToken, Insecure: *registryInsecure}}
-	tokenFile := rc.TokenFile
-	if *dataDir == runnerDataDir {
-		tokenFile = c.path(tokenFile)
+	got, err := runner.Join(c.ctx, runner.JoinOptions{ControlURL: server, Token: token, HostID: core.HostID(*host), Platform: *platform, OwnLogin: *registryToken != "",
+		TokenFile: filepath.Join(onDisk, "token"), Insecure: *insecure, HTTPClient: &http.Client{Timeout: time.Minute, Transport: urls.Transport}})
+	if e, ok := errors.AsType[*core.Error](err); ok && e.Reason == core.ReasonUnauthorized {
+		return advise("Create a new one with bento token create runner.", e)
 	}
-	err = runner.Join(c.ctx, runner.JoinOptions{ControlURL: server, Token: token, HostID: rc.Host, Platform: *platform, TokenFile: tokenFile, Insecure: *insecure, HTTPClient: &http.Client{Timeout: time.Minute, Transport: urls.Transport}})
 	if err != nil {
 		return err
+	}
+	rc := RunnerConfig{Server: server, Host: got.Host, TokenFile: filepath.Join(*dataDir, "token"), DataDir: *dataDir, Insecure: *insecure,
+		Platform: got.Platform, Prefix: cmp.Or(*prefix, got.Prefix), NetworkPool: cmp.Or(*networkPool, got.NetworkPool, runner.DefaultNetworkPool),
+		SandboxRuntime: got.SandboxRuntime, AlertFile: *alertFile,
+		Registry: config.Registry{URL: got.Registry.URL, User: cmp.Or(*registryUser, got.Registry.User), TokenFile: *registryToken, Insecure: got.Registry.Insecure || *registryInsecure}}
+	if *registry != "" {
+		rc.Registry.URL, rc.Registry.Insecure = *registry, *registryInsecure
+	}
+	if rc.Registry.URL == "" {
+		return core.Errorf(core.ReasonInvalidRequest, "the server named no registry; create a new token and join with --registry")
+	}
+	if got.Registry.Password != "" {
+		if err := writePrivate(filepath.Join(onDisk, registryLoginFile), []byte(got.Registry.Password+"\n")); err != nil {
+			return err
+		}
+		rc.Registry.TokenFile = filepath.Join(*dataDir, registryLoginFile)
 	}
 	if err := c.writeRunnerConfig(c.local(*configPath), rc); err != nil {
 		return err
 	}
+	if rc.Platform {
+		fmt.Fprintln(c.Err, "This host runs the shared servers and receives their admin passwords.")
+	}
 	next := "bento install --role runner"
 	if c.GOOS != "linux" {
-		next = "bento runner --config " + *configPath
+		next = "bento runner"
+		if *configPath != defaultConfig {
+			next += " --config " + *configPath
+		}
 	}
-	return c.done(nil, "%s is registered as a host. Run %s to start its runner.", cmp.Or(*host, "This machine"), next)
+	return c.done(nil, "This machine is registered as the host %s. Run %s to start its runner.", rc.Host, next)
+}
+
+// joinCommand is what an operator runs on a new host.
+func joinCommand(server string) string {
+	command := "bento runner join " + server
+	if u, err := url.Parse(server); err == nil && u.Scheme == "http" && !urls.OwnMachine(u.Hostname()) {
+		command += " --insecure-http"
+	}
+	return command
 }

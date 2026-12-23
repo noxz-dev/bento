@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -84,6 +85,13 @@ func dial(ctx context.Context, network, addr string) (net.Conn, error) {
 		addr = net.JoinHostPort("localhost", port)
 	}
 	return (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
+}
+
+// OwnMachine reports whether a host name always leads to this machine, so that
+// what is sent there crosses no network.
+func OwnMachine(host string) bool {
+	ip, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	return err == nil && ip.Unmap().IsLoopback() || strings.EqualFold(host, "localhost") || below(host)
 }
 
 func below(host string) bool {

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 
 	"bento/internal/core"
@@ -362,6 +363,10 @@ func TestJoinAndConnectOverHTTP(t *testing.T) {
 	defer srv.Close()
 	defer cancel()
 
+	settingsErr := error(nil)
+	ev.pool.Settings = func() (protocol.HostSettings, error) {
+		return protocol.HostSettings{Prefix: "env", Registry: protocol.JoinRegistry{URL: "registry.test/platform", User: "puller", Password: "pull-secret"}}, settingsErr
+	}
 	join := func(token string, host core.HostID, platform ...bool) (int, string) {
 		b, _ := json.Marshal(protocol.JoinRequest{Token: token, Host: host, Platform: len(platform) > 0})
 		resp, err := http.Post(srv.URL+protocol.JoinPath, "application/json", bytes.NewReader(b))
@@ -380,7 +385,7 @@ func TestJoinAndConnectOverHTTP(t *testing.T) {
 	}{
 		{"join-1", "../etc", 422}, {"nonsense", "h1", 401}, {"join-2", "h1", 401}, {"old", "h1", 401}, {"join-3", "h1", 403},
 		{"join-0", "h1", 403}, {"join-0", "known", 403}, // names that are taken
-		{"join-4", "p1", 403}, // the operator did not ask for the token's role
+		{"join-0", "", 422}, // nobody names the host
 	} {
 		if code, tok := join(tc.token, tc.host); code != tc.code || tok != "" {
 			t.Errorf("join with %s as %s: status %d, want %d", tc.token, tc.host, code, tc.code)
@@ -389,11 +394,16 @@ func TestJoinAndConnectOverHTTP(t *testing.T) {
 	if code, _ := join("join-1", "h1", true); code != 403 {
 		t.Errorf("an ordinary token for the platform host: status %d", code)
 	}
+	settingsErr = errors.New("the login cannot be read")
+	if code, _ := join("join-1", "h1"); code != 500 {
+		t.Errorf("without the settings: status %d", code)
+	}
+	settingsErr = nil
 	// None of the refusals above spent a token.
 	if code, _ := join("join-0", "new"); code != 200 {
 		t.Errorf("an open token for a new name: status %d", code)
 	}
-	code, platform := join("join-4", "p1", true)
+	code, platform := join("join-4", "") // the token names the host and its role
 	if code != 200 {
 		t.Fatalf("join as the platform host: status %d", code)
 	}
@@ -490,4 +500,59 @@ func TestJoinAndConnectOverHTTP(t *testing.T) {
 	stop()
 	<-done
 	wait("disconnected h1 false")
+}
+
+// The answer to a join holds the registry login, so it leaves only where nobody
+// can read it, and a refusal does not cost the token.
+func TestTheRegistryLoginTravelsOnlyInPrivate(t *testing.T) {
+	st := &tokenStore{tokens: map[string]core.Token{}}
+	ev := newEvents()
+	ev.pool = pool.New(st, ev, "1.0.0", nil)
+	ev.pool.Settings = func() (protocol.HostSettings, error) {
+		return protocol.HostSettings{Registry: protocol.JoinRegistry{URL: "registry.test/platform", User: "puller", Password: "pull-secret"}}, nil
+	}
+	for name, tc := range map[string]struct {
+		from, host, header string
+		tls, own           bool
+		code               int
+		login              string
+	}{
+		"encrypted":                    {from: "10.0.0.9:1", host: "bento.test", tls: true, code: 200, login: "pull-secret"},
+		"on this machine":              {from: "127.0.0.1:1", host: "bento.localhost:8080", code: 200, login: "pull-secret"},
+		"on this machine, IPv6":        {from: "[::1]:1", host: "[::1]:8080", code: 200, login: "pull-secret"},
+		"over the network":             {from: "10.0.0.9:1", host: "bento.test", code: 422},
+		"claims to be local":           {from: "10.0.0.9:1", host: "localhost", code: 422},
+		"through a proxy":              {from: "127.0.0.1:1", host: "bento.test", code: 422},
+		"through a proxy, named":       {from: "127.0.0.1:1", host: "localhost:8080", header: "X-Forwarded-For", code: 422},
+		"with a login of the host":     {from: "10.0.0.9:1", host: "bento.test", own: true, code: 200},
+		"encrypted, with an own login": {from: "10.0.0.9:1", host: "bento.test", tls: true, own: true, code: 200},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st.tokens["j"] = core.Token{ID: "j", Hash: pool.HashToken("join"), Purpose: "join", Identity: core.Identity{Kind: core.IdentityRunner, ID: "h1"}}
+			body, _ := json.Marshal(protocol.JoinRequest{Token: "join", OwnLogin: tc.own})
+			r := httptest.NewRequest("POST", protocol.JoinPath, bytes.NewReader(body))
+			r.RemoteAddr, r.Host = tc.from, tc.host
+			if tc.tls {
+				r.TLS = &tls.ConnectionState{}
+			}
+			if tc.header != "" {
+				r.Header.Set(tc.header, "10.0.0.9")
+			}
+			w := httptest.NewRecorder()
+			ev.pool.Handler().ServeHTTP(w, r)
+			if w.Code != tc.code || tc.login == "" && strings.Contains(w.Body.String(), "pull-secret") {
+				t.Fatalf("status %d, want %d: %s", w.Code, tc.code, w.Body)
+			}
+			if _, left := st.tokens["j"]; left != (tc.code != 200) {
+				t.Errorf("the token is left: %v", left)
+			}
+			if tc.code != 200 {
+				return
+			}
+			var out protocol.JoinResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || out.Host != "h1" || out.Registry.URL != "registry.test/platform" || out.Registry.Password != tc.login {
+				t.Errorf("%+v, %v", out, err)
+			}
+		})
+	}
 }

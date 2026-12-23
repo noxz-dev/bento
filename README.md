@@ -13,7 +13,7 @@ make build          # bin/bento with the dashboard inside, and bin/bento-linux
 bin/bento --help
 ```
 
-On a Mac or Windows the gate still runs in a Linux container. Point the runner at the Linux build with `BENTO_GATE_BINARY=$PWD/bin/bento-linux`.
+On a Mac or Windows the gate still runs in a Linux container. The runner finds `bento-linux` beside `bento`; `BENTO_GATE_BINARY` names another place.
 
 ## Try it on one machine
 
@@ -45,6 +45,16 @@ bento init      # drafts /etc/bento/bento.yaml and the catalog, also from a Comp
 bento doctor    # checks the installation and names the fix for each problem
 bento install   # creates the systemd units; --dry-run shows them first
 ```
+
+Add another machine as a host:
+
+```
+bento token create runner host2             # on your machine; prints the next command and a token
+bento runner join https://bento.example.com # on the new host; asks for the token
+sudo bento install --role runner            # on Linux; elsewhere run bento runner
+```
+
+The host gets its settings and a registry login from the server. Set `registry.runners` in `bento.yaml` to a read-only login, or the hosts get the server's own.
 
 A component describes itself in the `.bento` folder of its repository. `bento init` inside a repository drafts it and `bento lint` checks it.
 

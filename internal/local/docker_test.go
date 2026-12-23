@@ -601,9 +601,8 @@ func (w *world) startServer(t *testing.T) {
 	if err := json.Unmarshal([]byte(made.stdout), &join); err != nil {
 		t.Fatalf("%v\n%s", err, made)
 	}
-	reg, file := w.lab.Loaded().Registry, filepath.Join(w.dir, "host1", "runner.yaml")
-	joined := w.run(t, w.dir, join.Token, "runner", "join", w.server, "--host", "host1", "--platform", "--insecure-http", "--prefix", w.lab.Prefix,
-		"--registry", reg.URL, "--registry-user", reg.User, "--registry-token-file", reg.TokenFile, "--registry-insecure",
+	file := filepath.Join(w.dir, "host1", "runner.yaml")
+	joined := w.run(t, w.dir, join.Token, "runner", "join", w.server,
 		"--config", file, "--data-dir", filepath.Join(w.dir, "host1", "data"), "--network-pool", w.pools[1])
 	if joined.code != 0 {
 		t.Fatal(joined)

@@ -76,6 +76,23 @@ type Registry struct {
 	TokenFile string `yaml:"token_file,omitempty"`
 	TokenEnv  string `yaml:"token_env,omitempty"`
 	Insecure  bool   `yaml:"insecure,omitempty"` // plain HTTP registry
+	// Runners is the read-only login the runner hosts get when they join. Without
+	// it they get the login above.
+	Runners *RegistryLogin `yaml:"runners,omitempty"`
+}
+
+type RegistryLogin struct {
+	User      string `yaml:"user,omitempty"`
+	TokenFile string `yaml:"token_file,omitempty"`
+	TokenEnv  string `yaml:"token_env,omitempty"`
+}
+
+// ForRunners is the registry with the login of the runner hosts.
+func (r Registry) ForRunners() Registry {
+	if l := r.Runners; l != nil {
+		r.User, r.TokenFile, r.TokenEnv, r.Runners = l.User, l.TokenFile, l.TokenEnv, nil
+	}
+	return r
 }
 
 type Blob struct {
@@ -253,9 +270,13 @@ func (c *Config) ApplyDefaults(dir string) {
 	def(&c.Prefix, core.DefaultEnvPrefix)
 	def(&c.NetworkPool, "10.231.0.0/16")
 	def(&c.Git.APIVersion, "7.0")
-	for _, p := range []*string{&c.DataDir, &c.Catalog, &c.KeyFile, &c.Certificate.Cert, &c.Certificate.Key,
+	paths := []*string{&c.DataDir, &c.Catalog, &c.KeyFile, &c.Certificate.Cert, &c.Certificate.Key,
 		&c.Git.TokenFile, &c.Git.WebhookSecretFile, &c.Registry.TokenFile, &c.Blob.Dir, &c.Blob.SecretKeyFile,
-		&c.Auth.ClientSecretFile, &c.Alerts.WebhookFile} {
+		&c.Auth.ClientSecretFile, &c.Alerts.WebhookFile}
+	if c.Registry.Runners != nil {
+		paths = append(paths, &c.Registry.Runners.TokenFile)
+	}
+	for _, p := range paths {
 		if *p != "" && !filepath.IsAbs(*p) {
 			*p = filepath.Join(dir, *p)
 		}
@@ -319,6 +340,9 @@ func (c *Config) Validate() error {
 	need(c.Git.URL != "", "git.url")
 	need(c.Git.TokenFile != "" || c.Git.TokenEnv != "", "git.token_file")
 	need(c.Registry.URL != "", "registry.url")
+	if l := c.Registry.Runners; l != nil {
+		need(l.TokenFile != "" || l.TokenEnv != "", "registry.runners.token_file")
+	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required settings: %s", strings.Join(missing, ", "))
 	}

@@ -22,6 +22,8 @@ const dataWait = 10 * time.Second
 type Pool struct {
 	// Rand makes host tokens; replace it before use in a simulation.
 	Rand io.Reader
+	// Settings is what a host gets when it joins; nil for nothing.
+	Settings func() (protocol.HostSettings, error)
 
 	store   core.Store
 	events  core.RunnerEvents

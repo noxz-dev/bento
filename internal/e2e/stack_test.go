@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -309,6 +310,12 @@ func (s *stack) metricsAreGuarded(t *testing.T) {
 	}
 }
 
+// personal: this host uses the default folders of a person's machine. On Linux
+// the defaults are those of a server, which a test must not touch.
+func (s *stack) personal(host core.HostID) bool {
+	return host == platformHost && runtime.GOOS != "linux"
+}
+
 func (s *stack) runnerFile(host core.HostID) string {
 	return filepath.Join(s.dir, string(host), "runner.yaml")
 }
@@ -317,23 +324,34 @@ func (s *stack) runnerFile(host core.HostID) string {
 func (s *stack) join(t *testing.T, host core.HostID, pool string) {
 	t.Helper()
 	var join core.TokenResponse
-	create, role := []string{"token", "create", "runner", string(host)}, []string(nil)
+	create := []string{"token", "create", "runner", string(host)}
 	if host == platformHost {
-		role = []string{"--platform"}
+		create = append(create, "--platform")
 	}
-	s.cliJSON(t, &join, append(create, role...)...)
-	reg := s.lab.Loaded().Registry
-	args := []string{"runner", "join", s.server, "--host", string(host), "--insecure-http", "--prefix", s.lab.Prefix,
-		"--registry", reg.URL, "--registry-user", reg.User, "--registry-token-file", reg.TokenFile, "--registry-insecure",
-		"--config", s.runnerFile(host), "--data-dir", filepath.Join(s.dir, string(host), "data"), "--network-pool", pool}
-	if out := s.run(t, join.Token, nil, append(args, role...)...); out.code != 0 {
+	s.cliJSON(t, &join, create...)
+	args := []string{"runner", "join", s.server, "--network-pool", pool} // the pool, because tests share a Docker
+	if !s.personal(host) {
+		args = append(args, "--config", s.runnerFile(host), "--data-dir", filepath.Join(s.dir, string(host), "data"))
+	}
+	if out := s.run(t, join.Token, nil, args...); out.code != 0 {
 		t.Fatalf("join %s: %s", host, out)
 	}
 }
 
 func (s *stack) startRunner(t *testing.T, host core.HostID) {
 	t.Helper()
-	s.runners[host] = s.spawn(t, string(host), []string{"BENTO_GATE_BINARY=" + s.linux()}, "runner", "--config", s.runnerFile(host))
+	args, env := []string{"runner"}, []string(nil)
+	if s.personal(host) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The settings of the test's person, with the Docker of whoever runs it.
+		env = []string{"HOME=" + s.home, "DOCKER_CONFIG=" + cmp.Or(os.Getenv("DOCKER_CONFIG"), filepath.Join(home, ".docker"))}
+	} else {
+		args = append(args, "--config", s.runnerFile(host))
+	}
+	s.runners[host] = s.spawn(t, string(host), env, args...) // it finds the gate's build beside its own
 }
 
 // ---- command line ---------------------------------------------------------------

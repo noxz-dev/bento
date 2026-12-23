@@ -194,12 +194,14 @@ func (c *call) tokenCreate() error {
 	}
 	fmt.Fprintf(c.Err, "Token for %s, valid %s. It is shown only now.\n", clean(res.Info.Identity.String()), validity(res.Info.ExpiresAt))
 	if runner {
-		role := ""
 		if *platform {
-			role = " --platform"
 			fmt.Fprintln(c.Err, "The host will run the shared servers and receive their admin passwords.")
 		}
-		fmt.Fprintf(c.Err, "On that host run bento runner join <server> --host %s%s and enter the token.\n", args[1], role)
+		server, _, err := c.connection()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(c.Err, "On that host run this and enter the token:\n\n  %s\n\n", joinCommand(server))
 	}
 	c.say("%s", res.Token)
 	return nil

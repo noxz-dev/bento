@@ -403,9 +403,9 @@ func TestTokenForThePlatformHost(t *testing.T) {
 	if out := f.run(0, "token", "create", "runner", "db1", "--platform"); out != "bento_join\n" {
 		t.Errorf("the token is not alone on standard output: %q", out)
 	}
-	contains(t, f.err.String(), "bento runner join", "--host db1", "--platform", "shared servers")
+	contains(t, f.err.String(), "bento runner join http", "shared servers")
 	f.run(0, "token", "create", "runner", "host2")
-	if strings.Contains(f.err.String(), "--platform") {
+	if strings.Contains(f.err.String(), "shared servers") {
 		t.Errorf("an ordinary host: %s", f.err)
 	}
 	var asked []bool

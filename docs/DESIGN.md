@@ -207,7 +207,7 @@ Environments | One Compose project per environment, started by the runner throug
 
 - Versions. The control process accepts runners of its own minor version and the one before, so it can be upgraded first and the runners after it. An older runner is refused with the version it needs.
 
-- Joining. bento runner join with a one-time token registers a new host. Placement uses it at once.
+- Joining. bento runner join with a one-time token registers a new host and brings it the settings it shares with the server, including a read-only registry login. The login travels only over TLS or within one machine. Placement uses it at once.
 
 ## Environment spec
 

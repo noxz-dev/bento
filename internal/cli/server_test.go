@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -23,7 +24,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"bento/internal/config"
-	"bento/internal/core"
+	"bento/internal/protocol"
 	"bento/internal/runner"
 )
 
@@ -150,6 +151,27 @@ func TestInstall(t *testing.T) {
 	f.run(0, "install", "--yes") // again, as after an update
 	if read(t, f.app.path(rc.TokenFile)) != token || read(t, f.app.path("/etc/bento/secret.key")) != key {
 		t.Error("a second install replaced the runner's token or the key")
+	}
+}
+
+func TestInstallGivesTheRunnerItsRegistryLogin(t *testing.T) {
+	f := setup(t)
+	login := filepath.Join(t.TempDir(), "pull")
+	write(t, login, "pull-secret\n")
+	f.server(func(c *config.Config) { c.Registry.Runners = &config.RegistryLogin{User: "puller", TokenFile: login} })
+	f.run(0, "install", "--yes")
+	rc, err := LoadRunnerConfig(f.app.path(DefaultRunnerConfig))
+	if err != nil || rc.Registry.User != "puller" || rc.Registry.TokenFile != login || rc.Registry.Runners != nil {
+		t.Errorf("the runner beside the control service: %+v, %v", rc.Registry, err)
+	}
+	file := f.app.path("/var/lib/bento-runner/registry-token") // as a join leaves it, owned by root
+	if f.ran("chown bento-runner:bento-runner " + file) {
+		t.Error("a file that does not exist changed its owner")
+	}
+	write(t, file, "pull-secret\n")
+	f.run(0, "install", "--yes", "--role", "runner")
+	if !f.ran("chown bento-runner:bento-runner " + file) {
+		t.Errorf("the runner cannot read its registry login: %q", f.commands)
 	}
 }
 
@@ -372,41 +394,73 @@ func TestInitWritesTheFolderOfARepository(t *testing.T) {
 
 func TestRunnerJoinWritesTheConfigItsUnitReads(t *testing.T) {
 	f := setup(t)
-	var platform []bool
+	var asked []protocol.JoinRequest
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct{ Platform bool }
+		var req protocol.JoinRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		platform = append(platform, req.Platform)
+		if req.Token == "used" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":{"reason":"unauthorized","message":"the join token was used"}}`)
+			return
+		}
+		asked = append(asked, req)
+		out := protocol.JoinResponse{Host: cmp.Or(req.Host, "named-by-token"), Token: "bento_host_x", Platform: true, HostSettings: protocol.HostSettings{
+			Prefix: "shop", NetworkPool: "10.77.0.0/16", Registry: protocol.JoinRegistry{URL: "registry.test/platform", User: "puller", Password: "pull-secret"}}}
+		if req.OwnLogin {
+			out.Registry.User, out.Registry.Password = "", ""
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"token":"bento_host_x"}`)
+		_ = json.NewEncoder(w).Encode(out)
 	}))
 	defer control.Close()
 	f.app.In = strings.NewReader("bento_join\n")
-	f.run(0, "runner", "join", control.URL, "--insecure-http", "--host", "second", "--registry", "registry.test/platform")
+	f.run(0, "runner", "join", control.URL)
 	rc, err := LoadRunnerConfig(f.app.path(DefaultRunnerConfig))
-	if err != nil || rc.Host != core.HostID("second") || rc.Server != control.URL || rc.NetworkPool != "10.231.0.0/16" {
+	if err != nil || rc.Host != "named-by-token" || rc.Server != control.URL || rc.NetworkPool != "10.77.0.0/16" || !rc.Platform || rc.Prefix != "shop" ||
+		rc.Registry != (config.Registry{URL: "registry.test/platform", User: "puller", TokenFile: "/var/lib/bento-runner/registry-token"}) {
 		t.Fatalf("%+v, %v", rc, err)
+	}
+	if info, err := os.Stat(f.app.path(rc.Registry.TokenFile)); err != nil || info.Mode().Perm() != 0o600 || read(t, f.app.path(rc.Registry.TokenFile)) != "pull-secret\n" {
+		t.Errorf("registry login: %v, %v", info, err)
+	}
+	if strings.Contains(read(t, f.app.path(DefaultRunnerConfig)), "pull-secret") {
+		t.Error("the config, which everybody can read, holds the registry login")
 	}
 	if info, err := os.Stat(f.app.path(rc.TokenFile)); err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("token file: %v, %v", info, err)
 	}
 
 	write(t, filepath.Join(f.app.Dir, "alerts"), "https://chat.test/hook\n")
+	write(t, filepath.Join(f.app.Dir, "own-login"), "mine\n")
+	// On a developer's machine the settings of the person are the default.
+	f.app.GOOS, f.app.In = "darwin", strings.NewReader("bento_join\n")
+	if out := f.run(0, "runner", "join", control.URL); !strings.Contains(out, "Run bento runner to") {
+		t.Errorf("the next step names a file that is the default: %s", out)
+	}
+	rc, err = LoadRunnerConfig(filepath.Join(f.app.ConfigDir, "runner.yaml"))
+	if err != nil || rc.DataDir != filepath.Join(f.app.ConfigDir, "runner") || read(t, rc.TokenFile) != "bento_host_x\n" || read(t, rc.Registry.TokenFile) != "pull-secret\n" {
+		t.Fatalf("%+v, %v", rc, err)
+	}
 	// On a developer's machine nothing outside the named directories is touched.
 	f.app.GOOS, f.app.In = "darwin", strings.NewReader("bento_join\n")
-	out := f.run(0, "runner", "join", control.URL, "--insecure-http", "--registry", "localhost:5000", "--registry-insecure", "--platform",
+	out := f.run(0, "runner", "join", control.URL, "--insecure-http", "--registry", "localhost:5000", "--registry-insecure", "--platform", "--host", "second", "--prefix", "other",
+		"--registry-user", "me", "--registry-token-file", "own-login",
 		"--network-pool", "10.90.0.0/16", "--data-dir", "runner", "--config", "runner.yaml", "--alert-webhook-file", "alerts")
 	contains(t, out, "bento runner --config")
 	rc, err = LoadRunnerConfig(filepath.Join(f.app.Dir, "runner.yaml"))
-	if err != nil || !rc.Platform || !rc.Insecure || !rc.Registry.Insecure || rc.NetworkPool != "10.90.0.0/16" || rc.TokenFile != filepath.Join(f.app.Dir, "runner", "token") || rc.AlertFile != filepath.Join(f.app.Dir, "alerts") {
+	if err != nil || !rc.Platform || !rc.Insecure || !rc.Registry.Insecure || rc.NetworkPool != "10.90.0.0/16" || rc.TokenFile != filepath.Join(f.app.Dir, "runner", "token") || rc.Host != "second" || rc.Prefix != "other" ||
+		rc.Registry.URL != "localhost:5000" || rc.Registry.User != "me" || rc.Registry.TokenFile != filepath.Join(f.app.Dir, "own-login") || rc.AlertFile != filepath.Join(f.app.Dir, "alerts") {
 		t.Fatalf("%+v, %v", rc, err)
 	}
 	if read(t, rc.TokenFile) != "bento_host_x\n" {
 		t.Error("the token is not in the data directory")
 	}
-	if !slices.Equal(platform, []bool{false, true}) {
-		t.Errorf("the joins claimed the platform role %v", platform)
+	if len(asked) != 3 || asked[0].Platform || asked[0].OwnLogin || asked[0].Host != "" || !asked[2].Platform || !asked[2].OwnLogin {
+		t.Errorf("the joins asked %+v", asked)
 	}
 	f.run(2, "runner", "join", control.URL, "--registry", "r.test", "--network-pool", "10.0.0.0/28")
 	f.run(2, "runner", "join", control.URL, "--registry", "r.test", "--alert-webhook-file", "nowhere")
+	f.app.In = strings.NewReader("used\n")
+	f.run(1, "runner", "join", control.URL)
+	contains(t, f.err.String(), "bento token create runner")
 }

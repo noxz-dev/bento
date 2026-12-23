@@ -322,6 +322,9 @@ func (c *call) controlSteps(cfg *config.Config, configPath, binary string) []ste
 func (c *call) shareConfig(cfg *config.Config, configPath string) error {
 	files := []string{configPath, cfg.Catalog, cfg.Certificate.Cert, cfg.Certificate.Key, cfg.Git.TokenFile, cfg.Git.WebhookSecretFile,
 		cfg.Registry.TokenFile, cfg.Blob.SecretKeyFile, cfg.Auth.ClientSecretFile, cfg.Alerts.WebhookFile}
+	if cfg.Registry.Runners != nil {
+		files = append(files, cfg.Registry.Runners.TokenFile) // hosts that join get it from the control service
+	}
 	for _, f := range files {
 		if f == "" {
 			continue
@@ -348,7 +351,7 @@ func (c *call) runnerSteps(cfg *config.Config, runnerPath, binary string) []step
 		c.userSteps(runnerUser, runnerDataDir, "docker"),
 		c.directory(c.path(runnerDataDir), runnerUser),
 	}
-	tokenFile := runnerDataDir + "/token"
+	tokenFile, registryLogin := runnerDataDir+"/token", runnerDataDir+"/"+registryLoginFile
 	if cfg != nil { // the runner beside the control service needs no join
 		steps = append(steps,
 			step{"let " + runnerUser + " read the registry token", func() error { return c.system("usermod", "--append", "--groups", controlUser, runnerUser) }},
@@ -358,7 +361,7 @@ func (c *call) runnerSteps(cfg *config.Config, runnerPath, binary string) []step
 					rc = RunnerConfig{Host: hostID(), TokenFile: tokenFile, DataDir: runnerDataDir}
 				}
 				rc.Server, rc.Insecure = urls.Control(cfg), cfg.InsecureTLS
-				rc.Platform, rc.Prefix, rc.Registry, rc.SandboxRuntime = true, cfg.Prefix, cfg.Registry, cfg.SandboxRuntime
+				rc.Platform, rc.Prefix, rc.Registry, rc.SandboxRuntime = true, cfg.Prefix, cfg.Registry.ForRunners(), cfg.SandboxRuntime
 				rc.NetworkPool = cfg.NetworkPool
 				rc.AlertWebhook, rc.AlertFile = cfg.Alerts.Webhook, cfg.Alerts.WebhookFile
 				if _, err := os.Stat(c.path(rc.TokenFile)); errors.Is(err, fs.ErrNotExist) {
@@ -375,6 +378,12 @@ func (c *call) runnerSteps(cfg *config.Config, runnerPath, binary string) []step
 	}
 	return append(steps,
 		step{"give " + tokenFile + " to " + runnerUser + " only", func() error { return c.system("chown", runnerUser+":"+runnerUser, c.path(tokenFile)) }},
+		step{"give " + registryLogin + " to " + runnerUser + " only, if the host got one when it joined", func() error {
+			if _, err := os.Stat(c.path(registryLogin)); errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return c.system("chown", runnerUser+":"+runnerUser, c.path(registryLogin))
+		}},
 		c.writeUnit("bento-runner.service", runnerUnit, unit{binary, runnerPath, runnerDataDir}),
 	)
 }

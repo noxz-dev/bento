@@ -29,6 +29,7 @@ import (
 	"bento/internal/observe"
 	"bento/internal/platform"
 	"bento/internal/pool"
+	"bento/internal/protocol"
 	"bento/internal/proxy"
 	"bento/internal/reconciler"
 	"bento/internal/reconciler/plan"
@@ -155,6 +156,7 @@ func Assemble(p Parts) (*System, error) {
 		SharedServices: func() map[string]core.SharedHealth { return s.Platform.Health() },
 	})
 	s.Pool = pool.New(p.Store, events{s.Manager, &logs.Archive{Store: p.Store, Blobs: p.Blobs, Refused: refused}, func() { s.Platform.Poke() }}, p.Version, s.Auth.Tokens.Runner)
+	s.Pool.Settings = func() (protocol.HostSettings, error) { return hostSettings(p.Config()) }
 	s.Manager.UsePool(s.Pool)
 	s.Platform = platform.New(platform.Deps{
 		Store: p.Store, Pool: s.Pool, Resolver: s.Resolver, Loader: loader, Drivers: drivers, Secrets: p.Secrets,
@@ -204,6 +206,19 @@ func Assemble(p Parts) (*System, error) {
 		}),
 	})
 	return s, nil
+}
+
+// hostSettings is what a host that joins has to know of the config.
+func hostSettings(cfg *config.Config) (protocol.HostSettings, error) {
+	r := cfg.Registry.ForRunners()
+	password, err := config.Secret(r.TokenFile, r.TokenEnv)
+	if err != nil {
+		return protocol.HostSettings{}, core.Wrap(core.ReasonInternal, err, "the registry login for runners cannot be read on the server")
+	}
+	return protocol.HostSettings{
+		Prefix: cfg.Prefix, NetworkPool: cfg.NetworkPool, SandboxRuntime: cfg.SandboxRuntime,
+		Registry: protocol.JoinRegistry{URL: r.URL, Insecure: r.Insecure, User: r.User, Password: password},
+	}, nil
 }
 
 // prober breaks the circle between the reconciler and the proxy.

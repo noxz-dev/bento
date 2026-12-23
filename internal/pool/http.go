@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"regexp"
 	"slices"
@@ -19,6 +20,7 @@ import (
 
 	"bento/internal/core"
 	"bento/internal/protocol"
+	"bento/internal/urls"
 )
 
 var hostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?$`)
@@ -69,13 +71,34 @@ func (p *Pool) join(w http.ResponseWriter, r *http.Request) {
 		writeError(w, core.Wrap(core.ReasonInvalidRequest, err, "malformed request"))
 		return
 	}
-	resp, err := p.exchange(r.Context(), req)
+	resp, err := p.exchange(r.Context(), req, private(r))
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(resp)
+}
+
+// private reports whether nobody on a network can read the answer: it is
+// encrypted, or it stays on this machine. A proxy on this machine names itself or
+// asks for the public host name.
+func private(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "Via"} {
+		if r.Header.Get(name) != "" {
+			return false
+		}
+	}
+	from, _, _ := net.SplitHostPort(r.RemoteAddr)
+	to, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		to = r.Host
+	}
+	return urls.OwnMachine(from) && urls.OwnMachine(to)
 }
 
 // HashToken is how the store keeps a token.
@@ -86,9 +109,9 @@ func HashToken(token string) string {
 
 // exchange spends a one-time join token on a host token. A host that joins
 // again gets a new token, and its old one stops working.
-func (p *Pool) exchange(ctx context.Context, req protocol.JoinRequest) (protocol.JoinResponse, error) {
+func (p *Pool) exchange(ctx context.Context, req protocol.JoinRequest, private bool) (protocol.JoinResponse, error) {
 	var none protocol.JoinResponse
-	if !hostRE.MatchString(string(req.Host)) {
+	if req.Host != "" && !hostRE.MatchString(string(req.Host)) {
 		return none, core.Errorf(core.ReasonInvalidRequest, "host name %q must be lowercase letters, digits, dots and hyphens", req.Host)
 	}
 	refused := core.Errorf(core.ReasonUnauthorized, "the join token is not valid, was used or has expired")
@@ -105,13 +128,21 @@ func (p *Pool) exchange(ctx context.Context, req protocol.JoinRequest) (protocol
 	if t.Purpose != "join" || (t.ExpiresAt != nil && now.After(*t.ExpiresAt)) {
 		return none, refused
 	}
+	if req.Host == "" {
+		req.Host = core.HostID(t.Identity.ID)
+	}
+	if !hostRE.MatchString(string(req.Host)) {
+		return none, core.Errorf(core.ReasonInvalidRequest, "the join token names no host; give the name with --host")
+	}
 	if t.Identity.ID != "" && t.Identity.ID != string(req.Host) {
 		return none, core.Errorf(core.ReasonForbidden, "the join token is for host %q", t.Identity.ID)
 	}
 	if req.Platform && !t.Platform {
 		return none, core.Errorf(core.ReasonForbidden, "the join token is not for the platform host; an admin has to create one with --platform")
-	} else if !req.Platform && t.Platform {
-		return none, core.Errorf(core.ReasonForbidden, "the join token is for the platform host; join with --platform")
+	}
+	settings, err := p.settings(req, private)
+	if err != nil {
+		return none, err
 	}
 	all, err := p.store.Tokens(ctx)
 	if err != nil {
@@ -152,7 +183,25 @@ func (p *Pool) exchange(ctx context.Context, req protocol.JoinRequest) (protocol
 		return none, err
 	}
 	p.Disconnect(req.Host)
-	return protocol.JoinResponse{Host: req.Host, Token: token}, nil
+	return protocol.JoinResponse{Host: req.Host, Token: token, Platform: t.Platform, HostSettings: settings}, nil
+}
+
+// settings is asked before the token is spent, so a refusal costs nothing.
+func (p *Pool) settings(req protocol.JoinRequest, private bool) (protocol.HostSettings, error) {
+	if p.Settings == nil {
+		return protocol.HostSettings{}, nil
+	}
+	s, err := p.Settings()
+	if err != nil {
+		return s, err
+	}
+	if req.OwnLogin {
+		s.Registry.User, s.Registry.Password = "", ""
+	}
+	if s.Registry.Password != "" && !private {
+		return protocol.HostSettings{}, core.Errorf(core.ReasonInvalidRequest, "this request reached Bento without encryption, so the registry login is not sent; use https, or give the host its own login with --registry-token-file")
+	}
+	return s, nil
 }
 
 func writeError(w http.ResponseWriter, err error) {

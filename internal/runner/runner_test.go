@@ -481,16 +481,16 @@ func TestJoin(t *testing.T) {
 	}))
 	defer srv.Close()
 	file := filepath.Join(t.TempDir(), "sub", "token")
-	o := runner.JoinOptions{ControlURL: srv.URL, Token: "once", HostID: "h1", TokenFile: file}
-	if err := runner.Join(t.Context(), o); err == nil {
+	o := runner.JoinOptions{ControlURL: "http://bento.example.test", Token: "once", HostID: "h1", TokenFile: file}
+	if _, err := runner.Join(t.Context(), o); err == nil {
 		t.Error("the token would have travelled in clear text")
 	}
-	o.Insecure = true
-	if err := runner.Join(t.Context(), o); err != nil {
+	o.ControlURL = srv.URL // on this machine, where nobody listens in
+	if _, err := runner.Join(t.Context(), o); err != nil {
 		t.Fatal(err)
 	}
 	o.Token = "twice"
-	if err := runner.Join(t.Context(), o); !core.IsReason(err, core.ReasonUnauthorized) {
+	if _, err := runner.Join(t.Context(), o); !core.IsReason(err, core.ReasonUnauthorized) {
 		t.Errorf("got %v", err)
 	}
 	info, err := os.Stat(file)
