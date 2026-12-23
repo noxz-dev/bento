@@ -580,7 +580,7 @@ func TestAVisitWakesAnEnvironment(t *testing.T) {
 	if res.StatusCode != 503 || len(f.started) != 1 || f.started[0].ID != "anna" {
 		t.Fatalf("a visit: %d, started by %v", res.StatusCode, f.started)
 	}
-	for _, s := range []string{"shop is starting", `id="box"`, "gate_way", "<script>", `<noscript><meta http-equiv="refresh"`} {
+	for _, s := range []string{"shop is starting", `id="box"`, "<script>", `<noscript><meta http-equiv="refresh"`} {
 		if !strings.Contains(body, s) {
 			t.Errorf("the page lacks %q", s)
 		}
@@ -622,28 +622,22 @@ func TestTheBoxFillsUntilTheEnvironmentIsReady(t *testing.T) {
 		}
 		return p
 	}
-	states := func(p auth.Progress) string {
-		var out []string
-		for _, part := range p.Parts {
-			out = append(out, part.Name+":"+part.State)
-		}
-		return strings.Join(out, " ")
-	}
+	states := func(p auth.Progress) string { return strings.Join(p.Cells, " ") }
 	anna := []string{"Cookie", "session=anna"}
 
 	env.Goal, env.State = core.GoalRunning, core.StateMigrating
 	f.store.set(env, rev)
 	// The report is still about the containers from before the stop.
-	if p := progress(app, anna...); p.Over || p.Step != "Updating the databases." || states(p) != "admin:waiting api:waiting gate_way:waiting" {
+	if p := progress(app, anna...); p.Over || p.Step != "Updating the databases" || states(p) != "waiting waiting waiting" {
 		t.Errorf("migrating: %+v", p)
 	}
 	env.State, env.Applied.StartedRev = core.StateStarting, 1
 	f.store.set(env, rev)
 	report.Containers = append(report.Containers, core.ContainerState{Service: "gate_way", State: "running", Health: "starting"})
-	if p := progress(app, anna...); p.Over || !strings.Contains(p.Step, "1 of 3") || states(p) != "admin:waiting api:ready gate_way:starting" {
+	if p := progress(app, anna...); p.Over || p.Step != "Waiting for admin and gate_way" || states(p) != "ready starting waiting" {
 		t.Errorf("starting: %+v", p)
 	}
-	if p := progress(app); states(p) != ":waiting :ready :starting" {
+	if p := progress(app); p.Step != "Starting the services" || states(p) != "ready starting waiting" {
 		t.Errorf("a stranger sees %+v", p)
 	}
 	if res, _ := f.do("GET", admin+"/.bento/status", ""); res.StatusCode != 401 {
@@ -661,7 +655,7 @@ func TestTheBoxFillsUntilTheEnvironmentIsReady(t *testing.T) {
 	if res, body := f.do("GET", app+"/", "", "Accept", html); res.StatusCode != 200 || body != "backend /" {
 		t.Errorf("ready: %d %s", res.StatusCode, body)
 	}
-	if p := progress(app, anna...); !p.Over || p.Step != "Ready. Opening it." {
+	if p := progress(app, anna...); !p.Over || !p.Ready || p.Title != "shop is ready" || states(p) != "ready ready ready" {
 		t.Errorf("ready: %+v", p)
 	}
 	// An update leaves the old containers running, so nobody waits.

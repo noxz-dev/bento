@@ -41,29 +41,14 @@ type Page struct {
 	Links   []Link
 	Foot    string // small print at the end
 	Refresh int    // seconds; 0 for never
-	// Progress replaces Refresh for browsers with scripts.
+	// Progress makes this another page, of which only Links and Refresh are used,
+	// the latter by browsers without scripts.
 	Progress *Progress
 
 	formTargets []string
 }
 
 type Detail struct{ Name, Value string }
-
-// Progress shows an environment as a box that fills while it starts. The page
-// asks ProgressPath for a new one and loads its address again when it is over.
-type Progress struct {
-	Step  string `json:"step"` // what happens now, a sentence
-	Parts []Part `json:"parts"`
-	Over  bool   `json:"over"`
-}
-
-// Part is one service. Name is empty when the visitor may not know it.
-type Part struct {
-	Name  string `json:"name,omitempty"`
-	State string `json:"state"` // "waiting", "starting" or "ready"
-}
-
-const ProgressPath = EnvPath + "status"
 
 // PlainForm is a form that is only a button. It stands beside the links.
 func (p Page) PlainForm() *Form {
@@ -78,8 +63,8 @@ func (p Page) CSS() template.CSS { return pageCSS }
 // The dashboard's look in one small sheet: zinc, one lime accent that carries dark
 // text, the system's font.
 const pageCSS template.CSS = `
-:root{color-scheme:light dark;--page:#fafafa;--card:#fff;--ink:#18181b;--soft:#52525b;--line:#e4e4e7;--chip:#f4f4f5;--link:#4d7c0f;--focus:#65a30d;--busy:#92400e;--busy-bg:#fef3c7;--bad:#b91c1c;--bad-bg:#fee2e2;--warm:#f7fee7;--warmer:#d9f99d}
-@media (prefers-color-scheme:dark){:root{--page:#09090b;--card:#18181b;--ink:#f4f4f5;--soft:#a1a1aa;--line:#27272a;--chip:#27272a;--link:#a3e635;--focus:#a3e635;--busy:#fcd34d;--busy-bg:#451a03;--bad:#fca5a5;--bad-bg:#450a0a;--warm:#1a2e05;--warmer:#365314}}
+:root{color-scheme:light dark;--page:#fafafa;--card:#fff;--ink:#18181b;--soft:#52525b;--line:#e4e4e7;--chip:#f4f4f5;--link:#4d7c0f;--focus:#65a30d;--busy:#92400e;--busy-bg:#fef3c7;--bad:#b91c1c;--bad-bg:#fee2e2}
+@media (prefers-color-scheme:dark){:root{--page:#09090b;--card:#18181b;--ink:#f4f4f5;--soft:#a1a1aa;--line:#27272a;--chip:#27272a;--link:#a3e635;--focus:#a3e635;--busy:#fcd34d;--busy-bg:#451a03;--bad:#fca5a5;--bad-bg:#450a0a}}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;background:var(--page);color:var(--ink);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}
 main{width:100%;max-width:400px;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:20px}
@@ -109,56 +94,7 @@ button,.main{display:inline-flex;align-items:center;min-height:32px;padding:0 14
 .quiet{color:var(--link);text-underline-offset:3px}
 :focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:4px}
 button:focus-visible,.main:focus-visible{border-radius:8px}
-.box{display:flex;flex-wrap:wrap;gap:6px;margin:16px 0 12px;padding:6px;list-style:none;border-radius:14px;background:var(--line)}
-.box[hidden]{display:none}
-.box li{flex:1 1 84px;min-width:0;min-height:56px;display:flex;flex-direction:column;justify-content:flex-end;padding:8px 10px;border-radius:9px;background:var(--card);color:var(--soft);font-size:12px;line-height:1.35;transition:background-color .4s ease,color .4s ease}
-.box li:nth-child(5n+1){flex-basis:168px}.box li:nth-child(5n+4){flex-basis:140px}
-.box b{font-weight:500;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:color .4s ease}
-.box .starting{background:var(--warm);animation:warm 1.6s ease-in-out infinite alternate}
-.box .ready{background:#84cc16;color:#1a2e05}.box .ready b{color:#1a2e05}
-@keyframes warm{to{background-color:var(--warmer)}}
-@media (prefers-reduced-motion:reduce){.box li,.box b{transition:none}.box .starting{animation:none}}
 `
-
-// pageScript keeps Progress current. It runs only when its hash is allowed.
-const pageScript template.JS = `
-(() => {
-  const step = document.getElementById("step"), box = document.getElementById("box")
-  const show = (p) => {
-    if (step.textContent !== p.step) step.textContent = p.step
-    p.parts.forEach((part, i) => {
-      let li = box.children[i]
-      if (!li) {
-        li = box.appendChild(document.createElement("li"))
-        if (part.name) li.appendChild(document.createElement("b"))
-        li.appendChild(document.createElement("span"))
-      }
-      li.className = part.state
-      if (part.name && li.firstElementChild.tagName === "B") li.firstElementChild.textContent = part.name
-      li.lastElementChild.textContent = part.state
-    })
-    while (box.children.length > p.parts.length) box.lastElementChild.remove()
-    box.hidden = p.parts.length === 0
-  }
-  const ask = async () => {
-    let wait = 1500
-    try {
-      const res = await fetch("` + ProgressPath + `", { cache: "no-store", headers: { Accept: "application/json" } })
-      if (res.ok) {
-        const p = await res.json()
-        show(p)
-        if (p.over) return void setTimeout(() => location.reload(), 500)
-      } else if (res.status < 500) {
-        return void setTimeout(() => location.reload(), 5000)
-      }
-    } catch { wait = 3000 }
-    setTimeout(ask, wait)
-  }
-  setTimeout(ask, 1000)
-})()
-`
-
-func (p Page) Script() template.JS { return pageScript }
 
 var pageTemplate = template.Must(template.New("page").Parse(`{{define "hidden"}}{{range $name, $value := .}}<input type="hidden" name="{{$name}}" value="{{$value}}">{{end}}{{end}}<!doctype html>
 <html lang="en">
@@ -166,7 +102,7 @@ var pageTemplate = template.Must(template.New("page").Parse(`{{define "hidden"}}
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-{{if .Refresh}}{{if .Progress}}<noscript><meta http-equiv="refresh" content="{{.Refresh}}"></noscript>{{else}}<meta http-equiv="refresh" content="{{.Refresh}}">{{end}}
+{{if .Refresh}}<meta http-equiv="refresh" content="{{.Refresh}}">
 {{end}}<title>{{.Title}} · Bento</title>
 <style>{{.CSS}}</style>
 </head>
@@ -176,8 +112,6 @@ var pageTemplate = template.Must(template.New("page").Parse(`{{define "hidden"}}
 {{end}}<h1>{{.Title}}</h1>
 <p>{{.Lead}}</p>
 {{if .Text}}<p class="soft">{{.Text}}</p>
-{{end}}{{with .Progress}}<ul id="box" class="box" aria-label="Services"{{if not .Parts}} hidden{{end}}>{{range .Parts}}<li class="{{.State}}">{{if .Name}}<b>{{.Name}}</b>{{end}}<span>{{.State}}</span></li>{{end}}</ul>
-<p id="step" class="soft" role="status">{{.Step}}</p>
 {{end}}{{if .Details}}<dl>{{range .Details}}<div><dt>{{.Name}}</dt><dd>{{.Value}}</dd></div>{{end}}</dl>
 {{end}}{{with .Form}}{{if .Error}}<p class="error" role="alert">{{.Error}}</p>
 {{end}}{{if .Inputs}}<form method="post" action="{{.Action}}" class="fields">{{template "hidden" .Fields}}{{range .Inputs}}
@@ -189,12 +123,11 @@ var pageTemplate = template.Must(template.New("page").Parse(`{{define "hidden"}}
 {{end}}</div>
 {{end}}{{if .Foot}}<p class="foot">{{.Foot}}</p>
 {{end}}</main>
-{{if .Progress}}<script>{{.Script}}</script>
-{{end}}</body>
+</body>
 </html>
 `))
 
-var styleHash, scriptHash = cspHash(string(pageCSS)), cspHash(string(pageScript))
+var styleHash = cspHash(string(pageCSS))
 
 func cspHash(s string) string {
 	sum := sha256.Sum256([]byte(s))
@@ -208,11 +141,13 @@ func WritePage(w http.ResponseWriter, status int, p Page) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "same-origin")
 	// Browsers apply form-action to the redirect that follows a post as well.
-	script := ""
 	if p.Progress != nil {
-		script = "; script-src " + scriptHash + "; connect-src 'self'"
+		h.Set("Content-Security-Policy", progressPolicy)
+		w.WriteHeader(status)
+		writeProgress(w, p)
+		return
 	}
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src "+styleHash+script+"; base-uri 'none'; frame-ancestors 'none'; form-action "+strings.Join(append([]string{"'self'"}, p.formTargets...), " "))
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src "+styleHash+"; base-uri 'none'; frame-ancestors 'none'; form-action "+strings.Join(append([]string{"'self'"}, p.formTargets...), " "))
 	w.WriteHeader(status)
 	_ = pageTemplate.Execute(w, p)
 }

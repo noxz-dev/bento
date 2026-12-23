@@ -1,8 +1,6 @@
 package proxy
 
 import (
-	"cmp"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -90,7 +88,7 @@ func (p *Proxy) status(w http.ResponseWriter, r *http.Request, s site) {
 			page.Title, page.Lead = env.Name+" is waiting for memory", "It starts as soon as another environment stops or is removed."
 		}
 		if s.starting() {
-			page.Badge, page.Progress = "", p.box(s, known) // the box shows the state as it changes
+			page.Progress = p.box(s, known)
 		}
 	}
 	p.count(env.Name, code)
@@ -133,9 +131,12 @@ func (p *Proxy) notStarted(w http.ResponseWriter, r *http.Request, name string, 
 		Links: []auth.Link{back, {Text: "Open in the dashboard", URL: p.dashboard(r, name, "")}}})
 }
 
-// box is how far a starting environment is.
+// box is how far a starting environment is. Only people who are signed in learn
+// the names of services.
 func (p *Proxy) box(s site, named bool) *auth.Progress {
-	out := &auth.Progress{Over: !s.starting(), Parts: []auth.Part{}}
+	state := s.env.State
+	out := &auth.Progress{Title: s.env.Name + " is starting", Over: !s.starting()}
+	out.Ready = out.Over && s.forwards() && state != core.StateFailed
 	health := map[string]string{}
 	if s.forwards() { // before that, a report is about the containers of last time
 		seen, _ := p.Pool.Observed(s.env.Host, s.env.ID)
@@ -146,37 +147,41 @@ func (p *Proxy) box(s site, named bool) *auth.Progress {
 			}
 		}
 	}
-	ready := 0
+	ready, starting := 0, 0
+	var missing []string
 	for _, name := range s.parts {
-		part := auth.Part{Name: name, State: cmp.Or(health[name], "waiting")}
-		if out.Over && s.env.State.Settled() && s.env.State != core.StateFailed {
-			part.State = "ready"
-		}
-		if part.State == "ready" {
+		switch health[name] {
+		case "ready":
 			ready++
+			continue
+		case "starting":
+			starting++
 		}
-		if !named {
-			part.Name = ""
-		}
-		out.Parts = append(out.Parts, part)
+		missing = append(missing, name)
 	}
-	switch state := s.env.State; {
-	case out.Over && s.env.State.Settled() && state != core.StateFailed:
-		out.Step = "Ready. Opening it."
-	case out.Over:
-		out.Step = "One moment."
+	if out.Ready {
+		ready, starting = len(s.parts), 0
+	}
+	out.Cells = auth.Cells(ready, starting, len(s.parts))
+	switch {
+	case out.Ready:
+		out.Title, out.Step = s.env.Name+" is ready", "Opening it now"
 	case s.env.QueuedAt != nil:
-		out.Step = "Waiting for free memory."
+		out.Title, out.Step = s.env.Name+" is waiting for memory", "It starts as soon as another environment stops"
 	case state == core.StateProvisioning:
-		out.Step = "Preparing the databases."
+		out.Step = "Preparing the databases"
 	case state == core.StateMigrating:
-		out.Step = "Updating the databases."
-	case state == core.StateStarting && ready == len(out.Parts):
-		out.Step = "All services are ready. Running the last checks."
+		out.Step = "Updating the databases"
+	case state == core.StateStarting && len(missing) == 0:
+		out.Step = "Checking that everything works"
+	case state == core.StateStarting && named && len(missing) == 1:
+		out.Step = "Waiting for " + missing[0]
+	case state == core.StateStarting && named && len(missing) == 2:
+		out.Step = "Waiting for " + missing[0] + " and " + missing[1]
 	case state == core.StateStarting:
-		out.Step = fmt.Sprintf("Starting the services. %d of %d are ready.", ready, len(out.Parts))
+		out.Step = "Starting the services"
 	default:
-		out.Step = "Getting everything ready."
+		out.Step = "Getting everything ready"
 	}
 	return out
 }
