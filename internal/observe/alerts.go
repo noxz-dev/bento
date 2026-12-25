@@ -23,7 +23,6 @@ const (
 	gitSilence    = 10 * time.Minute
 
 	minCapacity  = 0.10
-	minDisk      = 0.15
 	hysteresis   = 0.02 // a value has to recover by this much before an alert ends
 	tokenWarning = 14 * 24 * time.Hour
 )
@@ -246,7 +245,7 @@ func diskLow(f Facts) (found []Finding, known bool) {
 		if h.Platform {
 			role = " The shared servers keep their data there."
 		}
-		found = append(found, low(free, minDisk, Finding{Key: string(h.ID), Subject: "The disk of host " + string(h.ID) + " fills up",
+		found = append(found, low(free, core.MinDiskFree, Finding{Key: string(h.ID), Subject: "The disk of host " + string(h.ID) + " fills up",
 			Body: fmt.Sprintf("%d%% is free, %d GiB.%s Remove unused images with docker image prune, or enlarge the disk.", int(100*free), h.DiskFree>>30, role)})...)
 	}
 	return found, f.HostsErr == nil

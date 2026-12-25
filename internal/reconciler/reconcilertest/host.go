@@ -35,7 +35,8 @@ type Host struct {
 	uses      map[core.EnvID]use
 	images    map[string]chan struct{} // closed when the image is there
 	pulls     []string
-	kept      []string
+	kept      [][]string
+	noFetch   int  // calls of Fetch that fail
 	old       bool // the runner is too old to know Fetch
 }
 

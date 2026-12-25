@@ -521,6 +521,8 @@ The image index in the store is only a cache of the registry's answers. A new in
 
 A new environment does not wait for one download after the other. As soon as a run knows its host, that host fetches every image of the run while the databases are created and the jobs run. A step that finds its image missing still pulls it itself, so a fetch that fails costs time and nothing else.
 
+Hosts also keep the images that a new environment starts from: those of the verified baseline, or of the newest main while nothing is verified. Only what a branch changes is left to download. A host gets the list when it connects and when the baseline changes, within a minute. A host that is being drained, or has less than 15% of its disk free, gets none.
+
 ## Component catalog
 
 Each component has one descriptor file that tells the orchestrator how to run it. It lives in the .bento folder of the component’s repository and is read at the commit being deployed, so a branch can change its own runtime needs together with its code.

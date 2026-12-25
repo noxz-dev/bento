@@ -133,6 +133,10 @@ type ProjectState struct {
 	Containers []ContainerState `json:"containers"`
 }
 
+// MinDiskFree is the share of a host's disk below which operators are alerted,
+// and nothing is downloaded that no environment needs yet.
+const MinDiskFree = 0.15
+
 // HostInfo is sent with every heartbeat.
 type HostInfo struct {
 	ID            HostID `json:"id"`

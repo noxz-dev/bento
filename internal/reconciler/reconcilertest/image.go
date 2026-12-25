@@ -23,13 +23,18 @@ func (h *Host) Fetch(ctx context.Context, req core.FetchRequest) error {
 		return err
 	}
 	h.mu.Lock()
-	old := h.old
-	if req.Keep && !old {
-		h.kept = req.Images
+	old, fails := h.old, h.noFetch > 0
+	if fails {
+		h.noFetch--
+	} else if req.Keep && !old {
+		h.kept = append(h.kept, req.Images)
 	}
 	h.mu.Unlock()
 	if old {
 		return core.Errorf(core.ReasonInvalidRequest, "unknown method %q", "fetch")
+	}
+	if fails {
+		return core.Errorf(core.ReasonRegistryUnavailable, "the registry does not answer")
 	}
 	var g errgroup.Group
 	g.SetLimit(3)
@@ -76,11 +81,18 @@ func (h *Host) pull(ctx context.Context, image any) error {
 	}
 }
 
-// Kept lists the images that the host was asked to keep.
-func (h *Host) Kept() []string {
+// Kept has every list of images that the host was told to keep, the newest last.
+func (h *Host) Kept() [][]string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return slices.Clone(h.kept)
+}
+
+// FailFetches makes the next n calls of Fetch fail.
+func (h *Host) FailFetches(n int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.noFetch = n
 }
 
 // Pulls lists the images that the host pulled, in their order.

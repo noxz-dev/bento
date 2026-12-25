@@ -1,6 +1,7 @@
 // Package hygiene ends what nobody needs any more: it stops idle environments,
 // destroys expired ones, removes orphans, prunes history and logs. It also
-// proves every night that the newest main images run together.
+// proves every night that the newest main images run together, and has the hosts
+// keep the images that new environments start from.
 //
 // Each duty is one method that does its work once. Run calls them on time.
 package hygiene
@@ -17,6 +18,7 @@ import (
 	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/reconciler"
+	"bento/internal/reconciler/plan"
 )
 
 const (
@@ -24,7 +26,8 @@ const (
 	sweepEvery     = time.Hour
 	dailyEvery     = 24 * time.Hour
 	startDelay     = 5 * time.Minute  // before the first sweep and the first daily work, so that runners are back
-	failedAgain    = 10 * time.Minute // before the daily work is repeated after a failure
+	failedAgain    = 10 * time.Minute // before the daily work or the images are repeated after a failure
+	imagesEvery    = time.Minute
 )
 
 // Operations is the part of control.Service used here.
@@ -40,6 +43,7 @@ type Reconciler interface {
 	Activity(id core.EnvID) reconciler.Activity
 	JobRunning(id core.EnvID) bool
 	RunJob(ctx context.Context, id core.EnvID, req core.RunJobRequest, by string) (core.JobRun, error)
+	Planner() *plan.Planner
 }
 
 // Resolver is the part of resolver.Resolver used here.
@@ -76,6 +80,8 @@ type Hygiene struct {
 	wake     chan struct{} // capacity 1: a baseline check was requested
 
 	unsent map[core.EnvID]core.Notification // warnings that could not be delivered yet; only Lifetimes uses it
+
+	keeping sync.Map // core.HostID -> kept: what the host was told last
 
 	mu   sync.Mutex
 	last time.Time
@@ -118,6 +124,16 @@ func (h *Hygiene) Run(ctx context.Context) error {
 		})
 	})
 	wg.Go(func() { h.watchBaseline(ctx) })
+	wg.Go(func() {
+		loop(ctx, 0, func() time.Duration {
+			err := h.KeepImages(ctx)
+			h.report("images of main", err)
+			if err != nil {
+				return failedAgain
+			}
+			return imagesEvery
+		})
+	})
 	wg.Wait()
 	return ctx.Err()
 }
