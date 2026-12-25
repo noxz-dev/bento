@@ -174,7 +174,10 @@ func Run(ctx context.Context, opts Options) error {
 	r.projects = &projects{dir: filepath.Join(opts.DataDir, "projects"), host: opts.HostID, prefix: opts.Prefix, runtime: opts.SandboxRuntime}
 	r.subnets = &subnets{docker: opts.Docker, pool: pool, routes: opts.HostRoutes}
 	r.secrets = &secrets{projects: map[string]*projectSecrets{}}
-	r.images = images{docker: opts.Docker, registry: opts.Registry, version: opts.Version, gateBinary: opts.GateBinary}
+	r.images = images{
+		docker: opts.Docker, registry: opts.Registry, version: opts.Version, gateBinary: opts.GateBinary,
+		ctx: ctx, wg: &wg, keepFile: filepath.Join(opts.DataDir, "keep-images.json"),
+	}
 	r.jobs = jobs{dir: filepath.Join(opts.DataDir, "jobs"), active: map[string]*job{}}
 	r.observer = newObserver()
 	r.alert = newAlert(opts.Alerts, opts.HostID)

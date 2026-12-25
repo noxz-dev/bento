@@ -120,6 +120,7 @@ type World struct {
 	stopped      chan struct{}
 	broken       map[string]bool
 	took         map[string]time.Duration
+	pulling      map[string]time.Duration // by repository of the image
 	log          []string
 	steps        []string
 	calls        int
@@ -140,7 +141,7 @@ func New(t testing.TB) *World { return NewWith(t, Options{}) }
 func NewWith(t testing.TB, o Options) *World {
 	w := &World{
 		T: t, Git: newGit(), Registry: &Registry{have: map[string]bool{}}, Hosts: map[core.HostID]*Host{},
-		end: make(chan struct{}), broken: map[string]bool{}, down: map[string]bool{}, took: map[string]time.Duration{},
+		end: make(chan struct{}), broken: map[string]bool{}, down: map[string]bool{}, took: map[string]time.Duration{}, pulling: map[string]time.Duration{},
 		opts: o, failJobs: map[string]int{}, marks: map[string]map[string]map[string]string{},
 	}
 	w.Provider = w.Git

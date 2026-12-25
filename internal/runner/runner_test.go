@@ -520,6 +520,123 @@ func TestImagePruning(t *testing.T) {
 	})
 }
 
+func TestFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const image, other = "registry.internal/platform/api@sha256:aaaa", "registry.internal/platform/web@sha256:bbbb"
+		var mu sync.Mutex
+		have, arrived := map[string]bool{}, make(chan struct{})
+		d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
+			"image inspect": func(c runner.Command) (string, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if !have[c.Args[len(c.Args)-1]] {
+					return "", &runner.ExitError{Code: 1, Stderr: "Error: No such image"}
+				}
+				return "sha256:id", nil
+			},
+			"pull": func(c runner.Command) (string, error) {
+				ref := c.Args[len(c.Args)-1]
+				switch ref {
+				case image:
+					<-arrived
+				case other:
+				default:
+					return "", &runner.ExitError{Code: 1, Stderr: "manifest unknown"}
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				have[ref] = true
+				return "", nil
+			},
+		}}
+		r := connect(t, fakeOptions(t, d))
+
+		ctx, leave := context.WithCancel(t.Context())
+		fetched, applied := make(chan error, 1), make(chan error, 1)
+		go func() { fetched <- r.Fetch(ctx, core.FetchRequest{Images: []string{image}}) }()
+		synctest.Wait()
+		go func() {
+			_, err := r.Apply(t.Context(), core.ApplyRequest{
+				Project: core.Project{Name: "env-a-k3f9q2", Env: "k3f9q2", Revision: 1, Compose: compose(image)},
+				Values:  core.Values{"api": {"TOKEN": {V: "value-of-token", Sensitive: true}}},
+			})
+			applied <- err
+		}()
+		synctest.Wait()
+		leave()
+		if err := <-fetched; !errors.Is(err, context.Canceled) {
+			t.Errorf("the fetch that was given up: %v", err)
+		}
+		synctest.Wait()
+		select {
+		case err := <-applied:
+			t.Fatalf("the apply did not wait for its image: %v", err)
+		default:
+		}
+		if err := r.Fetch(t.Context(), core.FetchRequest{Images: []string{"registry.internal/platform/gone@sha256:cccc", other}}); !core.IsReason(err, core.ReasonApplyFailed) {
+			t.Errorf("an image that does not exist: %v", err)
+		}
+		close(arrived)
+		if err := <-applied; err != nil {
+			t.Error(err)
+		}
+		if n := len(d.called("pull --quiet " + image)); n != 1 {
+			t.Errorf("the image that two asked for was pulled %d times", n)
+		}
+		if mu.Lock(); !have[other] {
+			t.Error("the image behind the one that does not exist is missing")
+		}
+		mu.Unlock()
+	})
+}
+
+func TestKeptImagesAreNotPruned(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const reg = "registry.internal/platform/"
+		d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
+			"image ls": says(reg + "api\t<none>\tsha256:d1\tsha256:one\n" + reg + "api\t<none>\tsha256:d2\tsha256:two"),
+			"image ls --all --no-trunc --filter label=bento.sha256": says(""),
+		}}
+		opts := fakeOptions(t, d)
+		opts.Registry.URL = strings.TrimSuffix(reg, "/")
+		life := func(do func(r core.Runner)) {
+			ctx, end := context.WithCancel(t.Context())
+			do(connectTo(ctx, t, newArchive(), opts))
+			end()
+			synctest.Wait()
+		}
+		keep := func(r core.Runner, digest string) {
+			if err := r.Fetch(t.Context(), core.FetchRequest{Images: []string{reg + "api@" + digest}, Keep: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		removed := func() (out []string) {
+			time.Sleep(11 * time.Minute)
+			for _, c := range d.called("image rm") {
+				out = append(out, c.Args[2:]...)
+			}
+			return out
+		}
+		life(func(r core.Runner) { keep(r, "sha256:d1") })
+		life(func(r core.Runner) {
+			if got := removed(); !slices.Equal(got, []string{reg + "api@sha256:d2"}) {
+				t.Errorf("after a restart, removed %v", got)
+			}
+			// What is fetched for a run is not kept, and does not end what is.
+			if err := r.Fetch(t.Context(), core.FetchRequest{Images: []string{reg + "api@sha256:d2"}}); err != nil {
+				t.Fatal(err)
+			}
+			if got := removed(); slices.Contains(got, reg+"api@sha256:d1") || len(got) != 2 {
+				t.Errorf("after a fetch, removed %v", got)
+			}
+			keep(r, "sha256:d2")
+			if got := removed(); !slices.Contains(got, reg+"api@sha256:d1") || len(got) != 3 {
+				t.Errorf("with another list, removed %v", got)
+			}
+		})
+	})
+}
+
 func TestStartIsRefused(t *testing.T) {
 	old := &fakeDocker{answers: map[string]func(runner.Command) (string, error){"version": says("27.5.1")}}
 	for name, tc := range map[string]struct {

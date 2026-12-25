@@ -167,6 +167,9 @@ func (a *Agent) control(ctx context.Context, s *Session) error {
 		MethodProjects: Unary(func(ctx context.Context, _ struct{}) ([]core.ProjectState, error) {
 			return a.Runner.Projects(ctx)
 		}),
+		MethodFetch: Unary(func(ctx context.Context, req core.FetchRequest) (struct{}, error) {
+			return struct{}{}, a.Runner.Fetch(ctx, req)
+		}),
 		MethodPrepare: Unary(func(ctx context.Context, p core.Project) (struct{}, error) {
 			return struct{}{}, a.Runner.Prepare(ctx, p)
 		}),

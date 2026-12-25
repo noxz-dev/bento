@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"os"
@@ -19,7 +20,9 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 
+	"bento/internal/atomicfile"
 	"bento/internal/build"
 	"bento/internal/config"
 	"bento/internal/core"
@@ -38,9 +41,15 @@ type images struct {
 	registry   config.Registry
 	version    string
 	gateBinary string
+	keepFile   string // the images of the last Fetch with Keep
+
+	ctx   context.Context // life of the runner; a pull outlasts the callers that wait for it
+	wg    *sync.WaitGroup
+	pulls singleflight.Group // by image
 
 	// use is held for reading from before a pull until its containers exist, so
-	// that pruning does not see the image as unused in between.
+	// that pruning does not see the image as unused in between. Pruning only tries
+	// to lock it, so a reader may lock it again.
 	use sync.RWMutex
 
 	gateMu sync.Mutex
@@ -65,25 +74,91 @@ func (m *images) ensure(ctx context.Context, file composeFile, services []string
 	for _, s := range services {
 		need[file.services[s].image] = true
 	}
+	return m.use.RUnlock, m.fetch(ctx, slices.Sorted(maps.Keys(need)))
+}
+
+// Fetch does not hold a project's lock, because its jobs run meanwhile.
+func (r *runner) Fetch(ctx context.Context, req core.FetchRequest) error {
+	if req.Keep {
+		if err := r.images.keep(req.Images); err != nil {
+			return err
+		}
+	}
+	r.images.use.RLock()
+	defer r.images.use.RUnlock()
+	return r.images.fetch(ctx, req.Images)
+}
+
+// fetch begins with the first images. One that fails does not keep the others away.
+func (m *images) fetch(ctx context.Context, list []string) error {
 	var g errgroup.Group
 	g.SetLimit(3)
-	for image := range need {
-		g.Go(func() error {
-			if core.ImageRepository(image) == core.GateImage {
-				return m.ensureGate(ctx, image)
-			}
-			if _, err := output(ctx, m.docker, "image", "inspect", "--format", "{{.Id}}", image); err == nil {
-				return nil
-			} else if !missing(err) {
-				return core.Wrap(core.ReasonApplyFailed, err, "look for image %s", image)
-			}
-			if strings.HasPrefix(image, "sha256:") { // the ID of an image that was built here
-				return core.Errorf(core.ReasonApplyFailed, "the local image %s does not exist any more; build it again", image)
-			}
-			return m.pull(ctx, image)
-		})
+	for _, image := range list {
+		g.Go(func() error { return m.share(ctx, image) })
 	}
-	return m.use.RUnlock, g.Wait()
+	return g.Wait()
+}
+
+// share waits until an image is present. All who ask for it at the same time
+// share one pull, which goes on when one of them gives up.
+func (m *images) share(ctx context.Context, image string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	done := make(chan error, 1)
+	m.use.RLock()
+	m.wg.Go(func() {
+		defer m.use.RUnlock()
+		_, err, _ := m.pulls.Do(image, func() (any, error) {
+			ctx, cancel := context.WithTimeout(m.ctx, pullTimeout)
+			defer cancel()
+			return nil, m.have(ctx, image)
+		})
+		done <- err
+	})
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *images) have(ctx context.Context, image string) error {
+	if core.ImageRepository(image) == core.GateImage {
+		return m.ensureGate(ctx, image)
+	}
+	if _, err := output(ctx, m.docker, "image", "inspect", "--format", "{{.Id}}", image); err == nil {
+		return nil
+	} else if !missing(err) {
+		return core.Wrap(core.ReasonApplyFailed, err, "look for image %s", image)
+	}
+	if strings.HasPrefix(image, "sha256:") { // the ID of an image that was built here
+		return core.Errorf(core.ReasonApplyFailed, "the local image %s does not exist any more; build it again", image)
+	}
+	return m.pull(ctx, image)
+}
+
+func (m *images) keep(list []string) error {
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	return atomicfile.Write(m.keepFile, raw, 0o600)
+}
+
+func (m *images) kept() (list []string) {
+	raw, err := os.ReadFile(m.keepFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, &list)
+	}
+	if err != nil {
+		slog.Warn("the list of images to keep is not readable", "error", err)
+	}
+	return list
 }
 
 func (m *images) ours(image string) bool {
@@ -91,8 +166,6 @@ func (m *images) ours(image string) bool {
 }
 
 func (m *images) pull(ctx context.Context, image string) error {
-	ctx, cancel := context.WithTimeout(ctx, pullTimeout)
-	defer cancel()
 	cmd := Command{Args: []string{"pull", "--quiet", image}, Stdout: io.Discard}
 	if m.ours(image) {
 		dir, err := m.login()
@@ -292,12 +365,16 @@ func (m *images) pruneGates(ctx context.Context, wanted map[string]bool) error {
 }
 
 // prune deletes gate images and images of the configured registry that no container and no
-// stored project refers to. Others on the machine are none of bento's business.
+// stored project refers to and that control did not ask to keep. Others on the machine are
+// none of bento's business.
 func (m *images) prune(ctx context.Context, wanted map[string]bool) error {
 	if !m.use.TryLock() {
 		return nil // a pull is running; the next round prunes
 	}
 	defer m.use.Unlock()
+	for _, image := range m.kept() {
+		wanted[image] = true
+	}
 	if err := m.pruneGates(ctx, wanted); err != nil {
 		return err
 	}

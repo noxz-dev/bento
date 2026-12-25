@@ -33,6 +33,10 @@ type Host struct {
 	lost      bool          // gone for good
 	startup   time.Duration // 0: the default
 	uses      map[core.EnvID]use
+	images    map[string]chan struct{} // closed when the image is there
+	pulls     []string
+	kept      []string
+	old       bool // the runner is too old to know Fetch
 }
 
 // use is what each container of an environment takes.
@@ -238,6 +242,13 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 	if err != nil {
 		return res, err
 	}
+	for name, s := range services {
+		if s["profiles"] == nil && (len(req.Services) == 0 || slices.Contains(req.Services, name)) {
+			if err := h.pull(ctx, s["image"]); err != nil {
+				return res, err
+			}
+		}
+	}
 	h.mu.Lock()
 	p := h.projects[req.Project.Name]
 	if p == nil {
@@ -422,6 +433,8 @@ func (h *Host) jobTurn(ctx context.Context, req core.JobRequest) (j *job, fresh 
 
 func (h *Host) runJob(j *job, p *project, req core.JobRequest) {
 	defer close(j.done)
+	services, _ := composeServices(req.Project)
+	h.pull(context.Background(), services[req.Component]["image"])
 	j.res = core.JobResult{StartedAt: time.Now(), Instance: "job-" + req.RunID}
 	d := h.w.jobDuration(req.Component)
 	select {

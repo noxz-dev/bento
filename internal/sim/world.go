@@ -613,6 +613,10 @@ func (r runner) Remove(ctx context.Context, project string) error {
 	return err
 }
 
+func (r runner) Fetch(ctx context.Context, req core.FetchRequest) error {
+	return r.l.host.Fetch(ctx, req)
+}
+
 func (r runner) Prepare(ctx context.Context, p core.Project) error {
 	_, err := deliver(r, ctx, "prepare", func() (struct{}, error) { return struct{}{}, r.l.host.Prepare(ctx, p) })
 	return err

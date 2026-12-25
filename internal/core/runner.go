@@ -171,6 +171,13 @@ type Host struct {
 	LastHeartbeat time.Time `json:"last_heartbeat"`
 }
 
+type FetchRequest struct {
+	Images []string `json:"images"` // in the order in which they are needed
+	// Keep: these are all the images that the host keeps although nothing uses
+	// them. The list replaces the one before.
+	Keep bool `json:"keep,omitempty"`
+}
+
 // Runner is the control side of one connected host. Every call is idempotent.
 type Runner interface {
 	Apply(ctx context.Context, req ApplyRequest) (ApplyResult, error)
@@ -181,6 +188,9 @@ type Runner interface {
 	Logs(ctx context.Context, q LogQuery) (LogPage, error)
 	OpenStream(ctx context.Context, env EnvID, service string, port int) (net.Conn, error)
 
+	// Fetch pulls images before something needs them. It touches no project and
+	// waits for none.
+	Fetch(ctx context.Context, req FetchRequest) error
 	// Prepare stores a project and fetches its images, so that an Apply is quick.
 	// From then on the host reports the project.
 	Prepare(ctx context.Context, p Project) error
