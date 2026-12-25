@@ -83,6 +83,67 @@ export interface Summary {
   last_used: Time
   /** Stopped because nobody used it. A visit starts it. */
   asleep?: boolean
+  /** Of the tests of the newest revision. Only a list has it; a Status has the whole verdict. */
+  test_state?: TestState
+}
+
+export type TestState = 'waiting' | 'running' | 'passed' | 'failed'
+export interface TestCounts {
+  total: number
+  passed: number
+  broken: number
+  flaky: number
+  already_broken: number
+  skipped: number
+  /** Not known on main. */
+  new: number
+  /** Known on main, absent here. */
+  missing: number
+}
+/** A case that did not simply pass. Its text comes from a branch. */
+export interface TestCase {
+  class?: string
+  name: string
+  /** Only a broken one, which fails here and not on main, fails the verdict. */
+  result: 'broken' | 'flaky' | 'already_broken'
+  new?: boolean
+  /** It stands for the job and not for a case in its report. */
+  whole_job?: boolean
+  message?: string
+  /** The job run in which it failed. */
+  run: string
+  /** Names of files in the report of that run. */
+  files: string[]
+}
+/** A file in the report of a job run. */
+export interface TestFile { run: string; name: string }
+export interface TestJob {
+  job: string
+  state: TestState | 'could_not_run' | 'skipped'
+  /** Why it waits, was skipped or could not run. */
+  reason?: string
+  /** Job runs that count, the oldest first. */
+  runs: string[]
+  counts: TestCounts
+  cases: TestCase[]
+  /** How many were left out. */
+  more_cases?: number
+  /** Those that no case names. */
+  files: TestFile[]
+  more_files?: number
+  compared_with_main: boolean
+}
+/** What the test jobs say about the newest revision, next to main. */
+export interface Verdict {
+  revision: number
+  state: TestState
+  summary: string
+  attempt: number
+  started_at?: Time
+  finished_at?: Time
+  compared_with_main: boolean
+  counts: TestCounts
+  jobs: TestJob[]
 }
 
 export interface ComponentStatus {
@@ -179,6 +240,8 @@ export interface Status extends Summary {
   data_bytes: Record<string, number>
   /** Saved data that a reset loads. */
   data?: string
+  /** Missing when no job tests the environment by itself. */
+  tests?: Verdict
 }
 
 export interface SavedData {
@@ -276,7 +339,7 @@ export interface BentoEvent {
   at: Time
   env?: string
   env_name?: string
-  type: 'state' | 'revision' | 'job' | 'action' | 'move' | 'admin' | 'sweep' | 'baseline'
+  type: 'state' | 'revision' | 'job' | 'action' | 'move' | 'tests' | 'admin' | 'sweep' | 'baseline'
   actor: string
   state?: State
   step?: Step
@@ -308,12 +371,18 @@ export interface JobRun {
   commit: string
   digest: string
   actor: string
-  state: 'running' | 'succeeded' | 'failed' | 'timeout'
+  state: 'running' | 'succeeded' | 'failed' | 'timeout' | 'cancelled'
   exit_code?: number
   started_at: Time
   finished_at?: Time
   log_ref?: string
   report_ref?: string
+  /** Bento started it by itself to test a revision. */
+  automatic?: boolean
+  /** Of the verdict that an automatic run belongs to. */
+  attempt?: number
+  /** Why there is no exit code. */
+  problem?: string
 }
 export interface RunJobRequest { component: string; commit?: string; params?: Record<string, string> }
 
@@ -552,6 +621,7 @@ export function whenSignedOut(fn: () => void) { onSignedOut = fn }
 const base = '/api/v1'
 const enc = encodeURIComponent
 const envPath = (env: string, rest = '') => `/environments/${enc(env)}${rest}`
+const reportFile = (env: string, f: TestFile) => envPath(env, `/jobs/${enc(f.run)}/report/file`) + query({ name: f.name })
 
 export function query(params: object): string {
   const q = new URLSearchParams()
@@ -604,8 +674,11 @@ const map = <T>(v: Record<string, T> | null | undefined): Record<string, T> => v
 export const mainFirst = (urls: Record<string, string>) => Object.fromEntries(
   Object.entries(urls).sort(([a], [b]) => Number(/^(app|www|web)$/.test(b)) - Number(/^(app|www|web)$/.test(a)) || a.localeCompare(b)))
 const summary = <T extends Summary>(s: T): T => ({ ...s, branches: map(s.branches), urls: mainFirst(map(s.urls)), behind: list(s.behind), old_catalog: list(s.old_catalog) })
+const testJob = (j: TestJob): TestJob => ({ ...j, runs: list(j.runs), files: list(j.files), cases: list(j.cases).map((c) => ({ ...c, files: list(c.files) })) })
+const verdict = (v: Verdict): Verdict => ({ ...v, jobs: list(v.jobs).map(testJob) })
 const status = (s: Status): Status => ({
   ...summary(s),
+  tests: s.tests && verdict(s.tests),
   next_actions: list(s.next_actions),
   components: map(s.components),
   dependencies: map(s.dependencies),
@@ -681,6 +754,10 @@ export const api = {
   runJob: (env: string, req: RunJobRequest) => call<JobRun>('POST', envPath(env, '/jobs'), req),
   reportUrl: (env: string, id: string) => base + envPath(env, `/jobs/${enc(id)}/report`),
   report: (env: string, id: string) => send('GET', envPath(env, `/jobs/${enc(id)}/report`)).then((r) => r.text()),
+  reportFileUrl: (env: string, f: TestFile) => base + reportFile(env, f),
+  reportFile: (env: string, f: TestFile) => send('GET', reportFile(env, f)).then((r) => r.text()),
+  /** Forgets the verdict and runs the tests of the revision again. */
+  retest: (env: string) => call<Verdict>('POST', envPath(env, '/test'), {}).then(verdict),
 
   catalog: () => get<CatalogView>('/catalog').then(catalog),
   schemaUrl: base + '/schema',

@@ -3,7 +3,7 @@ import { computed, onUnmounted } from 'vue'
 import { api } from '../api.ts'
 import { blocked } from '../access.ts'
 import { useEnv } from '../env.ts'
-import { actor, ago, exact, jobDuration, short } from '../format.ts'
+import { actor, ago, exact, jobDuration, sentence, short } from '../format.ts'
 import { listen } from '../live.ts'
 import { now, openDialog, useDebounced, useResource } from '../ui.ts'
 import AppIcon from '../components/AppIcon.vue'
@@ -39,8 +39,8 @@ const stages = { migrate: 'Migrate step', bootstrap: 'Bootstrap step', seed: 'Se
         <thead><tr><th>Job</th><th>Result</th><th class="end">Revision</th><th>Commit</th><th>By</th><th class="end">Started</th><th class="end">Took</th><th><span class="sr-only">Log and report</span></th></tr></thead>
         <tbody>
           <tr v-for="r in data" :key="r.id">
-            <td class="whole"><span class="font-medium">{{ r.component }}</span><p class="hint">{{ stages[r.stage] }}</p></td>
-            <td data-label="Result"><StateMark :state="r.state" /><p v-if="r.exit_code" class="hint">Exit code {{ r.exit_code }}</p></td>
+            <td class="whole"><span class="font-medium">{{ r.component }}</span>{{ ' ' }}<span v-if="r.automatic" class="tag" title="Bento started it by itself to test the revision">Automatic</span><p class="hint">{{ stages[r.stage] }}</p></td>
+            <td data-label="Result"><StateMark :state="r.state" /><p v-if="r.exit_code" class="hint">Exit code {{ r.exit_code }}</p><p v-if="r.problem" class="hint wrap-anywhere">{{ sentence(r.problem) }}</p></td>
             <td data-label="Revision" class="end tabular-nums">{{ r.revision }}</td>
             <td data-label="Commit"><code class="code" :title="r.commit">{{ short(r.commit) }}</code></td>
             <td data-label="By" class="whole wrap-anywhere">{{ actor(r.actor).id }}</td>

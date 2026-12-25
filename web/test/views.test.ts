@@ -2,10 +2,13 @@ import { computed, shallowRef } from 'vue'
 import { expect, it, vi } from 'vitest'
 import { later, open, refuse, serve, settle, type Asked } from './page.ts'
 import { build, catalog, people } from '../mock/data.ts'
-import type { BentoEvent, HostVersion, LogPage, Problem, Status } from '../src/api.ts'
+import { api, type BentoEvent, type HostVersion, type LogPage, type Problem, type Status, type TestCase, type TestCounts, type TestJob, type Verdict } from '../src/api.ts'
 import * as live from '../src/live.ts'
 import { dialog } from '../src/ui.ts'
 import AuditView from '../src/views/AuditView.vue'
+import FileDialog from '../src/components/FileDialog.vue'
+import ReportFiles from '../src/components/ReportFiles.vue'
+import TestsPanel from '../src/components/TestsPanel.vue'
 import EnvironmentView from '../src/views/EnvironmentView.vue'
 import EnvironmentsView from '../src/views/EnvironmentsView.vue'
 import EnvJobs from '../src/views/EnvJobs.vue'
@@ -186,4 +189,64 @@ it('updates the next runner only when the one before works', async () => {
   await settle(2000)
   expect(await work).toContain('it does not start')
   expect(updated()).toEqual(['h1', 'h2'])
+})
+
+const counts = (over: Partial<TestCounts> = {}): TestCounts => ({ total: 3, passed: 0, broken: 0, flaky: 0, already_broken: 0, skipped: 0, new: 0, missing: 0, ...over })
+const testCase = (name: string, result: TestCase['result'], over: Partial<TestCase> = {}): TestCase => ({ name, result, run: 'r1', files: [], ...over })
+const testJob = (over: Partial<TestJob> = {}): TestJob => ({ job: 'e2e', state: 'failed', runs: ['r1', 'r2'], counts: counts(), cases: [], files: [], compared_with_main: true, ...over })
+const verdict = (over: Partial<Verdict> = {}): Verdict => ({ revision: 1, state: 'failed', summary: '', attempt: 1, compared_with_main: true, counts: counts(), jobs: [testJob()], ...over })
+
+it('shows the broken tests first and keeps those that do not fail the verdict apart', async () => {
+  const cases = [...Array.from({ length: 12 }, (_, i) => testCase(`b${i}`, 'broken')), testCase('f', 'flaky'), testCase('m', 'already_broken')]
+  const job = testJob({ cases, counts: counts({ broken: 12, flaky: 1, already_broken: 1 }) })
+  serve({ '/jobs': [{ id: 'r1', component: 'e2e', log_ref: 'aaa', report_ref: 'x' }] })
+  const s = await open(TestsPanel, { tests: verdict({ jobs: [job], counts: counts({ passed: 5, skipped: 2, new: 1, missing: 4 }) }) }, around())
+  expect(s.brokenShown(job)).toHaveLength(10)
+  s.all.add('e2e')
+  expect(s.brokenShown(job)).toHaveLength(12)
+  expect(s.quieter(job).map((g: { cases: TestCase[] }) => g.cases.map((c) => c.name))).toEqual([['f'], ['m']])
+  expect(s.counts.map(([n]: [number]) => n)).toEqual([5, 2, 1, 4])
+  expect(s.logOf(s.runOf('r1')).query).toEqual({ component: 'e2e', instance: 'aaa' })
+  expect(s.runsOf(job)).toHaveLength(1) // the list of runs no longer has the other one
+})
+
+it('does not call tests new when there is no main to compare with', async () => {
+  serve({ '/jobs': [] })
+  const s = await open(TestsPanel, { tests: verdict({ compared_with_main: false, counts: counts({ passed: 2, new: 3 }) }) }, around())
+  expect(s.counts).toEqual([[2, 'passed']])
+})
+
+it('says why the tests cannot run again', async () => {
+  serve({ '/jobs': [] })
+  const reason = async (over: Partial<Status>) => (await open(TestsPanel, { tests: verdict() }, around(over))).reason
+  expect(await reason({})).toBeUndefined()
+  expect(await reason({ state: 'stopped' })).toBe('Start the environment first.')
+  expect(await reason({ role: 'reader' })).toContain('Only an admin')
+})
+
+it('shows a file that only calls itself a picture like any other file', async () => {
+  const files = [{ run: 'r1', name: 'shots/login.PNG' }, { run: 'r2', name: 'shots/evil.png' }, { run: 'r1', name: 'page.svg' }, { run: 'r1', name: 'page.html' }]
+  const s = await open(ReportFiles, { files, of: 'the job e2e', runs: ['r1', 'r2'] }, around())
+  const names = (l: { name: string }[]) => l.map((f) => f.name)
+  expect(names(s.pictures)).toEqual(['shots/login.PNG', 'shots/evil.png'])
+  expect(names(s.others)).toEqual(['page.svg', 'page.html'])
+  s.refused.add(s.key(files[1]))
+  expect(names(s.pictures)).toEqual(['shots/login.PNG'])
+  expect(names(s.others)).toContain('shots/evil.png')
+  expect(s.alt(files[1])).toBe('Picture evil.png of the job e2e, second run')
+})
+
+it('reads a file of a report by its whole name', async () => {
+  const asked = serve({ '/report/file': new Response('PK\0') })
+  const file = { run: 'r 1', name: 'a&b/c d.zip' }
+  const s = await open(FileDialog, { env: 'shop', file, alt: '' })
+  expect(asked[0]!.path).toBe('/api/v1/environments/shop/jobs/r%201/report/file?name=a%26b%2Fc+d.zip')
+  expect(api.reportFileUrl('shop', file)).toBe(asked[0]!.path)
+  expect(s.isText(s.text.data.value)).toBe(false)
+})
+
+it('completes a verdict that Go wrote without lists', async () => {
+  serve({ '/environments/shop': { ...build(spec), tests: { ...verdict(), jobs: [{ job: 'e2e', runs: null, cases: [{ name: 'a', result: 'broken', run: 'r1' }] }] } } })
+  const { tests } = await api.environment('shop')
+  expect(tests!.jobs[0]).toMatchObject({ runs: [], files: [], cases: [{ files: [] }] })
 })

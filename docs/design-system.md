@@ -76,11 +76,12 @@ Colour is never the only sign. `StateMark` draws a different shape for each kind
 | Shape | States |
 | --- | --- |
 | Filled circle | ready, healthy |
-| Tick | succeeded |
-| Triangle | degraded, unhealthy, restarting |
-| Cross | failed, exited, timed out |
-| Two bars | stopped, asleep, destroyed |
-| Dotted circle | requested, waiting for an image, pending |
+| Tick | succeeded, passed |
+| Triangle | degraded, unhealthy, restarting, flaky, a test job that could not run |
+| Cross | failed, exited, timed out, broken |
+| Two bars | stopped, asleep, destroyed, cancelled, skipped |
+| Dotted circle | requested, waiting, waiting for an image, pending |
+| Ring | a past state, already broken on main |
 | Turning ring | every state in progress |
 
 ### Contrast

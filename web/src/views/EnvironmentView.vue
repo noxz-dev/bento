@@ -27,7 +27,7 @@ const status = useResource(async () => {
 }, {
   key: () => props.env,
   // Container health, memory and restarts change without an event.
-  every: (s) => (gone.value ? 0 : s && isInProgress(s.state) ? 5000 : 20_000),
+  every: (s) => (gone.value ? 0 : s && (isInProgress(s.state) || s.tests?.state === 'running') ? 5000 : 20_000),
 })
 const reread = useDebounced(() => { if (!gone.value) void status.refresh() }, 300)
 onUnmounted(listen({

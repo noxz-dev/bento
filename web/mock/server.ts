@@ -5,9 +5,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Connect } from 'vite'
 import type {
   BentoEvent, ChangeResult, CreateRequest, EgressRequest, Identity, InviteRequest, JobRun, LogInstance, Plan, PlanAction, PreviewComment, PullKey, PullRequest,
-  RedeployRequest, ResetRequest, Role, RunJobRequest, SavedData, Status, Summary, TokenRequest, UpdateRequest, UserPatch,
+  RedeployRequest, ResetRequest, Role, RunJobRequest, SavedData, Status, Summary, TestJob, TokenRequest, UpdateRequest, UserPatch,
 } from '../src/api.ts'
 import * as data from './data.ts'
+import { picture } from './picture.ts'
 
 const { environments, events, people } = data
 const roles = { admin: people.admin, creator: people.anna, member: people.jonas, bystander: { kind: 'user', id: 'lea.moreau@example.com', name: 'Léa Moreau' } } satisfies Record<string, Identity>
@@ -47,8 +48,27 @@ const seen = (e: Status, who: Identity): Status => {
 /** The list holds less than the detail, exactly as core.Summary does. */
 function summary(e: Status, who: Identity): Summary {
   const { id, name, state, creator, host, reserved_bytes, revision, branches, urls, problem, behind, old_catalog, created_at, expires_at, last_used, asleep } = e
-  return { id, name, state, creator, role: roleOf(e, who), mine: isMine(e, who), host, reserved_bytes, revision, branches, urls, problem, behind, old_catalog, created_at, expires_at, last_used, asleep }
+  return { id, name, state, creator, role: roleOf(e, who), mine: isMine(e, who), host, reserved_bytes, revision, branches, urls, problem, behind, old_catalog, created_at, expires_at, last_used, asleep, test_state: e.tests?.state }
 }
+
+function retest(e: Status, who: Identity) {
+  if (!e.tests) throw missing('job that tests this environment by itself')
+  const jobs = e.tests.jobs.map((j): TestJob => ({ ...j, state: 'waiting', reason: undefined, runs: [], cases: [], files: [] }))
+  Object.assign(e.tests, { state: 'waiting', summary: 'The tests wait for their turn', attempt: e.tests.attempt + 1, jobs })
+  emit(e, { type: 'tests', actor: `user:${who.id}`, revision: e.revision, message: 'The tests run again' })
+  setTimeout(() => {
+    Object.assign(e.tests!, { state: 'running', summary: 'Running e2e' })
+    jobs[0]!.state = 'running'
+    emit(e, { type: 'job', actor: 'system:bento', message: 'Started e2e' })
+  }, 2000)
+  setTimeout(() => {
+    Object.assign(e.tests!, { state: 'passed', summary: '46 tests passed', counts: { ...e.tests!.counts, total: 46, passed: 46, broken: 0, flaky: 0, already_broken: 0, skipped: 0 } })
+    for (const j of jobs) Object.assign(j, { state: 'passed', counts: e.tests!.counts })
+    emit(e, { type: 'tests', actor: 'system:bento', revision: e.revision, message: 'Tests: 46 tests passed' })
+  }, 8000)
+  return e.tests
+}
+const file = (name: string) => (/\.png$/.test(name) ? picture(name) : data.reportFile(name))
 
 /** Walks an environment through its steps, so that the live view has something to show. */
 function drive(e: Status, steps: [Status['state'], Status['step'], string][], done: () => void) {
@@ -304,6 +324,7 @@ function route(method: string, path: string, q: URLSearchParams, body: Body, who
       case 'GET logs': return logs(e, q)
       case 'GET logs/instances': return instances(e, q.get('component')!)
       case 'GET jobs': return data.jobs[e.id]
+      case 'POST test': return retest(e, who)
       case 'POST jobs': {
         const id = `run-${Date.now()}`
         const run: JobRun = { id, env: e.id, component: body.component, stage: 'on-demand', revision: e.revision, commit: body.commit ?? data.sha('main' + body.component), digest: 'sha256:0', actor: `user:${who.id}`, state: 'running', started_at: new Date().toISOString(), log_ref: data.sha(id).slice(0, 12) }
@@ -318,7 +339,7 @@ function route(method: string, path: string, q: URLSearchParams, body: Body, who
       emit(e, { type: 'action', actor: `user:${who.id}`, message: `Commented on ${body.repo}#${body.number} from the preview` })
       return { url: m?.url, screenshot_problem: body.screenshot && who.admin ? 'the Git host answered HTTP 403: you need the permission to contribute' : undefined }
     }
-    if (method === 'GET' && p[2] === 'jobs' && p[4] === 'report') return data.report
+    if (method === 'GET' && p[2] === 'jobs' && p[4] === 'report') return p[5] === 'file' ? file(q.get('name')!) : data.report
     if (method === 'POST') return change(e, p[2]!, body, who)
   }
   switch (key) {
@@ -419,6 +440,7 @@ export function mockMiddleware(): Connect.NextHandleFunction {
     const path = url.pathname.slice('/api/v1'.length)
     const json = (status: number, v: unknown) => {
       if (v === undefined) return void res.writeHead(204).end()
+      if (Buffer.isBuffer(v)) return void res.writeHead(status, { 'Content-Type': 'image/png', 'X-Content-Type-Options': 'nosniff' }).end(v)
       res.writeHead(status, { 'Content-Type': typeof v === 'string' ? 'text/xml' : 'application/json' }).end(typeof v === 'string' ? v : JSON.stringify(v))
     }
     const refuse = (e: Refused) => json(e.status, { error: { reason: e.reason, message: e.message, hint: e.hint, next_actions: [] } })

@@ -127,7 +127,10 @@ const create = () => openDialog(CreateDialog)
           </thead>
           <tbody>
             <tr v-for="e in shown" :key="e.id">
-              <td class="state-cell"><StateMark :state="e.state" /></td>
+              <td class="state-cell">
+                <StateMark :state="e.state" />
+                <span v-if="e.test_state && e.test_state !== 'waiting'" class="block text-xs"><StateMark :state="e.test_state" :label="`Tests ${e.test_state}`" /></span>
+              </td>
               <td class="name-cell whole">
                 <RouterLink :to="`/environments/${e.name}`" class="focus-ring rounded font-medium wrap-anywhere hover:underline">{{ e.name }}</RouterLink>
                 <p v-if="e.problem" class="line-clamp-2 text-xs wrap-anywhere" :class="e.state === 'failed' ? 'text-bad-ink' : 'text-warn-ink'" :title="e.problem.message">{{ e.problem.message }}</p>

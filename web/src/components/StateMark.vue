@@ -11,8 +11,12 @@ const looks: Record<string, [shape: string, tone: string]> = {
   stopped: ['bars', 'text-zinc-500'], asleep: ['bars', 'text-zinc-500'], destroyed: ['bars', 'text-zinc-500'],
   pending: ['dotted', 'text-zinc-500'], requested: ['dotted', 'text-info'], waiting_image: ['dotted', 'text-info'],
   destroying: ['turning', 'text-zinc-500'],
+  cancelled: ['bars', 'text-zinc-500'],
+  // Of tests.
+  passed: ['tick', 'text-ok'], broken: ['cross', 'text-bad'], flaky: ['triangle', 'text-warn'], already_broken: ['ring', 'text-zinc-500'],
+  could_not_run: ['triangle', 'text-bad'], waiting: ['dotted', 'text-info'], skipped: ['bars', 'text-zinc-500'],
 }
-const names: Record<string, string> = { waiting_image: 'Waiting for image', timeout: 'Timed out' }
+const names: Record<string, string> = { waiting_image: 'Waiting for image', timeout: 'Timed out', already_broken: 'Already broken on main', could_not_run: 'Could not run' }
 const look = computed(() => {
   const now = looks[props.state] ?? ['turning', 'text-info']
   return props.past && now[0] === 'turning' ? ['ring', 'text-zinc-500'] : now
