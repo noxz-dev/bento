@@ -184,10 +184,13 @@ func minutes(n int) core.Duration { return core.Duration(time.Duration(n) * time
 
 // newSim builds the world and starts the control process. It has to be called
 // inside a synctest bubble.
-func newSim(t *testing.T, seed uint64, bad Sabotage) *Sim {
+func newSim(t *testing.T, seed uint64, bad Sabotage, set ...func(*Sim)) *Sim {
 	s := &Sim{
 		t: t, seed: seed, bad: bad, links: map[core.HostID]*link{}, drained: map[core.HostID]bool{}, mail: &mailbox{}, logs: &logBuffer{}, began: time.Now(),
 		down: 20 * time.Second, turn: make(chan struct{}, 1), starting: make(chan struct{}, 1), step: -1, on: map[string]int{},
+	}
+	for _, set := range set { // before the control process starts and reads it
+		set(s)
 	}
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	s.log = slog.New(slog.NewTextHandler(s.logs, &slog.HandlerOptions{Level: slog.LevelInfo}))

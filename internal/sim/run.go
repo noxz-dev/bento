@@ -53,8 +53,7 @@ func run(t *testing.T, seed uint64, steps []Step, bad Sabotage, brief bool) Resu
 	guard := time.AfterFunc(Limit, func() { stuck(seed, steps, int(at.Load()), &ask, logs.Load()) })
 	defer guard.Stop()
 	synctest.Test(t, func(t *testing.T) {
-		s := newSim(t, seed, bad)
-		s.at, s.ask, s.brief = &at, &ask, brief
+		s := newSim(t, seed, bad, func(s *Sim) { s.at, s.ask, s.brief = &at, &ask, brief })
 		logs.Store(s.logs)
 		s.play(steps)
 		res = Result{Seed: seed, Steps: steps, Trace: s.trace, Violations: s.broken(), Virtual: time.Since(s.began)}
