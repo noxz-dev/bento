@@ -73,6 +73,7 @@ type Planner struct {
 	Secrets   core.SecretSource
 	Settings  Settings
 	Remote    func(core.HostID) bool // a host other than that of the shared servers
+	Sleeps    func(core.HostID) bool // its runner can stop a service that nobody uses
 	Learned   func(component string) int64
 }
 
@@ -175,7 +176,7 @@ func (p *Planner) gather(ctx context.Context, f *facts, cat core.Catalog) error 
 	if err != nil {
 		return blocked(core.StepRender, err)
 	}
-	f.Reserve, f.Limit, f.Notes = rendered.Reserve, rendered.Limit, rendered.Notes
+	f.Reserve, f.Limit, f.Sleepers, f.Notes = rendered.Reserve, rendered.Limit, rendered.Sleepers, rendered.Notes
 	if f.ResetData {
 		f.Notes = append(f.Notes, unlike(f.Saved, f.Tenants)...)
 	}
@@ -342,6 +343,7 @@ func (p *Planner) compose(ctx context.Context, e core.Environment, rev core.Revi
 		Secrets:   func(name, component string) (string, error) { return from.Named(ctx, name, component) },
 		Generated: func(name string) (string, error) { return from.Value(ctx, e, name) },
 		Learned:   p.Learned,
+		CanSleep:  p.Sleeps != nil && p.Sleeps(e.Host),
 	}
 	if p.Remote != nil && p.Remote(e.Host) {
 		in.TunnelKey = func() (string, error) { return from.Tunnel(ctx, e.ID) }
@@ -405,7 +407,7 @@ func (p *Planner) egress(ctx context.Context) ([]config.AdminEgress, error) {
 }
 
 // fingerprints hashes what Compose compares: a service's definition and its values.
-// images has the image of every service and job.
+// images has the image of every service and job. A service and its door are one.
 func fingerprints(out render.Output, rev core.Revision) (prints, images map[string]string, err error) {
 	var file struct {
 		Services map[string]map[string]any `yaml:"services"`
@@ -427,6 +429,14 @@ func fingerprints(out render.Output, rev core.Revision) (prints, images map[stri
 		h.Write(raw)
 		h.Write([]byte(out.ValueHash[name]))
 		prints[name] = hex.EncodeToString(h.Sum(nil)[:16])
+	}
+	for _, entry := range out.Project.Services {
+		if entry.Door != "" {
+			prints[entry.Door] += prints[entry.Service]
+			images[entry.Door] = images[entry.Service]
+			delete(prints, entry.Service)
+			delete(images, entry.Service)
+		}
 	}
 	return prints, images, nil
 }

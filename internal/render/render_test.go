@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -450,6 +451,60 @@ func TestSize(t *testing.T) {
 	dedicated, _ := mustRender(t, in)
 	if dedicated.Reserve-out.Reserve != 1024*mib {
 		t.Errorf("a dedicated server adds %d MiB", (dedicated.Reserve-out.Reserve)/mib)
+	}
+}
+
+// Callers use the name of the service, and it leads to the door.
+func TestAServiceThatSleepsHasADoor(t *testing.T) {
+	const mib = 1 << 20
+	in := input(t, func(cat *core.Catalog) {
+		d := cat.Components["api"]
+		d.Sleep = &core.Sleep{After: core.Duration(10 * time.Minute), Ports: []int{9090}}
+		cat.Components["api"] = d
+	})
+	in.CanSleep = true
+	in.Config.SandboxRuntime = "runsc"
+	out, svcs := mustRender(t, in)
+	plain, _ := mustRender(t, input(t))
+
+	door, sleeper := svcs["api"], svcs["api-sleeper"]
+	if door["image"] != "bento-gate:1.2.3" || !reflect.DeepEqual(door["command"], []any{"door"}) || door["runtime"] != nil || door["read_only"] != true || !reflect.DeepEqual(door["cap_drop"], []any{"ALL"}) {
+		t.Errorf("the door: %v", door)
+	}
+	for name, s := range map[string]map[string]any{"api": door, "api-sleeper": sleeper} {
+		if n := s["networks"].(map[string]any); len(n) != 1 || n["inside"] == nil || s["ports"] != nil {
+			t.Errorf("%s: networks %v, ports %v", name, n, s["ports"])
+		}
+	}
+	if l := sleeper["labels"].(map[string]any); l["bento.component"] != "api" || l["bento.commit"] != "commit-of-api" {
+		t.Errorf("labels %v", l)
+	}
+	if out.Values["api-sleeper"]["DATABASE_URL"].V == "" || len(out.Values["api"]) != 2 {
+		t.Errorf("the door gets %v", out.Values["api"])
+	}
+	var cfg gate.DoorConfig
+	if err := json.Unmarshal([]byte(out.Values["api"][gate.DoorEnv].V), &cfg); err != nil || cfg.Behind != "api-sleeper" || !slices.Equal(cfg.Ports, []int{8080, 9090}) {
+		t.Errorf("config %+v, %v", cfg, err)
+	}
+	entry := core.ProjectEntry{Service: "api-sleeper", Health: in.Revision.Descriptors["api"].Health, Door: "api"}
+	if !slices.ContainsFunc(out.Project.Services, func(e core.ProjectEntry) bool { return reflect.DeepEqual(e, entry) }) {
+		t.Errorf("entries %+v", out.Project.Services)
+	}
+	if g := gateConfig(t, out); !slices.Contains(g.Ingress, gate.Target{Service: "api-sleeper", Port: 8080}) || !slices.Contains(g.Ingress, gate.Target{Service: "api", Port: gate.DoorPort}) {
+		t.Errorf("the gate lets in %v", g.Ingress)
+	}
+	if out.Reserve-plain.Reserve != 16*mib || out.Limit-plain.Limit != 128*mib || !maps.Equal(out.Sleepers, map[string]int64{"api": 256 * mib}) {
+		t.Errorf("%d MiB and %d MiB more, %v while it sleeps", (out.Reserve-plain.Reserve)/mib, (out.Limit-plain.Limit)/mib, out.Sleepers)
+	}
+	for _, want := range []string{"api: sleeps after 10m0s without a request", "api: messages from rabbitmq do not wake it"} {
+		if !slices.Contains(out.Notes, want) {
+			t.Errorf("no note %q in %q", want, out.Notes)
+		}
+	}
+
+	in.CanSleep = false
+	if awake, _ := mustRender(t, in); len(awake.Sleepers) > 0 || strings.Contains(string(awake.Project.Compose), "door") {
+		t.Error("a runner that knows no doors got one")
 	}
 }
 

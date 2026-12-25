@@ -35,6 +35,7 @@ type project struct {
 	owner    map[string]string // compose variable -> "service NAME"
 	entries  []core.ProjectEntry
 	running  map[string]bool // components that are services of this project
+	sleeping map[string]bool // those of them that stand behind a door
 	// The rest is empty on a server.
 	built   map[string]bool   // components with an image that no registry has
 	carrier map[string]string // name -> the service that answers in its place
@@ -44,7 +45,7 @@ func newProject(cfg *config.Config, env core.EnvID, envName string) *project {
 	return &project{
 		cfg:      cfg,
 		labels:   map[string]string{"bento.prefix": cfg.Prefix, "bento.env": string(env), "bento.name": envName},
-		services: m{}, volumes: m{}, networks: m{}, values: core.Values{}, owner: map[string]string{}, running: map[string]bool{},
+		services: m{}, volumes: m{}, networks: m{}, values: core.Values{}, owner: map[string]string{}, running: map[string]bool{}, sleeping: map[string]bool{},
 		carrier: map[string]string{},
 	}
 }
@@ -60,6 +61,7 @@ func invalid(component, format string, a ...any) *core.Error {
 
 type container struct {
 	name         string
+	component    string // default name
 	commit       core.Commit
 	image        string
 	limit        core.Limit
@@ -80,7 +82,7 @@ var unusedLabels = []string{"bento.host", "bento.run", "bento.helper", "bento.ti
 
 // add writes one hardened container. Every container goes through here.
 func (p *project) add(c container) error {
-	labels := m{"bento.component": c.name, "bento.commit": string(c.commit)}
+	labels := m{"bento.component": cmp.Or(c.component, c.name), "bento.commit": string(c.commit)}
 	for _, k := range unusedLabels {
 		labels[k] = ""
 	}
@@ -229,6 +231,10 @@ func (p *project) component(name string, d core.Descriptor, commit core.Commit, 
 		job: d.Kind == core.KindJob, fields: componentFields(d), values: values,
 	}
 	entry := core.ProjectEntry{Service: name, Health: d.Health}
+	if p.sleeping[name] {
+		c.name, c.component = core.Sleeper(name), name
+		entry.Service, entry.Door = c.name, name
+	}
 	image := d.Image
 	if d.Nginx != "" {
 		image = core.ImageRepository(p.cfg.Nginx)

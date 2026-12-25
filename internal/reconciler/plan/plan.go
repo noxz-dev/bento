@@ -66,6 +66,7 @@ type Plan struct {
 	Force          []string // recreate even without a difference
 	Fingerprints   map[string]string
 	Reserve, Limit int64
+	Sleepers       map[string]int64 // see render.Output
 	Notes          []string
 
 	images map[string]string // by service of the Compose project, jobs included
