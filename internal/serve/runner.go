@@ -25,6 +25,9 @@ import (
 
 // Gate runs the environment gate, configured by one environment variable.
 func Gate(ctx context.Context, args []string) error {
+	if len(args) == 1 && args[0] == "door" { // of a service that sleeps, in a container of its own
+		return gate.RunDoor(ctx)
+	}
 	if err := cli.ParseRole(flag.NewFlagSet("bento gate", flag.ContinueOnError), args); err != nil {
 		return err
 	}

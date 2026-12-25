@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"log"
+	"os"
 	"os/signal"
 	"syscall"
 
@@ -13,6 +14,12 @@ import (
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
 	defer stop()
+	if os.Args[len(os.Args)-1] == "door" {
+		if err := gate.RunDoor(ctx); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	cfg, err := gate.FromEnv()
 	if err == nil {
 		err = gate.Run(ctx, cfg)
