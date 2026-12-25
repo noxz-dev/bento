@@ -140,21 +140,18 @@ func (p *Pool) nextToken(ctx context.Context, present core.Token) (string, error
 	if first := present.CreatedAt.Add(time.Millisecond); now.Before(first) {
 		now = first
 	}
-	return p.newToken(ctx, present.Identity, present.Platform, now, true)
+	return p.newToken(ctx, present.Identity, present.Platform, now)
 }
 
-func (p *Pool) newToken(ctx context.Context, host core.Identity, platform bool, now time.Time, expires bool) (string, error) {
+func (p *Pool) newToken(ctx context.Context, host core.Identity, platform bool, now time.Time) (string, error) {
 	raw := make([]byte, 40)
 	if _, err := io.ReadFull(p.Rand, raw); err != nil {
 		return "", fmt.Errorf("draw a token: %w", err)
 	}
 	token := auth.TokenPrefix + "host_" + hex.EncodeToString(raw[8:])
+	end := now.Add(core.HostTokenLife)
 	t := core.Token{
-		ID: "host-" + hex.EncodeToString(raw[:8]), Hash: core.HashToken(token), Identity: host, Purpose: core.PurposeRunner, Platform: platform, CreatedAt: now,
-	}
-	if expires {
-		end := now.Add(core.HostTokenLife)
-		t.ExpiresAt = &end
+		ID: "host-" + hex.EncodeToString(raw[:8]), Hash: core.HashToken(token), Identity: host, Purpose: core.PurposeRunner, Platform: platform, CreatedAt: now, ExpiresAt: &end,
 	}
 	return token, p.store.SaveToken(ctx, t)
 }
@@ -276,7 +273,7 @@ func (p *Pool) exchange(ctx context.Context, req protocol.JoinRequest, private b
 	if err := p.dropTokens(ctx, identity, func(core.Token) bool { return true }); err != nil {
 		return none, err
 	}
-	token, err := p.newToken(ctx, identity, t.Platform, now, req.Renews)
+	token, err := p.newToken(ctx, identity, t.Platform, now)
 	if err != nil {
 		return none, err
 	}

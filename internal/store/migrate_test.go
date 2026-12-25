@@ -114,3 +114,28 @@ func TestUpgradeKeepsWhoCreatedAnEnvironment(t *testing.T) {
 		}
 	}
 }
+
+func TestUpgradeEndsHostTokensThatLastedForever(t *testing.T) {
+	const kept = 4102444800 // 2100-01-01
+	s := upgraded(t, 5,
+		`INSERT INTO tokens VALUES ('old', 'h-old', NULL, '{"id":"old","purpose":"runner","identity":{"kind":"runner","id":"h1"},"platform":true}')`,
+		fmt.Sprintf(`INSERT INTO tokens VALUES ('new', 'h-new', %d000000, '{"id":"new","purpose":"runner","expires_at":"2100-01-01T00:00:00Z"}')`, kept),
+		`INSERT INTO tokens VALUES ('other', 'h-other', NULL, '{"id":"other","purpose":"login"}')`)
+	old, err := s.TokenByHash(t.Context(), "h-old")
+	if err != nil || old.ExpiresAt == nil || !old.Platform || old.Identity.ID != "h1" {
+		t.Fatalf("%+v, %v", old, err)
+	}
+	if off := time.Until(*old.ExpiresAt) - core.HostTokenLife; off.Abs() > time.Minute {
+		t.Errorf("it ends %v away from a new one", off)
+	}
+	var column int64
+	if err := s.reader.QueryRow(`SELECT expires_at FROM tokens WHERE id = 'old'`).Scan(&column); err != nil || (time.UnixMicro(column).Sub(*old.ExpiresAt)).Abs() > time.Second {
+		t.Errorf("the column says %d, the document %v; %v", column, old.ExpiresAt, err)
+	}
+	if tok, err := s.TokenByHash(t.Context(), "h-new"); err != nil || tok.ExpiresAt == nil || tok.ExpiresAt.Unix() != kept {
+		t.Errorf("a token that ends already: %+v, %v", tok, err)
+	}
+	if tok, err := s.TokenByHash(t.Context(), "h-other"); err != nil || tok.ExpiresAt != nil {
+		t.Errorf("a token of another kind: %+v, %v", tok, err)
+	}
+}

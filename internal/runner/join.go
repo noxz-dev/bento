@@ -39,7 +39,7 @@ func Join(ctx context.Context, o JoinOptions) (out protocol.JoinResponse, err er
 	if err := storable(o.TokenFile); err != nil {
 		return out, err
 	}
-	in := protocol.JoinRequest{Token: o.Token, Host: o.HostID, Platform: o.Platform, OwnLogin: o.OwnLogin, Renews: true}
+	in := protocol.JoinRequest{Token: o.Token, Host: o.HostID, Platform: o.Platform, OwnLogin: o.OwnLogin}
 	if err := post(ctx, o.HTTPClient, o.ControlURL, protocol.JoinPath, "", in, &out); err != nil {
 		return out, err
 	}

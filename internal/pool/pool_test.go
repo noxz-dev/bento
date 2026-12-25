@@ -457,6 +457,9 @@ func TestJoinAndConnectOverHTTP(t *testing.T) {
 	if code != 200 || token == "" {
 		t.Fatalf("join: status %d", code)
 	}
+	if stored, err := st.TokenByHash(t.Context(), core.HashToken(token)); err != nil || stored.ExpiresAt == nil || stored.ExpiresAt.Sub(stored.CreatedAt) != core.HostTokenLife {
+		t.Errorf("the host token: %+v, %v", stored, err)
+	}
 	if code, _ := join("join-1", "h2"); code != 401 {
 		t.Errorf("a used join token gave status %d", code)
 	}

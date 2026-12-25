@@ -90,8 +90,6 @@ type JoinRequest struct {
 	Platform bool `json:"platform,omitempty"`
 	// OwnLogin says that the host has a registry login, so none is sent.
 	OwnLogin bool `json:"own_registry_login,omitempty"`
-	// Renews says that the runner renews its token, so the token may expire.
-	Renews bool `json:"renews,omitempty"`
 }
 
 // RenewRequest goes to RenewPath with the host token. The first request returns a
