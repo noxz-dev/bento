@@ -128,7 +128,8 @@ func (s *stack) environmentsAreIsolated(t *testing.T) {
 			return nil
 		})
 		s.cli(t, "egress", "allow", prober, host, "--private")
-		s.eventually(t, "the allowed call goes through", 30*time.Second, func() error {
+		// The gate is replaced by a run, which waits for its turn behind the other scenarios.
+		s.eventually(t, "the allowed call goes through", settle, func() error {
 			if out := curl(host); out != "200 hello from outside" {
 				return fmt.Errorf("got %q", out)
 			}
