@@ -1336,6 +1336,7 @@ Wait | Blocks until the environment is ready or failed at the commits the caller
 Events | Streams state changes for one environment or all | No | 
 Logs | Returns log lines for one component by time window or line count, from the current container instance or any earlier one | No | 
 Run job | Runs a catalog job inside the environment, optionally with an image override | No | 
+Report file | Returns one file of a job’s report, such as a screenshot | No | 
 Test again | Forgets the verdict on the newest revision and runs its tests again. Whoever may run a job may do this | No | 
 Redeploy | Recreates one component or all on the current revision | No | 
 Refresh baseline | Moves the baseline to the latest verified baseline | No | 
@@ -1377,7 +1378,7 @@ list_pull_requests | Lists the open pull requests with branch, author, component
 start_environment | Creates an environment from a list of branches or pull requests, changes an existing one or starts a stopped one, then waits for the result. With plan_only it returns the plan and changes nothing | Only when a dependency mode changes | 
 get_environment | Returns state, failing step, next actions, URLs, the test login and the verdict of the tests with the failed cases. Can wait for named commits and for the verdict | No | 
 read_logs | Returns a limited piece of one component’s log | No | 
-run_job | Runs a catalog job, such as the end-to-end tests, and returns its result | No | 
+run_job | Runs a catalog job, such as the end-to-end tests, and returns its result. Also reads a text file from the report of a run | No | 
 run_tests | Runs the tests of the newest revision again | No | 
 redeploy | Recreates one component or all, on request with a refreshed baseline | No | 
 extend_environment | Moves the expiry, up to the agent limit | No | 
@@ -1433,7 +1434,7 @@ Rules for both:
 
 - Verify. Jobs with verify run by themselves, and the agent waits for their verdict. It can run any other job inside the environment, or call the environment's URLs directly with the bootstrap credentials from describe.
 
-- Inspect. For a failing test it fetches the logs of the involved components for the test's time window.
+- Inspect. For a failing test it reads the text files that the test left, and the logs of the involved components for the test's time window. It gets the names of pictures, not the pictures.
 
 - Report. The result and the environment URL are posted on the pull requests through the provider adapter.
 
@@ -1478,11 +1479,23 @@ Not in the report | Passed or failed | Counted as missing | No |
 
 - Pending comes first. A push turns the status to pending until there is a verdict on that commit. It is also pending while the environment is queued, failed or degraded. An environment without such a job gets no status. One that a pull request had before becomes “not applicable” when the pull request leaves the environment, or is closed before its tests ended. A verdict that was reached stays.
 
-- In the comment. The kept comment lists broken cases first, with the first line of their message, then flaky ones and those already broken on main. The list is short, and names and messages appear only as code, because a branch controls them.
+- In the comment. The kept comment lists broken cases first, with the first line of their message, then flaky ones and those already broken on main. The list is short, and names and messages appear only as code, because a branch controls them. It links to the environment’s page for logs and screenshots, and uploads no picture to the Git host.
 
 - Again. /bento test, bento test, the API and the tool run_tests forget the verdict and test the same revision again.
 
 - It survives a restart. The verdict and the runs it stands on are in the store. A control service that starts again goes on from there, and repeats at most the run that it lost.
+
+### Evidence of a failed test
+
+A job may leave more files in its report directory than the JUnit file: screenshots, answers, traces. The runner packs them into one report, up to 4 MiB in all.
+
+- Which file belongs to which case. The mark `[[ATTACHMENT|path]]` in the output of a case, which Playwright and others write. The path was valid in the container, so Bento looks for a file of the report with the same end. A path that could mean several files means none. Files that no case names are listed with their run. The verdict keeps names only, a limited number of them.
+
+- One file at a time. The API, the command line and the tool run_job return one file by its name, to whoever may read the report. The name is only compared with those in the report, so it cannot lead anywhere else.
+
+- Never as a page. A branch controls these files, and the dashboard’s hostname holds the sessions of people. Only a PNG, JPEG, GIF or WebP, recognised by its content, is sent as a picture. Everything else, also HTML and SVG, is a download that no browser may run. The dashboard shows a text as plain text.
+
+- On the page of the environment. The section Tests shows the state, the jobs with broken cases first, each with its message, pictures, files and log, then what is flaky or already broken on main. The list of environments has a short mark for running, passed and failed.
 
 ## Identity, rights and guardrails
 
@@ -1852,7 +1865,7 @@ View | Shows | Actions |
 --- | --- | --- | 
 Environments | Every environment with state, creator, age, host and reserved memory | Create, stop, start, destroy | 
 Pull requests | Every open pull request with components, author, build and the environment it is in | Create an environment from the chosen ones, add them to one, take one out | 
-Environment detail | Per-component state and commit, revision history, plan preview, URLs | Change overrides, redeploy, refresh baseline, save data, reset data, move to another host, extend lifetime | 
+Environment detail | Per-component state and commit, the verdict of the tests with its evidence, revision history, plan preview, URLs | Run the tests again, change overrides, redeploy, refresh baseline, save data, reset data, move to another host, extend lifetime | 
 Saved data | Every copy with its databases, size, origin and the environments that use it | Start an environment with it, delete it | 
 Comment on a preview | The page, element and window size that the bar passed on | Write a comment with a screenshot, choose its pull request | 
 Logs and jobs | Live and archived logs per component, job runs and their reports | Run a job | 
