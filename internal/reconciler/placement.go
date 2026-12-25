@@ -415,7 +415,8 @@ func (m *Manager) idle(e core.Environment) bool {
 		!plan.ResetPending(e) && !m.JobRunning(e.ID)
 }
 
-// JobRunning reports whether an on-demand job runs in the environment.
+// JobRunning reports whether an on-demand job runs in the environment that
+// somebody started. An automatic one gives way and keeps nobody waiting.
 func (m *Manager) JobRunning(id core.EnvID) bool {
 	m.mu.Lock()
 	w := m.workers[id]
@@ -425,7 +426,7 @@ func (m *Manager) JobRunning(id core.EnvID) bool {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return len(w.jobs) > 0
+	return w.asked()
 }
 
 // WouldQueue gives the reason why an environment of this size would have to wait

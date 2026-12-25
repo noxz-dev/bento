@@ -376,6 +376,7 @@ const (
 	JobSucceeded = "succeeded"
 	JobFailed    = "failed"
 	JobTimeout   = "timeout"
+	JobCancelled = "cancelled" // an automatic run that gave way; it says nothing about the job
 )
 
 type JobRun struct {
@@ -393,6 +394,10 @@ type JobRun struct {
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 	LogRef     string     `json:"log_ref,omitempty"`    // instance ID for the logs operation
 	ReportRef  string     `json:"report_ref,omitempty"` // blob key
+	// Automatic: bento started it by itself to check a revision. It gives way to
+	// every change of the environment and does not count as use.
+	Automatic bool   `json:"automatic,omitempty"`
+	Problem   string `json:"problem,omitempty"` // why there is no exit code
 }
 
 // LogInstance is one container start.

@@ -20,9 +20,9 @@ type worker struct {
 
 	mu          sync.Mutex
 	activity    Activity
-	jobs        map[string]context.CancelCauseFunc // on-demand runs, and holds for those that start
-	holds       int                                // drawn so far; makes the keys of holds differ
-	changing    bool                               // containers or data are being changed
+	jobs        map[string]jobHold // on-demand runs, and holds for those that start
+	holds       int                // drawn so far; makes the keys of holds differ
+	changing    bool               // containers or data are being changed
 	skipJobWait bool
 
 	// The rest belongs to the goroutine.
@@ -37,7 +37,7 @@ type worker struct {
 }
 
 func newWorker(m *Manager, id core.EnvID) *worker {
-	return &worker{m: m, id: id, wake: make(chan struct{}, 1), jobs: map[string]context.CancelCauseFunc{}}
+	return &worker{m: m, id: id, wake: make(chan struct{}, 1), jobs: map[string]jobHold{}}
 }
 
 func (w *worker) poke() {
