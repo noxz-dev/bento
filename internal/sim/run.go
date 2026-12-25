@@ -205,6 +205,8 @@ const (
 // What still does not hold at the limit is a violation.
 func (s *Sim) settle() bool {
 	s.healAll()
+	s.unused.Store(true)
+	defer s.unused.Store(false)
 	var left []Violation
 	for waited := settleEvery; ; waited += settleEvery {
 		time.Sleep(settleEvery)
@@ -411,7 +413,7 @@ var Sabotages = map[string]Sabotage{
 	}},
 	"Secrets stay hidden": {Name: "a renderer that writes a password into the Compose file", before: func(s *Sim, c *reconcilertest.Call) bool {
 		if c.Op == "apply" {
-			for _, v := range c.Apply.Values["api"] {
+			for _, v := range c.Apply.Values[core.Sleeper("api")] {
 				if v.Sensitive {
 					c.Apply.Project.Compose = append(c.Apply.Project.Compose, []byte("\n# "+v.V)...)
 				}

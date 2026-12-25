@@ -297,7 +297,7 @@ func (w *World) jobDuration(component string) time.Duration {
 
 // AddHost connects a new host with this much memory for environments.
 func (w *World) AddHost(id core.HostID, memory int64) *Host {
-	h := &Host{w: w, Info: core.HostInfo{ID: id, MemoryTotal: memory + int64(w.Config.Capacity.SystemReserve)}, projects: map[string]*project{}, jobs: map[string]*job{}}
+	h := &Host{w: w, Info: core.HostInfo{ID: id, MemoryTotal: memory + int64(w.Config.Capacity.SystemReserve), Sleeps: true}, slept: map[string]time.Time{}, projects: map[string]*project{}, jobs: map[string]*job{}}
 	w.mu.Lock()
 	w.Hosts[id] = h
 	w.mu.Unlock()
@@ -460,9 +460,16 @@ func (s *crashing) UpdateEnvironment(ctx context.Context, id core.EnvID, fn func
 	if err != nil {
 		return core.Environment{}, err
 	}
-	e, err := s.Store.UpdateEnvironment(ctx, id, fn)
+	var was core.Environment
+	e, err := s.Store.UpdateEnvironment(ctx, id, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+		was = *e
+		return fn(e)
+	})
 	if err != nil {
 		return e, err
+	}
+	if s.w.Placed != nil && e.Host != "" && (e.Host != was.Host && e.Reserved > 0 || e.Reserved > was.Reserved || e.Limits > was.Limits) {
+		s.w.Placed(was, e)
 	}
 	return e, done()
 }

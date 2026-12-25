@@ -29,6 +29,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"strings"
@@ -138,6 +139,7 @@ type Sim struct {
 	// waits for a mutex keeps the fake clock from moving.
 	turn     chan struct{}
 	heals    []func()
+	unused   atomic.Bool          // nobody asks any service for anything
 	drained  map[core.HostID]bool // hosts that an admin drains now
 	relapsed bool                 // a restore may have brought back a drain that had ended
 	gitDown  int                  // faults that keep everybody from the Git host
@@ -203,7 +205,10 @@ func newSim(t *testing.T, seed uint64, bad Sabotage) *Sim {
 	var key [32]byte
 	copy(key[:], fmt.Sprintf("bento-sim-%d", seed))
 	s.w = reconcilertest.NewWith(t, reconcilertest.Options{Provider: s.gitUp, Seed: key, Config: tune, Log: s.log, EveryWrite: true})
-	s.w.Process, s.w.Before, s.w.After, s.w.Migrations = s.process, s.seen.before, s.seen.after, s.migrations
+	s.w.Process, s.w.Before, s.w.After, s.w.Migrations, s.w.Placed = s.process, s.seen.before, s.seen.after, s.migrations, s.placed
+	api := s.w.Cat.Components["api"]
+	api.Sleep = &core.Sleep{After: minutes(10)}
+	s.w.SetComponent("api", api)
 	s.blobs = &blobs{BlobStore: s.w.Blobs}
 	s.w.Blobs = s.blobs
 	t.Cleanup(s.end) // runs before the cleanup of the world, which it has to precede
@@ -438,7 +443,33 @@ func (s *Sim) addHost(id core.HostID, memory int64) *link {
 	s.links[id] = l
 	s.mu.Unlock()
 	s.bg.Go(func() { l.agent.Run(s.ctx) })
+	s.bg.Go(l.nod)
 	return l
+}
+
+// nod lets services sleep and wake up at random, whatever else happens to them.
+// While the system settles, all of them stay asleep.
+func (l *link) nod() {
+	r := rand.New(rand.NewPCG(l.s.seed, uint64(len(l.id))+uint64(l.id[len(l.id)-1])))
+	t := time.NewTicker(20 * time.Second)
+	defer t.Stop()
+	for before := false; ; {
+		select {
+		case <-l.s.ctx.Done():
+			return
+		case <-t.C:
+		}
+		changed := l.host.Nod(func(asleep bool) bool {
+			if l.s.unused.Load() {
+				return !asleep
+			}
+			return r.IntN(6) == 0
+		})
+		if changed || before { // what woke up before is healthy now
+			l.wake()
+		}
+		before = changed
+	}
 }
 
 // link finds a host from a goroutine of the world. Only steps add hosts.
@@ -488,6 +519,9 @@ func (l *link) state(context.Context) (core.StateReport, error) {
 	memory := int64(60+(l.s.seed+hour)*170%430) * mib
 	for _, p := range report.Projects {
 		for i := range p.Containers {
+			if p.Containers[i].State == core.Asleep {
+				continue
+			}
 			p.Containers[i].MemoryBytes = memory
 			if hot {
 				p.Containers[i].CPU = 0.3

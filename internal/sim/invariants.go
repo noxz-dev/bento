@@ -55,7 +55,7 @@ var Invariants = []Invariant{
 	{"Merged features stay", "Simulation testing / Invariants; Intake / Tag rules", "always and settled",
 		"After a member is merged, no component of its repository follows a baseline commit without the merge. Once main has images with the merge, the component is on main. A rollback from before the merge may hold the component at the old commit in the name of the pull request, and that hold ends with the images too. Not checked where a person pinned the component, put a branch there or rolled back after the merge."},
 	{"Capacity", "Simulation testing / Invariants; Host runners and placement / Placement; Capacity and scaling / Limits in the control plane", "always",
-		"The reservations on a host never exceed its memory, and the hard limits never exceed it times the overcommit factor."},
+		"No environment is placed, and none gets more room, beyond the memory that its host has free at that moment. Free is what no other environment there has reserved, and the reservation of a service that sleeps counts as free. A service that wakes up asks for no room, so the reservations may add up to more than the host has afterwards. The hard limits, also of what sleeps, never exceed its memory times the overcommit factor. The simulator looks when a placement is recorded. It accepts a service as asleep that was asleep within the last minute, or the last fifteen when the environment moved, because the decision is that much older."},
 	{"One reconcile", "Simulation testing / Invariants; Reconciler / Triggers and concurrency", "always",
 		"The control process never has two calls that change one environment in flight at once."},
 	{"Global limit", "Reconciler / Triggers and concurrency", "always",
@@ -153,6 +153,41 @@ func (s *Sim) names(envs []core.Environment) {
 	}
 }
 
+// How long ago a service may have slept that a placement counted as asleep: the
+// decision is older than its record by a few reports, and in a move by the time
+// that the images and the data take.
+const (
+	placedWithin = time.Minute
+	movedWithin  = 15 * time.Minute
+)
+
+// placed checks a placement at the moment it is recorded. What sleeps is not
+// awake later because there is room, so the sum may be too large at other times.
+func (s *Sim) placed(was, now core.Environment) {
+	l, within := s.link(now.Host), placedWithin
+	if was.Host != "" && was.Host != now.Host {
+		within = movedWithin
+	}
+	reserved := int64(0)
+	for _, e := range s.everything() {
+		if e.Host != now.Host || !isAlive(e) && e.State != core.StateDestroying {
+			continue
+		}
+		reserved += e.Reserved
+		if e.ID == now.ID {
+			continue
+		}
+		for service, n := range e.Sleepers {
+			if time.Since(l.host.Slept(e.ID, service)) <= within {
+				reserved -= n
+			}
+		}
+	}
+	if reserved > l.memory {
+		s.violate("Capacity", "%s was placed on %s with %d MiB, which makes %d of %d", now.Name, now.Host, now.Reserved/mib, reserved/mib, l.memory/mib)
+	}
+}
+
 func (s *Sim) capacity(envs []core.Environment) {
 	reserved, limits := map[core.HostID]int64{}, map[core.HostID]int64{}
 	for _, e := range envs {
@@ -162,9 +197,6 @@ func (s *Sim) capacity(envs []core.Environment) {
 		}
 	}
 	for id, l := range s.links {
-		if reserved[id] > l.memory {
-			s.violate("Capacity", "%d MiB are reserved on %s, which has %d", reserved[id]/mib, id, l.memory/mib)
-		}
 		if float64(limits[id]) > float64(l.memory)*s.w.Config.Capacity.Overcommit {
 			s.violate("Capacity", "the limits on %s add up to %d MiB, with %d MiB of memory", id, limits[id]/mib, l.memory/mib)
 		}
