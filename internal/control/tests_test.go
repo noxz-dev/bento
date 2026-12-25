@@ -52,6 +52,11 @@ func TestTheStatusHasTheVerdict(t *testing.T) {
 			t.Fatal("no verdict")
 		}
 		final(1)
+		for _, e := range ok[[]core.Summary](t)(p.ops.List(t.Context(), ben)) {
+			if want := map[string]string{"other": core.TestsFailed}[e.Name]; e.TestState != want {
+				t.Errorf("the list says %q about the tests of %s, want %q", e.TestState, e.Name, want)
+			}
+		}
 
 		_, err = p.ops.Retest(t.Context(), agent, "other") // as with a job, only what it created
 		refused(t, err, core.ReasonForbidden)
