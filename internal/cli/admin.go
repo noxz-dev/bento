@@ -90,6 +90,25 @@ func (c *call) hostList() error {
 		rows = append(rows, []string{string(h.ID), state, size(h.Reserved) + " of " + size(h.Capacity), size(h.MemoryUsed) + " of " + size(h.MemoryTotal), cpu, size(h.DiskFree), strconv.Itoa(len(h.Environments)), h.Version})
 	}
 	c.table([]string{"HOST", "STATE", "RESERVED", "USED", "CPU", "DISK FREE", "ENVIRONMENTS", "VERSION"}, rows)
+	if len(view.Components) > 0 {
+		c.say("")
+		rows = nil
+		for _, name := range slices.Sorted(maps.Keys(view.Components)) {
+			u := view.Components[name]
+			learned, counts := "-", "reserve"
+			if u.Learned > 0 {
+				learned = size(u.Learned)
+			}
+			if u.CountsLearned {
+				counts = "learned"
+			}
+			if u.Suggested > 0 {
+				counts += ", better " + size(u.Suggested)
+			}
+			rows = append(rows, []string{name, strconv.Itoa(u.Containers), size(u.UsedAvg), size(u.UsedMax), size(u.Reserve), learned, size(u.Memory), counts})
+		}
+		c.table([]string{"COMPONENT", "CONTAINERS", "AVERAGE", "HIGHEST", "RESERVE", "LEARNED", "LIMIT", "COUNTS"}, rows)
+	}
 	if len(view.Queue) > 0 {
 		c.say("")
 		for i, e := range view.Queue {

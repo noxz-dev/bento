@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -733,6 +734,22 @@ func TestHostUpdateAsJSON(t *testing.T) {
 		var got bytes.Buffer
 		if err := json.Compact(&got, []byte(f.run(0, "host", "update", "--all", "--json"))); err != nil || got.String() != want {
 			t.Errorf("%s, %v", got.String(), err)
+		}
+	}
+}
+
+func TestHostsShowWhichReserveCounts(t *testing.T) {
+	f := setup(t)
+	limit := core.Limit{Reserve: 256 << 20, Memory: 512 << 20}
+	f.ops.Set("Capacity", core.CapacityView{Components: map[string]core.ComponentUse{
+		"api":    {Limit: limit, Containers: 2, Learned: 112 << 20, CountsLearned: true},
+		"web":    {Limit: limit, Containers: 2, Learned: 96 << 20, Suggested: 96 << 20},
+		"worker": {Limit: limit, Containers: 1},
+	}})
+	out := f.run(0, "host", "ls")
+	for _, want := range []string{`api +2 .* 256 MB +112 MB +512 MB +learned\n`, `web +2 .* 256 MB +96 MB +512 MB +reserve, better 96 MB\n`, `worker +1 .* 256 MB +- +512 MB +reserve\n`} {
+		if !regexp.MustCompile(want).MatchString(out) {
+			t.Errorf("no line %q in:\n%s", want, out)
 		}
 	}
 }

@@ -88,7 +88,9 @@ func (s *Service) Capacity(ctx context.Context, actor core.Identity) (core.Capac
 				continue
 			}
 			use := out.Components[c.Service]
-			use.Limit = cfg.Limit(c.Service)
+			if use.Containers == 0 {
+				use = s.use(c.Service)
+			}
 			use.Containers++
 			use.UsedMax = max(use.UsedMax, c.MemoryBytes)
 			total[c.Service] += c.MemoryBytes
@@ -103,6 +105,17 @@ func (s *Service) Capacity(ctx context.Context, actor core.Identity) (core.Capac
 		out.LastSnapshot = &at
 	}
 	return out, nil
+}
+
+// use compares the reserve of a component in the config with what it was seen to need.
+func (s *Service) use(component string) core.ComponentUse {
+	cfg := s.Config()
+	out := core.ComponentUse{Limit: cfg.Limit(component)}
+	out.Learned, out.CountsLearned = s.Manager.Learned(component)
+	if far := out.Reserve*2 > out.Learned*3 || out.Learned*2 > out.Reserve*3; far && out.Learned > 0 && cfg.OwnReserve(component) {
+		out.Suggested = out.Learned
+	}
+	return out
 }
 
 func (s *Service) adminWork(actor core.Identity) error {
