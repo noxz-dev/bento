@@ -449,8 +449,8 @@ func CheckPrefix(prefix string) error {
 	return nil
 }
 
-// Misread says which settings have no effect because of their format. Bento
-// starts without them.
+// Misread says which settings have no effect because of their format or because
+// another one overrides them. Bento starts without them.
 func (c *Config) Misread() []string {
 	var out []string
 	if v := c.Git.TokenExpires; v != "" {
@@ -460,6 +460,9 @@ func (c *Config) Misread() []string {
 	}
 	if _, err := time.Parse("15:04", c.Baseline.At); err != nil {
 		out = append(out, fmt.Sprintf("baseline.at %q is not a time like 02:00, so the nightly check runs at 02:00.", c.Baseline.At))
+	}
+	if b := c.Blob; b.Bucket != "" && b.Insecure && strings.HasPrefix(b.Endpoint, "https://") {
+		out = append(out, fmt.Sprintf("blob.endpoint %s says https, but blob.insecure is set, so snapshots and logs travel without encryption. Remove blob.insecure to use https.", b.Endpoint))
 	}
 	return out
 }

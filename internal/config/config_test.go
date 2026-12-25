@@ -25,7 +25,10 @@ func load(t *testing.T, optional string) *config.Config {
 }
 
 func TestMisreadSettingsAreNamed(t *testing.T) {
-	for optional, want := range map[string]string{"": "", "baseline: { at: '3:30' }": "", "baseline: { at: 4am }": "baseline.at"} {
+	for optional, want := range map[string]string{"": "", "baseline: { at: '3:30' }": "", "baseline: { at: 4am }": "baseline.at",
+		"blob: { bucket: b, endpoint: 'https://s3.test', insecure: true }": "blob.insecure", "blob: { bucket: b, endpoint: 'https://s3.test' }": "",
+		"blob: { bucket: b, endpoint: 'http://s3.test', insecure: true }": "",
+	} {
 		if got := strings.Join(load(t, optional).Misread(), " "); (got == "") != (want == "") || !strings.Contains(got, want) {
 			t.Errorf("%s: %q", optional, got)
 		}
