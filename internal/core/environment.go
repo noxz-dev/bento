@@ -361,7 +361,7 @@ type Event struct {
 	At       time.Time `json:"at"`
 	Env      EnvID     `json:"env,omitempty"`
 	EnvName  string    `json:"env_name,omitempty"`
-	Type     string    `json:"type"` // "state", "revision", "job", "action", "move", "admin", "sweep", "baseline"
+	Type     string    `json:"type"` // "state", "revision", "job", "action", "move", "admin", "sweep", "baseline", "tests"
 	Actor    string    `json:"actor"`
 	State    State     `json:"state,omitempty"`
 	Step     Step      `json:"step,omitempty"`
@@ -397,6 +397,7 @@ type JobRun struct {
 	// Automatic: bento started it by itself to check a revision. It gives way to
 	// every change of the environment and does not count as use.
 	Automatic bool   `json:"automatic,omitempty"`
+	Attempt   int    `json:"attempt,omitempty"` // of the Verdict that an automatic run belongs to
 	Problem   string `json:"problem,omitempty"` // why there is no exit code
 }
 

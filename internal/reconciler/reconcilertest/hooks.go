@@ -117,6 +117,12 @@ func (w *World) FailJobs(component string, n int) {
 	w.failJobs[component] = n
 }
 
+// RefuseJobs makes the next n runs of a job component end before they start, as
+// when the host has no room left on its disk.
+func (w *World) RefuseJobs(component string, n int) { w.FailJobs(refused+component, n) }
+
+const refused = "refused "
+
 func (w *World) jobFails(component string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()

@@ -99,8 +99,9 @@ func (m *Manager) closeRun(ctx context.Context, j core.JobRun, state, message st
 }
 
 // openRun stores a run before it starts, so that a restart finds it and
-// attaches to it instead of starting a second one.
-func (m *Manager) openRun(ctx context.Context, e core.Environment, rev core.Revision, component string, digest core.Digest, by string, automatic bool) (core.JobRun, error) {
+// attaches to it instead of starting a second one. attempt is 0 unless the run is
+// an automatic one.
+func (m *Manager) openRun(ctx context.Context, e core.Environment, rev core.Revision, component string, digest core.Digest, by string, attempt int) (core.JobRun, error) {
 	id, err := m.newID()
 	if err != nil {
 		return core.JobRun{}, err
@@ -108,7 +109,7 @@ func (m *Manager) openRun(ctx context.Context, e core.Environment, rev core.Revi
 	j := core.JobRun{
 		ID: id, Env: e.ID, Component: component, Stage: rev.Descriptors[component].Stage, Revision: rev.Number,
 		Commit: rev.Components[component].Commit, Digest: digest, Actor: by, State: core.JobRunning, StartedAt: time.Now(),
-		Automatic: automatic,
+		Automatic: attempt > 0, Attempt: attempt,
 	}
 	if err := m.Store.SaveJobRun(ctx, j); err != nil {
 		return j, err
@@ -187,7 +188,7 @@ func (r *run) migrate(ctx context.Context, item plan.Item) error {
 
 func (r *run) stageJob(ctx context.Context, name string, also func(*core.Environment)) error {
 	digest := r.plan.Digests[name]
-	j, err := r.m.openRun(ctx, r.e, r.rev, name, digest, actor, false)
+	j, err := r.m.openRun(ctx, r.e, r.rev, name, digest, actor, 0)
 	if err != nil {
 		return err
 	}
@@ -336,7 +337,7 @@ func (m *Manager) RunJob(ctx context.Context, id core.EnvID, req core.RunJobRequ
 	if !begin {
 		return core.JobRun{}, core.Errorf(core.ReasonConflict, "the environment is being updated; wait until it is ready and repeat the request")
 	}
-	j, err := m.openRun(ctx, e, rev, req.Component, digests[req.Component], by, false)
+	j, err := m.openRun(ctx, e, rev, req.Component, digests[req.Component], by, 0)
 	if err == nil {
 		err = core.SaveKV(ctx, m.Store, requestKey(j.ID), req)
 	}
@@ -351,8 +352,8 @@ func (m *Manager) RunJob(ctx context.Context, id core.EnvID, req core.RunJobRequ
 
 // RunTest starts a job of a revision by itself: nobody asked for it, so it gives
 // way to every change, keeps nothing awake and does not count as use.
-// ReasonConflict: not now. ReasonImageTimeout: its image is not there yet.
-func (m *Manager) RunTest(ctx context.Context, id core.EnvID, revision int, component string) (core.JobRun, error) {
+// ReasonConflict: not now. A job that cannot run leaves a failed run that says why.
+func (m *Manager) RunTest(ctx context.Context, id core.EnvID, revision, attempt int, component string) (core.JobRun, error) {
 	w := m.worker(id)
 	if w == nil {
 		return core.JobRun{}, core.Errorf(core.ReasonConflict, "the control service is starting or stopping")
@@ -361,17 +362,17 @@ func (m *Manager) RunTest(ctx context.Context, id core.EnvID, revision int, comp
 	if !begin {
 		return core.JobRun{}, core.Errorf(core.ReasonConflict, "the environment changes or runs another job")
 	}
-	j, err := m.openTest(ctx, id, revision, component)
-	if err != nil {
+	j, err := m.openTest(ctx, id, revision, attempt, component)
+	if err != nil || j.State != core.JobRunning {
 		w.jobEnded(run.key)
-		return core.JobRun{}, err
+		return j, err
 	}
 	w.jobStarted(j.ID, run)
 	m.follow(run.ctx, w, j, core.RunJobRequest{Component: component})
 	return j, nil
 }
 
-func (m *Manager) openTest(ctx context.Context, id core.EnvID, revision int, component string) (core.JobRun, error) {
+func (m *Manager) openTest(ctx context.Context, id core.EnvID, revision, attempt int, component string) (core.JobRun, error) {
 	e, err := m.Store.Environment(ctx, id)
 	if err != nil {
 		return core.JobRun{}, err
@@ -383,14 +384,17 @@ func (m *Manager) openTest(ctx context.Context, id core.EnvID, revision int, com
 	if err != nil {
 		return core.JobRun{}, err
 	}
-	digests, missing, err := m.Resolver.Images(ctx, rev)
-	if err != nil {
-		return core.JobRun{}, err
+	digests, missing, problem := m.Resolver.Images(ctx, rev)
+	if problem == nil && len(missing) > 0 {
+		problem = core.Errorf(core.ReasonImageTimeout, "the image %s is not in the registry", missing[0])
 	}
-	if len(missing) > 0 {
-		return core.JobRun{}, core.Errorf(core.ReasonImageTimeout, "the image %s is not in the registry", missing[0])
+	j, err := m.openRun(ctx, e, rev, component, digests[component], actor, attempt)
+	if err == nil && problem != nil {
+		j.Problem = plan.Message(problem)
+		err = m.closeRun(ctx, j, core.JobFailed, component+" could not run: "+j.Problem)
+		j.State = core.JobFailed
 	}
-	return m.openRun(ctx, e, rev, component, digests[component], actor, true)
+	return j, err
 }
 
 // CancelTest ends an automatic run. Its record closes once its host knows.

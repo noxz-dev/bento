@@ -12,7 +12,7 @@ import (
 
 func startTest(t *testing.T, w *reconcilertest.World, m *reconciler.Manager, id core.EnvID) core.JobRun {
 	t.Helper()
-	j, err := m.RunTest(t.Context(), id, w.Env(id).Revision, "e2e")
+	j, err := m.RunTest(t.Context(), id, w.Env(id).Revision, 1, "e2e")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestAnAutomaticRunIsNoUse(t *testing.T) {
 		if m.JobRunning(id) {
 			t.Error("it counts as a job that somebody waits for")
 		}
-		if _, err := m.RunTest(t.Context(), id, 1, "e2e"); !core.IsReason(err, core.ReasonConflict) {
+		if _, err := m.RunTest(t.Context(), id, 1, 1, "e2e"); !core.IsReason(err, core.ReasonConflict) {
 			t.Errorf("a second one beside it: %v", err)
 		}
 		time.Sleep(time.Minute)
@@ -49,7 +49,7 @@ func TestAnAutomaticRunIsNoUse(t *testing.T) {
 		if at := w.Env(id).LastUsed; !at.Equal(before) {
 			t.Errorf("last used moved by %s", at.Sub(before))
 		}
-		if _, err := m.RunTest(t.Context(), id, 2, "e2e"); !core.IsReason(err, core.ReasonConflict) {
+		if _, err := m.RunTest(t.Context(), id, 2, 1, "e2e"); !core.IsReason(err, core.ReasonConflict) {
 			t.Errorf("a test of a revision that does not run: %v", err)
 		}
 	})
@@ -155,7 +155,7 @@ func TestSomebodysJobStillKeepsUpdatesAway(t *testing.T) {
 		if _, err := m.RunJob(t.Context(), id, core.RunJobRequest{Component: "e2e"}, "user:anna@test"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := m.RunTest(t.Context(), id, 1, "e2e"); !core.IsReason(err, core.ReasonConflict) {
+		if _, err := m.RunTest(t.Context(), id, 1, 1, "e2e"); !core.IsReason(err, core.ReasonConflict) {
 			t.Errorf("an automatic run beside it: %v", err)
 		}
 		w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))

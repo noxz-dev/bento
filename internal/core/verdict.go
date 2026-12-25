@@ -24,8 +24,10 @@ type Verdict struct {
 	Revision int    `json:"revision"`
 	State    string `json:"state"`
 	Summary  string `json:"summary"` // one line
-	// Since is when the check of the revision began. Runs from before do not count.
-	Since      time.Time  `json:"since,omitzero"`
+	// Attempt grows when somebody asks for the tests again. Only the runs of the
+	// same attempt count.
+	Attempt    int        `json:"attempt"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 	// ComparedWithMain is false when a job has no results of main, so that all its
 	// cases count as new.

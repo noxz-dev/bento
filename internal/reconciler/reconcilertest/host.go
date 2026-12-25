@@ -402,6 +402,9 @@ func (h *Host) RunJob(ctx context.Context, req core.JobRequest) (core.JobResult,
 	if err := h.available(ctx); err != nil {
 		return core.JobResult{}, err
 	}
+	if h.w.jobFails(refused + req.Component) {
+		return core.JobResult{}, core.Errorf(core.ReasonApplyFailed, "no space left on device")
+	}
 	j, fresh, err := h.jobTurn(ctx, req)
 	if err != nil {
 		return core.JobResult{}, err
