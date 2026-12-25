@@ -20,6 +20,22 @@ func (m *Manager) remote(id core.HostID) bool {
 	return h != nil && !h.Platform
 }
 
+// sleeps reports whether the runner of a host can let services sleep. One that
+// is too old runs them all the time. Without a host, it is about all of them.
+func (m *Manager) sleeps(id core.HostID) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if h := m.hosts[id]; h != nil {
+		return h.Sleeps
+	}
+	for _, h := range m.hosts {
+		if !h.Sleeps {
+			return false
+		}
+	}
+	return true
+}
+
 // DialShared connects an environment on another host to a managed shared server
 // or service. The runner's word is not enough for anything here: the environment
 // has to be placed on its host and has to use the server, and the address comes

@@ -20,6 +20,8 @@ const (
 // healthy says whether a container serves, and why not.
 func healthy(c core.ContainerState, probed bool) (bool, string) {
 	switch {
+	case c.State == core.Asleep:
+		return true, ""
 	case c.State != "running":
 		return false, "is " + c.State
 	case c.Health == core.Healthy, c.Health == "" && !probed:

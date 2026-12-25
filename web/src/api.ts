@@ -18,7 +18,7 @@ export type NextAction =
   | 'destroy-other' | 'fix-request' | 'fix-tag' | 'ask-admin' | 'sign-in' | 'confirm'
 export type ComponentState =
   | 'pending' | 'waiting_image' | 'starting' | 'healthy' | 'unhealthy' | 'restarting'
-  | 'exited' | 'succeeded' | 'failed' | 'stopped'
+  | 'exited' | 'asleep' | 'succeeded' | 'failed' | 'stopped'
 /** Go duration text, such as "72h0m0s". */
 export type Duration = string
 /** RFC 3339. */
@@ -335,6 +335,8 @@ export interface Descriptor {
   config?: Record<string, string>
   health?: { http?: string; port: number; timeout?: Duration }
   expose?: { name: string; port: number; auth: 'edge' | 'self'; public_paths?: string[] }
+  /** It stops without requests, and the next one waits until it runs again. */
+  sleep?: { after: Duration; ports?: number[] }
   egress?: { host: string; port?: number; tcp?: boolean }[]
   scope?: 'environment' | 'shared'
   writable?: string[]
@@ -418,7 +420,17 @@ export interface HostView {
   /** Since when it is short of memory or CPU. */
   hot_since?: Time
 }
-export interface ComponentUse extends Limit { containers: number; used_max_bytes: number; used_avg_bytes: number }
+export interface ComponentUse extends Limit {
+  containers: number
+  used_max_bytes: number
+  used_avg_bytes: number
+  /** The reserve that the use of the last days asks for. Missing while too little was measured. */
+  learned_bytes?: number
+  /** Placement counts it instead of the reserve, which nobody chose for this component. */
+  counts_learned?: boolean
+  /** For a reserve from the config that is far from what was learned. */
+  suggested_reserve_bytes?: number
+}
 export interface SharedHealth { ok: boolean; message?: string; at: Time }
 export interface CapacityView {
   hosts: HostView[]

@@ -50,6 +50,9 @@ type ProjectEntry struct {
 	// ReloadAfter: exec Reload in the running container when one of these was recreated.
 	ReloadAfter []string `json:"reload_after,omitempty"`
 	Reload      []string `json:"reload,omitempty"`
+	// Door is the service of the project that callers reach instead of this one. It
+	// holds their requests while this one sleeps.
+	Door string `json:"door,omitempty"`
 }
 
 type ApplyRequest struct {
@@ -106,6 +109,10 @@ type LogPage struct {
 	Truncated bool        `json:"truncated"`
 }
 
+// Asleep is the ContainerState.State of a service that its runner stopped
+// because nobody used it, until it is healthy again after the next request.
+const Asleep = "asleep"
+
 // Values of ContainerState.Health.
 const (
 	HealthStarting = "starting"
@@ -116,7 +123,7 @@ const (
 type ContainerState struct {
 	Service     string    `json:"service"`
 	Instance    string    `json:"instance"`
-	State       string    `json:"state"` // docker: created, running, exited, restarting, ...
+	State       string    `json:"state"` // docker: created, running, exited, restarting, ...; or Asleep
 	Health      string    `json:"health"`
 	ExitCode    int       `json:"exit_code"`
 	Restarts    int       `json:"restarts"`
@@ -132,6 +139,10 @@ type ProjectState struct {
 	Revision   int              `json:"revision"`
 	Containers []ContainerState `json:"containers"`
 }
+
+// MinDiskFree is the share of a host's disk below which operators are alerted,
+// and nothing is downloaded that no environment needs yet.
+const MinDiskFree = 0.15
 
 // HostInfo is sent with every heartbeat.
 type HostInfo struct {
@@ -154,6 +165,8 @@ type HostInfo struct {
 	Arch  string `json:"arch,omitempty"`
 	// SelfUpdate: the runner can continue as the program of the control service.
 	SelfUpdate bool `json:"self_update,omitempty"`
+	// Sleeps: the runner stops a service that nobody uses, and wakes it.
+	Sleeps bool `json:"sleeps,omitempty"`
 	// UpdateProblem is why the runner went back to its installed program.
 	UpdateProblem string `json:"update_problem,omitempty"`
 }
@@ -171,6 +184,13 @@ type Host struct {
 	LastHeartbeat time.Time `json:"last_heartbeat"`
 }
 
+type FetchRequest struct {
+	Images []string `json:"images"` // in the order in which they are needed
+	// Keep: these are all the images that the host keeps although nothing uses
+	// them. The list replaces the one before.
+	Keep bool `json:"keep,omitempty"`
+}
+
 // Runner is the control side of one connected host. Every call is idempotent.
 type Runner interface {
 	Apply(ctx context.Context, req ApplyRequest) (ApplyResult, error)
@@ -181,6 +201,9 @@ type Runner interface {
 	Logs(ctx context.Context, q LogQuery) (LogPage, error)
 	OpenStream(ctx context.Context, env EnvID, service string, port int) (net.Conn, error)
 
+	// Fetch pulls images before something needs them. It touches no project and
+	// waits for none.
+	Fetch(ctx context.Context, req FetchRequest) error
 	// Prepare stores a project and fetches its images, so that an Apply is quick.
 	// From then on the host reports the project.
 	Prepare(ctx context.Context, p Project) error

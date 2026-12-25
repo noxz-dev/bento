@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"bento/internal/core"
+	"bento/internal/gate"
 )
 
 // PermittedCapabilities is everything a descriptor or dependency may ask for.
@@ -103,6 +104,10 @@ func (v *validator) names(baseDomain string) {
 			continue
 		}
 		claim(name)
+		if d.Sleep != nil {
+			claim(core.Sleeper(name))
+			claim(core.Door(name))
+		}
 		if d.Expose == nil {
 			continue
 		}
@@ -214,6 +219,7 @@ func (v *validator) component(name string, d core.Descriptor) {
 			v.invalid(name, "health.timeout must be positive")
 		}
 	}
+	v.sleep(name, d)
 	for _, e := range d.Egress {
 		switch {
 		case !hostRE.MatchString(e.Host):
@@ -232,6 +238,40 @@ func (v *validator) component(name string, d core.Descriptor) {
 			v.invalid(name, "egress %s leads to the shared service %s; list it under needs.shared instead, or ask an admin to allow the host", e.Host, service)
 		}
 	}
+}
+
+func (v *validator) sleep(name string, d core.Descriptor) {
+	switch {
+	case d.Sleep == nil:
+		return
+	case d.Kind != core.KindService || d.Scope == core.ScopeShared:
+		v.invalid(name, "sleep is for services of the environment; a job and a shared service cannot sleep")
+	case d.Nginx != "":
+		v.invalid(name, "sleep needs a component with an image; one that is only an nginx config cannot sleep")
+	case d.Health == nil || d.Health.HTTP == "":
+		v.invalid(name, "sleep needs health.http, because requests wait until the service is healthy again")
+	}
+	if d.Sleep.After < core.MinSleepAfter {
+		v.invalid(name, "sleep.after must be at least %s", core.MinSleepAfter.D())
+	}
+	for _, p := range d.Sleep.Ports {
+		v.port(name, "sleep.ports", p)
+	}
+	if slices.Contains(d.SleepPorts(), gate.DoorPort) {
+		v.invalid(name, "a service that sleeps cannot listen on port %d, which Bento uses itself", gate.DoorPort)
+	}
+}
+
+// Brokers lists the message brokers that a component needs. It misses their
+// messages while it sleeps, because only a request wakes it.
+func Brokers(d core.Descriptor, cat core.Catalog) []string {
+	var out []string
+	for _, name := range sortedKeys(d.Needs.Dependencies) {
+		if cat.Dependencies[name].Engine == core.EngineRabbitMQ {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // FromRepository tells whether a branch could have written the descriptor.

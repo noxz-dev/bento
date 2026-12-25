@@ -75,12 +75,15 @@ func (m *Manager) StateReported(r core.StateReport) {
 		}
 	}
 	var changed []core.EnvID
+	roomier := false
 	m.mu.Lock()
 	if h := m.hosts[r.Host]; h != nil {
 		for id, p := range now {
-			if before, ok := h.projects[id]; !ok || !sameContainers(before, p) {
+			before, ok := h.projects[id]
+			if !ok || !sameContainers(before, p) {
 				changed = append(changed, id)
 			}
+			roomier = roomier || sleeping(p) > sleeping(before)
 		}
 		for id := range h.projects {
 			if _, ok := now[id]; !ok {
@@ -93,6 +96,18 @@ func (m *Manager) StateReported(r core.StateReport) {
 	for _, id := range changed {
 		m.Notify(id)
 	}
+	if roomier {
+		m.capacityChanged()
+	}
+}
+
+func sleeping(p core.ProjectState) (n int) {
+	for _, c := range p.Containers {
+		if c.State == core.Asleep {
+			n++
+		}
+	}
+	return n
 }
 
 func sameContainers(a, b core.ProjectState) bool {
@@ -328,10 +343,10 @@ func (m *Manager) Hosts(ctx context.Context) ([]core.HostView, error) {
 			views[id].HotSince = new(h.hotSince)
 		}
 	}
-	m.mu.Unlock()
+	defer m.mu.Unlock()
 	for _, e := range envs {
 		if v := views[e.Host]; v != nil && e.Reserved > 0 {
-			v.Reserved += e.Reserved
+			v.Reserved += m.held(e)
 			v.Limits += e.Limits
 			v.Environments = append(v.Environments, e.Name)
 		}

@@ -484,6 +484,11 @@ func TestLint(t *testing.T) {
 	if strings.Contains(f.out.String(), "api: api: ") {
 		t.Errorf("the component is named twice: %s", f.out)
 	}
+
+	write(t, file, "component: api\nkind: service\nimage: registry.test/platform/api\nneeds: {queue: {}}\nhealth: {http: /healthz, port: 8080}\nsleep: {after: 10m}\n")
+	write(t, filepath.Join(f.app.Dir, "catalog.yaml"), "dependencies: {queue: {engine: rabbitmq, image: 'rabbitmq:4'}}\n")
+	contains(t, f.run(0, "lint", "--catalog", filepath.Join(f.app.Dir, "catalog.yaml")), "1 component checked")
+	contains(t, f.err.String(), "api sleeps and needs queue", "messages do not wake it")
 }
 
 func TestInitWritesAServerThatLoads(t *testing.T) {

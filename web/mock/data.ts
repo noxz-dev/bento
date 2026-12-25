@@ -138,7 +138,7 @@ export const environments: Status[] = [
     problem: { step: 'migrate', reason: 'job_exit_nonzero', message: 'migrator exited with code 1', output: 'applying 0144_totals.sql\nERROR: relation "totals" already exists', component: 'migrator', attempts: 1 },
     states: { migrator: 'failed' }, expires: 60 * 19,
   }),
-  build({ id: 'p7c2xd', name: 'saved-searches', state: 'ready', creator: priya, age: 60 * 27, revision: 4, host: 'host-1', members: [pull('search', 77, 'Saved searches', 'feature/saved-searches', priya, 'tag'), pull('api', 420, 'Endpoints for saved searches', 'feature/saved-searches', priya, 'tag')], used: 2 }),
+  build({ id: 'p7c2xd', name: 'saved-searches', state: 'ready', creator: priya, age: 60 * 27, revision: 4, host: 'host-1', members: [pull('search', 77, 'Saved searches', 'feature/saved-searches', priya, 'tag'), pull('api', 420, 'Endpoints for saved searches', 'feature/saved-searches', priya, 'tag')], used: 2, states: { billing: 'asleep' } }),
   build({ id: 'w4m8ze', name: 'invoice-pdf', state: 'degraded', creator: jonas, age: 60 * 80, revision: 12, host: 'host-2', members: [pull('billing', 208, 'Render invoices as PDF', 'jonas/invoice-pdf', jonas, 'comment')], problem: { step: 'start', reason: 'service_unhealthy', message: 'billing restarts again and again: 6 times in 10 minutes', component: 'billing', since: 22 }, states: { billing: 'restarting' } }),
   build({ id: 'b1t6qn', name: 'review-bot-4f21c', state: 'starting', creator: bot, age: 6, revision: 1, host: 'host-2', step: 'start', own: { api: 'agent/fix-rounding', billing: 'agent/fix-rounding' }, states: { migrator: 'succeeded', bootstrap: 'succeeded', gateway: 'healthy', api: 'starting', billing: 'starting', web: 'healthy', worker: 'starting', search: 'healthy', catalogue: 'starting', reports: 'starting' }, expires: 60 * 7.5, used: 1 }),
   build({ id: 'd9r5ty', name: 'sepa-refunds', state: 'ready', creator: anna, age: 60 * 24 * 6, revision: 19, applied: 18, host: 'host-1', dedicated: ['postgres'], members: [pull('billing', 199, 'SEPA refunds', 'feature/sepa-refunds', anna, 'tag'), pull('database', 126, 'refunds table', 'feature/sepa-refunds', tomas, 'cli')], problem: { step: 'resolve', reason: 'data_reset_required', message: 'This environment has applied 2 migrations that the new migrator does not have', component: 'migrator', missing: ['db/postgres/0142_refunds.sql', 'db/postgres/0143_refund_reasons.sql'], since: 95 } }),
@@ -281,7 +281,13 @@ export function capacity(): Omit<CapacityView, 'queue'> {
     max_environments: 14, last_snapshot: ago(3), balances: true, moves: events.filter((e) => e.type === 'move').slice(0, 20),
     components: Object.fromEntries(services.map(([c, , reserve, limit], i) => {
       const f = [0.45, 0.8, 0.35, 1.18, 0.7, 0.3, 1.02, 1.6, 0.9, 0.75, 0.4, 0.66][i] ?? 0
-      return [c, { ...catalog.limits[c]!, containers: f ? containers : 0, used_avg_bytes: Math.round(reserve * f * MB), used_max_bytes: Math.round(Math.min(limit * 0.97, reserve * f * 1.3) * MB) }]
+      const learned = f ? Math.max(32, Math.ceil(Math.min(limit, reserve * f * 1.2) / 16) * 16) : 0
+      const own = reserve !== 256 // as if 256 MB were the default
+      const far = own && learned > 0 && (reserve > learned * 1.5 || learned > reserve * 1.5)
+      return [c, {
+        ...catalog.limits[c]!, containers: f ? containers : 0, used_avg_bytes: Math.round(reserve * f * MB), used_max_bytes: Math.round(Math.min(limit * 0.97, reserve * f * 1.3) * MB),
+        ...(learned && { learned_bytes: learned * MB }), ...(learned && !own && { counts_learned: true }), ...(far && { suggested_reserve_bytes: learned * MB }),
+      }]
     })),
     shared: {
       postgres: { ok: true, at: ago(0.4) }, mongodb: { ok: true, at: ago(0.4) }, rabbitmq: { ok: true, at: ago(0.4) }, auth: { ok: true, at: ago(0.4) },

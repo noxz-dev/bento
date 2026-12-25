@@ -31,7 +31,10 @@ type load struct {
 	capacity        int64
 	limitCapacity   int64
 	reserved, limit int64
-	hot             bool // short of memory or CPU, whatever is reserved
+	// awake is the part of reserved that services may have taken by waking up,
+	// for which nobody asked whether there was room.
+	awake int64
+	hot   bool // short of memory or CPU, whatever is reserved
 }
 
 func (l load) fits(d demand) bool {
@@ -39,6 +42,39 @@ func (l load) fits(d demand) bool {
 }
 
 func (l load) empty() load { l.reserved, l.limit = 0, 0; return l }
+
+// held is what e keeps from others now: its reservation without the services
+// that sleep. A report that is late only makes it too large. held needs m.mu.
+func (m *Manager) held(e core.Environment) int64 {
+	held := e.Reserved
+	if h := m.hosts[e.Host]; h != nil && len(e.Sleepers) > 0 {
+		for _, c := range h.projects[e.ID].Containers {
+			if c.State == core.Asleep {
+				held -= e.Sleepers[c.Service]
+			}
+		}
+	}
+	return held
+}
+
+// restless is what is always awake of e.
+func restless(e core.Environment) int64 {
+	n := e.Reserved
+	for _, part := range e.Sleepers {
+		n -= part
+	}
+	return n
+}
+
+// stays reports whether e keeps its room on its host although it finds none for
+// d. The same containers are only expected to use more, or others have woken up
+// since. Neither is a reason to interrupt an environment that has its room.
+func stays(hosts []load, e core.Environment, d demand) bool {
+	return e.Reserved > 0 && d.limit <= e.Limits && slices.ContainsFunc(hosts, func(h load) bool {
+		h.reserved -= h.awake
+		return h.id == e.Host && h.fits(demand{reserve: restless(e), limit: e.Limits})
+	})
+}
 
 // choose returns the host with the most free capacity that fits.
 func choose(hosts []load, d demand) (core.HostID, bool) {
@@ -89,10 +125,11 @@ func (m *Manager) loads(envs []core.Environment, self core.EnvID) (hosts []load,
 	hosts = m.usable()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	add := func(id core.HostID, d demand) {
+	add := func(id core.HostID, d demand, awake int64) {
 		if i := slices.IndexFunc(hosts, func(l load) bool { return l.id == id }); i >= 0 {
 			hosts[i].reserved += d.reserve
 			hosts[i].limit += d.limit
+			hosts[i].awake += awake
 		}
 	}
 	for _, e := range envs {
@@ -101,10 +138,11 @@ func (m *Manager) loads(envs []core.Environment, self core.EnvID) (hosts []load,
 		}
 		g, moving := m.granted[e.ID]
 		if moving {
-			add(g.host, g.demand)
+			add(g.host, g.demand, 0)
 		}
 		if e.Reserved > 0 && (!moving || g.host != e.Host) {
-			add(e.Host, demand{reserve: e.Reserved, limit: e.Limits})
+			held := m.held(e)
+			add(e.Host, demand{reserve: held, limit: e.Limits}, held-restless(e))
 		}
 		if moving || e.Reserved > 0 {
 			running++
@@ -142,6 +180,9 @@ func (m *Manager) reserve(ctx context.Context, e core.Environment, d demand, l l
 		ok = slices.ContainsFunc(hosts, func(h load) bool { return h.id == id && h.fits(d) })
 	} else {
 		id, ok = m.find(envs, hosts, running, e, d, l.now)
+		if (!ok || id != e.Host) && !l.now && stays(hosts, e, d) {
+			id, ok, d = e.Host, true, demand{reserve: e.Reserved, limit: e.Limits}
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -245,8 +286,9 @@ func (r *reservation) store(ctx context.Context, run *run) error {
 	return run.record(ctx, func(e *core.Environment) []core.Event {
 		if e.Host == r.host && e.Applied.StartedRev != 0 {
 			e.Reserved, e.Limits = max(e.Reserved, r.reserve), max(e.Limits, r.limit)
+			e.Sleepers = least(e.Sleepers, run.plan.Sleepers)
 		} else {
-			e.Reserved, e.Limits = r.reserve, r.limit
+			e.Reserved, e.Limits, e.Sleepers = r.reserve, r.limit, run.plan.Sleepers
 		}
 		moved := e.Host != r.host
 		from := e.Host
@@ -263,6 +305,17 @@ func (r *reservation) store(ctx context.Context, run *run) error {
 		}
 		return []core.Event{{Type: "state", Actor: actor, State: e.State, Step: core.StepPlace, Message: "Placed on host " + string(r.host)}}
 	})
+}
+
+// least keeps of two versions what both give back at least.
+func least(a, b map[string]int64) map[string]int64 {
+	out := map[string]int64{}
+	for name, n := range a {
+		if m := min(n, b[name]); m > 0 {
+			out[name] = m
+		}
+	}
+	return out
 }
 
 // unqueue notes that an environment does not wait for room now.
@@ -294,13 +347,19 @@ func (m *Manager) makeRoom(ctx context.Context, self core.Environment, d demand)
 	if m.ahead(envs, hosts, self) {
 		return nil
 	}
+	held := map[core.EnvID]int64{}
+	m.mu.Lock()
+	for _, e := range envs {
+		held[e.ID] = m.held(e)
+	}
+	m.mu.Unlock()
 	var victims []core.Environment
 	for _, h := range hosts {
 		chosen := []core.Environment{}
 		left := running
 		free := func(e core.Environment) {
 			if e.Host == h.id {
-				h.reserved -= e.Reserved
+				h.reserved -= held[e.ID]
 				h.limit -= e.Limits
 			}
 			left--
@@ -380,7 +439,8 @@ func (m *Manager) WouldQueue(ctx context.Context, e core.Environment, reserve, l
 	if len(hosts) == 0 {
 		return core.ReasonNoHost, nil
 	}
-	if _, ok := m.find(envs, hosts, running, e, demand{reserve: reserve, limit: limit}, false); !ok {
+	d := demand{reserve: reserve, limit: limit}
+	if _, ok := m.find(envs, hosts, running, e, d, false); !ok && !stays(hosts, e, d) {
 		return core.ReasonNoCapacity, nil
 	}
 	return "", nil

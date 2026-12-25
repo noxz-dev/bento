@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"bento/internal/config"
 	"bento/internal/core"
 )
 
@@ -123,6 +124,37 @@ func TestTheNamesOfSecrets(t *testing.T) {
 			} else if !good {
 				refused(t, err, core.ReasonInvalidRequest)
 			}
+		}
+	})
+}
+
+func TestCapacityShowsWhatWasLearned(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Config.Limits.Components = map[string]config.LimitEntry{"web": {Reserve: 512 << 20}, "worker": {Reserve: 128 << 20}}
+		p.up(anna, core.CreateRequest{Name: "shop"})
+		components := func() map[string]core.ComponentUse {
+			return ok[core.CapacityView](t)(p.ops.Capacity(t.Context(), ben)).Components
+		}
+		if u := components()["api"]; u.Containers != 1 || u.Learned != 0 || u.CountsLearned {
+			t.Errorf("before it was measured: %+v", u)
+		}
+		time.Sleep(65 * time.Minute)
+		// Every container uses 100 MiB.
+		for name, want := range map[string]core.ComponentUse{
+			"api":    {Learned: 112 << 20, CountsLearned: true},
+			"web":    {Learned: 112 << 20, Suggested: 112 << 20},
+			"worker": {Learned: 112 << 20}, // close enough
+			"gate":   {Learned: 64 << 20, Suggested: 64 << 20},
+		} {
+			u := components()[name]
+			if got := (core.ComponentUse{Learned: u.Learned, CountsLearned: u.CountsLearned, Suggested: u.Suggested}); got != want {
+				t.Errorf("%s: %+v, want %+v", name, got, want)
+			}
+		}
+		off := false
+		p.Config.Limits.Learn = &off
+		if u := components()["api"]; u.Learned != 112<<20 || u.CountsLearned {
+			t.Errorf("switched off: %+v", u)
 		}
 	})
 }

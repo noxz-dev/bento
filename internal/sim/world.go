@@ -29,6 +29,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"strings"
@@ -138,6 +139,7 @@ type Sim struct {
 	// waits for a mutex keeps the fake clock from moving.
 	turn     chan struct{}
 	heals    []func()
+	unused   atomic.Bool          // nobody asks any service for anything
 	drained  map[core.HostID]bool // hosts that an admin drains now
 	relapsed bool                 // a restore may have brought back a drain that had ended
 	gitDown  int                  // faults that keep everybody from the Git host
@@ -203,7 +205,10 @@ func newSim(t *testing.T, seed uint64, bad Sabotage) *Sim {
 	var key [32]byte
 	copy(key[:], fmt.Sprintf("bento-sim-%d", seed))
 	s.w = reconcilertest.NewWith(t, reconcilertest.Options{Provider: s.gitUp, Seed: key, Config: tune, Log: s.log, EveryWrite: true})
-	s.w.Process, s.w.Before, s.w.After, s.w.Migrations = s.process, s.seen.before, s.seen.after, s.migrations
+	s.w.Process, s.w.Before, s.w.After, s.w.Migrations, s.w.Placed = s.process, s.seen.before, s.seen.after, s.migrations, s.placed
+	api := s.w.Cat.Components["api"]
+	api.Sleep = &core.Sleep{After: minutes(10)}
+	s.w.SetComponent("api", api)
 	s.blobs = &blobs{BlobStore: s.w.Blobs}
 	s.w.Blobs = s.blobs
 	t.Cleanup(s.end) // runs before the cleanup of the world, which it has to precede
@@ -215,6 +220,9 @@ func newSim(t *testing.T, seed uint64, bad Sabotage) *Sim {
 		}
 		s.pushed(r, "main", must(s.git.Commit(r, "main", files)))
 		s.w.Build(r, s.head(r, "main"))
+	}
+	for name := range s.w.Cat.Components {
+		s.w.PullTakes(name, 5*time.Second)
 	}
 	s.addHost("h1", 4*gib)
 	s.addHost("h2", 3*gib)
@@ -435,7 +443,33 @@ func (s *Sim) addHost(id core.HostID, memory int64) *link {
 	s.links[id] = l
 	s.mu.Unlock()
 	s.bg.Go(func() { l.agent.Run(s.ctx) })
+	s.bg.Go(l.nod)
 	return l
+}
+
+// nod lets services sleep and wake up at random, whatever else happens to them.
+// While the system settles, all of them stay asleep.
+func (l *link) nod() {
+	r := rand.New(rand.NewPCG(l.s.seed, uint64(len(l.id))+uint64(l.id[len(l.id)-1])))
+	t := time.NewTicker(20 * time.Second)
+	defer t.Stop()
+	for before := false; ; {
+		select {
+		case <-l.s.ctx.Done():
+			return
+		case <-t.C:
+		}
+		changed := l.host.Nod(func(asleep bool) bool {
+			if l.s.unused.Load() {
+				return !asleep
+			}
+			return r.IntN(6) == 0
+		})
+		if changed || before { // what woke up before is healthy now
+			l.wake()
+		}
+		before = changed
+	}
 }
 
 // link finds a host from a goroutine of the world. Only steps add hosts.
@@ -478,9 +512,18 @@ func (l *link) state(context.Context) (core.StateReport, error) {
 		return *old, nil
 	}
 	report := l.host.Report()
-	if l.isHot() {
-		for _, p := range report.Projects {
-			for i := range p.Containers {
+	hot := l.isHot()
+	// Use changes every hour, from less than the default reserve to nearly the
+	// default limit, so that what Bento learns goes up and down within a run.
+	hour := uint64(time.Since(l.s.began) / time.Hour)
+	memory := int64(60+(l.s.seed+hour)*170%430) * mib
+	for _, p := range report.Projects {
+		for i := range p.Containers {
+			if p.Containers[i].State == core.Asleep {
+				continue
+			}
+			p.Containers[i].MemoryBytes = memory
+			if hot {
 				p.Containers[i].CPU = 0.3
 			}
 		}
@@ -611,6 +654,10 @@ func (r runner) Stop(ctx context.Context, project string) error {
 func (r runner) Remove(ctx context.Context, project string) error {
 	_, err := deliver(r, ctx, "remove", func() (struct{}, error) { return struct{}{}, r.l.host.Remove(ctx, project) })
 	return err
+}
+
+func (r runner) Fetch(ctx context.Context, req core.FetchRequest) error {
+	return r.l.host.Fetch(ctx, req)
 }
 
 func (r runner) Prepare(ctx context.Context, p core.Project) error {

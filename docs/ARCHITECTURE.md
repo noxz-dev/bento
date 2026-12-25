@@ -27,14 +27,14 @@
 | `protocol` | runner wire protocol, both ends |
 | `pool` | control side: `Pool` implements `core.RunnerPool`, HTTP upgrade handlers |
 | `runner` | runner process, Docker and Compose calls, log capture |
-| `gate` | the environment gate and its config type |
+| `gate` | the environment gate, the door of a service that sleeps, and their config types |
 | `logs` | `Archive` keeps the output of containers in `core.BlobStore`; `Reader`; `Refused` counts refused outbound calls |
 | `provider/azuredevops`, `registry` | `core.Provider`, `core.Registry` |
 | `provider/fakehost` | a Git host in memory with the API of Azure DevOps, for `lab` and tests |
 | `resolver` | composition of revisions, images, schema comparison |
 | `intake` | polling, tags, comments, suggestions, reports |
 | `control` | `Service` implements `core.Operations`; rights, limits, plans |
-| `reconciler` | loop, steps, placement, teardown |
+| `reconciler` | loop, steps, placement, teardown; `learn` turns measured memory into reservations |
 | `api`, `client` | HTTP handlers; `client.Client` implements `core.Operations` |
 | `mcp` | MCP server over any `core.Operations` |
 | `auth` | `Service` implements `core.Authenticator`: admin link, passwords, OIDC, shared service, people, sessions, tokens |
@@ -129,7 +129,10 @@ func reconciler.New(d reconciler.Deps) *reconciler.Manager // Run(ctx); Notify(i
 - Proxy variables on every service: `HTTP_PROXY`, `HTTPS_PROXY` (both cases) set to `http://gate:3128`, `NO_PROXY` lists every service, dependency and shared service name plus `localhost,127.0.0.1`.
 - Template values: `{{ <dependency>.url }}`, `{{ <dependency>.<db>.url }}` and every other key of `Driver.Outputs`; `{{ shared.<name>.url }}`; `{{ expose.<name>.url }}`; `{{ services.<name>.host }}`; `{{ secret.<NAME> }}`; `{{ generated.<NAME> }}`, `{{ generated.<NAME>.base64 }}`; `{{ env.name }}`, `{{ env.id }}`, `{{ env.base_domain }}`; `{{ bootstrap.username }}`, `{{ bootstrap.password }}`; `{{ seed }}`. An unknown key is `catalog_invalid` naming the component and key.
 - Dedicated dependencies are services in the project named after the dependency, with a named volume. Dedicated shared services are ordinary services under their fixed name.
-- Environment size is the sum of service reservations and the gate, plus the largest job. Dedicated servers count with their memory.
+- Environment size is the sum of service reservations and the gate, plus the largest job. Dedicated servers count with their memory. `Input.Learned` replaces a default reservation in that sum only: `mem_reservation` keeps the config value, because a changed definition would recreate the container.
+
+- A service with `sleep` becomes two services of the project. `core.Sleeper(name)` is the real one, with the label `bento.component=<name>`. The door takes over the name `<name>` and has the label `<name>-door`, so a gateway that resolves names once, like nginx, keeps working. `ProjectEntry.Door` joins the two. `Input.CanSleep` is false for a host whose runner does not know doors, and for local mode: then the service is rendered as if `sleep` was not there.
+- `render.DoorLimit` is what one door counts with. `Output.Sleepers` holds the part of the reservation that each service gives back while it sleeps.
 
 - Networks get explicit subnets. The runner keeps one free /26 of `config.NetworkPool` per project network and passes it in a second Compose file, so neither Docker's default pools nor a daemon restart is needed.
 
@@ -161,12 +164,31 @@ The platform project has two networks.
 - On a host without the shared servers, which is any runner that did not join with `--platform`, the gate has no way to them and the runner lends its own. The runner keeps four connections parked at the ingress port of each gate: `TUNNEL <key>\n`, answered with `OK\n`. When a service connects to a shared server, the gate takes one and writes `DIAL <name> <port>\n`; the runner opens `dial_shared` to the control service, answers `OK\n` or `ERR <message>\n`, and parks another. The key is a generated secret of the environment, because its services reach the same port. The renderer sets this up when `shared_servers.address` is the default; an address of its own there, and external servers, are reached directly.
 - Outbound names are resolved by the gate; it dials the address it checked, so a second lookup cannot change it. Loopback, link-local, private, CGNAT and unique-local addresses are refused unless allowed.
 
+## Sleeping services
+
+`gate/door.go` and `runner/sleep.go` each hold one half of a state machine. The door alone lets callers in, the runner alone starts and stops the container.
+
+| Door | Callers | Goes on when |
+| --- | --- | --- |
+| `waking` | wait | the run that the runner named passes its health check: `awake` |
+| `awake` | pass | nobody was inside for `after`, and the runner asks for the run back: `closing` |
+| `closing` | wait | the runner names no run: `asleep`, or `waking` when somebody waits. It names a run again: `waking` |
+| `asleep` | none | a caller arrives: `waking` |
+
+- A run is one start of a container: its ID and start time. The runner posts `gate.Tell{Run, Close}` to port 19001 of the door through the ingress of the gate, and the door answers with a `Wish`: nothing, `wake`, `sleep` or `closed`. The question stays open for up to 20 s. Both say what is, not what changed, so either may restart at any point.
+- The runner's half is one mark for each service in `project.json`: the run that it ended, stored before `docker stop`. A container that is down with a mark sleeps, one that is down without a mark has crashed. After a restart of the runner a marked run that still runs is stopped, because its door is closed. If the mark cannot be stored, the door opens again.
+- `keepers.sync` gives every service one goroutine, and another one when a fact it relies on changed. Only `act` changes a container. It holds the lock of the service, which `Apply` and `Stop` take as well, and looks at Docker again first.
+- The runner folds door and service into one `core.ContainerState` with the name of the component. Reconciler, repair, sweep and log capture know nothing of doors. While the service sleeps its state is `core.Asleep` and healthy. A missing door is a missing component, which a repair puts back.
+- The door opens one connection for each request, with `http.ClientConn`. A pool would hold connections to a container that is gone, and `http.Transport` sends some requests again by itself.
+- `HostInfo.Sleeps` says that a runner knows all this.
+
 ## Runner protocol
 
 - The runner dials `wss://<control>/runner/v1/connect?kind=control` and a second connection with `kind=data`, `Authorization: Bearer <host token>` and `X-Bento-Version`. Over each WebSocket runs yamux; the control process is the yamux client on both, the runner the server, and either side opens streams.
 - Every call is one yamux stream: a 4-byte big-endian length and a JSON frame `{"method": "...", "body": {...}}`, then a reply frame `{"body": {...}}` or `{"error": {core.Error}}`. `open_stream` answers and then turns into a raw byte pipe. Large replies stay within 8 MiB.
-- Control to runner on the control connection: `apply`, `run_job`, `stop`, `remove`, `projects`, `prepare`, `remove_volume`, `update`. On the data connection: `logs`, `open_stream`, `read_volume`, `write_volume`.
+- Control to runner on the control connection: `apply`, `run_job`, `stop`, `remove`, `projects`, `fetch`, `prepare`, `remove_volume`, `update`. On the data connection: `logs`, `open_stream`, `read_volume`, `write_volume`.
 - A volume travels as a tar stream after the frames, in pieces with a length, so that a connection that breaks is not taken for the end. A runner that does not know a method answers so, and `core.Unsupported` tells; moves with data and dedicated copies then fail with the advice to update the runner.
+- `fetch` with `keep` replaces the list in `keep-images.json` in the runner's data directory, which pruning reads. A pull belongs to the runner, not to the call: it goes on when the caller is gone, and the next one who needs the image finds it or joins the pull.
 - `update` names a version and a checksum. The runner downloads that program from `GET /runner/v1/program`.
 - Runner to control on the control connection: `hello`, `heartbeat` (every 10 s), `state` (on change, at most once a second, and every 30 s). On the data connection: `log_chunk`.
 - A runner without the shared servers keeps a third connection with `kind=tunnel`. On it the runner opens `dial_shared` streams with an environment, a name and a port. The control service connects only when that environment is placed on that host, its present or started revision uses that managed server or shared service, and the port is one of its ports. The address comes from the config, never from the runner. Raw streams have a limit of their own, 4096 for each connection.
@@ -304,6 +326,8 @@ One goroutine per environment. It loads the environment, plans, runs steps, and 
 
 Order of a run with goal `running`: resolve, place, provision, render, start gate and dedicated servers (`Apply` with `Services`), create tenants on dedicated servers, migrate, bootstrap, start, seed, expose, report. Shared servers are provisioned before the gate starts, because the drivers reach them directly. The gate must run before migrate because jobs reach the databases through it.
 
+- `run.fetch` runs beside the steps from the moment the host is known. It asks for `plan.Plan.Images`, in the order of the steps, and ends with the run. Its errors are only logged. A runner of the version before does not know `fetch`, and its steps pull as they did.
+- `hygiene.KeepImages` looks every minute whether a host has to be told which images of main to keep. The list is what the planner says about an environment that is created now. It is sent again when it changed or when the runner started again (`HostInfo.StartedAt`), and ten minutes after a failure.
 - A reset runs when `Applied.DataEpoch < ResetWanted`: stop the project, `RotateGenerated`, `Driver.Reset`, clear `Applied.Migrations` and `JobDigests`, raise `DataEpoch`, continue with migrate.
 - Saved data is a `core.SavedData` with an `EnvID` of its own, so its databases carry names of this installation, and `List` and `Remove` of every driver work as for an environment. The sweep counts its ID as alive. `Environment.Data` names what a reset loads; a new environment starts with `ResetWanted = 1`. `Driver.Reset` is then `Copier.Copy`, and `Applied.Migrations` is what the copy holds, so that the migrator and the schema check see it.
 - Saving is `Environment.Saving`, with a record that is not `Ready` stored before it. The run stops the project, copies, stores the record as ready and clears `Saving`, in that order, so every step may run twice. A copy that fails is given up, except when the server is down.
@@ -315,6 +339,8 @@ Order of a run with goal `running`: resolve, place, provision, render, start gat
 - Re-placement of a lost host rotates credentials on every shared server before the new placement is stored.
 - A move is `Environment.MoveTo`, set by a person or the balancer (`balance.go`). `prefetch` calls `Runner.Prepare` on the target, `carry` stops the project and copies the volumes, then the placement is stored and the old project removed. `stay` undoes a move that failed and clears `MoveTo`; after that the balancer leaves the environment alone, and a drain tries again after an hour. `MoveTo` is a wish: a new intent ends the copy, and the next run decides again.
 - The balancer looks every 30 s. `host.feel` decides whether a host is hot, at 90 %, and it stays hot until it is below 80 %. Its thresholds are constants, because nobody could say which numbers to choose.
+- Learned reservations: `reconciler/memory.go` samples the newest reports once a minute into a `learn.Memory`, a histogram per component and day, and writes it to the KV record `memory-use` every five minutes. `Manager.Learned` decides whether it counts. An environment whose host has no room for a size that only grew by estimate keeps its reservation (`Manager.reserve`).
+- `Environment.Sleepers` is stored with `Reserved`. `Manager.held` subtracts those that the newest report calls asleep. A placement compares with what is held at that moment. An environment that runs keeps its host when others woke up since (`stays`). `StateReported` wakes the queue when something fell asleep.
 - A dedicated server's data is the volume `core.DataVolume(dep)`. `volume.go` streams it through gzip and `secret.Seal` to `volumes/<saved ID>/<dep>` in the bucket and back. `Applied.Names` holds whose names the databases on a loaded volume carry. `Credentials.CarryAdmin` copies the administrator's password with it.
 - A volume is copied only after the server ended by itself. Its container has `KILL` for that, because `init` runs as root and the server does not, and `stop_grace_period` is a minute.
 - `resetData` writes a note `plan.ResetKey` to the bucket before it touches data and deletes it when the environment is ready. `hygiene.MarkRestored` compares it with `Applied.DataEpoch` of the restored store and resets again where they differ. After loading a volume the note stays, because an older store has the wrong administrator for it.

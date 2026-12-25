@@ -1,4 +1,4 @@
-import type { ChangeResult, Identity, JobRun, Revision, State, Status, Step } from './api.ts'
+import type { ChangeResult, ComponentUse, Identity, JobRun, Revision, State, Status, Step } from './api.ts'
 
 const units = ['B', 'KB', 'MB', 'GB', 'TB']
 /** A number and its unit stay on one line. */
@@ -154,10 +154,12 @@ export const changesNothing = (r: ChangeResult) => !r.changed && !r.plan.actions
 export const closeToLimit = (used: number, limit: number) => used > limit * 0.9
 
 /** How the measured use of a component compares with what it reserves and may use. */
-export function sizing(u: { containers: number; reserve_bytes: number; memory_bytes: number; used_max_bytes: number; used_avg_bytes: number }):
+export function sizing(u: Omit<ComponentUse, 'cpus'>):
   { level: 'warn' | 'info' | 'ok' | 'none'; text: string } {
   if (!u.containers || !u.used_max_bytes) return { level: 'none', text: 'Not measured yet' }
   if (closeToLimit(u.used_max_bytes, u.memory_bytes)) return { level: 'warn', text: 'Close to its limit' }
+  if (u.counts_learned) return { level: 'ok', text: 'Counts as learned' }
+  if (u.suggested_reserve_bytes) return { level: 'info', text: `Better reserve ${bytes(u.suggested_reserve_bytes)}` }
   if (u.used_avg_bytes > u.reserve_bytes) return { level: 'warn', text: 'Uses more than it reserves' }
   if (u.used_max_bytes < u.reserve_bytes * 0.5) return { level: 'info', text: 'Reserves more than it needs' }
   return { level: 'ok', text: 'Fits' }

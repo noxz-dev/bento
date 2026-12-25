@@ -65,6 +65,108 @@ func TestCreateRunsEveryStageInOrder(t *testing.T) {
 	})
 }
 
+// The images come while the jobs run: 20 seconds of jobs and 40 of a pull take 40.
+func TestImagesArriveWhileJobsRun(t *testing.T) {
+	const pull = 40 * time.Second
+	start := func(t *testing.T, w *reconcilertest.World) (took, migrated time.Duration) {
+		w.PullTakes("api", pull)
+		began := time.Now()
+		w.After = func(c reconcilertest.Call) {
+			if c.Op == "job" && c.Job.Component == "migrator" {
+				migrated = time.Since(began)
+			}
+		}
+		w.Start()
+		id := w.Create("shop")
+		w.Await(id, 5*time.Minute, core.StateReady)
+		var pulled []string
+		for _, image := range w.Hosts["h1"].Pulls() {
+			pulled = append(pulled, core.ImageRepository(image))
+		}
+		for _, name := range []string{"api", "worker", "web", "migrator", "bootstrap", "seed"} {
+			if !slices.Contains(pulled, w.Cat.Components[name].Image) {
+				t.Errorf("the image of %s was not pulled: %v", name, pulled)
+			}
+		}
+		if slices.Contains(pulled, w.Cat.Components["e2e"].Image) {
+			t.Error("the image of a job that did not run was pulled")
+		}
+		return time.Since(began), migrated
+	}
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		took, migrated := start(t, w)
+		if migrated >= pull {
+			t.Errorf("the migrator ended after %s, so it waited for the image of a service", migrated)
+		}
+		if took < pull || took > pull+20*time.Second {
+			t.Errorf("ready after %s", took)
+		}
+	})
+	t.Run("runner of the version before", func(t *testing.T) {
+		bubble(t, func(t *testing.T, w *reconcilertest.World) {
+			w.Hosts["h1"].Outdated()
+			if took, _ := start(t, w); took < pull+20*time.Second {
+				t.Errorf("ready after %s, although the pull waits for the jobs", took)
+			}
+		})
+	})
+}
+
+func TestTheFetchEndsWithTheRun(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.PullTakes("api", time.Hour)
+		w.Start()
+		id := w.Create("shop")
+		time.Sleep(5 * time.Second)
+		w.Change(id, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
+		w.Await(id, time.Minute, core.StateDestroyed)
+
+		w.Create("late")
+		time.Sleep(5 * time.Second)
+		began := time.Now()
+		w.Stop()
+		if waited := time.Since(began); waited > time.Second {
+			t.Errorf("the control process needed %s to stop", waited)
+		}
+	})
+}
+
+func TestTheWaitForARevisionIsMeasuredOnce(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		var waits []time.Duration
+		w.OnStep = func(r reconciler.StepResult) {
+			if r.Ready > 0 {
+				waits = append(waits, r.Ready.Round(time.Second))
+			}
+		}
+		w.Start()
+		began := time.Now()
+		id := ready(t, w, "shop")
+		want := []time.Duration{time.Since(began).Round(time.Second)}
+
+		restart := func(e *core.Environment) { e.Redeploy = map[string]int{"api": 1} }
+		stop := func(e *core.Environment) { e.Goal = core.GoalStopped }
+		start := func(e *core.Environment) { e.Goal = core.GoalRunning }
+		w.Change(id, restart)
+		w.Await(id, 5*time.Minute, core.StateReady)
+		w.Change(id, stop)
+		w.Await(id, 5*time.Minute, core.StateStopped)
+		w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))
+		time.Sleep(time.Hour)
+		w.Change(id, start)
+		w.Await(id, 5*time.Minute, core.StateReady)
+
+		began = time.Now()
+		w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))
+		w.Await(id, 5*time.Minute, core.StateReady)
+		want = append(want, time.Since(began).Round(time.Second))
+		time.Sleep(time.Second)
+		if !slices.Equal(waits, want) {
+			t.Errorf("measured %v, want %v", waits, want)
+		}
+	})
+}
+
 func TestUpdateRecreatesOnlyWhatChanged(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
 		w.Start()

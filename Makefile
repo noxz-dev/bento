@@ -4,7 +4,7 @@ VERSION ?= $(shell cat VERSION)+$(shell git rev-parse --short HEAD 2>/dev/null |
 LDFLAGS := -s -w -X bento/internal/cli.Version=$(VERSION)
 LINUX_ARCH ?= $(shell go env GOARCH)
 
-.PHONY: build web go linux test test-docker test-e2e sim vet race vuln check
+.PHONY: build web go linux test test-docker test-e2e startup sim vet race vuln check
 
 build: web go linux
 
@@ -40,6 +40,13 @@ test-docker: test-e2e
 # The real binaries on this machine's Docker, with a Git host and a registry of their own.
 test-e2e:
 	BENTO_E2E=1 go test -count=1 -timeout 10m -v ./internal/e2e
+
+# How long a push takes until its environment is ready, on a host without the
+# images and on one that has them. PULL is how many seconds each download takes.
+ROUNDS ?= 5
+PULL ?= 10
+startup:
+	BENTO_E2E_STARTUP=$(ROUNDS) BENTO_E2E_PULL=$(PULL) go test -count=1 -timeout 30m -v -run 'TestStartup$$' ./internal/e2e | grep -E 'TIMING|FAIL|ok'
 
 # The simulation of docs/DESIGN.md, "Simulation testing": the control plane on a
 # simulated world, one scenario of actions and faults for each seed.

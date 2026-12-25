@@ -33,6 +33,12 @@ type Host struct {
 	lost      bool          // gone for good
 	startup   time.Duration // 0: the default
 	uses      map[core.EnvID]use
+	images    map[string]chan struct{} // closed when the image is there
+	pulls     []string
+	kept      [][]string
+	noFetch   int                  // calls of Fetch that fail
+	old       bool                 // the runner is too old to know Fetch
+	slept     map[string]time.Time // when a service was last reported asleep, by environment and service
 }
 
 // use is what each container of an environment takes.
@@ -59,6 +65,9 @@ type container struct {
 	probed   bool
 	crashing bool
 	restarts int
+	sleeps   bool // it has a door, which is part of it here
+	asleep   bool
+	waking   bool // it runs again, and is reported as asleep until its health is known
 }
 
 type job struct {
@@ -171,13 +180,18 @@ func (h *Host) state(p *project, c *container) core.ContainerState {
 	if u, ok := h.uses[p.env]; ok {
 		s.MemoryBytes, s.CPU = u.memory, u.cpu
 	}
+	starting := time.Since(c.started) < cmp.Or(h.startup, startup)
+	c.waking = c.waking && starting
 	switch {
 	case c.stopped:
 		s.State = "exited"
 	case c.crashing:
 		s.State, s.ExitCode = "restarting", 1
+	case c.asleep, c.waking:
+		s.State, s.Health, s.MemoryBytes, s.CPU = core.Asleep, core.Healthy, 0, 0
+		h.slept[string(p.env)+"/"+c.service] = time.Now()
 	case !c.probed:
-	case time.Since(c.started) < cmp.Or(h.startup, startup):
+	case starting:
 		s.Health = core.HealthStarting
 	case h.w.isBroken(c.service, c.commit) || !h.loggedIn(p, c.values):
 		s.Health = core.Unhealthy
@@ -218,6 +232,12 @@ func commitOf(service map[string]any) core.Commit {
 // CommitOf reads the commit of a component where a runner does, in the Compose file.
 func CommitOf(p core.Project, component string) core.Commit {
 	services, _ := composeServices(p)
+	for _, entry := range p.Services {
+		if entry.Door == component {
+			component = entry.Service
+			break
+		}
+	}
 	return commitOf(services[component])
 }
 
@@ -238,6 +258,13 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 	if err != nil {
 		return res, err
 	}
+	for name, s := range services {
+		if s["profiles"] == nil && (len(req.Services) == 0 || slices.Contains(req.Services, name)) {
+			if err := h.pull(ctx, s["image"]); err != nil {
+				return res, err
+			}
+		}
+	}
 	h.mu.Lock()
 	p := h.projects[req.Project.Name]
 	if p == nil {
@@ -250,11 +277,22 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 		return res, seen.Err
 	}
 	p.revision = req.Project.Revision
-	wanted := map[string]core.ProjectEntry{}
+	wanted, values := map[string]core.ProjectEntry{}, maps.Clone(req.Values)
 	for _, entry := range req.Project.Services {
 		if services[entry.Service]["profiles"] == nil { // a job has one
 			wanted[entry.Service] = entry
 		}
+	}
+	for _, entry := range req.Project.Services {
+		if entry.Door == "" {
+			continue
+		}
+		// A service and its door are one, as in what a runner reports.
+		service := services[entry.Service]
+		service["door"] = services[entry.Door]
+		services[entry.Door], wanted[entry.Door], values[entry.Door] = service, entry, values[entry.Service]
+		delete(services, entry.Service)
+		delete(wanted, entry.Service)
 	}
 	names := req.Services
 	if len(names) == 0 {
@@ -268,13 +306,13 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 	for _, name := range names {
 		raw, _ := yaml.Marshal(services[name])
 		hash := string(raw)
-		for _, key := range slices.Sorted(maps.Keys(req.Values[name])) {
-			hash += key + "=" + req.Values[name][key].V + "\n"
+		for _, key := range slices.Sorted(maps.Keys(values[name])) {
+			hash += key + "=" + values[name][key].V + "\n"
 		}
 		old := p.containers[name]
 		if old != nil && old.hash == hash && !slices.Contains(req.Recreate, name) {
-			if old.stopped {
-				old.stopped, old.started = false, time.Now()
+			if old.stopped || old.asleep {
+				old.stopped, old.asleep, old.started = false, false, time.Now()
 				seen.Recreated = append(seen.Recreated, name)
 			}
 			continue
@@ -282,9 +320,9 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 		h.instances++
 		p.containers[name] = &container{
 			service: name, commit: commitOf(services[name]), hash: hash, instance: fmt.Sprintf("%s-%d", h.Info.ID, h.instances),
-			values: req.Values[name], started: time.Now(), probed: wanted[name].Health != nil,
+			values: values[name], started: time.Now(), probed: wanted[name].Health != nil, sleeps: wanted[name].Door != "",
 		}
-		if password := req.Values[name]["POSTGRES_PASSWORD"].V; password != "" {
+		if password := values[name]["POSTGRES_PASSWORD"].V; password != "" {
 			h.w.server(p.env, name, p).Initialize(password)
 		}
 		res.Recreated = append(res.Recreated, name)
@@ -307,7 +345,7 @@ func (h *Host) Stop(ctx context.Context, name string) error {
 	return h.mutate(ctx, "stop", name, func() {
 		if p := h.projects[name]; p != nil {
 			for _, c := range p.containers {
-				c.stopped = true
+				c.stopped, c.asleep, c.waking = true, false, false
 			}
 		}
 	})
@@ -422,6 +460,8 @@ func (h *Host) jobTurn(ctx context.Context, req core.JobRequest) (j *job, fresh 
 
 func (h *Host) runJob(j *job, p *project, req core.JobRequest) {
 	defer close(j.done)
+	services, _ := composeServices(req.Project)
+	h.pull(context.Background(), services[req.Component]["image"])
 	j.res = core.JobResult{StartedAt: time.Now(), Instance: "job-" + req.RunID}
 	d := h.w.jobDuration(req.Component)
 	select {
@@ -611,6 +651,56 @@ func (h *Host) Uses(env core.EnvID, memory int64, cpu float64) {
 	h.uses[env] = use{memory, cpu}
 }
 
+// Sleep lets a service sleep, or wakes it, as requests or their absence do. It
+// reports whether anything changed.
+func (h *Host) Sleep(env core.EnvID, service string, sleep bool) (changed bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, p := range h.projects {
+		if c := p.containers[service]; c != nil && p.env == env {
+			changed = h.sleep(p, c, sleep) || changed
+		}
+	}
+	return changed
+}
+
+// sleep needs h.mu. Only what is healthy falls asleep.
+func (h *Host) sleep(p *project, c *container, sleep bool) bool {
+	switch {
+	case !c.sleeps || c.stopped || c.crashing || sleep == c.asleep:
+		return false
+	case !sleep:
+		c.asleep, c.waking, c.started = false, true, time.Now()
+	case h.state(p, c).Health != core.Healthy || c.waking:
+		return false
+	default:
+		c.asleep = true
+	}
+	return true
+}
+
+// Nod lets each service that can sleep fall asleep or wake up when turn says so.
+func (h *Host) Nod(turn func(asleep bool) bool) (changed bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, name := range sortedKeys(h.projects) {
+		p := h.projects[name]
+		for _, service := range sortedKeys(p.containers) {
+			if c := p.containers[service]; c.sleeps && turn(c.asleep) {
+				changed = h.sleep(p, c, !c.asleep) || changed
+			}
+		}
+	}
+	return changed
+}
+
+// Slept is when a service was last reported asleep.
+func (h *Host) Slept(env core.EnvID, service string) time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.slept[string(env)+"/"+service]
+}
+
 // info adds what the containers take.
 func (h *Host) info() core.HostInfo {
 	h.mu.Lock()
@@ -618,7 +708,7 @@ func (h *Host) info() core.HostInfo {
 	i := h.Info
 	for _, p := range h.projects {
 		for _, c := range p.containers {
-			if u := h.uses[p.env]; !c.stopped {
+			if u := h.uses[p.env]; !c.stopped && !c.asleep {
 				i.MemoryUsed += u.memory
 				if i.CPUs > 0 {
 					i.CPUUsed += u.cpu / float64(i.CPUs)

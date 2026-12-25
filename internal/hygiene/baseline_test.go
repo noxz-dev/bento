@@ -1,6 +1,7 @@
 package hygiene_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -206,5 +207,108 @@ func TestARequestDuringACheckIsNotForgotten(t *testing.T) {
 			t.Errorf("verified %q, want %q", got, next)
 		}
 		stop()
+	})
+}
+
+func TestHostsKeepTheImagesOfMain(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		image := func(component string) string {
+			c := f.Cat.Components[component]
+			d, _, err := f.Registry.Resolve(t.Context(), c.Image, string(f.Git.Head(c.Repository, "main")))
+			if err != nil || d == "" {
+				t.Fatalf("the image of %s: %q, %v", component, d, err)
+			}
+			return c.Image + "@" + string(d)
+		}
+		newest := func(host core.HostID, lists int) []string {
+			t.Helper()
+			kept := f.Hosts[host].Kept()
+			if len(kept) != lists {
+				t.Fatalf("%s was told %d times what to keep, want %d: %v", host, len(kept), lists, kept)
+			}
+			return kept[len(kept)-1]
+		}
+		draining, full := f.AddHost("draining", 64<<30), f.AddHost("full", 64<<30)
+		full.Info.DiskTotal, full.Info.DiskFree = 100, 14
+		if err := f.m.SetDraining(t.Context(), "draining", true); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		f.Hosts["h1"].FailFetches(1)
+		stop := f.run()
+		defer stop()
+
+		// Nothing is verified yet, so a new environment gets the newest main.
+		time.Sleep(5 * time.Minute)
+		if n := len(f.Hosts["h1"].Kept()); n != 0 {
+			t.Errorf("a host that failed was asked again at once")
+		}
+		time.Sleep(15 * time.Minute)
+		first := newest("h1", 1)
+		for _, name := range []string{"api", "worker", "web", "migrator", "bootstrap", "seed"} {
+			if !slices.Contains(first, image(name)) {
+				t.Errorf("the image of %s is not kept: %v", name, first)
+			}
+		}
+		if slices.Contains(first, image("e2e")) {
+			t.Error("the image of a job that no start runs is kept")
+		}
+
+		// The verified baseline counts from now on, whatever main does.
+		if err := f.h.VerifyBaseline(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		before := image("web")
+		f.Push("web", "main", nil)
+		f.track("web")
+		time.Sleep(5 * time.Minute)
+		if !slices.Contains(newest("h1", 1), before) {
+			t.Error("the host dropped the verified image")
+		}
+		if err := f.h.VerifyBaseline(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Minute)
+		if list := newest("h1", 2); !slices.Contains(list, image("web")) || slices.Contains(list, before) {
+			t.Errorf("after the baseline changed the host keeps %v", list)
+		}
+
+		if len(draining.Kept()) != 0 || len(full.Kept()) != 0 {
+			t.Errorf("told to keep images: the draining host %v, the full one %v", draining.Kept(), full.Kept())
+		}
+		if err := f.m.SetDraining(t.Context(), "draining", false); err != nil {
+			t.Fatal(err)
+		}
+		f.AddHost("late", 64<<30)
+		time.Sleep(2 * time.Minute)
+		newest("draining", 1)
+		newest("late", 1)
+	})
+}
+
+func TestAnImageThatIsNotBuiltYetIsKeptOnceItIs(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		const image = "reg.test/p/report"
+		f.SetComponent("report", core.Descriptor{
+			Component: "report", Kind: core.KindService, Scope: core.ScopeEnvironment, Origin: core.OriginCentral, Repository: "web", Image: image,
+		})
+		stop := f.run()
+		defer stop()
+		time.Sleep(5 * time.Minute)
+		has := func(repository string) bool {
+			kept := f.Hosts["h1"].Kept()
+			if len(kept) == 0 {
+				t.Fatal("the host was not told what to keep")
+			}
+			return slices.ContainsFunc(kept[len(kept)-1], func(ref string) bool { return core.ImageRepository(ref) == repository })
+		}
+		if has(image) || !has("reg.test/p/web") {
+			t.Errorf("before the image is built: %v", f.Hosts["h1"].Kept())
+		}
+		f.Registry.Push(image, f.Git.Head("web", "main"))
+		time.Sleep(5 * time.Minute)
+		if !has(image) {
+			t.Errorf("after the image is built: %v", f.Hosts["h1"].Kept())
+		}
 	})
 }

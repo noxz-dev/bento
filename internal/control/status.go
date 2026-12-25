@@ -201,6 +201,8 @@ func (s *Service) components(ctx context.Context, e core.Environment, rev core.R
 
 func containerState(c core.ContainerState, probed bool) string {
 	switch c.State {
+	case core.Asleep:
+		return core.Asleep
 	case "running":
 		switch {
 		case c.Health == core.Healthy, c.Health == "" && !probed:

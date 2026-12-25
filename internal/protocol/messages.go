@@ -16,7 +16,8 @@ const (
 	MethodRemove   = "remove"
 	MethodProjects = "projects"
 	MethodUpdate   = "update"
-	// MethodPrepare and MethodRemoveVolume are unknown to a runner of the version before.
+	// MethodFetch, MethodPrepare and MethodRemoveVolume are unknown to a runner of the version before.
+	MethodFetch        = "fetch"
 	MethodPrepare      = "prepare"
 	MethodRemoveVolume = "remove_volume"
 	// Control to runner, on the data connection.

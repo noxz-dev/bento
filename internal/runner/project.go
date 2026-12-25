@@ -31,6 +31,8 @@ type record struct {
 	Subnets  map[string]netip.Prefix      `json:"subnets,omitempty"` // by network
 	// Reload names the services that still have to be told about a replaced one.
 	Reload []string `json:"reload,omitempty"`
+	// Asleep has the run that was ended because nobody used it, by service. See sleep.go.
+	Asleep map[string]string `json:"asleep,omitempty"`
 	// Sensitive names the variables whose values are redacted, never the values.
 	Sensitive map[string][]string `json:"sensitive"`
 	// Pieces says where the secrets are inside a composed value, by service and variable.
@@ -263,7 +265,7 @@ func (p *projects) save(project core.Project, file composeFile, fileName string,
 	}
 	r := record{
 		Name: project.Name, Env: project.Env, Revision: project.Revision,
-		Services: map[string]core.ProjectEntry{}, Subnets: old.Subnets, Reload: old.Reload, Sensitive: map[string][]string{},
+		Services: map[string]core.ProjectEntry{}, Subnets: old.Subnets, Reload: old.Reload, Asleep: old.Asleep, Sensitive: map[string][]string{},
 	}
 	if !applied {
 		r.Revision = old.Revision
@@ -366,6 +368,44 @@ func (p *projects) setReload(name string, services []string) error {
 		return nil
 	}
 	r.Reload = slices.Compact(slices.Sorted(slices.Values(services)))
+	return p.store(r)
+}
+
+// mark is the run of a service that was ended for sleep; empty for none.
+func (p *projects) mark(name, service string) string {
+	r, _ := p.get(name)
+	return r.Asleep[service]
+}
+
+func (p *projects) markAsleep(name, service, run string) error {
+	return p.setMark(name, func(marks map[string]string) { marks[service] = run })
+}
+
+// markAwake takes a mark away, unless another one has taken its place.
+func (p *projects) markAwake(name, service, mark string) error {
+	return p.setMark(name, func(marks map[string]string) {
+		if marks[service] == mark {
+			delete(marks, service)
+		}
+	})
+}
+
+func (p *projects) setMark(name string, change func(marks map[string]string)) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r, ok := p.records[name]
+	marks := maps.Clone(r.Asleep)
+	if marks == nil {
+		marks = map[string]string{}
+	}
+	change(marks)
+	if maps.Equal(marks, r.Asleep) {
+		return nil
+	}
+	if !ok {
+		return fmt.Errorf("project %s is not stored", name)
+	}
+	r.Asleep = marks
 	return p.store(r)
 }
 
@@ -487,7 +527,7 @@ func (s *secrets) redact(project, text string) string {
 }
 
 // notSecret are variables that every container has or that bento sets itself.
-var notSecret = regexp.MustCompile(`(?i)^(PATH|HOME|HOSTNAME|TERM|LANG|LC_.*|.*_PROXY|BENTO_GATE_CONFIG|BENTO_NGINX_CONF)$`)
+var notSecret = regexp.MustCompile(`(?i)^(PATH|HOME|HOSTNAME|TERM|LANG|LC_.*|.*_PROXY|BENTO_GATE_CONFIG|BENTO_DOOR_CONFIG|BENTO_NGINX_CONF)$`)
 
 // recover rebuilds a project's values from its containers after a restart.
 // Without a record it is not known which are sensitive, so all are.

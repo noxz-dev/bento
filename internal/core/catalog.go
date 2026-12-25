@@ -1,6 +1,7 @@
 package core
 
 import (
+	"slices"
 	"strings"
 	"time"
 )
@@ -84,6 +85,7 @@ type Descriptor struct {
 	Config       map[string]string `yaml:"config,omitempty" json:"config,omitempty"` // {{ template }} values
 	Health       *Health           `yaml:"health,omitempty" json:"health,omitempty"`
 	Expose       *Expose           `yaml:"expose,omitempty" json:"expose,omitempty"`
+	Sleep        *Sleep            `yaml:"sleep,omitempty" json:"sleep,omitempty"`
 	Egress       []Egress          `yaml:"egress,omitempty" json:"egress,omitempty"`
 	Scope        Scope             `yaml:"scope,omitempty" json:"scope,omitempty"`
 	Writable     []string          `yaml:"writable,omitempty" json:"writable,omitempty"`
@@ -173,6 +175,33 @@ type Expose struct {
 	Port        int        `yaml:"port,omitempty" json:"port"` // nginx components default to 8080
 	Auth        ExposeAuth `yaml:"auth,omitempty" json:"auth"`
 	PublicPaths []string   `yaml:"public_paths,omitempty" json:"public_paths,omitempty"`
+}
+
+// Sleep lets a service stop while nobody sends it a request. The next request
+// waits until it runs again. Only the author of a service can tell whether it
+// does something nobody asked for, so nothing sleeps by default.
+type Sleep struct {
+	After Duration `yaml:"after" json:"after"`                     // without a request
+	Ports []int    `yaml:"ports,omitempty" json:"ports,omitempty"` // that others call, beside those of health and expose
+}
+
+// MinSleepAfter keeps a service from stopping between two clicks.
+const MinSleepAfter = Duration(10 * time.Second)
+
+// SleepPorts are the ports on which a request wakes the service, sorted.
+func (d Descriptor) SleepPorts() []int {
+	var ports []int
+	if d.Sleep != nil {
+		ports = append(ports, d.Sleep.Ports...)
+	}
+	if d.Health != nil {
+		ports = append(ports, d.Health.Port)
+	}
+	if d.Expose != nil {
+		ports = append(ports, d.Expose.Port)
+	}
+	slices.Sort(ports)
+	return slices.Compact(ports)
 }
 
 // Egress is "host", "host:port" or {host, port, protocol: tcp} in YAML.

@@ -78,6 +78,11 @@ func (r *runner) apply(ctx context.Context, req core.ApplyRequest) (core.ApplyRe
 		return res, err
 	}
 	recreate := slices.Clone(req.Recreate)
+	for i, s := range recreate {
+		if behind := core.Sleeper(s); file.services[behind].labels[labelComponent] == s {
+			recreate[i] = behind
+		}
+	}
 	for _, c := range before {
 		if s := c.label(labelService); slices.Contains(services, s) && c.broken(file.services[s].networks) {
 			recreate = append(recreate, s)
@@ -194,6 +199,12 @@ func (r *runner) changed(ctx context.Context, name string, env []string, file co
 // replace brings one group of services up. Containers that will go are
 // stopped and their logs read to the end before Compose may delete them.
 func (r *runner) replace(ctx context.Context, rec record, group []string, changed map[string]bool, recreate []string, have []container, env []string) (err error) {
+	// A request that wakes a service now waits until the group is up.
+	release, err := r.still(ctx, rec.Name, group)
+	if err != nil {
+		return err
+	}
+	defer release()
 	var stopped []container
 	var forced []string
 	for _, c := range have {
@@ -226,6 +237,11 @@ func (r *runner) replace(ctx context.Context, rec record, group []string, change
 	at := time.Now()
 	for _, c := range stopped {
 		r.capture.End(c.ID, at)
+	}
+	for _, s := range group { // all of them run now
+		if err := r.projects.markAwake(rec.Name, s, r.projects.mark(rec.Name, s)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -436,6 +452,12 @@ func (r *runner) reloadOne(ctx context.Context, c container, command []string) e
 // Stop stops a project's containers and keeps them, with networks and volumes.
 func (r *runner) Stop(ctx context.Context, project string) error {
 	_, err := locked(ctx, r, project, func(ctx context.Context) (struct{}, error) {
+		rec, _ := r.projects.get(project)
+		release, err := r.still(ctx, project, slices.Collect(maps.Keys(rec.Services)))
+		if err != nil {
+			return struct{}{}, err
+		}
+		defer release()
 		list, err := r.ownContainers(ctx, labelProject+"="+project)
 		if err != nil {
 			return struct{}{}, err

@@ -66,13 +66,36 @@ type Plan struct {
 	Force          []string // recreate even without a difference
 	Fingerprints   map[string]string
 	Reserve, Limit int64
+	Sleepers       map[string]int64 // see render.Output
 	Notes          []string
+
+	images map[string]string // by service of the Compose project, jobs included
 }
 
 func (p Plan) Empty() bool { return len(p.Items) == 0 }
 
 func (p Plan) Has(k Key) bool {
 	return slices.ContainsFunc(p.Items, func(i Item) bool { return i.Key == k })
+}
+
+// Images are those that the work needs, in the order in which it needs them.
+func (p Plan) Images() []string {
+	var out []string
+	for _, i := range p.Items {
+		names := i.Components()
+		switch i.Key {
+		case Prepare:
+			names = Dedicated(p.Tenants)
+		case Start: // on another host the unchanged ones are missing as well
+			names = slices.Sorted(maps.Keys(p.Fingerprints))
+		}
+		for _, name := range names {
+			if image := p.images[name]; image != "" && !strings.HasSuffix(image, string(pending)) && !slices.Contains(out, image) {
+				out = append(out, image)
+			}
+		}
+	}
+	return out
 }
 
 // Components of an item, for the job stages.

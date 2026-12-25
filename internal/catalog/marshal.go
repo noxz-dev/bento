@@ -61,6 +61,9 @@ func descriptorNode(d core.Descriptor) (*yaml.Node, error) {
 	if h := child(n, "health"); h != nil {
 		shortDuration(h, "timeout")
 	}
+	if s := child(n, "sleep"); s != nil {
+		shortDuration(s, "after")
+	}
 	shortDuration(n, "timeout")
 	if c := child(n, "compose"); c != nil {
 		shortDuration(c, "stop_grace_period")

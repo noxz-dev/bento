@@ -182,7 +182,7 @@ func commands() []command {
 
 		{"local", "<command>", "Run an environment on this machine; bento local help lists its commands", (*call).localMode},
 
-		{"host ls", "", "List hosts with their memory", (*call).hostList},
+		{"host ls", "", "List hosts and components with their memory", (*call).hostList},
 		{"host drain", "<host>", "Stop placing environments on a host", (*call).hostDrain},
 		{"host update", "[host]", "Let a runner, or with --all every one, continue as the bento of the control service", (*call).hostUpdate},
 		{"host rm", "<host>", "Forget a host", (*call).hostRemove},

@@ -2,11 +2,16 @@ package e2e_test
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"bento/internal/core"
 )
@@ -65,6 +70,88 @@ health: { http: /healthz, port: 8080, timeout: 8s }
 	}
 	fix := s.push(t, "worker", branch, map[string]string{"payment.go": ""})
 	s.get(t, s.ready(t, name, commits{"worker": fix}), "/api/orders")
+	s.destroy(t, name)
+}
+
+// serviceSleeps lets the API stop whenever nobody has called it for ten seconds.
+func (s *stack) serviceSleeps(t *testing.T) {
+	const name, branch = "quiet", "feature/quiet"
+	descriptor, err := os.ReadFile("../../examples/shop/api/.bento/api.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := s.push(t, "api", branch, map[string]string{".bento/api.yaml": strings.Replace(string(descriptor), "registry.shop.example/platform", s.lab.Loaded().Registry.URL, 1) + "sleep: { after: 10s }\n"})
+	s.create(t, name, map[core.RepoName]string{"api": branch})
+	st := s.ready(t, name, commits{"api": at})
+	project := s.lab.Loaded().Naming().Project(name, st.ID)
+	inspect := func(service, field string) string {
+		return mustDocker(t, "inspect", "--format", "{{.State."+field+"}}", project+"-"+service+"-1")
+	}
+	asleep := func() {
+		t.Helper()
+		s.eventually(t, "the API sleeps", settle, func() error {
+			now, err := s.admin.Describe(s.ctx, nobody, name)
+			if err != nil {
+				return err
+			}
+			if now.State != core.StateReady || now.Problem != nil {
+				t.Fatalf("%s is %s: %+v", name, now.State, now.Problem)
+			}
+			if c := now.Components["api"]; c.State != core.Asleep || inspect("api-sleeper", "Running") != "false" {
+				return errors.New("it is " + c.State)
+			}
+			return nil
+		})
+	}
+	orders := func() int {
+		n, err := strconv.Atoi(strings.TrimSpace(mustDocker(t, "exec", s.platform("postgres"), "psql", "-U", "bento", "-d", s.lab.Loaded().Naming().Database(st.ID, "app"), "-Atc", "SELECT count(*) FROM orders")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	asleep()
+	if table := s.cli(t, "describe", name); !strings.Contains(table, "asleep, wakes with the next request") {
+		t.Errorf("the status says\n%s", table)
+	}
+	if log := s.cli(t, "logs", name, "api"); strings.TrimSpace(log) == "" {
+		t.Error("the log of a service that sleeps is empty")
+	}
+	t.Logf("the door uses %s", mustDocker(t, "stats", "--no-stream", "--format", "{{.MemUsage}}", project+"-api-1"))
+	before, began := orders(), time.Now()
+	order := s.placeOrder(t, st)
+	t.Logf("an order that wakes the API took %s", time.Since(began).Round(time.Millisecond))
+	if n := orders(); n != before+1 {
+		t.Errorf("one order made %d", n-before)
+	}
+	if body := s.get(t, st, order); !strings.Contains(body, "teapot") {
+		t.Errorf("the order is not stored: %s", body)
+	}
+
+	// People come back at about the moment when it falls asleep.
+	runs, placed := map[string]bool{}, orders()
+	const rounds, callers = 4, 6
+	for round := range rounds {
+		var wg sync.WaitGroup
+		for i := range callers {
+			wg.Go(func() {
+				time.Sleep(9950*time.Millisecond + time.Duration(round*80+i*90)*time.Millisecond)
+				a, err := s.request(t, http.MethodPost, st.URLs["app"]+"/api/orders", st.Login.Token, `{"product":"teapot","quantity":1}`)
+				if err != nil || a.status >= 300 {
+					t.Errorf("round %d, caller %d: status %d, %v\n%s", round, i, a.status, err, a.body)
+				}
+			})
+		}
+		wg.Wait()
+		runs[inspect("api-sleeper", "StartedAt")] = true
+	}
+	if n := orders() - placed; n != rounds*callers {
+		t.Errorf("%d orders made %d", rounds*callers, n)
+	}
+	if len(runs) < 2 {
+		t.Errorf("it never slept in %d rounds", rounds)
+	}
 	s.destroy(t, name)
 }
 

@@ -54,13 +54,20 @@ type Input struct {
 	// shared servers. Its gate then reaches them through the runner, unless the
 	// config gives them an address of their own.
 	TunnelKey func() (string, error)
-	Local     *Local // nil on a server
+	// Learned is what a component counts with instead of its reserve in the config,
+	// 0 for no difference. It changes Output.Reserve only: in the project it would
+	// recreate containers. May be nil.
+	Learned func(component string) int64
+	// CanSleep: the runner of the host knows doors. Without them nothing sleeps.
+	CanSleep bool
+	Local    *Local // nil on a server
 }
 
 type Output struct {
 	Project        core.Project
 	Values         core.Values
 	Reserve, Limit int64
+	Sleepers       map[string]int64  // the part of Reserve that each service gives back while it sleeps
 	Notes          []string          // what a plan has to point out
 	ValueHash      map[string]string // service -> hash of its values
 }
@@ -82,6 +89,7 @@ func Render(in Input) (Output, error) {
 	r.p = newProject(in.Config, in.Env.ID, in.Env.Name)
 	for name, d := range r.components {
 		r.p.running[name] = d.Kind == core.KindService
+		r.p.sleeping[name] = d.Sleep != nil && in.CanSleep && in.Local == nil
 	}
 	r.p.networks = m{
 		insideNetwork:  m{"internal": true, "driver_opts": m{"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}},
@@ -115,7 +123,7 @@ func Render(in Input) (Output, error) {
 	if r.gateHash != "" {
 		out.ValueHash[core.GateService] = r.gateHash
 	}
-	out.Reserve, out.Limit = r.size()
+	out.Reserve, out.Limit, out.Sleepers = r.size()
 	return out, nil
 }
 
@@ -245,6 +253,10 @@ func (r *renderer) gate() error {
 		if d.Scope == core.ScopeShared {
 			ports[sharedPort(d.Shared)] = true
 		}
+		if r.p.sleeping[name] {
+			// Bento's own checks go past the door, so that they wake nobody.
+			g.Ingress = append(g.Ingress, gate.Target{Service: name, Port: gate.DoorPort}, gate.Target{Service: core.Sleeper(name), Port: d.Health.Port})
+		}
 		for _, port := range slices.Sorted(maps.Keys(ports)) {
 			g.Ingress = append(g.Ingress, gate.Target{Service: name, Port: port})
 		}
@@ -292,6 +304,28 @@ func (r *renderer) gate() error {
 		name: core.GateService, image: r.in.GateImage, trusted: true,
 		limit: r.cfg.Limit(core.GateService), pids: r.cfg.PIDs(core.GateService), fields: fields,
 		values: map[string]core.Value{gate.ConfigEnv: value},
+	})
+}
+
+// DoorLimit is small, because a door keeps nothing of the requests that it holds.
+// The hard limit is for some thousand callers at once.
+var DoorLimit = core.Limit{Reserve: 16 << 20, Memory: 128 << 20, CPUs: 1}
+
+// door adds what callers reach in the place of a service that sleeps. It is the
+// same program as the gate.
+func (r *renderer) door(name string, d core.Descriptor) error {
+	raw, err := json.Marshal(gate.DoorConfig{Service: name, Behind: core.Sleeper(name), Ports: d.SleepPorts(), Health: *d.Health, After: d.Sleep.After})
+	if err != nil {
+		return core.Wrap(core.ReasonInternal, err, "cannot write the config of the door of %s", name)
+	}
+	r.p.entries = append(r.p.entries, core.ProjectEntry{Service: name})
+	return r.p.add(container{
+		name: name, component: core.Door(name), image: r.in.GateImage, trusted: true, limit: DoorLimit, pids: r.cfg.PIDs(core.GateService),
+		fields: m{"command": []string{"door"}, "networks": m{insideNetwork: m{}}},
+		values: map[string]core.Value{
+			gate.DoorEnv: {V: string(raw)},
+			"GOMEMLIMIT": {V: strconv.FormatInt(DoorLimit.Memory*3/4, 10)}, // many callers at once make it collect garbage, not end
+		},
 	})
 }
 
@@ -523,6 +557,13 @@ func (r *renderer) addComponents() error {
 			if err := r.p.component(name, d, r.in.Revision.Components[name].Commit, r.in.Digests[name], m{insideNetwork: m{}}, values); err != nil {
 				return err
 			}
+			service := name
+			if r.p.sleeping[name] {
+				service = core.Sleeper(name)
+				if err := r.door(name, d); err != nil {
+					return err
+				}
+			}
 			// A link gives the name to this container alone. As an alias of the gate it
 			// would also hide the real host from the gate, which has to reach it.
 			var links []string
@@ -532,7 +573,7 @@ func (r *renderer) addComponents() error {
 				}
 			}
 			if len(links) > 0 {
-				r.p.services[name].(m)["links"] = links
+				r.p.services[service].(m)["links"] = links
 			}
 			r.publish(name, d)
 			r.describe(name, d)
@@ -550,6 +591,12 @@ func (r *renderer) describe(name string, d core.Descriptor) {
 	}
 	if len(d.Capabilities) > 0 {
 		r.note("%s: Linux capabilities %s", name, strings.Join(d.Capabilities, ", "))
+	}
+	if r.p.sleeping[name] {
+		r.note("%s: sleeps after %s without a request", name, d.Sleep.After.D())
+		if brokers := catalog.Brokers(d, r.in.Catalog); len(brokers) > 0 {
+			r.note("%s: messages from %s do not wake it", name, strings.Join(brokers, ", "))
+		}
 	}
 	if d.Expose != nil && len(d.Expose.PublicPaths) > 0 {
 		r.note("%s: public without sign-in %s", name, strings.Join(d.Expose.PublicPaths, ", "))
@@ -681,7 +728,7 @@ func httpURL(host string, port int) string {
 
 // size is the memory of everything that runs at once: services, servers and
 // the gate, plus the largest job.
-func (r *renderer) size() (reserve, limit int64) {
+func (r *renderer) size() (reserve, limit int64, sleepers map[string]int64) {
 	g := r.cfg.Limit(core.GateService)
 	if r.in.Local != nil {
 		g = core.Limit{}
@@ -690,11 +737,21 @@ func (r *renderer) size() (reserve, limit int64) {
 	var job core.Limit
 	for name, d := range r.components {
 		l := r.cfg.Limit(name)
+		if r.in.Learned != nil {
+			l.Reserve = cmp.Or(r.in.Learned(name), l.Reserve)
+		}
 		if d.Kind == core.KindJob {
 			job.Reserve, job.Memory = max(job.Reserve, l.Reserve), max(job.Memory, l.Memory)
 			continue
 		}
 		reserve, limit = reserve+l.Reserve, limit+l.Memory
+		if r.p.sleeping[name] {
+			if sleepers == nil {
+				sleepers = map[string]int64{}
+			}
+			sleepers[name] = l.Reserve
+			reserve, limit = reserve+DoorLimit.Reserve, limit+DoorLimit.Memory
+		}
 	}
 	for name, mode := range r.dependencies {
 		if mode == core.ModeDedicated {
@@ -702,5 +759,5 @@ func (r *renderer) size() (reserve, limit int64) {
 			reserve, limit = reserve+memory, limit+memory
 		}
 	}
-	return reserve + job.Reserve, limit + job.Memory
+	return reserve + job.Reserve, limit + job.Memory, sleepers
 }

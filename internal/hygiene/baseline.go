@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"bento/internal/core"
 )
@@ -344,6 +348,70 @@ func (h *Hygiene) RefreshAll(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// kept is what a host was told to keep, and when its runner had started then.
+type kept struct {
+	since  int64
+	images string
+}
+
+// KeepImages tells every host to keep the images that a new environment starts
+// from, so that it downloads only what its branches change. A host hears about
+// them once, and again when they changed or its runner started again.
+func (h *Hygiene) KeepImages(ctx context.Context) error {
+	hosts, err := h.Store.Hosts(ctx)
+	if err != nil {
+		return err
+	}
+	hosts = slices.DeleteFunc(hosts, func(host core.Host) bool {
+		_, connected := h.Pool.Runner(host.ID)
+		return !connected || host.Draining || float64(host.DiskFree) < core.MinDiskFree*float64(host.DiskTotal)
+	})
+	if len(hosts) == 0 {
+		return nil
+	}
+	images, err := h.newImages(ctx)
+	if err != nil {
+		return err
+	}
+	var g errgroup.Group
+	for _, host := range hosts {
+		now := kept{host.StartedAt.UnixNano(), strings.Join(images, " ")}
+		if told, _ := h.keeping.Load(host.ID); told == now {
+			continue
+		}
+		g.Go(func() error {
+			r, _ := h.Pool.Runner(host.ID)
+			err := r.Fetch(ctx, core.FetchRequest{Images: images, Keep: true})
+			if err != nil && !core.Unsupported(err) {
+				return fmt.Errorf("host %s: %w", host.ID, err)
+			}
+			h.keeping.Store(host.ID, now)
+			return nil
+		})
+	}
+	return g.Wait()
+}
+
+// newImages are the images of an environment that is created now. It starts from
+// the verified baseline, or from the newest main while there is none.
+func (h *Hygiene) newImages(ctx context.Context) ([]string, error) {
+	b, _, err := h.Store.VerifiedBaseline(ctx)
+	if err == nil && len(b.Commits) == 0 {
+		b, err = h.Resolver.NewestMain(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	e := core.Environment{Name: core.MainEnvName, Goal: core.GoalRunning, Layers: mainLayers(b), Revision: 1}
+	rev, err := h.Resolver.Compose(ctx, e, core.Cause{Actor: actor})
+	if err != nil {
+		return nil, err
+	}
+	rev.Number = e.Revision
+	p, err := h.Reconciler.Planner().Plan(ctx, e, rev, false)
+	return p.Images(), err
 }
 
 func sleep(ctx context.Context, d time.Duration) error {

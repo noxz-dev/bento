@@ -16,6 +16,7 @@ import (
 
 	"bento/internal/config"
 	"bento/internal/core"
+	"bento/internal/reconciler/learn"
 	"bento/internal/reconciler/plan"
 )
 
@@ -56,6 +57,9 @@ type StepResult struct {
 	Step     core.Step
 	Duration time.Duration
 	Err      error
+	// Ready is how long after its creation a revision became ready for the first
+	// time. It is 0 for every other step.
+	Ready time.Duration
 }
 
 type Deps struct {
@@ -106,6 +110,7 @@ type Manager struct {
 	stuck    map[core.EnvID]time.Time // environments whose data could not be carried, and when
 	draining core.EnvID               // the one environment that leaves a draining host now
 	shared   map[string]core.SharedHealth
+	memory   learn.Memory // written by Run and watchMemory only
 }
 
 func New(d Deps) *Manager {
@@ -125,10 +130,12 @@ func New(d Deps) *Manager {
 		queue:       map[core.EnvID]demand{},
 		stuck:       map[core.EnvID]time.Time{},
 		shared:      map[string]core.SharedHealth{},
+		memory:      learn.Memory{},
 	}
 	m.planner = &plan.Planner{
 		Config: d.Config, Central: d.Central, Resolver: d.Resolver, Render: d.Render, GateImage: d.GateImage,
-		Outputs: d.Drivers, Secrets: d.Secrets, Settings: d.Store, Remote: m.remote,
+		Outputs: d.Drivers, Secrets: d.Secrets, Settings: d.Store, Remote: m.remote, Sleeps: m.sleeps,
+		Learned: m.counted,
 	}
 	return m
 }
@@ -146,6 +153,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	m.loadMemory(ctx)
 	m.mu.Lock()
 	m.started = time.Now()
 	var early []core.HostID // connected before their records were read
@@ -193,6 +201,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.wg.Go(func() { m.watchHosts(ctx) })
 	m.wg.Go(func() { m.watchShared(ctx) })
 	m.wg.Go(func() { m.watchBalance(ctx) })
+	m.wg.Go(func() { m.watchMemory(ctx) })
 	<-ctx.Done()
 	return ctx.Err()
 }

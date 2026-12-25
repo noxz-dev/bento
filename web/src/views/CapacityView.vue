@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onUnmounted } from 'vue'
-import { api, type CapacityView, type HostView, type Summary } from '../api.ts'
+import { api, type CapacityView, type ComponentUse, type HostView, type Summary } from '../api.ts'
 import { age, ago, bytes, exact, person, sizing, time } from '../format.ts'
 import { listen } from '../live.ts'
 import { noAdmin } from '../session.ts'
@@ -48,6 +48,7 @@ const remove = (h: HostView) => openDialog(ConfirmDialog, {
 })
 const uses = (c: CapacityView) => Object.entries(c.components).sort(([a, x], [b, y]) => y.used_max_bytes - x.used_max_bytes || a.localeCompare(b))
 const widest = (c: CapacityView) => Math.max(1, ...Object.values(c.components).map((u) => Math.max(u.memory_bytes, u.used_max_bytes)))
+const counted = (u: ComponentUse) => (u.counts_learned && u.learned_bytes) || u.reserve_bytes
 const marks = { warn: 'alert', info: 'info', ok: 'check', none: undefined } as const
 </script>
 
@@ -105,21 +106,22 @@ const marks = { warn: 'alert', info: 'info', ok: 'check', none: undefined } as c
         </table>
       </AppPanel>
 
-      <AppPanel title="Memory per component" hint="Over all running containers. Limits are set in the server’s config file.">
+      <AppPanel title="Memory per component" hint="Over all running containers. Placement counts the reserve from the server’s config file, or what was learned from the last 7 days where the last column says so.">
         <EmptyState v-if="!uses(c).length" title="No containers yet">Measured use appears once an environment runs.</EmptyState>
         <table v-else class="table folds [--fold:5rem]">
           <caption class="sr-only">Memory per component</caption>
-          <thead><tr><th>Component</th><th class="end">Containers</th><th class="end">Reserve</th><th class="end">Average</th><th class="end">Highest</th><th class="end">Limit</th><th class="bar w-1/4">Highest use against reserve and limit</th><th>Size</th></tr></thead>
+          <thead><tr><th>Component</th><th class="end">Containers</th><th class="end">Reserve</th><th class="end">Learned</th><th class="end">Average</th><th class="end">Highest</th><th class="end">Limit</th><th class="bar w-1/4">Highest use against reserve and limit</th><th>Size</th></tr></thead>
           <tbody>
             <tr v-for="[name, u] in uses(c)" :key="name">
               <td class="whole font-medium">{{ name }}</td>
               <td data-label="Containers" class="end tabular-nums">{{ u.containers }}</td>
-              <td data-label="Reserve" class="end tabular-nums">{{ bytes(u.reserve_bytes) }}</td>
+              <td data-label="Reserve" class="end tabular-nums" :class="u.counts_learned && 'quiet'">{{ bytes(u.reserve_bytes) }}</td>
+              <td data-label="Learned" class="end tabular-nums" :class="{ none: !u.learned_bytes, quiet: !u.counts_learned }">{{ u.learned_bytes ? bytes(u.learned_bytes) : '' }}</td>
               <td data-label="Average" class="end tabular-nums">{{ u.containers ? bytes(u.used_avg_bytes) : '' }}</td>
               <td data-label="Highest" class="end tabular-nums">{{ u.containers ? bytes(u.used_max_bytes) : '' }}</td>
               <td data-label="Limit" class="end tabular-nums">{{ bytes(u.memory_bytes) }}</td>
               <td class="bar whole"><div class="relative mt-1 h-3" aria-hidden="true">
-                <i class="absolute top-0.5 left-0 h-2 rounded-full border border-zinc-300 dark:border-zinc-600" :style="{ width: `${(100 * u.memory_bytes) / widest(c)}%` }" /><i class="absolute top-0.5 left-0 h-2 rounded-full" :class="sizing(u).level === 'warn' ? 'bg-warn' : 'bg-zinc-400 dark:bg-zinc-500'" :style="{ width: `${(100 * u.used_max_bytes) / widest(c)}%` }" /><i class="absolute top-0 h-3 w-0.5 rounded-full bg-zinc-800 dark:bg-zinc-100" :style="{ insetInlineStart: `${(100 * u.reserve_bytes) / widest(c)}%` }" />
+                <i class="absolute top-0.5 left-0 h-2 rounded-full border border-zinc-300 dark:border-zinc-600" :style="{ width: `${(100 * u.memory_bytes) / widest(c)}%` }" /><i class="absolute top-0.5 left-0 h-2 rounded-full" :class="sizing(u).level === 'warn' ? 'bg-warn' : 'bg-zinc-400 dark:bg-zinc-500'" :style="{ width: `${(100 * u.used_max_bytes) / widest(c)}%` }" /><i class="absolute top-0 h-3 w-0.5 rounded-full bg-zinc-800 dark:bg-zinc-100" :style="{ insetInlineStart: `${(100 * counted(u)) / widest(c)}%` }" />
               </div></td>
               <td data-label="Size"><span class="inline-flex items-center gap-1.5 whitespace-nowrap" :class="sizing(u).level === 'warn' ? 'font-medium text-warn-ink' : 'quiet'"><AppIcon v-if="marks[sizing(u).level]" :name="marks[sizing(u).level]!" small />{{ sizing(u).text }}</span></td>
             </tr>

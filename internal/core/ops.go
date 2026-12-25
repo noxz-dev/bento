@@ -265,7 +265,7 @@ type PullRequestPlace struct {
 }
 
 type ComponentStatus struct {
-	State    string           `json:"state"` // pending, waiting_image, starting, healthy, unhealthy, restarting, exited, succeeded, failed, stopped
+	State    string           `json:"state"` // pending, waiting_image, starting, healthy, unhealthy, restarting, exited, asleep, succeeded, failed, stopped
 	Kind     Kind             `json:"kind"`
 	Stage    Stage            `json:"stage,omitempty"` // of a job
 	Commit   Commit           `json:"commit"`
@@ -353,6 +353,13 @@ type ComponentUse struct {
 	Containers int   `json:"containers"`
 	UsedMax    int64 `json:"used_max_bytes"`
 	UsedAvg    int64 `json:"used_avg_bytes"`
+	// Learned is the reserve that the use of the last days asks for; 0 while too
+	// little was measured.
+	Learned int64 `json:"learned_bytes,omitempty"`
+	// CountsLearned: placement counts Learned and not Reserve, which nobody chose for this component.
+	CountsLearned bool `json:"counts_learned,omitempty"`
+	// Suggested is set for a reserve from the config that is far from Learned.
+	Suggested int64 `json:"suggested_reserve_bytes,omitempty"`
 }
 
 type CapacityView struct {

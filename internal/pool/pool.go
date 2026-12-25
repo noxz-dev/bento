@@ -447,6 +447,10 @@ func (r remote) OpenStream(ctx context.Context, env core.EnvID, service string, 
 	return l.Open(ctx, protocol.MethodOpenStream, protocol.OpenStream{Env: env, Service: service, Port: port})
 }
 
+func (r remote) Fetch(ctx context.Context, req core.FetchRequest) error {
+	return r.call(ctx, protocol.MethodFetch, req, nil)
+}
+
 func (r remote) Prepare(ctx context.Context, p core.Project) error {
 	return r.call(ctx, protocol.MethodPrepare, p, nil)
 }

@@ -36,6 +36,8 @@ type Hooks struct {
 	Before func(c *Call) (skip bool)
 	// After sees a call that took effect or failed. A job is seen when it ends.
 	After func(c Call)
+	// Placed sees an environment that got more room than it had, or room on another host.
+	Placed func(was, now core.Environment)
 	// Migrations lists the migration files in the image of a component, path to
 	// hash. nil: read from the built-in Git host.
 	Migrations func(component string, at core.Commit) map[string]string
@@ -156,8 +158,8 @@ func (s *crashing) SaveJobRun(ctx context.Context, j core.JobRun) error {
 // caller carries its calls and reports, for example over the runner protocol.
 func (w *World) AddRemoteHost(id core.HostID, memory int64) *Host {
 	h := &Host{
-		w: w, Info: core.HostInfo{ID: id, MemoryTotal: memory + int64(w.Config.Capacity.SystemReserve)},
-		projects: map[string]*project{}, jobs: map[string]*job{}, remote: true, connected: true,
+		w: w, Info: core.HostInfo{ID: id, MemoryTotal: memory + int64(w.Config.Capacity.SystemReserve), Sleeps: true},
+		projects: map[string]*project{}, slept: map[string]time.Time{}, jobs: map[string]*job{}, remote: true, connected: true,
 	}
 	w.mu.Lock()
 	w.Hosts[id] = h
@@ -191,7 +193,7 @@ func (h *Host) Crash(env core.EnvID, service string, crashing bool) {
 	defer h.mu.Unlock()
 	for _, p := range h.projects {
 		if c := p.containers[service]; c != nil && p.env == env {
-			c.crashing = crashing
+			c.crashing, c.asleep = crashing, false
 			if crashing {
 				c.restarts++
 			} else {

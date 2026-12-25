@@ -2,6 +2,7 @@ package reconciler_test
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -498,6 +499,92 @@ func TestMemoryLimitsPlacement(t *testing.T) {
 		w.AddHost("big", 16*gib)
 		if e := w.Await(id, 5*time.Minute, core.StateReady); e.Host != "big" {
 			t.Errorf("host %s", e.Host)
+		}
+	})
+}
+
+// What sleeps gives its room to others, and takes it back without asking.
+func TestAServiceThatSleepsGivesItsRoom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := reconcilertest.New(t)
+		api := w.Cat.Components["api"]
+		api.Sleep = &core.Sleep{After: core.Duration(10 * time.Minute)}
+		w.SetComponent("api", api)
+		w.Config.Capacity.Overcommit = 10
+		w.Start()
+		// Each environment needs 1072 MiB, and 256 less while api sleeps.
+		const each, less = int64(1072) << 20, int64(256) << 20
+		h1 := w.AddHost("h1", 2*each-less)
+		first := ready(t, w, "first")
+		if got := w.Env(first).Reserved; got != each {
+			t.Fatalf("%d MiB are reserved", got>>20)
+		}
+		second := w.Create("second")
+		queued(t, w, second)
+
+		instances := h1.Instances(first)
+		if !h1.Sleep(first, "api", true) {
+			t.Fatal("api does not sleep")
+		}
+		w.Await(second, 5*time.Minute, core.StateReady)
+		reserved := func() int64 {
+			t.Helper()
+			hosts, err := w.Manager().Hosts(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return hosts[0].Reserved
+		}
+		if got := reserved(); got != 2*each-less {
+			t.Errorf("%d MiB are reserved while api sleeps", got>>20)
+		}
+		time.Sleep(time.Hour)
+		if e := w.Env(first); e.State != core.StateReady || !maps.Equal(h1.Instances(first), instances) {
+			t.Errorf("one that sleeps is %s, %+v", e.State, e.Problem)
+		}
+
+		h1.Sleep(first, "api", false)
+		time.Sleep(5 * time.Minute)
+		if got := reserved(); got != 2*each {
+			t.Errorf("%d MiB are reserved after api woke up", got>>20)
+		}
+		third := w.Create("third")
+		queued(t, w, third)
+
+		// The host has less than an update asks for. That is no reason to leave it.
+		w.Change(third, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
+		w.AddHost("h2", 16*gib)
+		for _, id := range []core.EnvID{first, second} {
+			before := h1.Instances(id)["api"]
+			w.Change(id, func(e *core.Environment) { e.Redeploy = map[string]int{"api": 1} })
+			time.Sleep(5 * time.Minute)
+			if e := w.Env(id); e.State != core.StateReady || e.Host != "h1" || h1.Instances(id)["api"] == before {
+				t.Errorf("after a redeploy %s is %s on %s, %+v", e.Name, e.State, e.Host, e.Problem)
+			}
+		}
+
+		// One that does not get healthy after its sleep is a problem like any other.
+		h1.Sleep(first, "api", true)
+		time.Sleep(time.Minute)
+		w.Break("api", w.Git.Head("api", "main"), true)
+		h1.Sleep(first, "api", false)
+		if e := w.Await(first, time.Minute, core.StateDegraded); e.Problem.Reason != core.ReasonServiceUnhealthy || e.Problem.Component != "api" {
+			t.Errorf("problem %+v", e.Problem)
+		}
+	})
+}
+
+// The runner of a host may be older than doors.
+func TestNothingSleepsUnderAnOldRunner(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		api := w.Cat.Components["api"]
+		api.Sleep = &core.Sleep{After: core.Duration(10 * time.Minute)}
+		w.SetComponent("api", api)
+		w.Hosts["h1"].Info.Sleeps = false
+		w.Start()
+		id := ready(t, w, "shop")
+		if e := w.Env(id); w.Hosts["h1"].Sleep(id, "api", true) || len(e.Sleepers) > 0 {
+			t.Errorf("api sleeps: %v", e.Sleepers)
 		}
 	})
 }
