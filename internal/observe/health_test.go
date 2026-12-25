@@ -161,6 +161,7 @@ func TestMetrics(t *testing.T) {
 		f.o.StepDone(reconciler.StepResult{Step: core.StepStart, Duration: 2 * time.Second})
 		f.o.StepDone(reconciler.StepResult{Step: core.StepStart, Err: core.Errorf(core.ReasonApplyFailed, "gone")})
 		f.o.StepDone(reconciler.StepResult{Step: core.StepStart, Err: errors.New("superseded")})
+		f.o.StepDone(reconciler.StepResult{Step: core.StepReport, Ready: 25 * time.Second})
 		registry := f.o.CountRegistryFailures(f.Registry)
 		f.Registry.SetDown(true)
 		_, _, _ = registry.Resolve(t.Context(), "reg.test/p/api", "x")
@@ -185,6 +186,7 @@ func TestMetrics(t *testing.T) {
 			`bento_reconcile_step_duration_seconds_count{step="`+string(core.StepStart)+`"} 3`,
 			`bento_reconcile_step_failures_total{reason="`+string(core.ReasonApplyFailed)+`",step="`+string(core.StepStart)+`"} 1`,
 			`reason="other"`,
+			`bento_revision_ready_seconds_bucket{le="20"} 0`, `bento_revision_ready_seconds_bucket{le="30"} 1`, `bento_revision_ready_seconds_count 1`,
 			`bento_host_memory_bytes{host="h1",kind="reserved"} 5.36870912e+10`, `bento_host_disk_bytes{host="h1",kind="free"}`,
 			`bento_runner_connected{host="h1"} 1`, `bento_runner_heartbeat_age_seconds{host="h1"} 90`,
 			`bento_runner_info{docker_version="29.0",host="h1",version="v1"} 1`,

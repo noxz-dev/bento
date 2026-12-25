@@ -32,6 +32,7 @@ type worker struct {
 		revision int
 		since    time.Time
 	}
+	rested    int       // the newest revision when the environment was last seen stopped
 	appliedAt time.Time // end of the last apply; older reports say nothing about it
 }
 
@@ -95,6 +96,9 @@ func (w *worker) pass(ctx context.Context) time.Duration {
 		}
 	}
 	w.placedOn(e.Host)
+	if e.State == core.StateStopped {
+		w.rested = e.Revision
+	}
 	if adrift(e) {
 		if _, known := w.m.whereabouts(e); !known {
 			return backoffMin

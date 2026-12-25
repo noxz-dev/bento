@@ -677,7 +677,9 @@ func (r *run) report(ctx context.Context, _ plan.Item) error {
 			r.m.log(r.e).Warn("delete the note about the reset", "error", err)
 		}
 	}
-	return r.transition(ctx, func(e *core.Environment) ([]core.Event, error) {
+	// One that was there while the environment was stopped did not wait for Bento.
+	first := r.rev.Number == r.e.Revision && r.rev.Number != r.e.Applied.Revision && r.rev.Number != r.w.rested
+	err := r.transition(ctx, func(e *core.Environment) ([]core.Event, error) {
 		if e.Applied.Revision != r.rev.Number && r.rev.Number == e.Revision {
 			e.LastUsed = time.Now() // a deployment counts as use
 		}
@@ -695,6 +697,10 @@ func (r *run) report(ctx context.Context, _ plan.Item) error {
 		return []core.Event{{Type: "state", Actor: actor, State: core.StateReady, Step: core.StepReport, Revision: r.rev.Number,
 			Message: fmt.Sprintf("Revision %d is ready", r.rev.Number)}}, nil
 	})
+	if err == nil && first {
+		r.ready = time.Since(r.rev.CreatedAt)
+	}
+	return err
 }
 
 // onHost calls the runner of the environment's host. A lost host is left out:

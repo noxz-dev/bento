@@ -56,6 +56,9 @@ type StepResult struct {
 	Step     core.Step
 	Duration time.Duration
 	Err      error
+	// Ready is how long after its creation a revision became ready for the first
+	// time. It is 0 for every other step.
+	Ready time.Duration
 }
 
 type Deps struct {

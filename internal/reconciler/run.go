@@ -34,6 +34,8 @@ type run struct {
 	changed chan struct{} // closed when the intent changed
 	stopJob context.CancelCauseFunc
 	jobCtx  context.Context
+
+	ready time.Duration // see StepResult
 }
 
 func newRun(w *worker, e core.Environment, l leaving) *run {
@@ -112,7 +114,7 @@ func (r *run) execute(ctx context.Context) error {
 		began := time.Now()
 		err := row.do(r, ctx, item)
 		if r.m.Observe != nil && ctx.Err() == nil {
-			r.m.Observe(StepResult{Key: item.Key, Step: item.Step, Duration: time.Since(began), Err: err})
+			r.m.Observe(StepResult{Key: item.Key, Step: item.Step, Duration: time.Since(began), Err: err, Ready: r.ready})
 		}
 		if err != nil {
 			return wrap(item, err)

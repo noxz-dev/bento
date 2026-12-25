@@ -131,6 +131,42 @@ func TestTheFetchEndsWithTheRun(t *testing.T) {
 	})
 }
 
+func TestTheWaitForARevisionIsMeasuredOnce(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		var waits []time.Duration
+		w.OnStep = func(r reconciler.StepResult) {
+			if r.Ready > 0 {
+				waits = append(waits, r.Ready.Round(time.Second))
+			}
+		}
+		w.Start()
+		began := time.Now()
+		id := ready(t, w, "shop")
+		want := []time.Duration{time.Since(began).Round(time.Second)}
+
+		restart := func(e *core.Environment) { e.Redeploy = map[string]int{"api": 1} }
+		stop := func(e *core.Environment) { e.Goal = core.GoalStopped }
+		start := func(e *core.Environment) { e.Goal = core.GoalRunning }
+		w.Change(id, restart)
+		w.Await(id, 5*time.Minute, core.StateReady)
+		w.Change(id, stop)
+		w.Await(id, 5*time.Minute, core.StateStopped)
+		w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))
+		time.Sleep(time.Hour)
+		w.Change(id, start)
+		w.Await(id, 5*time.Minute, core.StateReady)
+
+		began = time.Now()
+		w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))
+		w.Await(id, 5*time.Minute, core.StateReady)
+		want = append(want, time.Since(began).Round(time.Second))
+		time.Sleep(time.Second)
+		if !slices.Equal(waits, want) {
+			t.Errorf("measured %v, want %v", waits, want)
+		}
+	})
+}
+
 func TestUpdateRecreatesOnlyWhatChanged(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
 		w.Start()

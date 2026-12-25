@@ -17,6 +17,7 @@ import (
 // metrics that count. Everything else is read from the facts at each scrape.
 type metrics struct {
 	steps    *prometheus.HistogramVec
+	ready    prometheus.Histogram
 	failures *prometheus.CounterVec
 	registry prometheus.Counter
 }
@@ -25,13 +26,15 @@ func newMetrics() metrics {
 	return metrics{
 		steps: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "bento_reconcile_step_duration_seconds", Help: "Duration of executed reconcile steps.",
 			Buckets: []float64{.05, .25, 1, 5, 15, 30, 60, 120, 300, 600, 1800}}, []string{"step"}),
+		ready: prometheus.NewHistogram(prometheus.HistogramOpts{Name: "bento_revision_ready_seconds", Help: "Time from the creation of a revision until it is ready for the first time.",
+			Buckets: []float64{5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600, 900}}),
 		failures: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "bento_reconcile_step_failures_total", Help: "Failed reconcile steps by reason code."}, []string{"step", "reason"}),
 		registry: prometheus.NewCounter(prometheus.CounterOpts{Name: "bento_registry_failures_total", Help: "Registry checks that got no answer."}),
 	}
 }
 
 func (m metrics) register(o *Observer) {
-	o.registry.MustRegister(m.steps, m.failures, m.registry, collector{o},
+	o.registry.MustRegister(m.steps, m.ready, m.failures, m.registry, collector{o},
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 }
 
@@ -46,6 +49,9 @@ func (o *Observer) Metrics() http.Handler {
 // StepDone is for reconciler.Deps.Observe.
 func (o *Observer) StepDone(r reconciler.StepResult) {
 	o.metrics.steps.WithLabelValues(string(r.Step)).Observe(r.Duration.Seconds())
+	if r.Ready > 0 {
+		o.metrics.ready.Observe(r.Ready.Seconds())
+	}
 	if r.Err == nil {
 		return
 	}

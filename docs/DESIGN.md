@@ -1557,6 +1557,8 @@ The control process serves /metrics in the Prometheus text format. Nothing has t
 
 - Environments by state, queue length and time spent waiting.
 
+- The time from the creation of a revision until it is ready for the first time, which is the whole wait after a push. A revision that was created while its environment was stopped does not count.
+
 - Reconcile runs, their duration and their failures by step and reason code.
 
 - Memory per runner: total, reserved and in use.
