@@ -76,6 +76,9 @@ it('compares measured use with reserve and limit', () => {
   expect(use(20, 40)).toBe('Reserves more than it needs')
   expect(use(70, 90)).toBe('Fits')
   expect(use(0, 0, 0)).toBe('Not measured yet')
+  const learned = { containers: 3, reserve_bytes: 256 * 2 ** 20, memory_bytes: 512 * 2 ** 20, used_avg_bytes: 90 * 2 ** 20, used_max_bytes: 100 * 2 ** 20, learned_bytes: 112 * 2 ** 20 }
+  expect(sizing({ ...learned, counts_learned: true }).text).toBe('Counts as learned')
+  expect(sizing({ ...learned, suggested_reserve_bytes: 112 * 2 ** 20 }).text).toBe('Better reserve 112\u00a0MB')
 })
 
 it('starts a message with a capital, but keeps names as they are', () => {

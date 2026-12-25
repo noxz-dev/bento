@@ -418,7 +418,17 @@ export interface HostView {
   /** Since when it is short of memory or CPU. */
   hot_since?: Time
 }
-export interface ComponentUse extends Limit { containers: number; used_max_bytes: number; used_avg_bytes: number }
+export interface ComponentUse extends Limit {
+  containers: number
+  used_max_bytes: number
+  used_avg_bytes: number
+  /** The reserve that the use of the last days asks for. Missing while too little was measured. */
+  learned_bytes?: number
+  /** Placement counts it instead of the reserve, which nobody chose for this component. */
+  counts_learned?: boolean
+  /** For a reserve from the config that is far from what was learned. */
+  suggested_reserve_bytes?: number
+}
 export interface SharedHealth { ok: boolean; message?: string; at: Time }
 export interface CapacityView {
   hosts: HostView[]

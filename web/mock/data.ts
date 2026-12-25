@@ -281,7 +281,13 @@ export function capacity(): Omit<CapacityView, 'queue'> {
     max_environments: 14, last_snapshot: ago(3), balances: true, moves: events.filter((e) => e.type === 'move').slice(0, 20),
     components: Object.fromEntries(services.map(([c, , reserve, limit], i) => {
       const f = [0.45, 0.8, 0.35, 1.18, 0.7, 0.3, 1.02, 1.6, 0.9, 0.75, 0.4, 0.66][i] ?? 0
-      return [c, { ...catalog.limits[c]!, containers: f ? containers : 0, used_avg_bytes: Math.round(reserve * f * MB), used_max_bytes: Math.round(Math.min(limit * 0.97, reserve * f * 1.3) * MB) }]
+      const learned = f ? Math.max(32, Math.ceil(Math.min(limit, reserve * f * 1.2) / 16) * 16) : 0
+      const own = reserve !== 256 // as if 256 MB were the default
+      const far = own && learned > 0 && (reserve > learned * 1.5 || learned > reserve * 1.5)
+      return [c, {
+        ...catalog.limits[c]!, containers: f ? containers : 0, used_avg_bytes: Math.round(reserve * f * MB), used_max_bytes: Math.round(Math.min(limit * 0.97, reserve * f * 1.3) * MB),
+        ...(learned && { learned_bytes: learned * MB }), ...(learned && !own && { counts_learned: true }), ...(far && { suggested_reserve_bytes: learned * MB }),
+      }]
     })),
     shared: {
       postgres: { ok: true, at: ago(0.4) }, mongodb: { ok: true, at: ago(0.4) }, rabbitmq: { ok: true, at: ago(0.4) }, auth: { ok: true, at: ago(0.4) },
