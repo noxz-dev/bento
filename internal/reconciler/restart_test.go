@@ -562,6 +562,15 @@ func TestAServiceThatSleepsGivesItsRoom(t *testing.T) {
 				t.Errorf("after a redeploy %s is %s on %s, %+v", e.Name, e.State, e.Host, e.Problem)
 			}
 		}
+
+		// One that does not get healthy after its sleep is a problem like any other.
+		h1.Sleep(first, "api", true)
+		time.Sleep(time.Minute)
+		w.Break("api", w.Git.Head("api", "main"), true)
+		h1.Sleep(first, "api", false)
+		if e := w.Await(first, time.Minute, core.StateDegraded); e.Problem.Reason != core.ReasonServiceUnhealthy || e.Problem.Component != "api" {
+			t.Errorf("problem %+v", e.Problem)
+		}
 	})
 }
 
