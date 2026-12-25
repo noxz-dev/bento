@@ -377,10 +377,10 @@ var Sabotages = map[string]Sabotage{
 	"Stop keeps data":        {Name: "a runner that does not stop containers", before: skipOp("stop")},
 	"Convergence":            {Name: "a server on which nothing restarts the control process", noRestart: true},
 	"One copy at work": {Name: "a second host that starts the same containers with the same passwords", before: func(s *Sim, c *reconcilertest.Call) bool {
-		if c.Op == "apply" && c.Apply.Values["api"] != nil {
+		if c.Op == "apply" && c.Apply.Values[core.Sleeper("api")] != nil {
 			for _, l := range s.allLinks() {
 				if l.id != c.Host {
-					l.host.Plant(c.Name, c.Env, c.Apply.Values["api"])
+					l.host.Plant(c.Name, c.Env, c.Apply.Values[core.Sleeper("api")])
 				}
 			}
 		}
