@@ -120,42 +120,51 @@ func (k *keepers) sync(ctx context.Context, wg *sync.WaitGroup, list []container
 // ends because one of them has changed.
 func (r *runner) keep(ctx context.Context, s scene) {
 	for ctx.Err() == nil {
-		var err error
-		if s.ending {
-			err = r.endRun(s, func(context.Context) (bool, error) { return true, nil })
-		} else {
-			tell := gate.Tell{}
-			if s.up {
-				tell.Run = s.run
-			}
-			var wish gate.Wish
-			wish, err = tellDoor(ctx, s, tell)
-			switch {
-			case err != nil:
-			case wish == gate.WishNone:
-				continue
-			case wish == gate.WishWake && s.asleep:
-				err = r.startRun(s)
-			case wish == gate.WishSleep:
-				err = r.endRun(s, func(ctx context.Context) (bool, error) {
-					answer, err := tellDoor(ctx, s, gate.Tell{Run: s.run, Close: true})
-					if err != nil || answer != gate.WishClosed {
-						return false, err
-					}
-					if err := r.projects.markAsleep(s.project, s.service, s.run); err != nil {
-						// The door has closed. It lets callers in again when it is told anew.
-						_, _ = tellDoor(ctx, s, gate.Tell{})
-						return false, err
-					}
-					return true, nil
-				})
-			}
-		}
-		if err != nil && ctx.Err() == nil {
+		if err := r.converge(ctx, s); err != nil && ctx.Err() == nil {
 			slog.Warn("a service that can sleep is not as its door wants it", "project", s.project, "service", s.door, "error", err)
 		}
 		pause(ctx, keeperRetry)
 	}
+}
+
+// converge listens to the door until there is something to do, and does it once.
+func (r *runner) converge(ctx context.Context, s scene) error {
+	if s.ending {
+		return r.endRun(s, func(context.Context) (bool, error) { return true, nil })
+	}
+	tell := gate.Tell{}
+	if s.up {
+		tell.Run = s.run
+	}
+	for ctx.Err() == nil {
+		wish, err := tellDoor(ctx, s, tell)
+		switch {
+		case err != nil: // it starts, or the environment stops
+			slog.Debug("a door does not answer", "project", s.project, "service", s.door, "error", err)
+			return nil
+		case wish == gate.WishSleep:
+			return r.endRun(s, func(ctx context.Context) (bool, error) { return r.closeDoor(ctx, s) })
+		case wish == gate.WishWake && s.asleep:
+			return r.startRun(s)
+		case wish == gate.WishWake:
+			return nil // Docker starts it again, or it needs a repair
+		}
+	}
+	return nil
+}
+
+// closeDoor asks the door to give the run back, and notes that it did.
+func (r *runner) closeDoor(ctx context.Context, s scene) (closed bool, err error) {
+	answer, err := tellDoor(ctx, s, gate.Tell{Run: s.run, Close: true})
+	if err != nil || answer != gate.WishClosed {
+		return false, err
+	}
+	if err := r.projects.markAsleep(s.project, s.service, s.run); err != nil {
+		// The door has closed. It lets callers in again when it is told anew.
+		_, _ = tellDoor(ctx, s, gate.Tell{})
+		return false, err
+	}
+	return true, nil
 }
 
 func tellDoor(ctx context.Context, s scene, t gate.Tell) (gate.Wish, error) {
