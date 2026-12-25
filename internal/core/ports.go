@@ -44,11 +44,20 @@ const (
 	StatusPending   StatusState = "pending"
 	StatusSucceeded StatusState = "succeeded"
 	StatusFailed    StatusState = "failed"
+	// StatusNotApplicable takes a status back: there is nothing to say any more.
+	StatusNotApplicable StatusState = "notApplicable"
+)
+
+// Names of the statuses on a pull request.
+const (
+	StatusEnvironment = "environment"
+	StatusTests       = "tests"
 )
 
 type PRReport struct {
-	State   StatusState
-	Summary string // one line for the status
+	Name    string      // of the status; "" is StatusEnvironment
+	State   StatusState // "" leaves the status as it is and writes only the comment
+	Summary string      // one line for the status
 	URL     string
 	Comment string // full Markdown body of the one updatable comment; the adapter adds nothing
 }

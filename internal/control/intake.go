@@ -218,6 +218,14 @@ func (c intakeControl) Redeploy(ctx context.Context, id core.EnvID, components [
 	return err
 }
 
+func (c intakeControl) Retest(ctx context.Context, id core.EnvID, actor core.Identity) error {
+	if c.s.tests == nil {
+		return errNoTests
+	}
+	_, err := c.s.tests.Retest(ctx, id, actor.String())
+	return err
+}
+
 // Status is for a comment that everybody in the repository can read, so it
 // never holds a login.
 func (c intakeControl) Status(ctx context.Context, id core.EnvID) (core.Status, error) {

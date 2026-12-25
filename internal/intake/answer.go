@@ -35,8 +35,14 @@ func (p *pass) answer() {
 	for _, pl := range p.pulls {
 		p.fail(p.replies(pl, status))
 	}
+	clear(statuses) // a command may have changed something
 	for _, pl := range p.pulls {
 		if pl.moved == "" { // its last report is in the record
+			// First the tests: the comment tells whether they had a status, should the
+			// store be lost, and the other report rewrites it.
+			if r, ok := p.testsReport(pl, status(pl.group)); ok {
+				p.fail(p.postTests(pl, r))
+			}
 			if r, ok := p.report(pl, status(pl.group)); ok {
 				p.fail(p.post(pl, r))
 			}
@@ -122,6 +128,22 @@ func (p *pass) carryOut(pl *pull, req open, status func(*group) *core.Status) (s
 			return "The redeploy was refused. " + explain(err), nil
 		}
 		return "Redeploying " + strings.Join(codes(components), ", ") + " in " + code(g.name) + ".", nil
+	case VerbTest:
+		if g == nil || g.env == nil {
+			return "This pull request is in no environment, so there is nothing to test. `/bento up` creates one.", nil
+		}
+		actor, _ := p.identity(req.By)
+		err := g.err // the environment lacks the newest commit then
+		if err == nil {
+			err = p.Control.Retest(p.ctx, g.env.ID, actor)
+		}
+		switch {
+		case err != nil && transient(err):
+			return "", fmt.Errorf("test %s for %s: %w", g.name, pl.PRKey, err)
+		case err != nil:
+			return "The tests do not run. " + explain(err), nil
+		}
+		return "The tests of " + code(g.name) + " run again.", nil
 	}
 	// The others answer with the environment.
 	var b strings.Builder
@@ -209,6 +231,7 @@ func (p *pass) report(pl *pull, st *core.Status) (r core.PRReport, ok bool) {
 			return r, false
 		}
 		b.WriteString(results)
+		b.WriteString(testsText(st.Tests, r.URL))
 		if g.err != nil && !transient(g.err) && core.ReasonOf(g.err) != st.Reason {
 			r.State, r.Summary = core.StatusFailed, g.name+": "+message(g.err)
 			fmt.Fprintf(&b, "\n\n**The last change was not applied.** %s", explain(g.err))
@@ -239,7 +262,11 @@ func (p *pass) postFinal() error {
 		return err
 	}
 	for _, r := range records {
-		if r.Final == nil || !p.read[r.Repo] {
+		if !p.read[r.Repo] {
+			continue
+		}
+		p.fail(p.endTests(r))
+		if r.Final == nil {
 			continue
 		}
 		if err := p.Provider.Report(p.ctx, r.PRKey, *r.Final); err != nil {
@@ -259,7 +286,8 @@ func reported(pl *pull) bool {
 	return pl.rec.LastReport != "" || slices.ContainsFunc(pl.comments, func(c core.PRComment) bool { return lastLine(c.Text) == reportSignature })
 }
 
-// results is a line about the newest run of every on-demand job.
+// results is a line about the newest run of every on-demand job that somebody
+// started. Those of the tests are in the verdict.
 func (p *pass) results(id core.EnvID) (string, error) {
 	runs, err := p.Store.JobRuns(p.ctx, id, 0)
 	if err != nil {
@@ -267,7 +295,7 @@ func (p *pass) results(id core.EnvID) (string, error) {
 	}
 	newest := map[string]core.JobRun{}
 	for _, j := range runs { // newest first
-		if _, seen := newest[j.Component]; !seen && j.Stage == core.StageOnDemand {
+		if _, seen := newest[j.Component]; !seen && j.Stage == core.StageOnDemand && !j.Automatic {
 			newest[j.Component] = j
 		}
 	}
@@ -301,19 +329,30 @@ func overall(st *core.Status) core.StatusState {
 	return core.StatusPending
 }
 
-// post writes a report only when it differs from the last one. The commit is
-// part of the comparison, because a push may reset the status on the host.
+// post writes a report only when it differs from the last one, and its status
+// only when that differs.
 func (p *pass) post(pl *pull, r core.PRReport) error {
-	sum := sha256.Sum256([]byte(strings.Join([]string{string(pl.Head), string(r.State), r.Summary, r.URL, r.Comment}, "\x00")))
-	hash := hex.EncodeToString(sum[:8])
+	hash := reportHash(pl, r)
 	if hash == pl.rec.LastReport {
 		return nil
+	}
+	status := r
+	status.Comment = ""
+	statusHash := reportHash(pl, status)
+	if statusHash == pl.rec.LastStatus {
+		r.State = ""
 	}
 	if err := p.Provider.Report(p.ctx, pl.PRKey, r); err != nil {
 		return err
 	}
-	pl.change(func(rec *core.PRRecord) { rec.LastReport = hash })
+	pl.change(func(rec *core.PRRecord) { rec.LastReport, rec.LastStatus = hash, statusHash })
 	return p.saveRecord(p.ctx, pl)
+}
+
+// reportHash contains the commit, because a push may reset the status on the host.
+func reportHash(pl *pull, r core.PRReport) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{string(pl.Head), string(r.State), r.Summary, r.URL, r.Comment}, "\x00")))
+	return hex.EncodeToString(sum[:8])
 }
 
 // suggestSlack covers a pull request that was opened together with the one that

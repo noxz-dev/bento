@@ -184,6 +184,9 @@ type PRRecord struct {
 	StoreJoin     EnvID    `json:"store_join,omitempty"`    // joined by click or CLI
 	Suggested     bool     `json:"suggested,omitempty"`     // the one suggestion was posted
 	LastReport    string   `json:"last_report,omitempty"`   // hash of the last report posted
+	LastStatus    string   `json:"last_status,omitempty"`   // hash of the status in it, without the comment
+	LastTests     string   `json:"last_tests,omitempty"`    // hash of the last status of the tests; "" when there was none
+	TestsPending  bool     `json:"tests_pending,omitempty"` // that status says that a verdict will follow
 	LastCommentAt string   `json:"last_comment,omitempty"`  // stamp of the newest comment already read
 	// ClosedAt is when intake first missed it among the open ones; zero while it is open.
 	ClosedAt time.Time `json:"closed_at,omitzero"`

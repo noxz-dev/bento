@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"bento/internal/core"
-	"bento/internal/provider/fakehost"
 	"bento/internal/reconciler/plan"
 	"bento/internal/reconciler/reconcilertest"
 )
@@ -763,7 +762,7 @@ func (s *Sim) reports(envs []core.Environment, report reporter) {
 			if state == "" {
 				state = "pending"
 			}
-			switch last := lastStatus(pr); {
+			switch last := pr.Status(core.StatusEnvironment); {
 			case last.Description == want && last.State == state:
 			case strings.HasPrefix(last.Description, e.Name+": ") && last.State == "failed": // a change that was refused
 			default:
@@ -802,20 +801,13 @@ func (s *Sim) silent(envs []core.Environment, report reporter) {
 		if err != nil {
 			s.t.Fatal(err)
 		}
-		if last := lastStatus(pr); stateOfOne.MatchString(last.Description) {
+		if last := pr.Status(core.StatusEnvironment); stateOfOne.MatchString(last.Description) {
 			report("Report agrees", "the status of %s says %q (%s), and it is in no environment", p.PRKey, last.Description, last.State)
 		}
 	}
 }
 
 var stateOfOne = regexp.MustCompile(`^\S+ is \S+$`)
-
-func lastStatus(pr fakehost.PullRequest) fakehost.Status {
-	if len(pr.Statuses) == 0 {
-		return fakehost.Status{}
-	}
-	return pr.Statuses[len(pr.Statuses)-1]
-}
 
 func (s *Sim) nothingLeft(envs []core.Environment, report reporter) {
 	for _, e := range envs {

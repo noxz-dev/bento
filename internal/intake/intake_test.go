@@ -48,6 +48,8 @@ type control struct {
 	syncs     []string
 	redeploys []string
 	followed  []string
+	tests     map[string]*core.Verdict // by environment name
+	retests   []string
 	die       func() // ends the process in the middle of a redeploy
 }
 
@@ -153,13 +155,21 @@ func (c *control) Redeploy(ctx context.Context, id core.EnvID, components []stri
 	return nil
 }
 
+func (c *control) Retest(_ context.Context, id core.EnvID, actor core.Identity) error {
+	if c.broken != nil {
+		return c.broken
+	}
+	c.retests = append(c.retests, fmt.Sprintf("%s by %s", id, actor.ID))
+	return nil
+}
+
 func (c *control) Status(ctx context.Context, id core.EnvID) (core.Status, error) {
 	e, err := c.st.Environment(ctx, id)
 	if err != nil {
 		return core.Status{}, err
 	}
 	st := core.Status{Summary: core.Summary{ID: e.ID, Name: e.Name, State: e.State, URLs: map[string]string{"app": "https://app-" + e.Name + ".dev.test"}, Problem: e.Problem},
-		Login: &core.Login{Password: "never-in-a-comment"}}
+		Login: &core.Login{Password: "never-in-a-comment"}, Tests: c.tests[e.Name]}
 	for _, key := range slices.Sorted(maps.Keys(e.Layers.Members)) {
 		st.Members = append(st.Members, e.Layers.Members[key])
 	}
@@ -377,13 +387,10 @@ func (w *world) says(where, text string, parts ...string) {
 	}
 }
 
+// state is that of the environment.
 func (w *world) state(n int) string {
 	w.t.Helper()
-	s := w.pr(n).Statuses
-	if len(s) == 0 {
-		return ""
-	}
-	return s[len(s)-1].State
+	return w.pr(n).Status(core.StatusEnvironment).State
 }
 
 func TestParseTag(t *testing.T) {
@@ -423,6 +430,8 @@ func TestParseCommand(t *testing.T) {
 		"/bento leave":                 "leave ",
 		"/bento redeploy\n":            "redeploy ",
 		"/bento status":                "status ",
+		"/bento test":                  "test ",
+		"/bento test now":              "",
 		"/bento":                       "",
 		"/bento up now":                "",
 		"/bento leave checkout-v2":     "",

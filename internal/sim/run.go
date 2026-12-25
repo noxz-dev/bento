@@ -487,7 +487,7 @@ func (s *Sim) detail(b *strings.Builder) {
 			continue
 		}
 		for _, st := range pr.Statuses {
-			fmt.Fprintf(b, "  a status of %s: %s %q\n", p.PRKey, st.State, st.Description)
+			fmt.Fprintf(b, "  a status of %s: %s %s %q\n", p.PRKey, st.Name, st.State, st.Description)
 		}
 	}
 }

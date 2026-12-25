@@ -275,18 +275,19 @@ func (l *Lab) showStatus(out io.Writer) error {
 		problem, _, _ := strings.Cut(b.Problem, "\n")
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%.0f\t%s\t%s\n", b.Repo, b.Branch, b.Commit.Short(), b.State, b.Seconds, b.Hint, problem)
 	}
-	fmt.Fprintln(w, "\nPULL REQUEST\tREPOSITORY\tBRANCH\tSTATE\tTITLE\tSTATUS")
+	fmt.Fprintln(w, "\nPULL REQUEST\tREPOSITORY\tBRANCH\tSTATE\tTITLE\tENVIRONMENT\tTESTS")
 	for n := 1; ; n++ {
 		p, err := l.PR(n)
 		if err != nil {
 			break
 		}
-		status := ""
-		if len(p.Statuses) > 0 {
-			s := p.Statuses[len(p.Statuses)-1]
-			status = s.State + ": " + s.Description
+		says := func(name string) string {
+			if s := p.Status(name); s.State != "" {
+				return s.State + ": " + s.Description
+			}
+			return ""
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\n", n, p.Repo, p.Source, p.State, p.Title, status)
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n", n, p.Repo, p.Source, p.State, p.Title, says(core.StatusEnvironment), says(core.StatusTests))
 	}
 	return w.Flush()
 }

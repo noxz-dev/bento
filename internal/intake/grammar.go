@@ -41,6 +41,7 @@ const (
 	VerbJoin     Verb = "join"
 	VerbLeave    Verb = "leave"
 	VerbRedeploy Verb = "redeploy"
+	VerbTest     Verb = "test"
 	VerbStatus   Verb = "status"
 )
 
@@ -53,7 +54,7 @@ type Command struct {
 	Name string `json:"name,omitempty"` // join only; may be empty
 }
 
-var commandRE = regexp.MustCompile(`^/bento[ \t]+(?:(up|leave|redeploy|status)|(join)(?:[ \t]+(\S+))?)[ \t]*$`)
+var commandRE = regexp.MustCompile(`^/bento[ \t]+(?:(up|leave|redeploy|test|status)|(join)(?:[ \t]+(\S+))?)[ \t]*$`)
 
 // ParseCommand reads the first line of a comment. Anything that is not exactly
 // a command is ordinary text.

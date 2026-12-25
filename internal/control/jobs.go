@@ -38,6 +38,8 @@ func (s *Service) RunJob(ctx context.Context, actor core.Identity, env string, r
 	return s.Manager.RunJob(ctx, e.ID, req, actor.String())
 }
 
+var errNoTests = invalid("nothing is tested by itself here; run a job instead")
+
 func (s *Service) Retest(ctx context.Context, actor core.Identity, env string) (core.Verdict, error) {
 	if err := s.changing(actor, false); err != nil {
 		return core.Verdict{}, err
@@ -50,7 +52,7 @@ func (s *Service) Retest(ctx context.Context, actor core.Identity, env string) (
 		return core.Verdict{}, err
 	}
 	if s.tests == nil {
-		return core.Verdict{}, invalid("nothing is tested by itself here; run a job instead")
+		return core.Verdict{}, errNoTests
 	}
 	return s.tests.Retest(ctx, e.ID, actor.String())
 }
