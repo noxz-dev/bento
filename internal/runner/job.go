@@ -40,6 +40,8 @@ type jobs struct {
 }
 
 type job struct {
+	ctx    context.Context // ends when the run is cancelled
+	cancel context.CancelFunc
 	done   chan struct{}
 	result core.JobResult
 	err    error
@@ -105,24 +107,71 @@ func (r *runner) RunJob(ctx context.Context, req core.JobRequest) (core.JobResul
 		releaseJob()
 		return core.JobResult{}, err
 	}
-	j, fresh := r.jobs.start(key)
+	j, fresh := r.jobs.start(r.ctx, key)
 	if !fresh { // housekeeping has just taken it over
 		releaseProject()
 		releaseJob()
 		return j.wait(ctx)
 	}
+	if res, ok := r.jobs.finished(key); ok { // CancelJob did not see the run yet
+		r.jobs.finish(key, j, res, nil)
+		releaseProject()
+		releaseJob()
+		return res, nil
+	}
 	// From here on the run belongs to the runner, not to this call.
 	r.wg.Go(func() {
 		defer releaseJob()
-		id, err := r.launch(r.ctx, req)
+		id, err := r.launch(j.ctx, req)
 		releaseProject()
 		var res core.JobResult
 		if err == nil {
-			res, err = r.supervise(r.ctx, req.RunID, id)
+			res, err = r.supervise(r.ctx, j, req.RunID, id)
+		} else if j.ctx.Err() != nil && r.ctx.Err() == nil {
+			res, err = core.JobResult{Cancelled: true}, nil
 		}
 		r.jobs.finish(key, j, res, err)
 	})
 	return j.wait(ctx)
+}
+
+// CancelJob ends a run whose result nobody needs any more, and returns when
+// nothing of it is left. A run that never got here cannot start afterwards.
+func (r *runner) CancelJob(ctx context.Context, project, run string) error {
+	if !runIDRE.MatchString(run) {
+		return core.Errorf(core.ReasonInvalidRequest, "run id %q is not usable as a file name", run)
+	}
+	if err := r.checkProject(project); err != nil {
+		return err
+	}
+	key := runKey(project, run)
+	if _, ok := r.jobs.finished(key); !ok {
+		if err := r.jobs.store(key, core.JobResult{Cancelled: true}); err != nil {
+			return core.Wrap(core.ReasonApplyFailed, err, "remember that run %s is cancelled", run)
+		}
+	}
+	j := r.jobs.get(key)
+	if j == nil { // nobody watches it, but its container may run
+		list, err := r.ownContainers(ctx, labelRun+"="+run, labelProject+"="+project)
+		if err != nil {
+			return core.Wrap(core.ReasonApplyFailed, err, "look for run %s", run)
+		}
+		for _, c := range list {
+			if c.job() && !c.State.StartedAt.IsZero() {
+				j = r.resume(c)
+			}
+		}
+	}
+	if j == nil {
+		return nil
+	}
+	j.cancel()
+	if _, err := j.wait(ctx); ctx.Err() != nil {
+		return ctx.Err()
+	} else if err != nil {
+		slog.Warn("a cancelled run ended without a result", "run", run, "error", err)
+	}
+	return nil
 }
 
 // jobTurn waits until no other run of the job is left, and holds the job until
@@ -182,13 +231,14 @@ func (r *runner) earlierRuns(ctx context.Context, req core.JobRequest) (started 
 func jobLock(project, component string) string { return "job/" + project + "/" + component }
 
 // start registers a run. fresh is false when someone watches it already.
-func (j *jobs) start(key string) (running *job, fresh bool) {
+func (j *jobs) start(ctx context.Context, key string) (running *job, fresh bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if running := j.active[key]; running != nil {
 		return running, false
 	}
 	running = &job{done: make(chan struct{})}
+	running.ctx, running.cancel = context.WithCancel(ctx)
 	j.active[key] = running
 	return running, true
 }
@@ -207,6 +257,7 @@ func (j *jobs) finish(key string, running *job, res core.JobResult, err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	running.result, running.err = res, err
+	running.cancel()
 	close(running.done)
 	delete(j.active, key)
 }
@@ -224,6 +275,8 @@ func (j *job) wait(ctx context.Context) (core.JobResult, error) {
 // started, and returns its ID. An error means that no container runs, so a new
 // run is safe.
 func (r *runner) launch(ctx context.Context, req core.JobRequest) (id string, err error) {
+	limit, cancelLimit := context.WithTimeout(r.ctx, workLimit)
+	defer cancelLimit()
 	ctx, cancel := context.WithTimeout(ctx, workLimit)
 	defer cancel()
 	name := req.Project.Name
@@ -253,7 +306,12 @@ func (r *runner) launch(ctx context.Context, req core.JobRequest) (id string, er
 	if err := r.freshReport(ctx, name, req.Component, file); err != nil {
 		return "", err
 	}
-	out, err := r.composeRun(ctx, name, fileName, environ(req.Values),
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	// Docker may still start a container after its client was killed, so a cancelled
+	// run waits here and is stopped once it is known.
+	out, err := r.composeRun(limit, name, fileName, environ(req.Values),
 		"run", "--detach", "--no-deps", "--no-TTY",
 		"--name", name+"-"+req.Component+"-"+req.RunID,
 		"--label", labelRun+"="+req.RunID, "--label", labelHelper+"=",
@@ -362,7 +420,7 @@ func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
 // result, and only then removes the container: a crash in between repeats the
 // reading, not the job. It gives up only when the container is gone or the
 // runner stops.
-func (r *runner) supervise(ctx context.Context, run, id string) (core.JobResult, error) {
+func (r *runner) supervise(ctx context.Context, j *job, run, id string) (core.JobResult, error) {
 	var res core.JobResult
 	var c container
 	var deadline time.Time
@@ -386,10 +444,16 @@ func (r *runner) supervise(ctx context.Context, run, id string) (core.JobResult,
 			if !c.active() {
 				break
 			}
-			if left := time.Until(deadline); left > 0 {
-				waitCtx, cancel := context.WithTimeout(ctx, left)
+			if j.ctx.Err() != nil {
+				res.Cancelled = true
+				_, err = output(ctx, r.docker, "stop", "-t", "0", id) // nobody reads its last words
+			} else if left := time.Until(deadline); left > 0 {
+				waitCtx, cancel := context.WithTimeout(j.ctx, left)
 				_, err = output(waitCtx, r.docker, "wait", id)
 				cancel()
+				if j.ctx.Err() != nil {
+					continue
+				}
 			} else {
 				res.TimedOut = true
 				_, err = output(ctx, r.docker, "stop", "-t", "10", id)
@@ -526,14 +590,17 @@ func (r *runner) resumeJobs(list []container) {
 // resume watches a job container, unless someone does already.
 func (r *runner) resume(c container) *job {
 	run := c.label(labelRun)
-	j, fresh := r.jobs.start(c.runKey())
+	j, fresh := r.jobs.start(r.ctx, c.runKey())
 	if fresh {
+		if res, ok := r.jobs.finished(c.runKey()); ok && res.Cancelled {
+			j.cancel() // the runner ended while it cancelled the run
+		}
 		r.wg.Go(func() {
 			release, err := r.locks.acquire(r.ctx, jobLock(c.label(labelProject), c.label(labelService)))
 			var res core.JobResult
 			if err == nil {
 				defer release()
-				res, err = r.supervise(r.ctx, run, c.ID)
+				res, err = r.supervise(r.ctx, j, run, c.ID)
 			}
 			r.jobs.finish(c.runKey(), j, res, err)
 		})

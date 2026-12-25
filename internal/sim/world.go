@@ -646,6 +646,11 @@ func (r runner) RunJob(ctx context.Context, req core.JobRequest) (core.JobResult
 	return deliver(r, ctx, "job", func() (core.JobResult, error) { return r.l.host.RunJob(ctx, req) })
 }
 
+func (r runner) CancelJob(ctx context.Context, project, run string) error {
+	_, err := deliver(r, ctx, "cancel job", func() (struct{}, error) { return struct{}{}, r.l.host.CancelJob(ctx, project, run) })
+	return err
+}
+
 func (r runner) Stop(ctx context.Context, project string) error {
 	_, err := deliver(r, ctx, "stop", func() (struct{}, error) { return struct{}{}, r.l.host.Stop(ctx, project) })
 	return err

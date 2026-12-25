@@ -417,6 +417,10 @@ func (r remote) RunJob(ctx context.Context, req core.JobRequest) (out core.JobRe
 	return out, err
 }
 
+func (r remote) CancelJob(ctx context.Context, project, run string) error {
+	return r.call(ctx, protocol.MethodCancelJob, protocol.Run{Project: project, Run: run}, nil)
+}
+
 func (r remote) Stop(ctx context.Context, project string) error {
 	return r.call(ctx, protocol.MethodStop, protocol.ProjectName{Project: project}, nil)
 }

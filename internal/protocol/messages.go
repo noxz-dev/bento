@@ -16,7 +16,8 @@ const (
 	MethodRemove   = "remove"
 	MethodProjects = "projects"
 	MethodUpdate   = "update"
-	// MethodFetch, MethodPrepare and MethodRemoveVolume are unknown to a runner of the version before.
+	// These are unknown to a runner of the version before.
+	MethodCancelJob    = "cancel_job"
 	MethodFetch        = "fetch"
 	MethodPrepare      = "prepare"
 	MethodRemoveVolume = "remove_volume"
@@ -52,6 +53,12 @@ type Update struct {
 
 type ProjectName struct {
 	Project string `json:"project"`
+}
+
+// Run names a run of a job.
+type Run struct {
+	Project string `json:"project"`
+	Run     string `json:"run"`
 }
 
 // Volume names a volume as the Compose file of its project does.

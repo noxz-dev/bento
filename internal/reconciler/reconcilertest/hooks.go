@@ -36,6 +36,9 @@ type Hooks struct {
 	Before func(c *Call) (skip bool)
 	// After sees a call that took effect or failed. A job is seen when it ends.
 	After func(c Call)
+	// Tests is what a run of a job with verify reports, and its exit code. nil: its
+	// report is none.
+	Tests func(c Call) (report string, exit int)
 	// Placed sees an environment that got more room than it had, or room on another host.
 	Placed func(was, now core.Environment)
 	// Migrations lists the migration files in the image of a component, path to

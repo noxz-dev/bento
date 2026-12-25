@@ -51,6 +51,91 @@ func jobContainers(t *testing.T, p *project) []string {
 	return strings.Fields(mustDocker(t, "ps", "-aq", "--no-trunc", "--filter", "label=bento.run", "--filter", "label=com.docker.compose.project="+p.Name))
 }
 
+func TestACancelledRun(t *testing.T) {
+	d := &flaky{}
+	h := newHost(t, func(o *runner.Options) { o.Docker = d })
+	p := h.project("cancel", "cccccc")
+	p.job(h.prefix, "e2e", "echo begun; sleep 600")
+	type answer struct {
+		res core.JobResult
+		err error
+	}
+	run := func(id string) chan answer {
+		out, r := make(chan answer, 1), h.runner()
+		go func() {
+			res, err := r.RunJob(t.Context(), jobRequest(p, id, "e2e", time.Minute))
+			out <- answer{res, err}
+		}()
+		return out
+	}
+	cancelled := func(id string) {
+		t.Helper()
+		start := time.Now()
+		if err := h.runner().CancelJob(t.Context(), p.Name, id); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took > 8*time.Second {
+			t.Errorf("%s took %s to end", id, took)
+		}
+		if left := jobContainers(t, p); len(left) != 0 {
+			t.Errorf("%s: containers left: %v", id, left)
+		}
+		if a := <-run(id); a.err != nil || !a.res.Cancelled {
+			t.Errorf("%s asked again: %+v %v", id, a.res, a.err)
+		}
+	}
+	started := func(id string) {
+		t.Helper()
+		h.archive.eventually(t, id+" to start", func() bool { return len(jobContainers(t, p)) == 1 })
+	}
+
+	first := run("run-1")
+	started("run-1")
+	cancelled("run-1")
+	if a := <-first; a.err != nil || !a.res.Cancelled {
+		t.Errorf("who waited got %+v %v", a.res, a.err)
+	}
+
+	cancelled("never-came")
+
+	// It ends before Docker is asked to start anything.
+	entered, release := make(chan struct{}), make(chan struct{})
+	d.set(func(line string, err error) error {
+		if strings.HasPrefix(line, "volume create") {
+			close(entered)
+			<-release
+		}
+		return err
+	})
+	early := run("run-2")
+	<-entered
+	time.AfterFunc(500*time.Millisecond, func() { close(release) })
+	cancelled("run-2")
+	d.set(nil)
+	if a := <-early; a.err != nil || !a.res.Cancelled || a.res.Instance != "" {
+		t.Errorf("a run that had not started: %+v %v", a.res, a.err)
+	}
+
+	// The process that started it is gone.
+	lost := run("run-3")
+	started("run-3")
+	h.stop()
+	<-lost
+	h.start()
+	cancelled("run-3")
+
+	p.job(h.prefix, "e2e", "exit 4")
+	if a := <-run("run-4"); a.err != nil || a.res.Cancelled || a.res.ExitCode != 4 {
+		t.Errorf("the run after them: %+v %v", a.res, a.err)
+	}
+	if err := h.runner().CancelJob(t.Context(), p.Name, "run-4"); err != nil {
+		t.Error(err)
+	}
+	if a := <-run("run-4"); a.res.ExitCode != 4 || a.res.Cancelled {
+		t.Errorf("cancelling a run that is over changed its result: %+v", a.res)
+	}
+}
+
 // Once the container runs, no failure of the runner may end the watch over it:
 // the next run would start a second migrator beside the first.
 func TestAStartedJobIsAlwaysWatched(t *testing.T) {
