@@ -283,6 +283,7 @@ func raw(t *testing.T, addr, request string) string {
 }
 
 func TestARequestToASleepingServiceIsHeldAndAnsweredUnchanged(t *testing.T) {
+	t.Parallel()
 	var got struct {
 		uri, host, body string
 		header, trailer http.Header
@@ -376,6 +377,7 @@ type writerFunc func([]byte) (int, error)
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 func TestManyRequestsAtOnceWakeTheServiceOnce(t *testing.T) {
+	t.Parallel()
 	var orders sync.Map
 	s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -403,6 +405,7 @@ func TestManyRequestsAtOnceWakeTheServiceOnce(t *testing.T) {
 }
 
 func TestAKeptConnectionSurvivesTheSleep(t *testing.T) {
+	t.Parallel()
 	s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) { io.Copy(w, r.Body) })
 	dials := 0
 	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -424,6 +427,7 @@ func TestAKeptConnectionSurvivesTheSleep(t *testing.T) {
 // The runner ends at every point of falling asleep and of waking up, a request
 // arrives, and another runner takes over.
 func TestARunnerThatEndsAtAnyPointLosesNoRequest(t *testing.T) {
+	t.Parallel()
 	for _, point := range []string{"looking", "starting", "closed", "stopping"} {
 		t.Run(point, func(t *testing.T) {
 			var orders atomic.Int32
@@ -472,6 +476,7 @@ func TestARunnerThatEndsAtAnyPointLosesNoRequest(t *testing.T) {
 
 // A new door does not know whether the run that it sees is about to end.
 func TestADoorThatStartsAgainWaitsForTheRunner(t *testing.T) {
+	t.Parallel()
 	for _, point := range []string{"", "closed", "stopping"} {
 		var orders atomic.Int32
 		s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) { orders.Add(1); io.Copy(w, r.Body) })
@@ -498,6 +503,7 @@ func TestADoorThatStartsAgainWaitsForTheRunner(t *testing.T) {
 }
 
 func TestRequestsWhileItFallsAsleepAllArrive(t *testing.T) {
+	t.Parallel()
 	var got sync.Map
 	s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -537,6 +543,7 @@ func TestRequestsWhileItFallsAsleepAllArrive(t *testing.T) {
 }
 
 func TestASlowAnswerKeepsTheServiceAwake(t *testing.T) {
+	t.Parallel()
 	s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) {
 		for n := range 4 {
 			fmt.Fprintf(w, "part %d\n", n)
@@ -565,6 +572,7 @@ func TestASlowAnswerKeepsTheServiceAwake(t *testing.T) {
 }
 
 func TestAnAnswerMayBeginBeforeTheRequestEnds(t *testing.T) {
+	t.Parallel()
 	s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) {
 		http.NewResponseController(w).EnableFullDuplex()
 		in := bufio.NewReader(r.Body)
@@ -596,6 +604,7 @@ func TestAnAnswerMayBeginBeforeTheRequestEnds(t *testing.T) {
 }
 
 func TestAnUpgradedConnectionKeepsTheServiceAwake(t *testing.T) {
+	t.Parallel()
 	s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) {
 		c, buf, err := http.NewResponseController(w).Hijack()
 		if err != nil {
@@ -633,6 +642,7 @@ func TestAnUpgradedConnectionKeepsTheServiceAwake(t *testing.T) {
 }
 
 func TestGRPCWorksThroughTheDoor(t *testing.T) {
+	t.Parallel()
 	s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 2 || r.Header.Get("Te") != "trailers" {
 			t.Errorf("the service got %s with TE %q", r.Proto, r.Header.Get("Te"))
@@ -671,6 +681,7 @@ func TestGRPCWorksThroughTheDoor(t *testing.T) {
 }
 
 func TestAServiceThatDoesNotGetHealthyIsReported(t *testing.T) {
+	t.Parallel()
 	s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "well") })
 	s.rest()
 	s.sick.Store(true)
@@ -687,6 +698,7 @@ func TestAServiceThatDoesNotGetHealthyIsReported(t *testing.T) {
 }
 
 func TestARequestIsNeverSentTwice(t *testing.T) {
+	t.Parallel()
 	var got atomic.Int32
 	s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) {
 		if got.Add(1); r.URL.Path == "/cut" {
@@ -705,6 +717,7 @@ func TestARequestIsNeverSentTwice(t *testing.T) {
 }
 
 func TestTheControlPortEndsNoRunThatIsInUse(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) { <-release })
 	answer := make(chan error, 1)
