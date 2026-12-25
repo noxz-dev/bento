@@ -27,7 +27,7 @@
 | `protocol` | runner wire protocol, both ends |
 | `pool` | control side: `Pool` implements `core.RunnerPool`, HTTP upgrade handlers |
 | `runner` | runner process, Docker and Compose calls, log capture |
-| `gate` | the environment gate and its config type |
+| `gate` | the environment gate, the door of a service that sleeps, and their config types |
 | `logs` | `Archive` keeps the output of containers in `core.BlobStore`; `Reader`; `Refused` counts refused outbound calls |
 | `provider/azuredevops`, `registry` | `core.Provider`, `core.Registry` |
 | `provider/fakehost` | a Git host in memory with the API of Azure DevOps, for `lab` and tests |
@@ -131,6 +131,9 @@ func reconciler.New(d reconciler.Deps) *reconciler.Manager // Run(ctx); Notify(i
 - Dedicated dependencies are services in the project named after the dependency, with a named volume. Dedicated shared services are ordinary services under their fixed name.
 - Environment size is the sum of service reservations and the gate, plus the largest job. Dedicated servers count with their memory. `Input.Learned` replaces a default reservation in that sum only: `mem_reservation` keeps the config value, because a changed definition would recreate the container.
 
+- A service with `sleep` becomes two services of the project. `core.Sleeper(name)` is the real one, with the label `bento.component=<name>`. The door takes over the name `<name>` and has the label `<name>-door`, so a gateway that resolves names once, like nginx, keeps working. `ProjectEntry.Door` joins the two. `Input.CanSleep` is false for a host whose runner does not know doors, and for local mode: then the service is rendered as if `sleep` was not there.
+- `render.DoorLimit` is what one door counts with. `Output.Sleepers` holds the part of the reservation that each service gives back while it sleeps.
+
 - Networks get explicit subnets. The runner keeps one free /26 of `config.NetworkPool` per project network and passes it in a second Compose file, so neither Docker's default pools nor a daemon restart is needed.
 
 ### Shared servers
@@ -160,6 +163,24 @@ The platform project has two networks.
 - Two TCP forwards may not share a port in one environment; the renderer reports `catalog_invalid`. Shared HTTP services may share a port.
 - On a host without the shared servers, which is any runner that did not join with `--platform`, the gate has no way to them and the runner lends its own. The runner keeps four connections parked at the ingress port of each gate: `TUNNEL <key>\n`, answered with `OK\n`. When a service connects to a shared server, the gate takes one and writes `DIAL <name> <port>\n`; the runner opens `dial_shared` to the control service, answers `OK\n` or `ERR <message>\n`, and parks another. The key is a generated secret of the environment, because its services reach the same port. The renderer sets this up when `shared_servers.address` is the default; an address of its own there, and external servers, are reached directly.
 - Outbound names are resolved by the gate; it dials the address it checked, so a second lookup cannot change it. Loopback, link-local, private, CGNAT and unique-local addresses are refused unless allowed.
+
+## Sleeping services
+
+`gate/door.go` and `runner/sleep.go` each hold one half of a state machine. The door alone lets callers in, the runner alone starts and stops the container.
+
+| Door | Callers | Goes on when |
+| --- | --- | --- |
+| `waking` | wait | the run that the runner named passes its health check: `awake` |
+| `awake` | pass | nobody was inside for `after`, and the runner asks for the run back: `closing` |
+| `closing` | wait | the runner names no run: `asleep`, or `waking` when somebody waits. It names a run again: `waking` |
+| `asleep` | none | a caller arrives: `waking` |
+
+- A run is one start of a container: its ID and start time. The runner posts `gate.Tell{Run, Close}` to port 19001 of the door through the ingress of the gate, and the door answers with a `Wish`: nothing, `wake`, `sleep` or `closed`. The question stays open for up to 20 s. Both say what is, not what changed, so either may restart at any point.
+- The runner's half is one mark for each service in `project.json`: the run that it ended, stored before `docker stop`. A container that is down with a mark sleeps, one that is down without a mark has crashed. After a restart of the runner a marked run that still runs is stopped, because its door is closed. If the mark cannot be stored, the door opens again.
+- `keepers.sync` gives every service one goroutine, and another one when a fact it relies on changed. Only `act` changes a container. It holds the lock of the service, which `Apply` and `Stop` take as well, and looks at Docker again first.
+- The runner folds door and service into one `core.ContainerState` with the name of the component. Reconciler, repair, sweep and log capture know nothing of doors. While the service sleeps its state is `core.Asleep` and healthy. A missing door is a missing component, which a repair puts back.
+- The door opens one connection for each request, with `http.ClientConn`. A pool would hold connections to a container that is gone, and `http.Transport` sends some requests again by itself.
+- `HostInfo.Sleeps` says that a runner knows all this.
 
 ## Runner protocol
 
@@ -319,6 +340,7 @@ Order of a run with goal `running`: resolve, place, provision, render, start gat
 - A move is `Environment.MoveTo`, set by a person or the balancer (`balance.go`). `prefetch` calls `Runner.Prepare` on the target, `carry` stops the project and copies the volumes, then the placement is stored and the old project removed. `stay` undoes a move that failed and clears `MoveTo`; after that the balancer leaves the environment alone, and a drain tries again after an hour. `MoveTo` is a wish: a new intent ends the copy, and the next run decides again.
 - The balancer looks every 30 s. `host.feel` decides whether a host is hot, at 90 %, and it stays hot until it is below 80 %. Its thresholds are constants, because nobody could say which numbers to choose.
 - Learned reservations: `reconciler/memory.go` samples the newest reports once a minute into a `learn.Memory`, a histogram per component and day, and writes it to the KV record `memory-use` every five minutes. `Manager.Learned` decides whether it counts. An environment whose host has no room for a size that only grew by estimate keeps its reservation (`Manager.reserve`).
+- `Environment.Sleepers` is stored with `Reserved`. `Manager.held` subtracts those that the newest report calls asleep. A placement compares with what is held at that moment. An environment that runs keeps its host when others woke up since (`stays`). `StateReported` wakes the queue when something fell asleep.
 - A dedicated server's data is the volume `core.DataVolume(dep)`. `volume.go` streams it through gzip and `secret.Seal` to `volumes/<saved ID>/<dep>` in the bucket and back. `Applied.Names` holds whose names the databases on a loaded volume carry. `Credentials.CarryAdmin` copies the administrator's password with it.
 - A volume is copied only after the server ended by itself. Its container has `KILL` for that, because `init` runs as root and the server does not, and `stop_grace_period` is a minute.
 - `resetData` writes a note `plan.ResetKey` to the bucket before it touches data and deletes it when the environment is ready. `hygiene.MarkRestored` compares it with `Applied.DataEpoch` of the restored store and resets again where they differ. After loading a volume the note stays, because an older store has the wrong administrator for it.

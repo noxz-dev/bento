@@ -572,6 +572,7 @@ config:                                    # filled by the config driver
   AUTH_URL:     "{{ shared.auth.url }}"
   PUBLIC_URL:   "{{ expose.app.url }}"
 health: { http: /healthz, port: 8080, timeout: 60s }
+sleep: { after: 10m, ports: [9090] }       # optional; health and expose ports always count
 # no expose: reached through the gateway
 ```
 
@@ -621,6 +622,7 @@ needs | The dependencies, databases and other services the component uses. Drive
 config | Environment variables whose values the orchestrator generates per environment | 
 health | How readiness is checked and how long to wait | 
 expose | Whether the component gets a public hostname, and whether the edge proxy or the component itself authenticates requests | 
+sleep | Lets the service stop while nobody sends it a request, and how long that has to last: at least 10 seconds. Lists further HTTP ports that callers use. Off by default, see Sleeping components | 
 stage, rerun, timeout | Jobs only: the stage the job belongs to (migrate, bootstrap, seed or on-demand), when it runs again and how long it may take | 
 egress | The outbound hosts the component may call. The gate refuses everything else | 
 scope | Per environment, which is the default, or shared. A shared component runs once and serves every environment | 
@@ -716,6 +718,42 @@ Stopping an idle environment stops its containers and releases its memory reserv
 
 - Forgotten environments. One that stays stopped for 14 days is destroyed after a warning, even if its pull request is still open. /bento up brings it back with fresh data.
 
+### Sleeping components
+
+A service whose descriptor says sleep stops when no request has reached it for that time, and gives its memory back. The next request wakes it. The caller notices only that the answer takes longer.
+
+- The door. Callers reach a small container that has the name of the service: the door, started from the bento binary like the gate. It passes requests on, to one service only. The service itself runs under another name, which only the door uses, so no request goes past the door.
+
+- Held, not refused. While the service does not run, a request waits in the door until the health check passes. The door does not read the body meanwhile, so a large upload waits at its sender and not in memory. Then the request goes to the service as it came. The door sends no request twice, adds no headers and has no limits on size or time.
+
+- In use. A request counts from its arrival until its answer is complete, however long the pauses in it are. A WebSocket or a stream keeps the service awake while it is open.
+
+- Falling asleep. The door first lets nobody in any more, and only when nobody is inside does the runner stop the container. A request that arrives in that moment waits and wakes the service again.
+
+- Who decides. The runner, on its host. Services sleep and wake while the control service is away. After a restart of the runner or the door each asks the other how things are. In doubt the service stays awake.
+
+- What does not wake it. Bento's own health checks, metrics, status and logs. They go past the door. Requests from other services and through the edge proxy do.
+
+- How it looks. The component is asleep, which counts as healthy: the environment stays ready, and nothing gets repaired. Its log stays readable. A deployment may start the service, which then falls asleep again by itself.
+
+- When it does not get healthy. Callers get a 503 with the reason after its health timeout, and the environment shows the service as unhealthy, as after any other start.
+
+- Beside the idle stop. Stopping an idle environment works as before and also frees what sleeping leaves: the doors, the gate and the services that never sleep. A request to a sleeping service counts as use of the environment.
+
+What sleep is not suited for. Bento sees requests only. It cannot know what else a service does, so a team decides this for each service, and the default is to stay awake.
+
+- Timers and work that goes on after the answer. They stop with the container.
+
+- Consumers of a queue. A message wakes nobody. bento lint warns when a service that sleeps needs the message broker.
+
+- State in memory, such as sessions or a cache that is slow to fill. It is gone after a sleep, as after any restart.
+
+- Ports without HTTP. The door speaks HTTP/1.1, WebSocket and unencrypted HTTP/2, which gRPC uses. Other ports, and HTTP ports that sleep.ports does not list, cannot be reached.
+
+- Callers with a shorter patience than the start takes. The gateway's own timeout counts while a request waits. For nginx that is 60 seconds.
+
+A component that is only an nginx config cannot sleep. A runner from before this feature runs the service without a door, always awake.
+
 ## Host runners and placement
 
 Each environment is one Compose project on exactly one Docker host. A host runner on that host applies the project and reports back; it holds no logic of its own.
@@ -777,6 +815,8 @@ The first two are documented under Docker: port publishing.
 - A host's free capacity is its total memory, minus a reserve for the system and for the orchestrator and shared servers if they run on that host, minus the sizes of the running environments placed on it.
 
 - A new or restarted environment goes to the host with the most free capacity that fits it. Its limits must also fit within the host’s overcommit factor.
+
+- A service that is asleep gives its reservation back. Its limit still counts, and so does its door. Waking never waits for room, so after wake-ups the reservations on a host can add up to more than it has. New environments then go elsewhere, and what runs there stays. Hard limits and the balancer deal with real use, see Balancing hosts.
 
 - If no host fits, the environment is queued with a position and placed when capacity frees up.
 
@@ -1520,7 +1560,7 @@ capacity:
 
 Nobody tunes a default. Runners report the memory of every container anyway, so placement uses it.
 
-- What is learned. One sample a minute of every running container, kept per component for 7 days, over all environments. The learned reservation is what 95 percent of the samples stay within, plus 10 percent, rounded up to 16 MiB. It is at least 32 MiB and never above the component’s limit.
+- What is learned. One sample a minute of every running container except those that sleep, kept per component for 7 days, over all environments. The learned reservation is what 95 percent of the samples stay within, plus 10 percent, rounded up to 16 MiB. It is at least 32 MiB and never above the component’s limit.
 
 - When it counts. After a component was seen running in 60 separate minutes, and only if limits.components names no reserve for it. A reserve that an admin wrote always wins. The gate and dedicated servers keep their configured sizes.
 
@@ -1537,6 +1577,8 @@ Nobody tunes a default. Runners report the memory of every container anyway, so 
 ### What keeps usage below the worst case
 
 - Idle stop. Stopped environments hold no memory. 25 existing environments are rarely 25 active ones.
+
+- Sleeping components. In an environment that is in use, the services that nobody calls hold no memory where their descriptor allows it. A door remains, which counts with 16 MiB and took about 6.5 MiB in a test.
 
 - Mandatory memory limits. Every container gets a limit from the orchestrator’s config, with a default for components that are not listed. Placement counts reservations and keeps the sum of all limits within the overcommit factor.
 
@@ -1645,6 +1687,8 @@ Image never arrives | Resolver timeout | Environment fails with image_timeout. A
 Migrator exits non-zero | Runner state report | Plan stops before services start. On an update, services keep running on the old revision, but the databases may be migrated halfway. A fixed migration or a data reset resolves it | 
 Service never becomes healthy | Health timeout | Environment fails with health_timeout and names the service. Other services stay up for inspection | 
 Service crashes after ready | Runner state report | Environment becomes degraded. Docker restarts the container; the state clears by itself | 
+Service does not wake up | Health timeout of its door | Waiting callers get a 503 with the reason. The environment becomes degraded and names the service | 
+Runner is away while a service sleeps | The door | Requests wait up to five minutes for the runner, then get a 503 | 
 Runner offline | Missed heartbeats | Changes for that host wait. After three minutes its environments get new credentials and are re-placed | 
 Move breaks off | The copy or the images fail | The environment starts again on its old host and stays there. Nothing is lost | 
 Shared server down | Driver check | Provisioning steps fail and retry with backoff. Running environments report degraded | 
@@ -1871,6 +1915,7 @@ Addresses | app-<env>.<base domain> with a certificate | app-<env>.localhost on 
 Intake, rights, limits, dashboard sign-in | Yes | No | 
 Gate | One per environment | None. Outbound calls are not filtered | 
 Container hardening | Yes | The same, so a service that breaks under it breaks early | 
+Sleeping components | Where the descriptor says so | Ignored; services stay awake | 
 
 ### Rules
 
@@ -1906,7 +1951,7 @@ Real thing | Simulated by | Faults it injects |
 --- | --- | --- | 
 Git host | An in-memory Provider | Timeouts, stale lists, title edits with no webhook, a rejected token | 
 Registry | An in-memory Registry | An image that appears late or never, a lost image hint | 
-Runners and Docker | An in-memory Runner that holds container states | Slow starts, failing health checks, job exit codes, a crash, a disconnect, a reconnect that reports old state, a cut-off host whose containers keep running | 
+Runners and Docker | An in-memory Runner that holds container states | Slow starts, failing health checks, job exit codes, a crash, a disconnect, a reconnect that reports old state, a cut-off host whose containers keep running, services that fall asleep and wake at any time | 
 Shared servers | In-memory Driver implementations | A create that fails halfway, a server that is down, an object that already exists | 
 Object storage | An in-memory BlobStore | Failed uploads, a missing or outdated snapshot, a bucket that cannot be read at start | 
 Time | A virtual clock | Hours pass in milliseconds; timers fire in a controlled order | 
@@ -1940,7 +1985,7 @@ Control process | The real code with a real SQLite store | Killed at any step an
 
 - Merged features stay. A component never falls back to a baseline that lacks its merged pull request.
 
-- Capacity. The reservations placed on a runner never exceed its capacity, and one environment never has two reconciles at once.
+- Capacity. An environment is only placed where its reservation fits beside those of everything awake there at that moment. Only services that wake up may take a host beyond its capacity. The limits placed on a host never exceed its overcommit factor. One environment never has two reconciles at once.
 
 - Secrets stay hidden. No injected sensitive value appears in a plan, a Compose file, a stored log or an API response.
 

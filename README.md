@@ -69,6 +69,16 @@ bento data ls
 
 PostgreSQL is always copied. MongoDB, ClickHouse and RabbitMQ are copied where the environment has a server of its own (`dedicated`), and start empty where it uses a shared one. Copies of dedicated servers are encrypted in the bucket.
 
+## Let services sleep
+
+A service that nobody calls can stop and give its memory back. One line in its descriptor allows it:
+
+```yaml
+sleep: { after: 10m }      # ports: [9090] adds HTTP ports besides those of health and expose
+```
+
+The next request waits until the service is up again, and is then answered as usual. Do not use it for a service with timers, a queue consumer, or state in memory that has to stay: only an HTTP request keeps a service awake or wakes it.
+
 ## Install
 
 ```
