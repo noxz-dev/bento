@@ -607,6 +607,19 @@ func TestNotesAndHashes(t *testing.T) {
 	}
 }
 
+func TestNoteAboutUnknownCovers(t *testing.T) {
+	in := input(t)
+	in.Revision.Descriptors["e2e"] = core.Descriptor{
+		Component: "e2e", Kind: core.KindJob, Image: "registry.internal/platform/e2e", Stage: core.StageOnDemand,
+		Verify: &core.Verify{When: core.VerifyReady, Covers: []string{"api", "gone"}},
+	}
+	in.Revision.Components["e2e"], in.Digests["e2e"] = core.Pin{Commit: "e2e"}, digest
+	out, _ := mustRender(t, in)
+	if want := "e2e: verify.covers names gone, which the catalog does not have"; !slices.Contains(out.Notes, want) {
+		t.Errorf("no note %q in %q", want, out.Notes)
+	}
+}
+
 func TestRenderRefuses(t *testing.T) {
 	component := func(name string, edit func(d *core.Descriptor)) func(cat *core.Catalog) {
 		return func(cat *core.Catalog) {

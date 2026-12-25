@@ -109,6 +109,7 @@ components:
     stage: on-demand
     rerun: always
     timeout: 3m
+    verify: { when: ready }
     needs:
       services: [gateway]
       shared: [auth]

@@ -59,6 +59,11 @@ func (c *call) lint() error {
 		merged := map[string]core.Descriptor{}
 		maps.Copy(merged, cat.Components)
 		maps.Copy(merged, components)
+		for _, name := range slices.Sorted(maps.Keys(components)) {
+			if unknown := catalog.UnknownCovers(components[name], merged); len(unknown) > 0 && !c.json {
+				c.warn("%s: verify.covers names %s, which the catalog does not have", name, strings.Join(unknown, ", "))
+			}
+		}
 		for _, p := range catalog.Validate(merged, cat, *registry, *baseDomain) {
 			if _, mine := components[p.Component]; mine || p.Component == "" {
 				problems = append(problems, p)

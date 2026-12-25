@@ -86,6 +86,7 @@ func Render(in Input) (Output, error) {
 	if err := r.selectParts(); err != nil {
 		return Output{}, err
 	}
+	r.covers()
 	r.p = newProject(in.Config, in.Env.ID, in.Env.Name)
 	for name, d := range r.components {
 		r.p.running[name] = d.Kind == core.KindService
@@ -184,6 +185,22 @@ func (r *renderer) selectParts() error {
 	}
 	r.shared = slices.Sorted(maps.Keys(shared))
 	return nil
+}
+
+func (r *renderer) covers() {
+	if r.in.Local != nil {
+		return // runs a part of the platform, and no tests by itself
+	}
+	platform := maps.Clone(r.in.Catalog.Components)
+	if platform == nil {
+		platform = map[string]core.Descriptor{}
+	}
+	maps.Copy(platform, r.in.Revision.Descriptors)
+	for _, name := range r.names() {
+		if unknown := catalog.UnknownCovers(r.components[name], platform); len(unknown) > 0 {
+			r.note("%s: verify.covers names %s, which the catalog does not have", name, strings.Join(unknown, ", "))
+		}
+	}
 }
 
 func (r *renderer) dependencyNames() []string { return slices.Sorted(maps.Keys(r.dependencies)) }

@@ -99,6 +99,7 @@ type Descriptor struct {
 	Rerun      string   `yaml:"rerun,omitempty" json:"rerun,omitempty"`
 	Timeout    Duration `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 	Migrations []string `yaml:"migrations,omitempty" json:"migrations,omitempty"`
+	Verify     *Verify  `yaml:"verify,omitempty" json:"verify,omitempty"`
 
 	// Shared services only.
 	Shared *SharedSpec `yaml:"shared,omitempty" json:"shared,omitempty"`
@@ -187,6 +188,16 @@ type Sleep struct {
 
 // MinSleepAfter keeps a service from stopping between two clicks.
 const MinSleepAfter = Duration(10 * time.Second)
+
+// Verify makes bento run a test job by itself and judge its report.
+type Verify struct {
+	When string `yaml:"when" json:"when"`
+	// Covers are the components whose branches the job tests; empty means all.
+	Covers []string `yaml:"covers,omitempty" json:"covers,omitempty"`
+}
+
+// VerifyReady runs the job after each deployment, once the environment is ready.
+const VerifyReady = "ready"
 
 // SleepPorts are the ports on which a request wakes the service, sorted.
 func (d Descriptor) SleepPorts() []int {
