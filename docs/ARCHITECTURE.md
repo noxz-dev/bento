@@ -35,6 +35,8 @@
 | `intake` | polling, tags, comments, suggestions, reports |
 | `control` | `Service` implements `core.Operations`; rights, limits, plans |
 | `reconciler` | loop, steps, placement, teardown; `learn` turns measured memory into reservations |
+| `verdict` | reads JUnit reports and judges their cases next to those of main; pure but for `Fetch` |
+| `verifier` | runs the jobs with `verify` after each deployment and keeps one `core.Verdict` for each environment |
 | `api`, `client` | HTTP handlers; `client.Client` implements `core.Operations` |
 | `mcp` | MCP server over any `core.Operations` |
 | `auth` | `Service` implements `core.Authenticator`: admin link, passwords, OIDC, shared service, people, sessions, tokens |
@@ -103,6 +105,12 @@ func intake.New(d intake.Deps) *intake.Intake           // Deps{Provider, Store,
 func control.New(d control.Deps) *control.Service
 func (s *Service) Intake() intake.Control               // system-side intents, below
 func reconciler.New(d reconciler.Deps) *reconciler.Manager // Run(ctx); Notify(id core.EnvID); implements parts of core.RunnerEvents
+
+// verdict, verifier
+func verdict.Read(run core.JobRun, name string, report []byte) verdict.Report    // JUnit or not, bounded; never fails
+func verdict.Judge(job string, main *core.MainJob, runs ...verdict.Report) core.TestJob // main is nil without results of main
+func verdict.View(e core.Environment, rev core.Revision, rec *core.Verdict) *core.Verdict // what the status shows
+func verifier.New(d verifier.Deps) *verifier.Verifier                          // Deps{Store, Blobs, Reconciler, Log}; Run(ctx); Pass(ctx); Stored(ctx, id); Retest(ctx, id, by)
 ```
 
 `intake.Control`, the intents of the system, is declared by `intake` and implemented by `control`.
@@ -186,13 +194,14 @@ The platform project has two networks.
 
 - The runner dials `wss://<control>/runner/v1/connect?kind=control` and a second connection with `kind=data`, `Authorization: Bearer <host token>` and `X-Bento-Version`. Over each WebSocket runs yamux; the control process is the yamux client on both, the runner the server, and either side opens streams.
 - Every call is one yamux stream: a 4-byte big-endian length and a JSON frame `{"method": "...", "body": {...}}`, then a reply frame `{"body": {...}}` or `{"error": {core.Error}}`. `open_stream` answers and then turns into a raw byte pipe. Large replies stay within 8 MiB.
-- Control to runner on the control connection: `apply`, `run_job`, `stop`, `remove`, `projects`, `fetch`, `prepare`, `remove_volume`, `update`. On the data connection: `logs`, `open_stream`, `read_volume`, `write_volume`.
+- Control to runner on the control connection: `apply`, `run_job`, `cancel_job`, `stop`, `remove`, `projects`, `fetch`, `prepare`, `remove_volume`, `update`. On the data connection: `logs`, `open_stream`, `read_volume`, `write_volume`.
 - A volume travels as a tar stream after the frames, in pieces with a length, so that a connection that breaks is not taken for the end. A runner that does not know a method answers so, and `core.Unsupported` tells; moves with data and dedicated copies then fail with the advice to update the runner.
 - `fetch` with `keep` replaces the list in `keep-images.json` in the runner's data directory, which pruning reads. A pull belongs to the runner, not to the call: it goes on when the caller is gone, and the next one who needs the image finds it or joins the pull.
 - `update` names a version and a checksum. The runner downloads that program from `GET /runner/v1/program`.
 - Runner to control on the control connection: `hello`, `heartbeat` (every 10 s), `state` (on change, at most once a second, and every 30 s). On the data connection: `log_chunk`.
 - A runner without the shared servers keeps a third connection with `kind=tunnel`. On it the runner opens `dial_shared` streams with an environment, a name and a port. The control service connects only when that environment is placed on that host, its present or started revision uses that managed server or shared service, and the port is one of its ports. The address comes from the config, never from the runner. Raw streams have a limit of their own, 4096 for each connection.
 - If the control connection drops during `apply` or `run_job`, the runner finishes the work. The repeated call finds it done. Job results are kept on disk for 24 hours by run ID.
+- `cancel_job` names a run. The runner stores the result `cancelled` for it before it removes the container, so a call for the same run that arrives late does not start it again. A runner of the version before does not know the method; the job then runs to its end, and nobody waits for it.
 - `bento runner join <server>` exchanges a one-time token at `POST /runner/v1/join` for a host token. The answer also has what the host shares with the server: its name, its role, `prefix`, `network_pool`, `sandbox_runtime` and the registry with a login. The flags of `runner join` replace single values.
 - The registry login is the one under `registry.runners` in the server's config, else the server's own. It is sent only over TLS, or when the request comes from the same machine and asks for a loopback name. Otherwise the join is refused before the token is spent, unless the host brings its own login with `--registry-token-file`. The runner keeps it in `registry-token` in its data directory, readable by its user only. A new login reaches a host when it joins again.
 - `POST /runner/v1/renew` with the host token returns a new one. Both work until the runner uses the new one for anything, which deletes the older ones of that host; the runner does so at once with `{"stored": true}`. The runner renews when its token file is a day old. A host token lasts 90 days (`core.HostTokenLife`). One from before host tokens ended gets 90 days from the upgrade (migration `0006`). Revoking a host token, or removing the host, ends every token of that host and closes its connections; a connection that was being opened is refused at `hello`.
@@ -218,6 +227,7 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 | `GET /environments/{env}/logs` | Logs (`component, instance, revision, since, until, tail`) |
 | `GET /environments/{env}/logs/instances` | LogInstances (`component`) |
 | `GET, POST /environments/{env}/jobs`, `GET .../jobs/{id}`, `GET .../jobs/{id}/report` | JobRuns, RunJob, JobRun, JobReport |
+| `POST /environments/{env}/test` | Retest. Answers the new `Verdict`, which then follows in `tests` of the status |
 | `POST /environments/{env}/redeploy, refresh, rollback, stop, start, reset-data, extend, join, leave` | the operation; bodies `RedeployRequest`, `{dry_run}`, `{revision, confirm, dry_run}`, `{dry_run}`, `{dry_run}`, `ResetRequest`, `{by, dry_run}`, `PRKey` and `{dry_run}` (join and leave) |
 | `POST /environments/{env}/save-data` `{name, dry_run}`, `GET /saved-data`, `DELETE /saved-data/{name}` | SaveData, SavedData, DeleteSavedData. `POST /environments` takes `data`, a name |
 | `POST /environments/{env}/move` `{host, dry_run}` | Move. Without `host`, Bento chooses. People only |
@@ -334,6 +344,10 @@ Order of a run with goal `running`: resolve, place, provision, render, start gat
 - `Copier` is optional for a driver; `Engine.Copies` says which engines have it. PostgreSQL copies with `CREATE DATABASE ... TEMPLATE` and then gives the new objects to the new owner.
 - `control.Service.naming` is held while saved data is chosen or deleted, so none is deleted between the check and the use. Deleting takes `Ready` away first; a deletion that fails leaves a record that can be deleted again.
 - A job stage runs when its digest differs from `Applied.JobDigests`, with these exceptions: bootstrap and seed run only when absent from `JobDigests` (once per data epoch), a migrator with `rerun: always` runs for each new revision, and a redeploy that names a job runs it again.
+- `Manager.RunTest` starts a job that nobody asked for. Its `JobRun` is `Automatic`, and so is its `jobHold`: `beginChange` cancels such a run and goes on without waiting for its host, `JobRunning` does not count it, and it leaves `LastUsed` alone. The run ends as `cancelled`, which is no result. `Attempt` in the run ties it to one verdict.
+- `verifier.Pass` looks at every environment every five seconds. What runs next follows from the revision, the automatic runs with the same `Revision` and `Attempt`, and the verdict in the KV record `verdict/<environment>`. So there is nothing to repair after a crash. The store deletes the record with the environment. Times of a run come from its host, so they decide nothing.
+- `hygiene.testMain` runs the jobs with `verify` in `main` and gives `core.MainTests` to `Store.SaveVerifiedBaseline`, which stores them in one transaction with the baseline.
+- `intake` posts the verdict as the status `tests`. `PRRecord.LastTests` is the hash of the last one, and `TestsPending` says that it has to be ended when the pull request closes. The verdict counts for a pull request only when the environment has its newest commit.
 - A step that fails is retried with backoff 5 s doubling to 5 min, five attempts, then `failed` until a new revision or a redeploy. Failures that a retry cannot fix (`job_exit_nonzero`, `job_timeout`, `health_timeout`, `catalog_invalid`, `sandbox_violation`, `image_build_failed`, `image_timeout`, `secret_missing`, `ref_not_found`, schema reasons) are not retried. Outages (`no_capacity`, `no_host` when no connected host takes environments, `runner_unavailable`, `shared_server_down`, `git_unavailable`, `registry_unavailable`) are retried without a limit, because they end without a change to the environment.
 - `Environment.RoleOf` alone decides who may change an environment. `Creator` gives rights to agents only; `People` is who hears about it and whom a confirmation names.
 - Re-placement of a lost host rotates credentials on every shared server before the new placement is stored.

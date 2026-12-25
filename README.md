@@ -52,6 +52,27 @@ bento pr leave gift-cards web#1003    # takes one out again
 
 The environment follows every push and ends after its last pull request is closed. It works beside `[env]` in the title and `/bento` comments, and agents have the same through MCP.
 
+## Test every pull request
+
+A job that has `verify` in its descriptor runs by itself after every deployment. Bento compares each test case of its JUnit report with `main` and posts the result as a second status, `tests`, on the pull requests.
+
+```yaml
+kind: job
+stage: on-demand
+verify:
+  when: ready
+  covers: [api, worker]   # optional: only when one of these comes from a branch
+```
+
+Only a case that fails twice and is not broken on `main` turns the status red. The comment on the pull request names it. Flaky cases and those already broken on `main` are listed and block nothing. `main` is tested at night with the check of the newest images, or now with `bento baseline verify`.
+
+```
+bento describe checkout-v2    # the verdict, with the failed cases
+bento test checkout-v2        # runs the same tests again; /bento test on the pull request does so too
+```
+
+A job writes its report to `/bento/report`. An automatic run never holds up a push, and does not keep an unused environment awake.
+
 ## Review inside the preview
 
 Every page of an environment has a small bar at the bottom. Choose Comment (or Alt+Shift+C), click an element and write. The comment appears on the pull request with the page, the element and the commit. You can add a screenshot; for that the Azure DevOps token needs the scope Code (write), and everything else works without it. `preview_bar: false` in the config removes the bar.
