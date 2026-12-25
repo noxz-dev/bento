@@ -142,6 +142,12 @@ func (m *Manager) reserve(ctx context.Context, e core.Environment, d demand, l l
 		ok = slices.ContainsFunc(hosts, func(h load) bool { return h.id == id && h.fits(d) })
 	} else {
 		id, ok = m.find(envs, hosts, running, e, d, l.now)
+		// The same containers are only expected to use more. That is no reason to
+		// interrupt an environment that has its room, so it keeps what it has.
+		if held := (demand{reserve: e.Reserved, limit: e.Limits}); (!ok || id != e.Host) && !l.now && e.Reserved > 0 && d.limit <= e.Limits &&
+			slices.ContainsFunc(hosts, func(h load) bool { return h.id == e.Host && h.fits(held) }) {
+			id, ok, d = e.Host, true, held
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

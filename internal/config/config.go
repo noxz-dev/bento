@@ -158,7 +158,12 @@ type Limits struct {
 	Defaults   LimitEntry            `yaml:"defaults,omitempty"`
 	Components map[string]LimitEntry `yaml:"components,omitempty"`
 	Gate       LimitEntry            `yaml:"gate,omitempty"`
+	// Learn: a component without a reserve of its own counts with what it was seen to use.
+	Learn *bool `yaml:"learn,omitempty"`
 }
+
+// Learns reports whether placement uses measured memory.
+func (l Limits) Learns() bool { return l.Learn == nil || *l.Learn }
 
 type Capacity struct {
 	SystemReserve Bytes   `yaml:"system_reserve,omitempty"`
@@ -363,6 +368,7 @@ func (c *Config) ApplyDefaults(dir string) {
 	def(&c.Limits.Gate.Memory, 64<<20)
 	def(&c.Limits.Gate.CPUs, 1)
 	def(&c.Limits.Gate.PIDs, 256)
+	def(&c.Limits.Learn, new(true))
 	def(&c.Capacity.SystemReserve, 2<<30)
 	def(&c.Capacity.SharedServers, 4<<30)
 	def(&c.Capacity.Max, "auto")
@@ -501,6 +507,12 @@ func (c *Config) Limit(component string) core.Limit {
 	}
 	// Docker refuses a container that reserves more than its limit.
 	return core.Limit{Reserve: int64(min(d.Reserve, d.Memory)), Memory: int64(d.Memory), CPUs: d.CPUs}
+}
+
+// OwnReserve reports whether the reserve of a component was chosen for it. The
+// gate has an entry of its own, also when the config leaves it out.
+func (c *Config) OwnReserve(component string) bool {
+	return component == core.GateService || c.Limits.Components[component].Reserve != 0
 }
 
 func (c *Config) PIDs(component string) int {

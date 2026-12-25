@@ -134,6 +134,7 @@ func (e *engine) config(s settings, port int) *config.Config {
 		Registry: config.Registry{URL: v.Bundle.Registry.URL, Insecure: v.Bundle.Registry.Insecure},
 		Nginx:    cmp.Or(v.Bundle.Nginx, publicNginx), Limits: v.Bundle.Limits.Config(),
 	}
+	c.Limits.Learn = new(false) // it counts with the values of its bundle
 	c.ApplyDefaults(dir)
 	// There are no limits, and no queue: nobody else gives back memory that this
 	// environment could wait for. The command warns when Docker has too little.

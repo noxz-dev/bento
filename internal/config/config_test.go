@@ -86,3 +86,11 @@ func TestUnsetTokenVariablesAreNamed(t *testing.T) {
 		}
 	}
 }
+
+func TestLearningIsOnUnlessTurnedOff(t *testing.T) {
+	for limits, want := range map[string]bool{"{}": true, "{ learn: true }": true, "{ learn: false }": false} {
+		if got := load(t, "limits: "+limits).Limits.Learns(); got != want {
+			t.Errorf("%s: %v", limits, got)
+		}
+	}
+}

@@ -481,9 +481,15 @@ func (l *link) state(context.Context) (core.StateReport, error) {
 		return *old, nil
 	}
 	report := l.host.Report()
-	if l.isHot() {
-		for _, p := range report.Projects {
-			for i := range p.Containers {
+	hot := l.isHot()
+	// Use changes every hour, from less than the default reserve to nearly the
+	// default limit, so that what Bento learns goes up and down within a run.
+	hour := uint64(time.Since(l.s.began) / time.Hour)
+	memory := int64(60+(l.s.seed+hour)*170%430) * mib
+	for _, p := range report.Projects {
+		for i := range p.Containers {
+			p.Containers[i].MemoryBytes = memory
+			if hot {
 				p.Containers[i].CPU = 0.3
 			}
 		}

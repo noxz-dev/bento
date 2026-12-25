@@ -54,7 +54,11 @@ type Input struct {
 	// shared servers. Its gate then reaches them through the runner, unless the
 	// config gives them an address of their own.
 	TunnelKey func() (string, error)
-	Local     *Local // nil on a server
+	// Learned is what a component counts with instead of its reserve in the config,
+	// 0 for no difference. It changes Output.Reserve only: in the project it would
+	// recreate containers. May be nil.
+	Learned func(component string) int64
+	Local   *Local // nil on a server
 }
 
 type Output struct {
@@ -690,6 +694,9 @@ func (r *renderer) size() (reserve, limit int64) {
 	var job core.Limit
 	for name, d := range r.components {
 		l := r.cfg.Limit(name)
+		if r.in.Learned != nil {
+			l.Reserve = cmp.Or(r.in.Learned(name), l.Reserve)
+		}
 		if d.Kind == core.KindJob {
 			job.Reserve, job.Memory = max(job.Reserve, l.Reserve), max(job.Memory, l.Memory)
 			continue

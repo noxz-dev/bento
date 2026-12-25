@@ -73,6 +73,7 @@ type Planner struct {
 	Secrets   core.SecretSource
 	Settings  Settings
 	Remote    func(core.HostID) bool // a host other than that of the shared servers
+	Learned   func(component string) int64
 }
 
 // Plan computes the work that brings e to its goal at revision rev. The result
@@ -340,6 +341,7 @@ func (p *Planner) compose(ctx context.Context, e core.Environment, rev core.Revi
 		DriverOutputs: map[string]map[string]core.Value{}, DependencyAdmin: map[string]string{},
 		Secrets:   func(name, component string) (string, error) { return from.Named(ctx, name, component) },
 		Generated: func(name string) (string, error) { return from.Value(ctx, e, name) },
+		Learned:   p.Learned,
 	}
 	if p.Remote != nil && p.Remote(e.Host) {
 		in.TunnelKey = func() (string, error) { return from.Tunnel(ctx, e.ID) }
