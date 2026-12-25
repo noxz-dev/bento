@@ -519,6 +519,8 @@ The pipeline’s call also says whether the build succeeded. A failed build ends
 
 The image index in the store is only a cache of the registry's answers. A new installation, or one restored from a snapshot, rebuilds it on demand, including the current main image of every component.
 
+A new environment does not wait for one download after the other. As soon as a run knows its host, that host fetches every image of the run while the databases are created and the jobs run. A step that finds its image missing still pulls it itself, so a fetch that fails costs time and nothing else.
+
 ## Component catalog
 
 Each component has one descriptor file that tells the orchestrator how to run it. It lives in the .bento folder of the component’s repository and is read at the commit being deployed, so a branch can change its own runtime needs together with its code.
@@ -728,6 +730,7 @@ Control to runner | Fetch logs | Environment, component, time window or line cou
 Runner to control | State report | Per container: state, health, exit code, restart count, memory use, and the gate's loopback port | 
 Control to runner | Deliver values | Config and secret values for one container start, held in memory only | 
 Control to runner | Open stream | Environment and service. Carries one proxied connection to that environment's gate | 
+Control to runner | Fetch images | Images that a run is about to need, or the whole list of those to keep. Touches no project and waits for none | 
 Control to runner | Prepare project | The project of an environment that is about to move here. Fetches its images and starts nothing | 
 Control to runner | Read, write or remove volume | The data of a dedicated server, as a stream. Read refuses a volume that is in use | 
 Runner to control | Dial shared server | Only from a host without the shared servers. Carries one connection of an environment to a server that it uses | 
@@ -742,7 +745,7 @@ Runner to control | Dial shared server | Only from a host without the shared ser
 
 - Local files. The runner writes each project to its own directory with the Compose file, readable only by the runner user. The file holds variable names, never secret values.
 
-- Images. The runner pulls with a read-only registry credential and prunes images that no project on the host uses.
+- Images. The runner pulls with a read-only registry credential and prunes images that no project on the host uses, except those it was asked to keep. Everything that needs the same image at the same time shares one pull.
 
 ### What Compose gives each environment
 

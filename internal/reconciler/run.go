@@ -74,6 +74,8 @@ var rows = map[plan.Key]row{
 }
 
 func (r *run) execute(ctx context.Context) error {
+	var fetching sync.WaitGroup
+	defer fetching.Wait() // the end of the watch ends it
 	defer r.watch(ctx)()
 	defer r.w.endChange()
 	var err error
@@ -118,8 +120,25 @@ func (r *run) execute(ctx context.Context) error {
 		if err := r.stillWanted(ctx); err != nil {
 			return err
 		}
+		if item.Key == plan.Place || item.Key == plan.Resolve && !r.plan.Has(plan.Place) { // the host is known
+			e, images := r.e, r.plan.Images()
+			fetching.Go(func() { r.fetch(e, images) })
+		}
 	}
 	return nil
+}
+
+// fetch gets the images onto the host while the steps before them are at work.
+// A step does not rely on it: it asks for its images itself and reports what is
+// wrong with them.
+func (r *run) fetch(e core.Environment, images []string) {
+	runner, err := r.m.runner(e.Host)
+	if err == nil {
+		err = runner.Fetch(r.jobCtx, core.FetchRequest{Images: images})
+	}
+	if err != nil && r.jobCtx.Err() == nil && !core.Unsupported(err) {
+		r.m.log(e).Warn("fetch the images ahead", "host", e.Host, "error", err)
+	}
 }
 
 // stillAway ends a repeated run at once while the host that stopped the last one

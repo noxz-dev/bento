@@ -178,7 +178,7 @@ func (p *Planner) gather(ctx context.Context, f *facts, cat core.Catalog) error 
 	if f.ResetData {
 		f.Notes = append(f.Notes, unlike(f.Saved, f.Tenants)...)
 	}
-	if f.Fingerprints, err = fingerprints(rendered, rev); err != nil {
+	if f.Fingerprints, f.images, err = fingerprints(rendered, rev); err != nil {
 		return blocked(core.StepRender, err)
 	}
 	if f.env.Applied.StartedRev != 0 && !f.ResetData && f.env.Saving == "" {
@@ -403,28 +403,30 @@ func (p *Planner) egress(ctx context.Context) ([]config.AdminEgress, error) {
 }
 
 // fingerprints hashes what Compose compares: a service's definition and its values.
-func fingerprints(out render.Output, rev core.Revision) (map[string]string, error) {
+// images has the image of every service and job.
+func fingerprints(out render.Output, rev core.Revision) (prints, images map[string]string, err error) {
 	var file struct {
 		Services map[string]map[string]any `yaml:"services"`
 	}
 	if err := yaml.Unmarshal(out.Project.Compose, &file); err != nil {
-		return nil, core.Wrap(core.ReasonCatalogInvalid, err, "read the rendered project")
+		return nil, nil, core.Wrap(core.ReasonCatalogInvalid, err, "read the rendered project")
 	}
-	prints := map[string]string{}
+	prints, images = map[string]string{}, map[string]string{}
 	for name, service := range file.Services {
+		images[name], _ = service["image"].(string)
 		if rev.Descriptors[name].Kind == core.KindJob {
 			continue
 		}
 		raw, err := yaml.Marshal(service)
 		if err != nil {
-			return nil, core.Wrap(core.ReasonCatalogInvalid, err, "read the rendered service %s", name)
+			return nil, nil, core.Wrap(core.ReasonCatalogInvalid, err, "read the rendered service %s", name)
 		}
 		h := sha256.New()
 		h.Write(raw)
 		h.Write([]byte(out.ValueHash[name]))
 		prints[name] = hex.EncodeToString(h.Sum(nil)[:16])
 	}
-	return prints, nil
+	return prints, images, nil
 }
 
 // Problems turns the error of Plan into what a dry run shows.

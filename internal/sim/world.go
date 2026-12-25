@@ -216,6 +216,9 @@ func newSim(t *testing.T, seed uint64, bad Sabotage) *Sim {
 		s.pushed(r, "main", must(s.git.Commit(r, "main", files)))
 		s.w.Build(r, s.head(r, "main"))
 	}
+	for name := range s.w.Cat.Components {
+		s.w.PullTakes(name, 5*time.Second)
+	}
 	s.addHost("h1", 4*gib)
 	s.addHost("h2", 3*gib)
 	// What the sweep must never touch: another installation's project and a container of somebody else.
