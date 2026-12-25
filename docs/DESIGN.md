@@ -133,7 +133,7 @@ Runners | One, on the same server | Memory runs out |
 Shared servers | Created and managed by bento | Suitable servers already exist | 
 Snapshots and logs | A local directory | A bucket is available | 
 Dashboard sign-in | The first admin, through a one-time link printed by the install command. That admin adds people, who choose a password through a link | Entra ID is connected | 
-Memory limits | One default for every component | The capacity view shows that a component needs more or less | 
+Memory limits | One default for every component. Placement counts what a component was seen to use, once that is known | The capacity view shows that a component needs another limit, or suggests another reserve | 
 Outbound calls | Refused, and listed in the dashboard with a button for admins to allow the host | A component’s needs are known and go into its descriptor | 
 Bar in previews | Shown to people who open a page in a browser | An application cannot work with it: preview_bar: false | 
 Webhooks and .env.schema files | Not needed | Faster reactions or checked config are wanted | 
@@ -772,7 +772,7 @@ The first two are documented under Docker: port publishing.
 
 ### Placement
 
-- The size of an environment is the sum of the memory reservations of its services and its gate, plus its largest job.
+- The size of an environment is the sum of the memory reservations of its services and its gate, plus its largest job. A component without a reserve in the config counts with its learned one, see Learned reservations.
 
 - A host's free capacity is its total memory, minus a reserve for the system and for the orchestrator and shared servers if they run on that host, minus the sizes of the running environments placed on it.
 
@@ -1494,6 +1494,7 @@ limits:
     worker:   { reserve: 256m, memory: 512m, cpus: 2 }
     migrator: { memory: 1g }
   gate:       { reserve: 32m, memory: 64m }
+  learn: true               # count measured memory where no reserve is set
 capacity:
   system_reserve: 8g        # operating system and orchestrator
   shared_servers: 24g       # PostgreSQL, MongoDB, ClickHouse, RabbitMQ
@@ -1514,6 +1515,24 @@ capacity:
 - No restart. The limits section is reloaded while the orchestrator runs. New values apply the next time a container starts, and a plan shows the change.
 
 - Visible. The dashboard’s capacity view shows each component’s reservation, limit and measured use side by side, which is how the numbers get tuned.
+
+### Learned reservations
+
+Nobody tunes a default. Runners report the memory of every container anyway, so placement uses it.
+
+- What is learned. One sample a minute of every running container, kept per component for 7 days, over all environments. The learned reservation is what 95 percent of the samples stay within, plus 10 percent, rounded up to 16 MiB. It is at least 32 MiB and never above the component’s limit.
+
+- When it counts. After a component was seen running in 60 separate minutes, and only if limits.components names no reserve for it. A reserve that an admin wrote always wins. The gate and dedicated servers keep their configured sizes.
+
+- What it changes. Only the size that placement counts. The container’s own settings stay as configured, so learning never restarts a container and never starts a run. A running environment gets its new size with its next change.
+
+- When use grows. An environment that runs and has no room for its larger size keeps the old one, instead of waiting for memory or moving. The larger size counts at its next start.
+
+- What it does not change. Limits are never learned, and their sum still has to fit within the overcommit factor. With the default limits, twice the default reserve, a factor of 1.5 is what fills a host first. More environments fit only when capacity.overcommit is raised or the limits are lowered.
+
+- Visible. The capacity view and bento host ls show the learned value beside the configured one, and which of them counts. For a configured reserve that is more than 1.5 times too high or too low they suggest the learned value.
+
+- Switch. limits.learn: false goes back to the configured values. The learned ones are still shown. Local mode always uses the configured ones.
 
 ### What keeps usage below the worst case
 
@@ -1536,7 +1555,7 @@ Registry and image cache | Retention rules and runner pruning | Images of open p
 
 ### First measurement
 
-Measure the memory use of each service under a normal test run and set the limits in the orchestrator’s config from it. That replaces the assumed split and fixes the size of the host pool.
+Bento measures the memory use of each service by itself and learns its reservation. Look at the capacity view after a normal test run and set the hard limits and the overcommit factor in the orchestrator’s config from it. That replaces the assumed split and fixes the size of the host pool.
 
 ## Observability
 
@@ -1744,7 +1763,7 @@ Environment detail | Per-component state and commit, revision history, plan prev
 Saved data | Every copy with its databases, size, origin and the environments that use it | Start an environment with it, delete it | 
 Comment on a preview | The page, element and window size that the bar passed on | Write a comment with a screenshot, choose its pull request | 
 Logs and jobs | Live and archived logs per component, job runs and their reports | Run a job | 
-Capacity | Hosts, reserved and used memory, CPU, the queue, hosts that are too busy, the last moves with their reasons | Drain a host (admin) | 
+Capacity | Hosts, reserved and used memory, configured and learned reservations, CPU, the queue, hosts that are too busy, the last moves with their reasons | Drain a host (admin) | 
 Settings, People | Who may use Bento, their role and state | Add, new link, change role, block, sign out, remove (admin) | 
 Settings, Tokens | Tokens of agents, pipelines and hosts | Create, revoke | 
 Settings, Secrets | Named secrets with grants, use and gaps; the names of generated values | Set, change access, delete (admin) | 
@@ -1988,7 +2007,7 @@ None of the open questions blocks phase 1. The first two decide details of phase
 
 ### Open questions
 
--  Which values go into the limits config? Measuring each service under a normal test run gives the starting numbers, and the server’s memory then decides how many environments fit.
+-  Which values go into the limits config? Reservations are learned. The capacity view after a normal test run gives the starting numbers for the hard limits, and the server’s memory then decides how many environments fit.
 
 -  Do services declare their own queues and exchanges at startup? If not, the messaging driver needs a definitions step.
 

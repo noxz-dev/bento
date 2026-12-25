@@ -34,7 +34,7 @@
 | `resolver` | composition of revisions, images, schema comparison |
 | `intake` | polling, tags, comments, suggestions, reports |
 | `control` | `Service` implements `core.Operations`; rights, limits, plans |
-| `reconciler` | loop, steps, placement, teardown |
+| `reconciler` | loop, steps, placement, teardown; `learn` turns measured memory into reservations |
 | `api`, `client` | HTTP handlers; `client.Client` implements `core.Operations` |
 | `mcp` | MCP server over any `core.Operations` |
 | `auth` | `Service` implements `core.Authenticator`: admin link, passwords, OIDC, shared service, people, sessions, tokens |
@@ -129,7 +129,7 @@ func reconciler.New(d reconciler.Deps) *reconciler.Manager // Run(ctx); Notify(i
 - Proxy variables on every service: `HTTP_PROXY`, `HTTPS_PROXY` (both cases) set to `http://gate:3128`, `NO_PROXY` lists every service, dependency and shared service name plus `localhost,127.0.0.1`.
 - Template values: `{{ <dependency>.url }}`, `{{ <dependency>.<db>.url }}` and every other key of `Driver.Outputs`; `{{ shared.<name>.url }}`; `{{ expose.<name>.url }}`; `{{ services.<name>.host }}`; `{{ secret.<NAME> }}`; `{{ generated.<NAME> }}`, `{{ generated.<NAME>.base64 }}`; `{{ env.name }}`, `{{ env.id }}`, `{{ env.base_domain }}`; `{{ bootstrap.username }}`, `{{ bootstrap.password }}`; `{{ seed }}`. An unknown key is `catalog_invalid` naming the component and key.
 - Dedicated dependencies are services in the project named after the dependency, with a named volume. Dedicated shared services are ordinary services under their fixed name.
-- Environment size is the sum of service reservations and the gate, plus the largest job. Dedicated servers count with their memory.
+- Environment size is the sum of service reservations and the gate, plus the largest job. Dedicated servers count with their memory. `Input.Learned` replaces a default reservation in that sum only: `mem_reservation` keeps the config value, because a changed definition would recreate the container.
 
 - Networks get explicit subnets. The runner keeps one free /26 of `config.NetworkPool` per project network and passes it in a second Compose file, so neither Docker's default pools nor a daemon restart is needed.
 
@@ -318,6 +318,7 @@ Order of a run with goal `running`: resolve, place, provision, render, start gat
 - Re-placement of a lost host rotates credentials on every shared server before the new placement is stored.
 - A move is `Environment.MoveTo`, set by a person or the balancer (`balance.go`). `prefetch` calls `Runner.Prepare` on the target, `carry` stops the project and copies the volumes, then the placement is stored and the old project removed. `stay` undoes a move that failed and clears `MoveTo`; after that the balancer leaves the environment alone, and a drain tries again after an hour. `MoveTo` is a wish: a new intent ends the copy, and the next run decides again.
 - The balancer looks every 30 s. `host.feel` decides whether a host is hot, at 90 %, and it stays hot until it is below 80 %. Its thresholds are constants, because nobody could say which numbers to choose.
+- Learned reservations: `reconciler/memory.go` samples the newest reports once a minute into a `learn.Memory`, a histogram per component and day, and writes it to the KV record `memory-use` every five minutes. `Manager.Learned` decides whether it counts. An environment whose host has no room for a size that only grew by estimate keeps its reservation (`Manager.reserve`).
 - A dedicated server's data is the volume `core.DataVolume(dep)`. `volume.go` streams it through gzip and `secret.Seal` to `volumes/<saved ID>/<dep>` in the bucket and back. `Applied.Names` holds whose names the databases on a loaded volume carry. `Credentials.CarryAdmin` copies the administrator's password with it.
 - A volume is copied only after the server ended by itself. Its container has `KILL` for that, because `init` runs as root and the server does not, and `stop_grace_period` is a minute.
 - `resetData` writes a note `plan.ResetKey` to the bucket before it touches data and deletes it when the environment is ready. `hygiene.MarkRestored` compares it with `Applied.DataEpoch` of the restored store and resets again where they differ. After loading a volume the note stays, because an older store has the wrong administrator for it.
