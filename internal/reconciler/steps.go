@@ -619,10 +619,13 @@ func (r *run) start(ctx context.Context, _ plan.Item) error {
 	if err := r.waitHealthy(ctx, runner, slices.Sorted(maps.Keys(r.plan.Fingerprints))); err != nil {
 		return err
 	}
-	if r.e.Reserved == r.plan.Reserve && r.e.Limits == r.plan.Limit {
+	if r.e.Reserved == r.plan.Reserve && r.e.Limits == r.plan.Limit && maps.Equal(r.e.Sleepers, r.out.Sleepers) {
 		return nil
 	}
 	err = r.record(ctx, func(e *core.Environment) []core.Event {
+		if r.plan.Reserve <= e.Reserved { // else it did not get what its services ask for now
+			e.Sleepers = r.out.Sleepers
+		}
 		e.Reserved, e.Limits = min(e.Reserved, r.plan.Reserve), min(e.Limits, r.plan.Limit)
 		return nil
 	})
@@ -731,7 +734,7 @@ func (r *run) stop(ctx context.Context, _ plan.Item) error {
 	err := r.transition(ctx, func(e *core.Environment) ([]core.Event, error) {
 		now := time.Now()
 		e.State, e.StoppedAt, e.QueuedAt, e.Problem = core.StateStopped, &now, nil, nil
-		e.Reserved, e.Limits, e.MoveTo = 0, 0, ""
+		e.Reserved, e.Limits, e.Sleepers, e.MoveTo = 0, 0, nil, ""
 		return []core.Event{{Type: "state", Actor: actor, State: core.StateStopped, Step: core.StepTeardown, Revision: e.Revision, Message: "All containers are stopped"}}, nil
 	})
 	r.m.capacityChanged()
@@ -782,7 +785,7 @@ func (r *run) release(ctx context.Context, _ plan.Item) error {
 	err := r.transition(ctx, func(e *core.Environment) ([]core.Event, error) {
 		now := time.Now()
 		e.State, e.DestroyedAt, e.QueuedAt, e.Problem = core.StateDestroyed, &now, nil, nil
-		e.Host, e.Reserved, e.Limits = "", 0, 0
+		e.Host, e.Reserved, e.Limits, e.Sleepers = "", 0, 0, nil
 		return []core.Event{{Type: "state", Actor: actor, State: core.StateDestroyed, Step: core.StepTeardown, Revision: e.Revision, Message: "The environment is destroyed"}}, nil
 	})
 	r.m.capacityChanged()

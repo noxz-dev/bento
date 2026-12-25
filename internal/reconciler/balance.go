@@ -208,8 +208,11 @@ func (m *Manager) shift(ctx context.Context, envs []core.Environment, hosts []lo
 		if e.ID == queued.ID || at < 0 || time.Since(e.LastUsed) < hotFor || to != "" && e.Reserved >= best.Reserved || !m.movable(e) {
 			continue
 		}
+		m.mu.Lock()
+		held := m.held(e)
+		m.mu.Unlock()
 		rest := hosts[at]
-		rest.reserved, rest.limit = rest.reserved-e.Reserved, rest.limit-e.Limits
+		rest.reserved, rest.limit = rest.reserved-held, rest.limit-e.Limits
 		if !rest.fits(d) {
 			continue
 		}

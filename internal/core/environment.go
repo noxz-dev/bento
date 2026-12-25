@@ -260,7 +260,9 @@ type Environment struct {
 	Behind   []string `json:"behind,omitempty"`   // components behind main, and "baseline" when a refresh was skipped
 	Host     HostID   `json:"host,omitempty"`     // placement; empty when none
 	Reserved int64    `json:"reserved_bytes"`     // held on Host
-	Limits   int64    `json:"limit_bytes"`        // sum of hard limits on Host
+	// Sleepers is the part of Reserved that a service gives back while it sleeps.
+	Sleepers map[string]int64 `json:"sleepers,omitempty"`
+	Limits   int64            `json:"limit_bytes"` // sum of hard limits on Host
 	// MoveTo is the host that the environment is asked to go to. It is cleared when
 	// the environment is there, and when that turned out to be impossible.
 	MoveTo    HostID     `json:"move_to,omitempty"`

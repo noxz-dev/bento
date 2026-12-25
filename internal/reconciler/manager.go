@@ -134,7 +134,7 @@ func New(d Deps) *Manager {
 	}
 	m.planner = &plan.Planner{
 		Config: d.Config, Central: d.Central, Resolver: d.Resolver, Render: d.Render, GateImage: d.GateImage,
-		Outputs: d.Drivers, Secrets: d.Secrets, Settings: d.Store, Remote: m.remote,
+		Outputs: d.Drivers, Secrets: d.Secrets, Settings: d.Store, Remote: m.remote, Sleeps: m.sleeps,
 		Learned: m.counted,
 	}
 	return m
