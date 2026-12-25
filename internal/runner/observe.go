@@ -183,6 +183,8 @@ func (r *runner) refresh(ctx context.Context) error {
 		}
 	}
 	o.mu.Unlock()
+	r.settle(list)
+	r.keepers.sync(r.ctx, r.wg, list, r.projects.mark)
 	r.notice()
 	return nil
 }
@@ -236,17 +238,32 @@ func (r *runner) states() []core.ProjectState {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, c := range o.containers {
+		if c.door() {
+			continue // part of the service behind it
+		}
 		name := c.label(labelProject)
 		p := byName[name]
 		if p == nil {
 			p = &core.ProjectState{Name: name, Env: core.EnvID(c.label(labelEnv))}
 			byName[name] = p
 		}
-		p.Containers = append(p.Containers, core.ContainerState{
-			Service: c.label(labelService), Instance: c.short(), State: c.State.Status, Health: o.healthOf(c),
+		state := core.ContainerState{
+			Service: c.component(), Instance: c.short(), State: c.State.Status, Health: o.healthOf(c),
 			ExitCode: c.State.ExitCode, Restarts: c.RestartCount, MemoryBytes: o.memory[c.short()], CPU: o.cpu[c.short()],
 			Commit: core.Commit(c.label(labelCommit)), StartedAt: c.State.StartedAt,
-		})
+		}
+		if c.sleeper() {
+			door, ok := doorOf(o.containers, c)
+			switch {
+			case !ok:
+				continue // nobody reaches it, so it is as good as gone
+			case !door.up():
+				state.State, state.Health, state.ExitCode, state.Restarts = door.State.Status, core.Unhealthy, door.State.ExitCode, door.RestartCount
+			case r.projects.mark(name, c.label(labelService)) != "":
+				state.State, state.Health, state.ExitCode, state.MemoryBytes, state.CPU = core.Asleep, core.Healthy, 0, 0, 0
+			}
+		}
+		p.Containers = append(p.Containers, state)
 	}
 	out := make([]core.ProjectState, 0, len(byName))
 	for _, p := range byName {
@@ -340,6 +357,11 @@ func (r *runner) probeDue(ctx context.Context, now time.Time) {
 	}
 	g.Wait()
 	if len(list) > 0 {
+		checked := make([]container, 0, len(list))
+		for _, d := range list {
+			checked = append(checked, d.c)
+		}
+		r.settle(checked)
 		r.notice()
 	}
 }
@@ -577,7 +599,7 @@ func (r *runner) info(ctx context.Context) core.HostInfo {
 	}
 	info.ID, info.Version, info.Platform, info.StartedAt = r.opts.HostID, r.opts.Version, r.opts.Platform, r.started
 	info.Build, info.Arch, info.SelfUpdate = build.ID(), build.Platform, r.opts.Update != nil
-	info.UpdateProblem = r.opts.UpdateProblem()
+	info.UpdateProblem, info.Sleeps = r.opts.UpdateProblem(), true
 	info.MemoryUsed = used
 	if n, ok := memoryInUse(); ok {
 		info.MemoryUsed = n

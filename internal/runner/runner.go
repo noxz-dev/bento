@@ -141,6 +141,7 @@ type runner struct {
 	observer *observer
 	alert    *alert
 	tunnels  *tunnels // nil on the host of the shared servers
+	keepers  *keepers
 }
 
 // Run serves one Docker host until ctx ends.
@@ -181,6 +182,7 @@ func Run(ctx context.Context, opts Options) error {
 	r.jobs = jobs{dir: filepath.Join(opts.DataDir, "jobs"), active: map[string]*job{}}
 	r.observer = newObserver()
 	r.alert = newAlert(opts.Alerts, opts.HostID)
+	r.keepers = &keepers{keep: r.keep, running: map[scene]context.CancelFunc{}}
 	agent := &protocol.Agent{
 		Session: rand.Text(), Dial: opts.Dial, Runner: r,
 		Info: r.info, State: r.report, Changed: r.observer.changed, Update: opts.Update,

@@ -1,6 +1,7 @@
 package runner_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -206,20 +207,184 @@ func TestPlatformProject(t *testing.T) {
 	}
 }
 
+func digest(t *testing.T, image string) core.Digest {
+	t.Helper()
+	name, _, _ := strings.Cut(image, ":")
+	out, _ := docker("image", "inspect", "--format", "{{join .RepoDigests \"\\n\"}}", image)
+	for line := range strings.Lines(out) {
+		if d, ok := strings.CutPrefix(strings.TrimSpace(line), name+"@"); ok {
+			return core.Digest(d)
+		}
+	}
+	t.Skipf("image %s is not on this machine, and tests do not pull", image)
+	return ""
+}
+
+// TestSleep lets a service sleep behind its door and interrupts the runner at
+// every point.
+func TestSleep(t *testing.T) {
+	h := newHost(t)
+	cfg := &config.Config{BaseDomain: "envs.test", Prefix: h.prefix, Registry: config.Registry{URL: "docker.io/library"}}
+	cfg.ApplyDefaults(t.TempDir())
+	cat, err := catalog.ParseCentral([]byte(`
+components:
+  api:
+    repository: api
+    image: docker.io/library/caddy
+    compose: { command: [caddy, respond, --listen, ":3000", awake] }
+    capabilities: [NET_BIND_SERVICE]
+    writable: [/config, /data]
+    health: { http: /, port: 3000 }
+    sleep: { after: 10s }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const env = "ssssss"
+	out, err := render.Render(render.Input{
+		Config: cfg, Catalog: cat, GateImage: core.GateImage + ":" + h.opts.Version, CanSleep: true,
+		Env:      core.Environment{ID: env, Name: "quiet"},
+		Digests:  map[string]core.Digest{"api": digest(t, "caddy:2-alpine")},
+		Revision: core.Revision{Number: 1, Components: map[string]core.Pin{"api": {Commit: "c0ffee"}}, Descriptors: cat.Components},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	door := out.Values["api"][gate.DoorEnv]
+	door.V = strings.Replace(door.V, `"after":"10s"`, `"after":"1s"`, 1) // less than anybody may ask for
+	out.Values["api"][gate.DoorEnv] = door
+	req := core.ApplyRequest{Project: out.Project, Values: out.Values}
+	container := out.Project.Name + "-api-sleeper-1"
+	apply := func() []string {
+		t.Helper()
+		res, err := h.runner().Apply(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Recreated
+	}
+	state := func() core.ContainerState {
+		if n := len(h.archive.states); n > 0 {
+			for _, p := range h.archive.states[n-1].Projects {
+				for _, c := range p.Containers {
+					if c.Service == "api" {
+						return c
+					}
+				}
+			}
+		}
+		return core.ContainerState{}
+	}
+	running := func() string { return mustDocker(t, "inspect", "--format", "{{.State.Running}}", container) }
+	asleep := func(when string) {
+		t.Helper()
+		h.archive.eventually(t, "api to sleep "+when, func() bool { return state().State == core.Asleep })
+		for range 100 { // it is reported as asleep while it stops, too
+			if running() == "false" {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("%s: the container still runs", when)
+	}
+	answers := func(when string) {
+		t.Helper()
+		if got := h.get(env, "api", 3000); got != "awake" {
+			t.Fatalf("%s: the answer is %q", when, got)
+		}
+	}
+
+	if got := apply(); !slices.Equal(got, []string{"api", "api-sleeper", "gate"}) {
+		t.Errorf("the first apply created %v", got)
+	}
+	answers("at the start")
+	h.archive.eventually(t, "api to be healthy", func() bool { s := state(); return s.State == "running" && s.Health == core.Healthy })
+	instance := mustDocker(t, "inspect", "--format", "{{.Id}}", container)[:12]
+	asleep("when nobody uses it")
+	if page, err := h.runner().Logs(t.Context(), core.LogQuery{Env: env, Component: "api"}); err != nil || len(page.Lines) == 0 || page.Instance.ID != instance {
+		t.Errorf("the log of the one that sleeps: %+v, %v", page, err)
+	}
+
+	answers("after a sleep")
+	h.archive.eventually(t, "api to be awake", func() bool {
+		s := state()
+		return s.State == "running" && s.Health == core.Healthy && s.Instance == instance
+	})
+	asleep("again")
+
+	h.stop()
+	h.start()
+	answers("after the runner started again")
+	asleep("under the new runner")
+
+	// The runner ends after it had noted that it stops the container, and before it did.
+	h.stop()
+	mustDocker(t, "start", container)
+	run := instance + "@" + mustDocker(t, "inspect", "--format", "{{.State.StartedAt}}", container)
+	record := filepath.Join(h.opts.DataDir, "projects", out.Project.Name, "project.json")
+	raw, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["asleep"] = map[string]string{"api-sleeper": run}
+	if raw, err = json.Marshal(fields); err == nil {
+		err = os.WriteFile(record, raw, 0o600)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	answers("in the middle of a stop")
+	if got := mustDocker(t, "inspect", "--format", "{{.State.StartedAt}}", container); instance+"@"+got == run {
+		t.Error("the run that was being ended answered")
+	}
+	asleep("after that")
+
+	if got := apply(); len(got) > 0 {
+		t.Errorf("the same project again recreated %v", got)
+	}
+	answers("after an apply")
+	req.Recreate = []string{"api"}
+	if got := apply(); !slices.Equal(got, []string{"api-sleeper"}) {
+		t.Errorf("a redeploy recreated %v", got)
+	}
+	req.Recreate = nil
+	answers("after a redeploy")
+
+	asleep("before the environment stops")
+	if err := h.runner().Stop(t.Context(), out.Project.Name); err != nil {
+		t.Fatal(err)
+	}
+	apply()
+	answers("after the environment started again")
+
+	// Callers that come at any moment around falling asleep.
+	starts := map[string]bool{}
+	for round := range 12 {
+		var callers sync.WaitGroup
+		for i := range 4 {
+			callers.Go(func() {
+				time.Sleep(950*time.Millisecond + time.Duration(round*25+i*120)*time.Millisecond)
+				if got := h.get(env, "api", 3000); got != "awake" {
+					t.Errorf("round %d, caller %d: the answer is %q", round, i, got)
+				}
+			})
+		}
+		callers.Wait()
+		starts[mustDocker(t, "inspect", "--format", "{{.State.StartedAt}}", container)] = true
+	}
+	if len(starts) < 4 {
+		t.Errorf("only %d runs in 12 rounds", len(starts))
+	}
+}
+
 // TestNginx runs what the renderer writes for an nginx: component.
 func TestNginx(t *testing.T) {
 	h := newHost(t)
-	digest := func(image string) core.Digest {
-		name, _, _ := strings.Cut(image, ":")
-		out, _ := docker("image", "inspect", "--format", "{{join .RepoDigests \"\\n\"}}", image)
-		for line := range strings.Lines(out) {
-			if d, ok := strings.CutPrefix(strings.TrimSpace(line), name+"@"); ok {
-				return core.Digest(d)
-			}
-		}
-		t.Skipf("image %s is not on this machine, and tests do not pull", image)
-		return ""
-	}
 	cfg := &config.Config{BaseDomain: "envs.test", Prefix: h.prefix, Registry: config.Registry{URL: "docker.io/library"}, Nginx: "docker.io/library/nginx:stable-alpine"}
 	cfg.ApplyDefaults(t.TempDir())
 	revision := 0
@@ -255,7 +420,7 @@ components:
 		out, err := render.Render(render.Input{
 			Config: cfg, Catalog: cat, GateImage: core.GateImage + ":" + h.opts.Version, Revision: rev,
 			Env:     core.Environment{ID: "gggggg", Name: "front"},
-			Digests: map[string]core.Digest{"api": digest("caddy:2-alpine"), "gateway": digest("nginx:stable-alpine")},
+			Digests: map[string]core.Digest{"api": digest(t, "caddy:2-alpine"), "gateway": digest(t, "nginx:stable-alpine")},
 			Secrets: func(string, string) (string, error) { return "", nil },
 		})
 		if err != nil {
