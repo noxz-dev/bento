@@ -271,7 +271,7 @@ export function capacity(): Omit<CapacityView, 'queue'> {
     const on = environments.filter((e) => e.host === id)
     return {
       id, version: '1.4.0', docker_version: '28.1.1', memory_total: total * GB, memory_used: Math.round(total * 0.61 * GB), cpus: 16, cpu_used: 0.34, disk_total: 960 * GB, disk_free: 402 * GB, platform: false,
-      started_at: ago(60 * 24 * 21), draining: false, connected: true, last_heartbeat: new Date(Date.now() - 4000).toISOString(), joined_at: ago(60 * 24 * 90), capacity_bytes: (total - 4) * GB,
+      started_at: ago(60 * 24 * 21), draining: false, connected: true, last_heartbeat: new Date(Date.now() - 4000).toISOString(), capacity_bytes: (total - 4) * GB,
       reserved_bytes: on.reduce((n, e) => n + e.reserved_bytes, 0), limit_bytes: limits * GB, environments: on.map((e) => e.name), ...more, ...hostChanges[id],
     }
   }

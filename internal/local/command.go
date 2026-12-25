@@ -25,7 +25,7 @@ Usage: bento local <command> [flags]
 
   up [component...]         Build this checkout and start it with everything it needs
   ls                        List the local environments
-  describe                  Show state, components, addresses and the test login
+  describe, status          Show state, components, addresses and the test login
   logs <component>          Print a component's log
   wait                      Wait until the environment is ready or has failed
   redeploy [component]      Recreate one component or all

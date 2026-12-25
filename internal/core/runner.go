@@ -169,7 +169,6 @@ type Host struct {
 	Draining      bool      `json:"draining"`
 	Connected     bool      `json:"connected"`
 	LastHeartbeat time.Time `json:"last_heartbeat"`
-	JoinedAt      time.Time `json:"joined_at"`
 }
 
 // Runner is the control side of one connected host. Every call is idempotent.

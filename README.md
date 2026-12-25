@@ -34,7 +34,7 @@ To try Bento with a platform of your own before it may use your Git host, `lab r
 ```
 cd api
 bento local up api      # builds this checkout, starts it with what it needs
-bento local describe    # addresses and the test login
+bento local describe    # addresses and the test login; bento local status is the same
 bento local rm
 ```
 

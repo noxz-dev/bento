@@ -110,7 +110,7 @@ func (m *Manager) hostUpdate(id core.HostID, write bool, change func(*host)) {
 	ctx := m.ctx
 	h := m.hosts[id]
 	if h == nil {
-		h = &host{Host: core.Host{JoinedAt: time.Now()}, seen: time.Now()}
+		h = &host{seen: time.Now()}
 		h.ID = id
 		m.hosts[id] = h
 		write = true

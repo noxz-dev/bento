@@ -449,8 +449,9 @@ func CheckPrefix(prefix string) error {
 	return nil
 }
 
-// Misread says which settings have no effect because of their format or because
-// another one overrides them. Bento starts without them.
+// Misread says which settings have no effect because of their format, because
+// another one overrides them, or because they name a variable that is not set.
+// Bento starts without them.
 func (c *Config) Misread() []string {
 	var out []string
 	if v := c.Git.TokenExpires; v != "" {
@@ -460,6 +461,16 @@ func (c *Config) Misread() []string {
 	}
 	if _, err := time.Parse("15:04", c.Baseline.At); err != nil {
 		out = append(out, fmt.Sprintf("baseline.at %q is not a time like 02:00, so the nightly check runs at 02:00.", c.Baseline.At))
+	}
+	unset := func(setting, file, env string) {
+		if token, err := Secret(file, env); env != "" && token == "" && err == nil {
+			out = append(out, fmt.Sprintf("%s names the variable %s, which is not set or empty here, so no token is sent.", setting, env))
+		}
+	}
+	unset("git.token_env", c.Git.TokenFile, c.Git.TokenEnv)
+	unset("registry.token_env", c.Registry.TokenFile, c.Registry.TokenEnv)
+	if l := c.Registry.Runners; l != nil {
+		unset("registry.runners.token_env", l.TokenFile, l.TokenEnv)
 	}
 	if b := c.Blob; b.Bucket != "" && b.Insecure && strings.HasPrefix(b.Endpoint, "https://") {
 		out = append(out, fmt.Sprintf("blob.endpoint %s says https, but blob.insecure is set, so snapshots and logs travel without encryption. Remove blob.insecure to use https.", b.Endpoint))

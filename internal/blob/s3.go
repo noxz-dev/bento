@@ -56,17 +56,11 @@ func NewS3(cfg config.Blob) (core.BlobStore, error) {
 }
 
 func secretKey(cfg config.Blob) (string, error) {
-	var key string
-	switch {
-	case cfg.SecretKeyFile != "":
-		b, err := os.ReadFile(cfg.SecretKeyFile)
-		if err != nil {
-			return "", fmt.Errorf("blob: secret key: %w", err)
-		}
-		key = strings.TrimSpace(string(b))
-	case cfg.SecretKeyEnv != "":
-		key = strings.TrimSpace(os.Getenv(cfg.SecretKeyEnv))
+	key, err := config.Secret(cfg.SecretKeyFile, cfg.SecretKeyEnv)
+	if err != nil {
+		return "", fmt.Errorf("blob: secret key: %w", err)
 	}
+	key = strings.TrimSpace(key)
 	// Without a key minio-go would send anonymous requests, which fail later with a less helpful message.
 	if key == "" || cfg.AccessKey == "" {
 		return "", errors.New("blob: access_key and a secret key from secret_key_file or secret_key_env are required")

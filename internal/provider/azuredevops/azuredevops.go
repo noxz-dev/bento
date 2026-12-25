@@ -254,8 +254,7 @@ func (p *Provider) checkWebhookSecret(r *http.Request) error {
 		return core.Wrap(core.ReasonInternal, err, "read the webhook secret")
 	}
 	_, pass, _ := r.BasicAuth()
-	bearer, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	for _, got := range []string{pass, bearer, r.Header.Get(WebhookSecretHeader)} {
+	for _, got := range []string{pass, r.Header.Get(WebhookSecretHeader)} {
 		if got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {
 			return nil
 		}

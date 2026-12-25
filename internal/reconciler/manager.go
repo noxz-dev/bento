@@ -151,7 +151,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	var early []core.HostID // connected before their records were read
 	for _, h := range hosts {
 		if known := m.hosts[h.ID]; known != nil {
-			known.Draining, known.JoinedAt = h.Draining, h.JoinedAt
+			known.Draining = h.Draining
 			continue
 		}
 		h.Connected = false

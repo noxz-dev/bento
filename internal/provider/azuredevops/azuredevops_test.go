@@ -367,6 +367,7 @@ func TestWebhookSecret(t *testing.T) {
 		"wrong":  {func(r *http.Request) { r.SetBasicAuth("bento", "nope") }, false},
 		"basic":  {func(r *http.Request) { r.SetBasicAuth("bento", "hush") }, true},
 		"header": {func(r *http.Request) { r.Header.Set(azuredevops.WebhookSecretHeader, "hush") }, true},
+		"bearer": {func(r *http.Request) { r.Header.Set("Authorization", "Bearer hush") }, false},
 	} {
 		r := httptest.NewRequest("POST", "/", strings.NewReader(`{"resource":{"repository":{"name":"api"}}}`))
 		c.set(r)

@@ -58,3 +58,31 @@ func TestReserveStaysWithinTheLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestUnsetTokenVariablesAreNamed(t *testing.T) {
+	const name = "BENTO_TEST_TOKEN"
+	file := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(file, []byte("from the file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for setting, set := range map[string]func(c *config.Config, file string){
+		"git.token_env":      func(c *config.Config, file string) { c.Git.TokenFile, c.Git.TokenEnv = file, name },
+		"registry.token_env": func(c *config.Config, file string) { c.Registry.TokenFile, c.Registry.TokenEnv = file, name },
+		"registry.runners.token_env": func(c *config.Config, file string) {
+			c.Registry.Runners = &config.RegistryLogin{TokenFile: file, TokenEnv: name}
+		},
+	} {
+		for _, tc := range []struct {
+			value, file string
+			warns       bool
+		}{{"", "", true}, {"secret", "", false}, {"", file, false}} {
+			t.Setenv(name, tc.value)
+			cfg := load(t, "")
+			set(cfg, tc.file)
+			got := strings.Join(cfg.Misread(), " ")
+			if warns := strings.Contains(got, setting+" names the variable "+name); warns != tc.warns || !warns && got != "" {
+				t.Errorf("%s with %+v: %q", setting, tc, got)
+			}
+		}
+	}
+}

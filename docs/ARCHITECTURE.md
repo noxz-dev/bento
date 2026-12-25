@@ -210,7 +210,7 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 | `GET, POST /egress` | RefusedEgress, AllowEgress |
 | `POST /sweep/confirm`, `POST /baseline/verify` | ConfirmSweep, VerifyBaseline |
 | `POST /images` `{repository, commit, branch, succeeded}` | pipeline hint, pipeline token of that repository only |
-| `POST /webhooks/git` | triggers a poll, carries no trusted data |
+| `POST /webhooks/git` | triggers a poll, carries no trusted data. With `git.webhook_secret_file` the secret has to come as the password of basic authentication or in `X-Bento-Webhook-Secret` |
 
 Outside the base path: `/healthz`, `/readyz`, `/metrics`, `/mcp`, `/auth/*`, `/runner/v1/*`, everything else is the dashboard. `/metrics` needs an administrator's token. For a scraper without one, `metrics_listen` in the config opens a second address that serves `/metrics` only, without sign-in; bind it to a private interface.
 

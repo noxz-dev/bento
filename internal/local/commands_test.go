@@ -286,6 +286,7 @@ func TestADamagedEnvironment(t *testing.T) {
 	k.startDaemon()
 	k.want(0, []string{"bento local rm bad"}, "ls")
 	k.want(0, []string{"good is "}, "describe")
+	k.want(0, []string{"good is "}, "status")
 	k.want(1, []string{"bad", "bento local rm bad"}, "describe", "--name", "bad")
 	k.want(1, []string{"Remove bad", "Add --yes"}, "rm", "--name", "bad")
 	k.want(0, []string{"bad is removed"}, "rm", "--yes", "--name", "bad")

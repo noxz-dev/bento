@@ -411,7 +411,6 @@ export interface HostView {
   draining: boolean
   connected: boolean
   last_heartbeat: Time
-  joined_at: Time
   capacity_bytes: number
   reserved_bytes: number
   limit_bytes: number

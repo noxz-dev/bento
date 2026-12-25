@@ -1775,8 +1775,6 @@ Raft-replicated store inside the binary | Needs three servers to survive one fai
 A separate replicated database server | Adds the database server that the single-binary design avoids | 
 Object storage as the primary store | No queries or transactions. Indexes for the audit log and the image index would be hand-built | 
 
-Two rules keep the first alternative open. Every write goes through Store as an explicit command, and the reconciler, intake and proxy run only while the process holds leadership, which is always true today.
-
 ### Install, upgrade, back up
 
 - Install Docker with the Compose plugin on the server.
