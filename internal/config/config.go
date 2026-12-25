@@ -372,7 +372,7 @@ func (c *Config) ApplyDefaults(dir string) {
 	def(&c.Capacity.SystemReserve, 2<<30)
 	def(&c.Capacity.SharedServers, 4<<30)
 	def(&c.Capacity.Max, "auto")
-	def(&c.Capacity.Overcommit, 1.5)
+	def(&c.Capacity.Overcommit, 3)
 	def(&c.Capacity.MaxVolume, 50<<30)
 	def(&c.Capacity.Balance, new(true))
 	h := func(n int) core.Duration { return core.Duration(time.Duration(n) * time.Hour) }

@@ -1499,7 +1499,7 @@ capacity:
   system_reserve: 8g        # operating system and orchestrator
   shared_servers: 24g       # PostgreSQL, MongoDB, ClickHouse, RabbitMQ
   max_environments: auto    # or a fixed number
-  overcommit: 1.5           # sum of limits, as a multiple of free memory
+  overcommit: 3             # sum of limits, as a multiple of free memory
   max_volume: 50g           # largest data of a dedicated server that is copied
   balance: true             # move environments away from busy hosts
 ```
@@ -1528,7 +1528,7 @@ Nobody tunes a default. Runners report the memory of every container anyway, so 
 
 - When use grows. An environment that runs and has no room for its larger size keeps the old one, instead of waiting for memory or moving. The larger size counts at its next start.
 
-- What it does not change. Limits are never learned, and their sum still has to fit within the overcommit factor. With the default limits, twice the default reserve, a factor of 1.5 is what fills a host first. More environments fit only when capacity.overcommit is raised or the limits are lowered.
+- What it does not change. Limits are never learned, and their sum still has to fit within the overcommit factor. The factor is 3 by default, so that learned reservations decide what fits. With a factor of 1.5 the default limits, twice the default reserve, would fill a host first, and learning would not make room for a single environment.
 
 - Visible. The capacity view and bento host ls show the learned value beside the configured one, and which of them counts. For a configured reserve that is more than 1.5 times too high or too low they suggest the learned value.
 
