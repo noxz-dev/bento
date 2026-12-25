@@ -718,7 +718,7 @@ The runner keeps reporting container health. A ready environment with an unhealt
 
 Stopping an idle environment stops its containers and releases its memory reservation. Databases, vhost and routes stay. Starting it runs the normal loop from the place step, which may put it on a different host.
 
-- What counts as idle. No request through the edge proxy, no deployment, no job that somebody started and no change through the API within the idle time. The tests that bento runs by itself do not count. An open browser tab that only holds a connection, and reading the status, do not count as use.
+- What counts as idle. No request through the edge proxy, no deployment, no job that somebody started and no change through the API within the idle time. The tests that bento runs by itself do not count, and neither do requests while they run, because a browser test looks like a visitor. A person who clicks in just these minutes counts with the next click. An open browser tab that only holds a connection, and reading the status, do not count as use.
 
 - What starts it again. Opening its address, the start operation, or a push to a member branch. The visitor sees which services are up until it opens. An environment that a person stopped shows a button instead. The nightly refresh does not.
 

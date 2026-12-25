@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,9 @@ const (
 	dialTimeout  = 10 * time.Second
 	reloadEvery  = 30 * time.Second
 	lastUsedStep = time.Minute
+	usedApart    = time.Second // of two requests that are closer only the first is kept
+	clockSkew    = 5 * time.Second
+	runsRead     = 20 // the newest runs of an environment; more do not fit into lastUsedStep
 )
 
 // Store is the part of core.Store the proxy needs.
@@ -38,6 +42,7 @@ type Store interface {
 	EnvironmentByName(ctx context.Context, name string) (core.Environment, error)
 	Revision(ctx context.Context, id core.EnvID, number int) (core.Revision, error)
 	UpdateEnvironment(ctx context.Context, id core.EnvID, fn func(e *core.Environment) (*core.Revision, []core.Event, error)) (core.Environment, error)
+	JobRuns(ctx context.Context, env core.EnvID, limit int) ([]core.JobRun, error)
 	Subscribe(ctx context.Context) <-chan core.Event
 }
 
@@ -70,14 +75,14 @@ type Proxy struct {
 	requests *prometheus.CounterVec
 
 	mu   sync.Mutex
-	used map[core.EnvID]time.Time // not written to the store yet
+	used map[core.EnvID][]time.Time // oldest first, not written to the store yet
 }
 
 func New(d Deps) *Proxy {
 	if d.Log == nil {
 		d.Log = slog.Default()
 	}
-	p := &Proxy{Deps: d, sites: auth.SitesOf(d.Config), table: newTable(d.Store), origin: http.NewCrossOriginProtection(), used: map[core.EnvID]time.Time{},
+	p := &Proxy{Deps: d, sites: auth.SitesOf(d.Config), table: newTable(d.Store), origin: http.NewCrossOriginProtection(), used: map[core.EnvID][]time.Time{},
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "bento_proxy_requests_total", Help: "Requests to environments, by environment and status class."}, []string{"env", "class"})}
 	d.Metrics.MustRegister(p.requests)
 	p.reverse = &httputil.ReverseProxy{
@@ -149,15 +154,22 @@ func (p *Proxy) Run(ctx context.Context) error {
 func (p *Proxy) touch(id core.EnvID) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.used[id] = time.Now()
+	now, times := time.Now(), p.used[id]
+	if n := len(times); n == 0 || now.Sub(times[n-1]) >= usedApart {
+		p.used[id] = append(times, now)
+	}
 }
 
 func (p *Proxy) flushUsed(ctx context.Context) {
 	p.mu.Lock()
 	used := p.used
-	p.used = map[core.EnvID]time.Time{}
+	p.used = map[core.EnvID][]time.Time{}
 	p.mu.Unlock()
-	for id, at := range used {
+	for id, times := range used {
+		at, ok := p.lastUse(ctx, id, times)
+		if !ok {
+			continue
+		}
 		_, err := p.Store.UpdateEnvironment(ctx, id, func(e *core.Environment) (*core.Revision, []core.Event, error) {
 			if !at.After(e.LastUsed) {
 				return nil, nil, core.ErrNoChange
@@ -169,6 +181,29 @@ func (p *Proxy) flushUsed(ctx context.Context) {
 			p.Log.ErrorContext(ctx, "last use not stored", "env", id, "error", err)
 		}
 	}
+}
+
+// lastUse is the last request that no automatic test can have sent. A test that
+// calls the public address looks like a visitor, so requests during its run do not
+// count, whoever sent them. It asks when they were sent and not what runs now,
+// because the run may be over by the time they are written.
+func (p *Proxy) lastUse(ctx context.Context, id core.EnvID, times []time.Time) (time.Time, bool) {
+	runs, err := p.Store.JobRuns(ctx, id, runsRead)
+	if err != nil {
+		// Without the runs every request counts: too long awake is better than stopped in use.
+		p.Log.ErrorContext(ctx, "job runs not read, so requests of tests count as use", "env", id, "error", err)
+	}
+	for _, at := range slices.Backward(times) {
+		if !slices.ContainsFunc(runs, func(j core.JobRun) bool { return j.Automatic && during(j, at) }) {
+			return at, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// during: the start of a finished run comes from the clock of its host.
+func during(j core.JobRun, at time.Time) bool {
+	return at.After(j.StartedAt.Add(-clockSkew)) && (j.FinishedAt == nil || !at.After(*j.FinishedAt))
 }
 
 func (p *Proxy) count(env string, status int) {

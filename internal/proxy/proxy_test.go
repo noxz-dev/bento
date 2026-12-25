@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,8 +36,15 @@ type memory struct {
 	mu     sync.Mutex
 	envs   map[core.EnvID]core.Environment
 	revs   map[string]core.Revision
+	runs   []core.JobRun // newest first
 	events chan core.Event
 	reads  int
+}
+
+func (m *memory) JobRuns(context.Context, core.EnvID, int) ([]core.JobRun, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.runs), nil
 }
 
 func (m *memory) set(e core.Environment, revs ...core.Revision) {
@@ -847,6 +855,59 @@ func TestLastUsed(t *testing.T) {
 			t.Errorf("the last use is lost at shutdown: %s", got)
 		}
 	})
+}
+
+// Browser tests call the public address like a visitor does.
+func TestRequestsDuringAnAutomaticRunAreNoUse(t *testing.T) {
+	const minute = time.Minute
+	for name, c := range map[string]struct {
+		run      core.JobRun // its times are set below
+		from, to time.Duration
+		requests []time.Duration
+		want     time.Duration // -1 for never
+	}{
+		"a run goes on while they are written":  {core.JobRun{Automatic: true}, 20 * time.Second, 10 * minute, []time.Duration{30 * time.Second, 50 * time.Second, 3 * minute}, -1},
+		"a run ended before they are written":   {core.JobRun{Automatic: true}, 20 * time.Second, 40 * time.Second, []time.Duration{30 * time.Second}, -1},
+		"a person came before the run":          {core.JobRun{Automatic: true}, 20 * time.Second, 40 * time.Second, []time.Duration{10 * time.Second, 30 * time.Second}, 10 * time.Second},
+		"a person came after the run":           {core.JobRun{Automatic: true}, 20 * time.Second, 40 * time.Second, []time.Duration{30 * time.Second, 45 * time.Second}, 45 * time.Second},
+		"a run that a person started is a use":  {core.JobRun{}, 20 * time.Second, 10 * minute, []time.Duration{30 * time.Second}, 30 * time.Second},
+		"a person comes long after a night run": {core.JobRun{Automatic: true}, 20 * time.Second, 40 * time.Second, []time.Duration{30 * time.Second, 2 * time.Hour}, 2 * time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := &memory{envs: map[core.EnvID]core.Environment{}, revs: map[string]core.Revision{}, events: make(chan core.Event)}
+				env, rev := environment()
+				store.set(env, rev)
+				p := proxy.New(proxy.Deps{Config: &config.Config{BaseDomain: "envs.example.test", ControlHost: "bento.envs.example.test"}, Store: store,
+					Pool: pool{}, Auth: &apitest.Auth{Users: users}, Metrics: prometheus.NewRegistry()})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				go func() { _ = p.Run(ctx) }()
+				start := time.Now()
+				at := func(d time.Duration, do func()) { time.AfterFunc(d, do) }
+				record := func(finished *time.Time) {
+					store.mu.Lock()
+					defer store.mu.Unlock()
+					c.run.StartedAt, c.run.FinishedAt = start.Add(c.from), finished
+					store.runs = []core.JobRun{c.run}
+				}
+				at(c.from, func() { record(nil) })
+				at(c.to, func() { now := time.Now(); record(&now) })
+				for _, d := range c.requests {
+					at(d, func() { p.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", app+"/", nil)) })
+				}
+				time.Sleep(3 * time.Hour)
+				e, _ := store.Environment(ctx, env.ID)
+				got := time.Duration(-1)
+				if !e.LastUsed.IsZero() {
+					got = e.LastUsed.Sub(start)
+				}
+				if got != c.want {
+					t.Errorf("last used after %s, want %s", got, c.want)
+				}
+			})
+		})
+	}
 }
 
 func TestProbe(t *testing.T) {
