@@ -265,7 +265,7 @@ type PullRequestPlace struct {
 }
 
 type ComponentStatus struct {
-	State    string           `json:"state"` // pending, waiting_image, starting, healthy, unhealthy, restarting, exited, succeeded, failed, stopped
+	State    string           `json:"state"` // pending, waiting_image, starting, healthy, unhealthy, restarting, exited, asleep, succeeded, failed, stopped
 	Kind     Kind             `json:"kind"`
 	Stage    Stage            `json:"stage,omitempty"` // of a job
 	Commit   Commit           `json:"commit"`

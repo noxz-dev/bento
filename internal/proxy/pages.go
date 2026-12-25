@@ -142,7 +142,7 @@ func (p *Proxy) box(s site, named bool) *auth.Progress {
 		seen, _ := p.Pool.Observed(s.env.Host, s.env.ID)
 		for _, c := range seen.Containers {
 			health[c.Service] = "starting"
-			if c.State == "running" && c.Health == core.Healthy {
+			if c.State == "running" && c.Health == core.Healthy || c.State == core.Asleep {
 				health[c.Service] = "ready"
 			}
 		}

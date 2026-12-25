@@ -67,6 +67,7 @@ const idle = computed(() => goDuration(env.value.policy.idle_stop_after))
               <td class="whole"><span class="flex items-center gap-2"><i class="size-2.5 shrink-0 rounded-[3px]" :class="c.override ? 'bg-accent-500 dark:bg-accent-400' : 'bg-zinc-200 dark:bg-zinc-700'" aria-hidden="true" /><span class="font-medium wrap-anywhere">{{ name }}</span><span v-if="c.kind === 'job'" class="tag">Job</span></span></td>
               <td data-label="State">
                 <StateMark :state="c.state" />
+                <p v-if="c.state === 'asleep'" class="hint">Wakes with the next request</p>
                 <p v-if="c.exit_code" class="hint">Exit code {{ c.exit_code }}</p>
                 <p v-if="c.restarts" class="hint">{{ c.restarts === 1 ? '1 restart' : `${c.restarts} restarts` }}</p>
               </td>

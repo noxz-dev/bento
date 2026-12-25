@@ -636,6 +636,7 @@ func TestTheBoxFillsUntilTheEnvironmentIsReady(t *testing.T) {
 	if p := progress(app, anna...); p.Over || p.Step != "Waiting for admin and gate_way" || states(p) != "ready starting waiting" {
 		t.Errorf("starting: %+v", p)
 	}
+	report.Containers[0].State = core.Asleep // the next request wakes it, so nobody waits for it here
 	if p := progress(app); p.Step != "Starting the services" || states(p) != "ready starting waiting" {
 		t.Errorf("a stranger sees %+v", p)
 	}

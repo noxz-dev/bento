@@ -79,7 +79,7 @@ Colour is never the only sign. `StateMark` draws a different shape for each kind
 | Tick | succeeded |
 | Triangle | degraded, unhealthy, restarting |
 | Cross | failed, exited, timed out |
-| Two bars | stopped, destroyed |
+| Two bars | stopped, asleep, destroyed |
 | Dotted circle | requested, waiting for an image, pending |
 | Turning ring | every state in progress |
 

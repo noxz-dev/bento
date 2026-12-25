@@ -83,6 +83,9 @@ func (c *call) describe() error {
 		if k.ExitCode != nil && *k.ExitCode != 0 {
 			state += fmt.Sprintf(" (exit %d)", *k.ExitCode)
 		}
+		if state == core.Asleep {
+			state += ", wakes with the next request"
+		}
 		memory := "-" // nothing runs, or nobody measured it yet
 		if k.Memory > 0 {
 			memory = size(k.Memory) + " of " + size(k.Limit)

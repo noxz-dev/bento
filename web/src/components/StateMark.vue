@@ -8,7 +8,7 @@ const looks: Record<string, [shape: string, tone: string]> = {
   ready: ['solid', 'text-ok'], healthy: ['solid', 'text-ok'], succeeded: ['tick', 'text-ok'],
   degraded: ['triangle', 'text-warn'], unhealthy: ['triangle', 'text-warn'], restarting: ['triangle', 'text-warn'],
   failed: ['cross', 'text-bad'], exited: ['cross', 'text-bad'], timeout: ['cross', 'text-bad'],
-  stopped: ['bars', 'text-zinc-500'], destroyed: ['bars', 'text-zinc-500'],
+  stopped: ['bars', 'text-zinc-500'], asleep: ['bars', 'text-zinc-500'], destroyed: ['bars', 'text-zinc-500'],
   pending: ['dotted', 'text-zinc-500'], requested: ['dotted', 'text-info'], waiting_image: ['dotted', 'text-info'],
   destroying: ['turning', 'text-zinc-500'],
 }

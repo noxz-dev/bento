@@ -422,6 +422,23 @@ func TestTheQueueShowsInStatusAndCapacity(t *testing.T) {
 	})
 }
 
+func TestAServiceThatSleepsIsNoProblem(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		api := p.Cat.Components["api"]
+		api.Sleep = &core.Sleep{After: core.Duration(10 * time.Minute)}
+		p.SetComponent("api", api)
+		id := p.up(anna, core.CreateRequest{Name: "shop"})
+		if !p.Hosts["h1"].Sleep(id, "api", true) {
+			t.Fatal("api does not sleep")
+		}
+		time.Sleep(time.Minute)
+		st := p.describe(anna, "shop")
+		if c := st.Components["api"]; c.State != "asleep" || c.Memory != 0 || st.State != core.StateReady || st.Problem != nil {
+			t.Errorf("%s with %+v and %+v", st.State, st.Problem, c)
+		}
+	})
+}
+
 func TestAWaitingImageIsNamed(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		c := p.Git.Commit("api", "shop", nil)
