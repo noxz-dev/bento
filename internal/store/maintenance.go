@@ -9,6 +9,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"bento/internal/core"
 )
 
 // keptRevisions of an environment stay however old they are, to roll back to.
@@ -32,6 +34,9 @@ func (s *Store) PruneHistory(ctx context.Context, before time.Time) error {
 				UNION SELECT commit_hash FROM newest_main
 				UNION SELECT c.value FROM kv, json_each(CAST(kv.value AS TEXT), '$.commits') c WHERE kv.key = '` + verifiedBaselineKey + `'`
 		)
+		orphans := func(prefix, ids string) string {
+			return fmt.Sprintf(`DELETE FROM kv WHERE key GLOB '%s*' AND substr(key, %d) NOT IN (%s)`, prefix, len(prefix)+1, ids)
+		}
 		for _, q := range []string{
 			`DELETE FROM job_runs WHERE env IN (` + gone + `)`,
 			`DELETE FROM log_instances WHERE env IN (` + gone + `)`,
@@ -56,9 +61,9 @@ func (s *Store) PruneHistory(ctx context.Context, before time.Time) error {
 			`DELETE FROM pr_records WHERE unixepoch(json_extract(doc, '$.closed_at')) * 1000000 < ?1
 				AND coalesce(json_extract(doc, '$.env'), '') NOT IN (` + living + `)
 				AND coalesce(json_extract(doc, '$.store_join'), '') NOT IN (` + living + `)`,
-			`DELETE FROM kv WHERE key GLOB 'intake-pr:*' AND substr(key, 11) NOT IN (SELECT repo || '#' || number FROM pr_records)`,
-			`DELETE FROM kv WHERE key GLOB 'job/*' AND substr(key, 5) NOT IN (SELECT id FROM job_runs)`,
-			`DELETE FROM kv WHERE key GLOB 'containers/*' AND substr(key, 12) NOT IN (` + living + `)`,
+			orphans(core.KVPullRequest, `SELECT repo || '#' || number FROM pr_records`),
+			orphans(core.KVJobRun, `SELECT id FROM job_runs`),
+			orphans(core.KVContainers, living),
 		} {
 			args := []any{cutoff}
 			if !strings.Contains(q, "?1") {

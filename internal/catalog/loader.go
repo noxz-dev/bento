@@ -2,7 +2,8 @@ package catalog
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -81,47 +82,30 @@ func (l *Loader) Load(ctx context.Context, repo core.RepoName, at, main core.Com
 
 // read returns the files at p, by path from the repository's root, through the cache.
 func (l *Loader) read(ctx context.Context, repo core.RepoName, at core.Commit, key, p string) (map[string][]byte, error) {
-	raw, ok, err := l.Store.GitCache(ctx, repo, at, key)
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		var files map[string][]byte
-		if json.Unmarshal(raw, &files) == nil {
-			return files, nil
+	return core.Cached(ctx, l.Store, repo, at, key, func() (map[string][]byte, error) {
+		got, err := l.Provider.ReadFiles(ctx, repo, at, p)
+		if err != nil {
+			return nil, err
 		}
-	}
-	got, err := l.Provider.ReadFiles(ctx, repo, at, p)
-	if err != nil {
-		return nil, err
-	}
-	files := make(map[string][]byte, len(got))
-	for name, content := range got {
-		if len(content) > maxFile { // enough to tell that it is too large
-			content = content[:maxFile+1]
-		}
-		if p != folder {
-			files[p] = content // a single file, whatever the provider calls it
-			break
-		}
-		name = strings.TrimPrefix(name, "/")
-		if name != p && !strings.HasPrefix(name, p+"/") {
-			name = path.Join(p, name) // a provider may answer with paths below p
-		}
-		if descriptorFile(name) {
+		files := make(map[string][]byte, len(got))
+		for name, content := range got {
+			if _, ok := DescriptorName(name); !ok && (p == folder || name != p) {
+				continue
+			}
+			if len(content) > maxFile { // enough to tell that it is too large
+				content = content[:maxFile+1]
+			}
 			files[name] = content
 		}
-	}
-	raw, err = json.Marshal(files)
-	if err != nil {
-		return nil, err
-	}
-	return files, l.Store.SaveGitCache(ctx, repo, at, key, raw)
+		return files, nil
+	})
 }
 
-func descriptorFile(p string) bool {
+// DescriptorName is the component that the file at p describes, if p is one of
+// the YAML files directly in the .bento folder.
+func DescriptorName(p string) (string, bool) {
 	ext := path.Ext(p)
-	return path.Dir(p) == folder && (ext == ".yaml" || ext == ".yml")
+	return strings.TrimSuffix(path.Base(p), ext), path.Dir(p) == folder && (ext == ".yaml" || ext == ".yml")
 }
 
 func checkSize(component, file string, content []byte) error {
@@ -131,16 +115,13 @@ func checkSize(component, file string, content []byte) error {
 	return nil
 }
 
-// parseFolder adds the descriptors of a .bento folder to out: the YAML files
-// directly in it. A component that out already has is skipped unread, so a
-// broken file on main does not block the branch that repairs it.
+// parseFolder adds the descriptors of a .bento folder to out; files holds
+// nothing else. A component that out already has is skipped unread, so a broken
+// file on main does not block the branch that repairs it.
 func parseFolder(out map[string]core.Descriptor, repo core.RepoName, files map[string][]byte, origin core.DescriptorOrigin) error {
 	from := map[string]bool{}
 	for _, p := range sortedKeys(files) {
-		if !descriptorFile(p) {
-			continue
-		}
-		name := strings.TrimSuffix(path.Base(p), path.Ext(p))
+		name, _ := DescriptorName(p)
 		if from[name] {
 			return invalid(name, "%s has both a .yaml and a .yml file", folder)
 		}
@@ -212,7 +193,7 @@ func attach(ds map[string]core.Descriptor, read func(path string) ([]byte, bool,
 func LoadDir(root string, repo core.RepoName) (map[string]core.Descriptor, error) {
 	files := map[string][]byte{}
 	entries, err := os.ReadDir(filepath.Join(root, folder))
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	for _, e := range entries {
@@ -231,7 +212,7 @@ func LoadDir(root string, repo core.RepoName) (map[string]core.Descriptor, error
 	}
 	return out, attach(out, func(p string) ([]byte, bool, error) {
 		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(p)))
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil, false, nil
 		}
 		return raw, err == nil, err

@@ -65,11 +65,7 @@ func (p *nginxParser) block(depth int) []NginxDirective {
 				p.pos = len(p.src)
 				return out
 			}
-			body := p.block(depth + 1)
-			if body == nil {
-				body = []NginxDirective{}
-			}
-			flush(body)
+			flush(p.block(depth + 1))
 		case punct == '}':
 			if depth == 0 {
 				p.fail(errors.New("a } has no {"))
@@ -129,7 +125,7 @@ func (p *nginxParser) token() (word string, punct byte, ok bool) {
 			for p.pos < len(p.src) && !strings.ContainsRune(" \t\r\n;", rune(p.src[p.pos])) {
 				// ${name} is a variable, any other brace starts a block.
 				if p.src[p.pos] == '{' {
-					if p.pos == from || p.src[p.pos-1] != '$' {
+					if p.src[p.pos-1] != '$' {
 						break
 					}
 					for p.pos < len(p.src) && p.src[p.pos] != '}' && p.src[p.pos] != '\n' {
@@ -147,14 +143,15 @@ func (p *nginxParser) token() (word string, punct byte, ok bool) {
 	return "", 0, false
 }
 
-// WalkNginx calls fn for every directive with the names of its parents.
+// WalkNginx calls fn for every directive with the names of its parents, which
+// are valid during the call only.
 func WalkNginx(ds []NginxDirective, fn func(d NginxDirective, parents []string)) {
 	var walk func(ds []NginxDirective, parents []string)
 	walk = func(ds []NginxDirective, parents []string) {
 		for _, d := range ds {
 			fn(d, parents)
 			if len(d.Block) > 0 {
-				walk(d.Block, append(slices.Clip(parents), d.Name))
+				walk(d.Block, append(parents, d.Name))
 			}
 		}
 	}
@@ -210,6 +207,10 @@ func NginxUpstreams(ds []NginxDirective) []NginxUpstream {
 			target = target[:i]
 		}
 		host, portText, _ := strings.Cut(target, ":")
+		if address, ok := strings.CutPrefix(target, "["); ok {
+			host, portText, _ = strings.Cut(address, "]")
+			portText = strings.TrimPrefix(portText, ":")
+		}
 		if host == "" || strings.Contains(host, "$") || groups[host] {
 			return
 		}

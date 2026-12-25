@@ -26,7 +26,7 @@ const (
 	MethodReadVolume  = "read_volume"
 	MethodWriteVolume = "write_volume"
 
-	// Runner to control: hello is the first call on both connections.
+	// Runner to control: hello is the first call on every connection.
 	MethodHello     = "hello"
 	MethodHeartbeat = "heartbeat"
 	MethodState     = "state"
@@ -37,13 +37,9 @@ const (
 
 type Hello struct {
 	Info core.HostInfo `json:"info"`
-	// Session is drawn once per runner process. It pairs the two connections, so
-	// a stream never goes to the data connection of a process that is gone.
+	// Session is drawn once per runner process. It pairs the control and the data
+	// connection, so a stream never goes to one of a process that is gone.
 	Session string `json:"session"`
-}
-
-type Welcome struct {
-	Version string `json:"version"`
 }
 
 // Update asks a runner to continue as the program that the control service runs,

@@ -96,6 +96,7 @@ func (p Plan) View() core.Plan {
 		}
 	}
 	out.DataEffect = p.dataEffect()
+	out.Destructive = out.Destructive || out.DataEffect != ""
 	return out
 }
 
@@ -235,8 +236,10 @@ func placeWork(f *facts) []core.PlanAction {
 		return out
 	case f.env.Host == "" || f.env.Reserved == 0:
 		return []core.PlanAction{say("Reserve %s on a host", megabytes(f.Reserve))}
-	case f.Reserve > f.env.Reserved || f.Limit > f.env.Limits:
+	case f.Reserve > f.env.Reserved:
 		return []core.PlanAction{say("Raise the reservation from %s to %s", megabytes(f.env.Reserved), megabytes(f.Reserve))}
+	case f.Limit > f.env.Limits:
+		return []core.PlanAction{say("Raise the memory limit from %s to %s", megabytes(f.env.Limits), megabytes(f.Limit))}
 	}
 	return nil
 }
@@ -324,7 +327,7 @@ func listed(prefix string, names []string) string {
 func migrateWork(f *facts) []core.PlanAction {
 	var out []core.PlanAction
 	for _, name := range Jobs(f.Revision, core.StageMigrate) {
-		again := f.Revision.Descriptors[name].Rerun == "always" && f.env.Applied.StartedRev != f.Revision.Number
+		again := f.Revision.Descriptors[name].Rerun == core.RerunAlways && f.env.Applied.StartedRev != f.Revision.Number
 		digest, done := f.env.Applied.JobDigests[name]
 		if !done || digest != f.Digests[name] || again || f.newData() || f.env.Redeploy[name] > 0 {
 			out = append(out, jobAction(f, name))

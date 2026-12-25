@@ -3,6 +3,7 @@ package reconciler
 import (
 	"cmp"
 	"context"
+	"math"
 	"slices"
 	"strconv"
 	"time"
@@ -116,13 +117,13 @@ func (m *Manager) maxRunning() int {
 	if n, err := strconv.Atoi(m.Config().Capacity.Max); err == nil {
 		return n
 	}
-	return int(^uint(0) >> 1)
+	return math.MaxInt
 }
 
 // reserve finds room for e. The room is held in memory until store or drop is
 // called, so that credentials can be replaced before the placement is stored.
 func (m *Manager) reserve(ctx context.Context, e core.Environment, d demand, l leaving) (*reservation, error) {
-	release, err := hold(ctx, m.placing)
+	release, err := core.Hold(ctx, m.placing)
 	if err != nil {
 		return nil, err
 	}
@@ -133,25 +134,14 @@ func (m *Manager) reserve(ctx context.Context, e core.Environment, d demand, l l
 	}
 	hosts, running := m.loads(envs, e.ID)
 	usable := len(hosts)
-	stays := e.Reserved > 0 && !l.now
 	pinned := holdsData(e) && !m.canCarry(e)
 
-	id, ok := e.Host, false
-	switch {
-	case l.to != "":
+	id, ok := l.to, false
+	if l.to != "" {
 		// It has its room already, so it passes nobody in the queue.
-		id = l.to
 		ok = slices.ContainsFunc(hosts, func(h load) bool { return h.id == id && h.fits(d) })
-	case !m.ahead(envs, hosts, e) && running < m.maxRunning():
-		if stays || holdsData(e) && !l.now {
-			ok = slices.ContainsFunc(hosts, func(l load) bool { return l.id == e.Host && l.fits(d) })
-		}
-		if !ok && !pinned {
-			if l.now {
-				hosts = slices.DeleteFunc(hosts, func(l load) bool { return l.id == e.Host })
-			}
-			id, ok = choose(hosts, d)
-		}
+	} else {
+		id, ok = m.find(envs, hosts, running, e, d, l.now)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -172,6 +162,23 @@ func (m *Manager) reserve(ctx context.Context, e core.Environment, d demand, l l
 	delete(m.queue, e.ID)
 	m.granted[e.ID] = grant{id, d}
 	return &reservation{m: m, env: e.ID, grant: grant{id, d}}, nil
+}
+
+// find looks for a host that takes e now. leaves: its present one does not count.
+func (m *Manager) find(envs []core.Environment, hosts []load, running int, e core.Environment, d demand, leaves bool) (core.HostID, bool) {
+	if running >= m.maxRunning() || m.ahead(envs, hosts, e) {
+		return "", false
+	}
+	if (e.Reserved > 0 || holdsData(e)) && !leaves && slices.ContainsFunc(hosts, func(l load) bool { return l.id == e.Host && l.fits(d) }) {
+		return e.Host, true
+	}
+	if holdsData(e) && !m.canCarry(e) {
+		return "", false
+	}
+	if leaves {
+		hosts = slices.DeleteFunc(hosts, func(l load) bool { return l.id == e.Host })
+	}
+	return choose(hosts, d)
 }
 
 // noRoom says why nothing was found: no host takes environments, or all are full.
@@ -199,7 +206,7 @@ func (m *Manager) ahead(envs []core.Environment, hosts []load, self core.Environ
 			continue
 		}
 		d, asked := m.queue[o.ID]
-		if !asked && time.Since(m.started) < checkEvery {
+		if !asked && (m.started.IsZero() || time.Since(m.started) < checkEvery) {
 			return true // after a restart, the queue forms again before anyone passes it
 		}
 		if d.queued && slices.ContainsFunc(hosts, func(l load) bool { return l.empty().fits(d) }) {
@@ -229,7 +236,7 @@ func (r *reservation) drop() {
 
 // store writes the placement. Room for containers that still run stays reserved.
 func (r *reservation) store(ctx context.Context, run *run) error {
-	release, err := hold(ctx, r.m.placing)
+	release, err := core.Hold(ctx, r.m.placing)
 	if err != nil {
 		return err
 	}
@@ -262,11 +269,7 @@ func (r *reservation) store(ctx context.Context, run *run) error {
 func (m *Manager) unqueue(id core.EnvID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if d, ok := m.queue[id]; ok && d.queued {
-		m.queue[id] = demand{}
-	} else if !ok {
-		m.queue[id] = demand{}
-	}
+	m.queue[id] = demand{}
 }
 
 // capacityChanged lets the queue try again.
@@ -278,7 +281,7 @@ func (m *Manager) capacityChanged() {
 // the environment at the head of the queue a place. When it does not, moving one
 // that is not idle may.
 func (m *Manager) makeRoom(ctx context.Context, self core.Environment, d demand) error {
-	release, err := hold(ctx, m.placing)
+	release, err := core.Hold(ctx, m.placing)
 	if err != nil {
 		return err
 	}
@@ -293,7 +296,7 @@ func (m *Manager) makeRoom(ctx context.Context, self core.Environment, d demand)
 	}
 	var victims []core.Environment
 	for _, h := range hosts {
-		var chosen []core.Environment
+		chosen := []core.Environment{}
 		left := running
 		free := func(e core.Environment) {
 			if e.Host == h.id {
@@ -324,7 +327,7 @@ func (m *Manager) makeRoom(ctx context.Context, self core.Environment, d demand)
 			}
 		}
 		if fits() && (victims == nil || len(chosen) < len(victims)) {
-			victims = append([]core.Environment{}, chosen...)
+			victims = chosen
 		}
 	}
 	if victims == nil && running < m.maxRunning() {
@@ -350,10 +353,11 @@ func (m *Manager) makeRoom(ctx context.Context, self core.Environment, d demand)
 func (m *Manager) idle(e core.Environment) bool {
 	limit := e.Layers.Policy.IdleStopAfter.D()
 	return e.Name != core.MainEnvName && e.State.Settled() && limit > 0 && time.Since(e.LastUsed) >= limit &&
-		!plan.ResetPending(e) && !m.jobsRunning(e.ID)
+		!plan.ResetPending(e) && !m.JobRunning(e.ID)
 }
 
-func (m *Manager) jobsRunning(id core.EnvID) bool {
+// JobRunning reports whether an on-demand job runs in the environment.
+func (m *Manager) JobRunning(id core.EnvID) bool {
 	m.mu.Lock()
 	w := m.workers[id]
 	m.mu.Unlock()
@@ -365,9 +369,6 @@ func (m *Manager) jobsRunning(id core.EnvID) bool {
 	return len(w.jobs) > 0
 }
 
-// JobRunning reports whether an on-demand job runs in the environment.
-func (m *Manager) JobRunning(id core.EnvID) bool { return m.jobsRunning(id) }
-
 // WouldQueue gives the reason why an environment of this size would have to wait
 // now, or none.
 func (m *Manager) WouldQueue(ctx context.Context, e core.Environment, reserve, limit int64) (core.Reason, error) {
@@ -376,11 +377,10 @@ func (m *Manager) WouldQueue(ctx context.Context, e core.Environment, reserve, l
 		return "", err
 	}
 	hosts, running := m.loads(envs, e.ID)
-	_, ok := choose(hosts, demand{reserve: reserve, limit: limit})
-	switch {
-	case len(hosts) == 0:
+	if len(hosts) == 0 {
 		return core.ReasonNoHost, nil
-	case !ok || running >= m.maxRunning() || m.ahead(envs, hosts, e):
+	}
+	if _, ok := m.find(envs, hosts, running, e, demand{reserve: reserve, limit: limit}, false); !ok {
 		return core.ReasonNoCapacity, nil
 	}
 	return "", nil
@@ -461,13 +461,9 @@ func (m *Manager) mustLeave(ctx context.Context, e core.Environment) (leaving, e
 		return stay, err
 	}
 	hosts, running := m.loads(envs, e.ID)
-	// The same questions as in reserve: one that leaves only to be refused there
+	// The same question as in reserve: one that leaves only to be refused there
 	// gives the turn to the next one, which does the same, without end.
-	room := !m.ahead(envs, hosts, e) && running < m.maxRunning() && (!holdsData(e) || m.canCarry(e))
-	if room {
-		hosts = slices.DeleteFunc(hosts, func(l load) bool { return l.id == e.Host })
-		_, room = choose(hosts, demand{reserve: e.Reserved, limit: e.Limits})
-	}
+	_, room := m.find(envs, hosts, running, e, demand{reserve: e.Reserved, limit: e.Limits}, true)
 	if !room {
 		m.leftDraining(e.ID)
 	}

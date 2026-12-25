@@ -14,7 +14,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"bento/internal/core"
-	"bento/internal/driver"
 	"bento/internal/driver/drivertest"
 )
 
@@ -44,14 +43,7 @@ func (d dialer) DialContext(ctx context.Context, network, addr string) (net.Conn
 
 func TestMongoDB(t *testing.T) {
 	server := drivertest.Start(t, "mongo:7.0", []int{27017}, "-e", "MONGO_INITDB_ROOT_USERNAME="+drivertest.AdminUser, "-e", "MONGO_INITDB_ROOT_PASSWORD="+drivertest.AdminPass)
-	open := func(t *testing.T, n core.Naming, target core.ServerTarget) core.Driver {
-		t.Helper()
-		d, err := driver.NewFactory(n).Open(t.Context(), core.Dependency{Name: "mongodb", Engine: core.EngineMongoDB, Ports: []int{27017}}, target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return d
-	}
+	dep := core.Dependency{Name: "mongodb", Engine: core.EngineMongoDB, Ports: []int{27017}}
 	login := func(_ context.Context, url string) (session, error) {
 		opts := options.Client().ApplyURI(url).SetDialer(dialer{server}).SetMaxPoolSize(1).SetServerSelectionTimeout(5 * time.Second)
 		client, err := mongo.Connect(opts)
@@ -61,26 +53,20 @@ func TestMongoDB(t *testing.T) {
 		return session{client.Database(databaseOf(url))}, nil
 	}
 	naming := core.Naming{Prefix: "env"}
-	d := open(t, naming, server.Target())
+	d := drivertest.Open(t, naming, dep, server.Target())
 	defer d.Close()
 	drivertest.Ready(t, d)
 
-	drivertest.Contract(t, drivertest.Subject{
-		Open: func(t *testing.T, n core.Naming) core.Driver { return open(t, n, server.Target()) },
-		OpenBroken: func(t *testing.T, n core.Naming, after int) core.Driver {
-			target := server.Target()
-			target.Dial = drivertest.CutAfter(target.Dial, after)
-			return open(t, n, target)
-		},
-		Login: func(ctx context.Context, url string) (drivertest.Session, error) { return login(ctx, url) },
-	})
+	drivertest.Contract(t, server.Subject(dep, func(ctx context.Context, url string) (drivertest.Session, error) {
+		return login(ctx, url)
+	}))
 
 	t.Run("UserHasNoServerRights", func(t *testing.T) {
 		tenant := core.Tenant{Env: "aaaaaa", Databases: []string{"app"}, Password: "pa"}
 		if err := d.Create(t.Context(), tenant); err != nil {
 			t.Fatal(err)
 		}
-		defer d.Remove(context.WithoutCancel(t.Context()), tenant.Env)
+		defer d.Remove(t.Context(), tenant.Env)
 		s, err := login(t.Context(), d.Outputs("mongodb", tenant)["url"].V)
 		if err != nil {
 			t.Fatal(err)

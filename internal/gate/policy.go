@@ -39,7 +39,7 @@ func public(a netip.Addr) bool {
 
 // allows reports whether the allowlist entry covers host and port.
 func (a Allow) allows(host string, port int) bool {
-	if a.Port != port && (a.Port != 0 || (port != 80 && port != 443)) {
+	if a.Port != port {
 		return false
 	}
 	want := normalHost(a.Host)
@@ -65,7 +65,9 @@ type dialer struct {
 	dial   func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
-func (d dialer) connect(ctx context.Context, host string, port int, permitted func(netip.Addr) bool) (net.Conn, error) {
+// connect opens a connection to an address of host that is permitted. want
+// says which those are.
+func (d dialer) connect(ctx context.Context, host string, port int, permitted func(netip.Addr) bool, want string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 	addrs, err := d.lookup(ctx, host)
@@ -76,7 +78,7 @@ func (d dialer) connect(ctx context.Context, host string, port int, permitted fu
 	for _, a := range addrs {
 		a = a.Unmap()
 		if a.IsUnspecified() || a.IsMulticast() || !permitted(a) {
-			last = &refusedError{fmt.Sprintf("%s resolves to %s, which is not a public address", host, a)}
+			last = &refusedError{fmt.Sprintf("%s resolves to %s, which is not %s", host, a, want)}
 			continue
 		}
 		c, err := d.dial(ctx, "tcp", netip.AddrPortFrom(a, uint16(port)).String())
@@ -96,9 +98,6 @@ func outside(private bool) func(netip.Addr) bool {
 }
 
 func systemLookup(ctx context.Context, host string) ([]netip.Addr, error) {
-	if a, err := netip.ParseAddr(host); err == nil {
-		return []netip.Addr{a}, nil
-	}
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 

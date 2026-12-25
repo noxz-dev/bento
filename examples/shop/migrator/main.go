@@ -13,7 +13,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"path"
-	"strings"
 	"time"
 
 	"shop.example/kit"
@@ -34,7 +33,7 @@ type store interface {
 }
 
 func main() {
-	kit.Main("migrator", strings.TrimSpace(version), func(ctx context.Context) error {
+	kit.Main("migrator", version, func(ctx context.Context) error {
 		for _, t := range []struct {
 			title, dir, variable string
 			store                store

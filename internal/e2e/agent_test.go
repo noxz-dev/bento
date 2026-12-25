@@ -107,7 +107,9 @@ func (s *stack) agentWorksAlone(t *testing.T) {
 	if plan := must("destroy_environment", map[string]any{"name": name}); !strings.Contains(plan, "plan") {
 		t.Errorf("without confirm there is no plan: %s", plan)
 	}
-	s.find(t, name)
+	if st := s.find(t, name); st.State != core.StateReady {
+		t.Errorf("without confirm the environment became %s", st.State)
+	}
 	must("destroy_environment", map[string]any{"name": name, "confirm": true})
 	s.gone(t, env)
 	s.destroy(t, "not-the-agents")

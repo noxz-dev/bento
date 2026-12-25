@@ -20,28 +20,22 @@ const everywhere = () => openDialog(ConfirmDialog, {
 <template>
   <AppPanel title="Display" hint="Kept in this browser.">
     <div class="divided">
-      <div class="row"><span class="text-ui">Appearance</span><SegmentedControl v-model="theme" label="Appearance" :choices="appearances" /></div>
-      <div class="row"><span class="text-ui">Text size</span><SegmentedControl v-model="textSize" label="Text size" :choices="sizes" /></div>
-      <ToggleSwitch v-model="compact" class="h-12 w-full flex-row-reverse justify-between px-3.5"><span class="text-ui text-zinc-900 dark:text-zinc-100">Compact layout</span></ToggleSwitch>
+      <div class="setting-row"><span class="text-ui">Appearance</span><SegmentedControl v-model="theme" label="Appearance" :choices="appearances" /></div>
+      <div class="setting-row"><span class="text-ui">Text size</span><SegmentedControl v-model="textSize" label="Text size" :choices="sizes" /></div>
+      <ToggleSwitch v-model="compact" row class="min-h-12">Compact layout</ToggleSwitch>
     </div>
   </AppPanel>
 
   <AppPanel v-if="me.identity.kind === 'user'" title="Your account" :hint="me.identity.id">
     <div class="divided">
-      <div v-if="me.password" class="row">
+      <div v-if="me.password" class="setting-row">
         <p class="min-w-0 flex-1 basis-64 text-ui">Password<span class="hint block">Changing it signs you out everywhere else.</span></p>
         <a class="outline-button" href="/auth/password">Change password</a>
       </div>
-      <div class="row">
+      <div class="setting-row">
         <p class="min-w-0 flex-1 basis-64 text-ui">Sessions<span class="hint block">For a lost laptop, or a browser that is not yours.</span></p>
         <button type="button" class="outline-button" @click="everywhere">Sign out everywhere</button>
       </div>
     </div>
   </AppPanel>
 </template>
-
-<style scoped>
-@reference '../style.css';
-/* A setting: its name, and the control at the end of the line. */
-.row { @apply flex min-h-12 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 py-2 pr-2 pl-3.5; }
-</style>

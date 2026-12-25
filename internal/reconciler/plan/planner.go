@@ -1,11 +1,9 @@
 package plan
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -46,7 +44,7 @@ type Settings interface {
 const EgressKey = "egress"
 
 // ContainersKey holds the Containers record of an environment.
-func ContainersKey(id core.EnvID) string { return "containers/" + string(id) }
+func ContainersKey(id core.EnvID) string { return core.KVContainers + string(id) }
 
 // Containers records what the last apply started, so that a plan can name what differs.
 type Containers struct {
@@ -77,10 +75,9 @@ type Planner struct {
 	Remote    func(core.HostID) bool // a host other than that of the shared servers
 }
 
-func (p *Planner) credentials() Credentials { return Credentials{p.Secrets} }
-
 // Plan computes the work that brings e to its goal at revision rev. The result
-// is usable together with a *Obstacle: it shows the work up to the obstacle.
+// is usable together with a *Obstacle: it shows the work up to the obstacle, and
+// what the rest would delete.
 func (p *Planner) Plan(ctx context.Context, e core.Environment, rev core.Revision, move bool) (Plan, error) {
 	out := Plan{Revision: rev}
 	f := &facts{Plan: &out, env: e, move: move}
@@ -102,17 +99,26 @@ func (p *Planner) Plan(ctx context.Context, e core.Environment, rev core.Revisio
 	}
 	err := p.gather(ctx, f, cat)
 	build(f, core.GoalRunning)
+	if err != nil {
+		out.Items = out.Items[:1] // the reconciler gives up at resolve
+	}
 	return out, err
 }
 
-// doomed is every tenant that may exist, in whichever mode it was created.
+// doomed is every tenant that may exist. Its mode is shared when a shared server
+// holds something of it, whatever the revision asks for.
 func doomed(rev core.Revision, cat core.Catalog, provisioned map[string]string) []Tenant {
 	out := Tenants(rev, cat, provisioned)
 	for name := range provisioned {
 		name = strings.TrimSuffix(name, Abandoned)
 		dep, ok := cat.Dependencies[name]
 		if ok && !slices.ContainsFunc(out, func(t Tenant) bool { return t.Name == name }) {
-			out = append(out, Tenant{Name: name, Dependency: dep, Mode: core.ModeShared})
+			out = append(out, Tenant{Name: name, Dependency: dep, Mode: core.ModeDedicated})
+		}
+	}
+	for i, t := range out {
+		if _, abandoned := provisioned[t.Name+Abandoned]; abandoned || ModeOf(provisioned[t.Name]) == core.ModeShared {
+			out[i].Mode = core.ModeShared
 		}
 	}
 	slices.SortFunc(out, func(a, b Tenant) int { return strings.Compare(a.Name, b.Name) })
@@ -154,7 +160,7 @@ func (p *Planner) gather(ctx context.Context, f *facts, cat core.Catalog) error 
 		return blocked(core.StepResolve, err)
 	}
 
-	record, err := p.containers(ctx, f.env)
+	record, _, err := core.LoadKV[Containers](ctx, p.Settings, ContainersKey(f.env.ID))
 	if err != nil {
 		return blocked(core.StepResolve, err)
 	}
@@ -241,31 +247,19 @@ func Newer(saved string, err error) error {
 	return out
 }
 
-func (p *Planner) containers(ctx context.Context, e core.Environment) (Containers, error) {
-	var c Containers
-	raw, ok, err := p.Settings.KV(ctx, ContainersKey(e.ID))
-	if err != nil || !ok || len(raw) == 0 {
-		return c, err
-	}
-	if err := json.Unmarshal(raw, &c); err != nil {
-		return c, core.Wrap(core.ReasonInternal, err, "read the container record of %s", e.Name)
-	}
-	return c, nil
-}
-
 // compare fills Recreates and Force.
 func (f *facts) compare() {
 	forced := map[string]bool{}
-	for _, name := range Dependents(f.Revision, itemNames(migrateWork(f))) {
+	for _, name := range Dependents(f.Revision, Item{Actions: migrateWork(f)}.Components()) {
 		forced[name] = true
 	}
-	for name, n := range f.env.Redeploy {
-		forced[name] = forced[name] || n > 0
+	for name := range f.env.Redeploy {
+		forced[name] = true
 	}
 	all := forced["*"] || f.newData()
+	dedicated := Dedicated(f.Tenants)
 	for _, name := range slices.Sorted(maps.Keys(f.Fingerprints)) {
-		_, dedicated := f.dedicated(name)
-		force := (forced[name] || all) && !dedicated
+		force := (forced[name] || all) && !slices.Contains(dedicated, name)
 		if force {
 			f.Force = append(f.Force, name)
 		}
@@ -279,17 +273,6 @@ func (f *facts) compare() {
 		}
 	}
 }
-
-func (f *facts) dedicated(name string) (Tenant, bool) {
-	for _, t := range f.Tenants {
-		if t.Name == name && t.Mode == core.ModeDedicated {
-			return t, true
-		}
-	}
-	return Tenant{}, false
-}
-
-func itemNames(actions []core.PlanAction) []string { return Item{Actions: actions}.Components() }
 
 // Dependents lists the services that use a database one of the jobs migrates.
 // They restart after the migration.
@@ -316,54 +299,33 @@ func Dependents(rev core.Revision, jobs []string) []string {
 
 // Rendered produces the project with its real values.
 func (p *Planner) Rendered(ctx context.Context, e core.Environment, rev core.Revision, digests map[string]core.Digest) (render.Output, error) {
-	return p.compose(ctx, e, rev, digests, Tenants(rev, p.Central(), e.Applied.Provisioned), p.credentials().source())
+	return p.compose(ctx, e, rev, digests, Tenants(rev, p.Central(), e.Applied.Provisioned), Credentials{p.Secrets})
 }
 
 // secrets is where rendering takes confidential values from.
 type secrets interface {
-	tenant(ctx context.Context, env core.EnvID, dependency string) (string, error)
-	admin(ctx context.Context, env core.EnvID, dependency string) (string, error)
-	login(ctx context.Context, e core.Environment) (*core.Login, error)
-	named(ctx context.Context, name, component string) (string, error)
-	value(ctx context.Context, e core.Environment, name string) (string, error)
-	tunnel(ctx context.Context, env core.EnvID) (string, error)
-}
-
-type real struct{ Credentials }
-
-func (c Credentials) source() secrets { return real{c} }
-
-func (r real) tenant(ctx context.Context, env core.EnvID, dep string) (string, error) {
-	return r.Tenant(ctx, env, dep)
-}
-func (r real) admin(ctx context.Context, env core.EnvID, dep string) (string, error) {
-	return r.Admin(ctx, env, dep)
-}
-func (r real) login(ctx context.Context, e core.Environment) (*core.Login, error) {
-	return r.Login(ctx, e)
-}
-func (r real) named(ctx context.Context, name, component string) (string, error) {
-	return r.Secrets.Named(ctx, name, component)
-}
-func (r real) value(ctx context.Context, e core.Environment, name string) (string, error) {
-	return r.Value(ctx, e, name)
+	Tenant(ctx context.Context, env core.EnvID, dependency string) (string, error)
+	Admin(ctx context.Context, env core.EnvID, dependency string) (string, error)
+	Login(ctx context.Context, e core.Environment) (*core.Login, error)
+	Named(ctx context.Context, name, component string) (string, error)
+	Value(ctx context.Context, e core.Environment, name string) (string, error)
+	Tunnel(ctx context.Context, env core.EnvID) (string, error)
 }
 
 // sketch replaces every secret by a constant, so a plan neither creates nor
 // holds one. A named secret keeps its version, so a new value shows as a difference.
 type sketch struct{ source core.SecretSource }
 
-func (sketch) tenant(context.Context, core.EnvID, string) (string, error) { return "generated", nil }
-func (sketch) admin(context.Context, core.EnvID, string) (string, error)  { return "generated", nil }
-func (sketch) login(context.Context, core.Environment) (*core.Login, error) {
+func (sketch) Tenant(context.Context, core.EnvID, string) (string, error) { return "generated", nil }
+func (sketch) Admin(context.Context, core.EnvID, string) (string, error)  { return "generated", nil }
+func (sketch) Login(context.Context, core.Environment) (*core.Login, error) {
 	return &core.Login{Username: LoginName, Password: "generated"}, nil
 }
-func (r real) tunnel(ctx context.Context, env core.EnvID) (string, error) { return r.Tunnel(ctx, env) }
-func (sketch) tunnel(context.Context, core.EnvID) (string, error)         { return "generated", nil }
-func (sketch) value(_ context.Context, _ core.Environment, name string) (string, error) {
+func (sketch) Tunnel(context.Context, core.EnvID) (string, error) { return "generated", nil }
+func (sketch) Value(_ context.Context, _ core.Environment, name string) (string, error) {
 	return "generated " + name, nil
 }
-func (s sketch) named(ctx context.Context, name, component string) (string, error) {
+func (s sketch) Named(ctx context.Context, name, component string) (string, error) {
 	if _, err := s.source.Named(ctx, name, component); err != nil {
 		return "", err
 	}
@@ -376,15 +338,15 @@ func (p *Planner) compose(ctx context.Context, e core.Environment, rev core.Revi
 	in := render.Input{
 		Config: cfg, Env: e, Revision: rev, Catalog: cat, Digests: digests, GateImage: p.GateImage,
 		DriverOutputs: map[string]map[string]core.Value{}, DependencyAdmin: map[string]string{},
-		Secrets:   func(name, component string) (string, error) { return from.named(ctx, name, component) },
-		Generated: func(name string) (string, error) { return from.value(ctx, e, name) },
+		Secrets:   func(name, component string) (string, error) { return from.Named(ctx, name, component) },
+		Generated: func(name string) (string, error) { return from.Value(ctx, e, name) },
 	}
 	if p.Remote != nil && p.Remote(e.Host) {
-		in.TunnelKey = func() (string, error) { return from.tunnel(ctx, e.ID) }
+		in.TunnelKey = func() (string, error) { return from.Tunnel(ctx, e.ID) }
 	}
 	var err error
 	for _, t := range tenants {
-		password, err := from.tenant(ctx, e.ID, t.Name)
+		password, err := from.Tenant(ctx, e.ID, t.Name)
 		if err != nil {
 			return render.Output{}, err
 		}
@@ -393,13 +355,13 @@ func (p *Planner) compose(ctx context.Context, e core.Environment, rev core.Revi
 			return render.Output{}, err
 		}
 		if t.Mode == core.ModeDedicated {
-			if in.DependencyAdmin[t.Name], err = from.admin(ctx, e.ID, t.Name); err != nil {
+			if in.DependencyAdmin[t.Name], err = from.Admin(ctx, e.ID, t.Name); err != nil {
 				return render.Output{}, err
 			}
 		}
 	}
 	if !SharedLogin(cfg, cat) {
-		if in.AdminLogin, err = from.login(ctx, e); err != nil {
+		if in.AdminLogin, err = from.Login(ctx, e); err != nil {
 			return render.Output{}, err
 		}
 	}
@@ -429,28 +391,15 @@ func withSeed(rev core.Revision) core.Revision {
 	rev.Descriptors = maps.Clone(rev.Descriptors)
 	for name, d := range rev.Descriptors {
 		if d.Kind == core.KindJob && d.Stage == core.StageSeed {
-			rev.Descriptors[name] = WithParam(d, "SEED", cmp.Or(rev.Policy.SeedSet, "none"))
+			rev.Descriptors[name] = WithParam(d, "SEED", rev.Policy.SeedSet)
 		}
 	}
 	return rev
 }
 
 func (p *Planner) egress(ctx context.Context) ([]config.AdminEgress, error) {
-	added, err := AllowedEgress(ctx, p.Settings)
+	added, _, err := core.LoadKV[[]config.AdminEgress](ctx, p.Settings, EgressKey)
 	return append(slices.Clone(p.Config().Egress), added...), err
-}
-
-// AllowedEgress reads the calls that were allowed through the API.
-func AllowedEgress(ctx context.Context, s Settings) ([]config.AdminEgress, error) {
-	raw, ok, err := s.KV(ctx, EgressKey)
-	if err != nil || !ok || len(raw) == 0 {
-		return nil, err
-	}
-	var out []config.AdminEgress
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, core.Wrap(core.ReasonInternal, err, "read the allowed outbound calls")
-	}
-	return out, nil
 }
 
 // fingerprints hashes what Compose compares: a service's definition and its values.

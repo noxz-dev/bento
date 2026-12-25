@@ -35,26 +35,20 @@ type Options struct {
 	Platform   bool   // this host also runs the shared servers and the control process
 	Prefix     string // of project names and the bento.prefix label; default env
 
-	Registry      config.Registry
-	RegistryToken func() (string, error) // default: Registry's file or variable
-	AlertWebhook  string
+	Registry config.Registry
+	Alerts   core.Notifier // hears that the control process cannot be reached; nil: nobody
 	// NetworkPool is the range project networks get their addresses from, one /26
-	// each. Default DefaultNetworkPool.
+	// each. Default config.DefaultNetworkPool.
 	NetworkPool string
 	HostRoutes  Routes // default: the routing table of this machine
-	// SandboxRuntime runs every container except the gates, e.g. runsc.
+	// SandboxRuntime runs the containers built from a repository, e.g. runsc. The
+	// gates and official images such as database servers do not get it.
 	SandboxRuntime string
 	Insecure       bool // allow a plain http ControlURL
 	HTTPClient     *http.Client
 	// GateBinary is a linux build of bento for the gate image. Default: the
 	// running program, which only fits when the runner itself is on linux.
 	GateBinary string
-
-	// NewRedactor builds the redactor for a project's secret values. Required.
-	NewRedactor func(values []string) Redactor
-
-	LogKeep time.Duration // default 7 days
-	LogCap  int64         // bytes on disk, default 4 GiB
 
 	Docker Docker // default: the docker command
 	// Dial replaces the WebSocket, for in-memory transports.
@@ -76,9 +70,6 @@ func (o *Options) defaults() error {
 	if o.DataDir == "" {
 		return errors.New("runner: DataDir is required")
 	}
-	if o.NewRedactor == nil {
-		return errors.New("runner: NewRedactor is required; logs are never stored unredacted")
-	}
 	if o.HostID == "" {
 		name, err := os.Hostname()
 		if err != nil {
@@ -89,27 +80,14 @@ func (o *Options) defaults() error {
 	if o.Prefix == "" {
 		o.Prefix = core.DefaultEnvPrefix
 	}
-	if o.Version == "" {
-		o.Version = protocol.DevVersion
-	}
 	if o.Docker == nil {
 		o.Docker = CLI{}
 	}
 	if o.HTTPClient == nil {
 		o.HTTPClient = http.DefaultClient
 	}
-	if o.LogKeep == 0 {
-		o.LogKeep = 7 * 24 * time.Hour
-	}
-	if o.LogCap == 0 {
-		o.LogCap = 4 << 30
-	}
-	if o.RegistryToken == nil {
-		reg := o.Registry
-		o.RegistryToken = func() (string, error) { return config.Secret(reg.TokenFile, reg.TokenEnv) }
-	}
 	if o.NetworkPool == "" {
-		o.NetworkPool = DefaultNetworkPool
+		o.NetworkPool = config.DefaultNetworkPool
 	}
 	if o.HostRoutes == nil {
 		o.HostRoutes = hostRoutes
@@ -170,7 +148,7 @@ func Run(ctx context.Context, opts Options) error {
 	if err := opts.defaults(); err != nil {
 		return err
 	}
-	pool, err := parsePool(opts.NetworkPool)
+	pool, err := ParsePool(opts.NetworkPool)
 	if err != nil {
 		return err
 	}
@@ -195,11 +173,11 @@ func Run(ctx context.Context, opts Options) error {
 	r := &runner{opts: opts, docker: opts.Docker, ctx: ctx, wg: &wg, started: time.Now()}
 	r.projects = &projects{dir: filepath.Join(opts.DataDir, "projects"), host: opts.HostID, prefix: opts.Prefix, runtime: opts.SandboxRuntime}
 	r.subnets = &subnets{docker: opts.Docker, pool: pool, routes: opts.HostRoutes}
-	r.secrets = &secrets{build: opts.NewRedactor, projects: map[string]*projectSecrets{}}
-	r.images = images{docker: opts.Docker, registry: opts.Registry, token: opts.RegistryToken, version: opts.Version, gateBinary: opts.GateBinary}
+	r.secrets = &secrets{projects: map[string]*projectSecrets{}}
+	r.images = images{docker: opts.Docker, registry: opts.Registry, version: opts.Version, gateBinary: opts.GateBinary}
 	r.jobs = jobs{dir: filepath.Join(opts.DataDir, "jobs"), active: map[string]*job{}}
 	r.observer = newObserver()
-	r.alert = newAlert(opts.AlertWebhook, opts.HTTPClient, opts.HostID)
+	r.alert = newAlert(opts.Alerts, opts.HostID)
 	agent := &protocol.Agent{
 		Session: rand.Text(), Dial: opts.Dial, Runner: r,
 		Info: r.info, State: r.report, Changed: r.observer.changed, Update: opts.Update,

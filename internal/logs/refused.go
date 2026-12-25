@@ -3,6 +3,7 @@ package logs
 import (
 	"cmp"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -16,7 +17,8 @@ import (
 const maxRefused = 1000
 
 // Refused counts the outbound calls the gates refused, per environment and
-// destination, since the control process started. The zero value is ready.
+// destination, since the control process started or the destination was allowed.
+// The zero value is ready.
 type Refused struct {
 	mu    sync.Mutex
 	calls map[refusedKey]*core.RefusedCall
@@ -72,6 +74,13 @@ func (r *Refused) forgetOldest() {
 		}
 	}
 	delete(r.calls, oldest)
+}
+
+// Forget drops the calls that are allowed now. One that is still refused comes back.
+func (r *Refused) Forget(allowed func(host string, port int) bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	maps.DeleteFunc(r.calls, func(k refusedKey, _ *core.RefusedCall) bool { return allowed(k.host, k.port) })
 }
 
 // List returns the refused calls, the newest first.

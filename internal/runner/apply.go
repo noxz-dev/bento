@@ -22,6 +22,7 @@ const (
 	// reloadPatience is how long a failing reload is repeated.
 	reloadPatience = 5 * time.Second
 	precheckLimit  = 2 * time.Minute
+	restartLimit   = 30 * time.Second // systemd gives a runner that stops a minute
 )
 
 // Apply makes the containers equal to the project and changes only what differs.
@@ -192,7 +193,7 @@ func (r *runner) changed(ctx context.Context, name string, env []string, file co
 
 // replace brings one group of services up. Containers that will go are
 // stopped and their logs read to the end before Compose may delete them.
-func (r *runner) replace(ctx context.Context, rec record, group []string, changed map[string]bool, recreate []string, have []container, env []string) error {
+func (r *runner) replace(ctx context.Context, rec record, group []string, changed map[string]bool, recreate []string, have []container, env []string) (err error) {
 	var stopped []container
 	var forced []string
 	for _, c := range have {
@@ -205,6 +206,11 @@ func (r *runner) replace(ctx context.Context, rec record, group []string, change
 			forced = append(forced, c.ID)
 		}
 	}
+	defer func() {
+		if err != nil {
+			r.startAgain(ctx, rec, stopped)
+		}
+	}()
 	if err := r.stopAndDrain(ctx, stopped); err != nil {
 		return err
 	}
@@ -215,12 +221,6 @@ func (r *runner) replace(ctx context.Context, rec record, group []string, change
 	}
 	args := append([]string{"up", "--detach", "--no-deps", "--no-build", "--pull", "never"}, group...)
 	if _, err := r.composeRun(ctx, rec.Name, composeName, env, args...); err != nil {
-		// The old containers that still exist are the last ones that worked.
-		for _, c := range stopped {
-			if _, err := output(ctx, r.docker, "start", c.ID); err != nil && !missing(err) {
-				slog.Warn("could not start the previous container", "env", rec.Env, "container", c.short(), "error", err)
-			}
-		}
 		return r.composeError(rec.Name, "", err, "docker compose up failed")
 	}
 	at := time.Now()
@@ -228,6 +228,19 @@ func (r *runner) replace(ctx context.Context, rec record, group []string, change
 		r.capture.End(c.ID, at)
 	}
 	return nil
+}
+
+// startAgain brings back the old containers that still exist, which are the last
+// ones that worked, also when the update failed because ctx ended.
+func (r *runner) startAgain(ctx context.Context, rec record, list []container) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartLimit)
+	defer cancel()
+	for _, c := range list {
+		// Docker may still be stopping it, and "start" would then do nothing.
+		if _, err := output(ctx, r.docker, "restart", c.ID); err != nil && !missing(err) {
+			slog.Warn("could not start the previous container", "env", rec.Env, "container", c.short(), "error", err)
+		}
+	}
 }
 
 // composeRun runs Compose, again with other subnets when Docker refuses one.
@@ -239,12 +252,10 @@ func (r *runner) composeRun(ctx context.Context, project, file string, env []str
 		if try > 0 && nameTaken(err) && try < subnetTries {
 			// Docker was still creating it when the refusal ended the run before.
 			// By the next run Compose sees it.
-			select {
-			case <-time.After(200 * time.Millisecond):
-				continue
-			case <-ctx.Done():
+			if !pause(ctx, 200*time.Millisecond) {
 				return "", ctx.Err()
 			}
+			continue
 		}
 		if err == nil || !overlap(err) || try >= subnetTries {
 			return strings.TrimSpace(out.b.String()), err
@@ -269,7 +280,7 @@ func (r *runner) composeError(project, component string, err error, what string)
 		// An outage, which control waits out, and not a fault of the project.
 		return core.Errorf(core.ReasonRunnerUnavailable, "%s: Docker does not answer on this host", what)
 	}
-	if e, ok := isExit(err); ok && e.Stderr != "" {
+	if e, ok := errors.AsType[*ExitError](err); ok && e.Stderr != "" {
 		text := e.Stderr
 		var keep []string
 		for line := range strings.Lines(e.Stderr) {
@@ -409,16 +420,14 @@ func (r *runner) reloadOne(ctx context.Context, c container, command []string) e
 		if err == nil {
 			return nil
 		}
-		now, ierr := inspect(ctx, r.docker, c.ID)
+		now, ierr := inspect[container](ctx, r.docker, "container", c.ID)
 		if ierr == nil && (len(now) == 0 || !now[0].State.Running || !now[0].State.StartedAt.Equal(c.State.StartedAt)) {
 			return nil // its next start, or the one just now, looks everything up
 		}
 		if time.Since(began) > reloadPatience {
 			return err
 		}
-		select {
-		case <-time.After(200 * time.Millisecond):
-		case <-ctx.Done():
+		if !pause(ctx, 200*time.Millisecond) {
 			return err
 		}
 	}

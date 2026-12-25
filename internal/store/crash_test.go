@@ -71,7 +71,7 @@ func TestKilledProcessLosesNothingAcknowledged(t *testing.T) {
 		s := openAt(t, path)
 		e, err := s.Environment(t.Context(), "aaaaaa")
 		must(t, err)
-		revs, err := s.Revisions(t.Context(), "aaaaaa", 0)
+		revs, err := s.Revisions(t.Context(), "aaaaaa")
 		must(t, err)
 		evs, err := s.Events(t.Context(), "aaaaaa", 0, 0)
 		must(t, err)

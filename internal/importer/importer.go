@@ -129,24 +129,40 @@ func (im *importer) names() []string { return slices.Sorted(maps.Keys(im.service
 
 func (im *importer) nameServices(all map[string]fields) {
 	im.renamed, im.jobs = map[string]string{}, map[string]bool{}
-	for _, name := range slices.Sorted(maps.Keys(all)) {
+	names := slices.Sorted(maps.Keys(all))
+	for _, name := range names { // first, so that a renamed service takes no name from another
+		if core.ValidComponentName(name) {
+			im.services[name] = all[name]
+		}
+	}
+	for _, name := range names {
+		if core.ValidComponentName(name) {
+			continue
+		}
 		clean := strings.Map(func(r rune) rune {
 			if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
 				return r
 			}
 			return '-'
 		}, strings.ToLower(name))
-		if clean == core.GateService || !core.ValidComponentName(clean) {
+		if !core.ValidComponentName(clean) {
 			clean = "svc-" + strings.Trim(clean, "-_")
 		}
-		if _, taken := im.services[clean]; taken {
-			clean += "-2"
-		}
-		if clean != name {
-			im.renamed[name] = clean
-			im.ask(clean, "The service is called %q in the Compose file, which bento cannot use as a name. The draft calls it %q; other services have to use that name.", name, clean)
-		}
+		clean = im.freeName(clean)
+		im.renamed[name] = clean
+		im.ask(clean, "The service is called %q in the Compose file, which bento cannot use as a name. The draft calls it %q; other services have to use that name.", name, clean)
 		im.services[clean] = all[name]
+	}
+}
+
+// freeName adds a number to a name that another service has.
+func (im *importer) freeName(name string) string {
+	free := name
+	for i := 2; ; i++ {
+		if _, taken := im.services[free]; !taken {
+			return free
+		}
+		free = fmt.Sprintf("%s-%d", name, i)
 	}
 }
 

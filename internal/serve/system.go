@@ -3,12 +3,11 @@ package serve
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +17,7 @@ import (
 	"bento/internal/blob"
 	"bento/internal/build"
 	"bento/internal/catalog"
+	"bento/internal/cli"
 	"bento/internal/config"
 	"bento/internal/control"
 	"bento/internal/core"
@@ -41,16 +41,13 @@ import (
 
 // Parts are the replaceable edges and the settings of one installation.
 type Parts struct {
-	Config   func() *config.Config // the limits may change while running, the rest may not
+	Config   func() *config.Config // see files.watch for what may change while running
 	Central  func() core.Catalog
 	Store    core.Store
 	Blobs    core.BlobStore
 	Secrets  core.SecretSource
 	Provider core.Provider
 	Registry core.Registry
-	Drivers  core.DriverFactory // nil: the real engines
-	Rand     io.Reader
-	Version  string
 	Files    func() core.FileState // of Config and Central; nil when they are no files
 	WebDir   string                // serve the dashboard from here instead of the embedded copy
 	Log      *slog.Logger
@@ -113,14 +110,11 @@ func Assemble(p Parts) (*System, error) {
 		p.Log = slog.Default()
 	}
 	cfg := p.Config()
-	if p.Drivers == nil {
-		p.Drivers = driver.NewFactory(cfg.Naming())
-	}
 	if p.Render == nil {
 		p.Render = render.Render
 	}
 	s := &System{Parts: p}
-	notifier, err := observe.NewNotifier(cfg, nil, p.Log)
+	notifier, err := observe.NewNotifier(cfg, p.Log)
 	if err != nil {
 		return nil, err
 	}
@@ -146,20 +140,20 @@ func Assemble(p Parts) (*System, error) {
 
 	loader := &catalog.Loader{Provider: p.Provider, Store: p.Store, Central: p.Central}
 	s.Resolver = resolver.New(resolver.Deps{Provider: p.Provider, Registry: registry, Store: p.Store, Loader: loader, Central: p.Central, Config: cfg})
-	drivers := &reconciler.Drivers{Factory: p.Drivers, Config: p.Config, Secrets: p.Secrets}
-	if s.Auth, err = auth.New(auth.Options{Config: cfg, Store: p.Store, Central: p.Central, Rand: p.Rand, Log: p.Log}); err != nil {
+	drivers := &reconciler.Drivers{Factory: driver.NewFactory(cfg.Naming()), Config: p.Config, Secrets: p.Secrets}
+	if s.Auth, err = auth.New(auth.Options{Config: cfg, Store: p.Store, Central: p.Central, Rand: rand.Reader, Log: p.Log}); err != nil {
 		return nil, err
 	}
 	shared := auth.NewPlatform(cfg)
 	refused := &logs.Refused{}
 
 	s.Manager = reconciler.New(reconciler.Deps{
-		Store: p.Store, Resolver: s.Resolver, Render: p.Render, GateImage: render.GateImage + ":" + build.Tag(p.Version), GateService: p.GateService,
+		Store: p.Store, Resolver: s.Resolver, Render: p.Render, GateImage: core.GateImage + ":" + build.Tag(cli.Version), GateService: p.GateService,
 		Drivers: drivers, Secrets: p.Secrets, Prober: prober{s}, Hook: shared, Blobs: p.Blobs, Config: p.Config,
-		Central: p.Central, Rand: p.Rand, Log: p.Log, Observe: s.Observer.StepDone,
+		Central: p.Central, Rand: rand.Reader, Log: p.Log, Observe: s.Observer.StepDone,
 		SharedServices: func() map[string]core.SharedHealth { return s.Platform.Health() },
 	})
-	s.Pool = pool.New(p.Store, events{s.Manager, &logs.Archive{Store: p.Store, Blobs: p.Blobs, Refused: refused}, func() { s.Platform.Poke() }}, p.Version, s.Auth.Tokens.Runner)
+	s.Pool = pool.New(p.Store, events{s.Manager, &logs.Archive{Store: p.Store, Blobs: p.Blobs, Refused: refused}, func() { s.Platform.Poke() }}, cli.Version, s.Auth.Tokens.Runner)
 	s.Pool.Settings = func() (protocol.HostSettings, error) { return hostSettings(p.Config()) }
 	s.Pool.Program = func(platform string) (*os.File, bool, error) {
 		if platform != build.Platform {
@@ -169,7 +163,7 @@ func Assemble(p Parts) (*System, error) {
 		return f, err == nil, err
 	}
 	s.Pool.DialShared = s.Manager.DialShared
-	s.Manager.UsePool(s.Pool)
+	s.Manager.Pool = s.Pool
 	s.Platform = platform.New(platform.Deps{
 		Store: p.Store, Pool: s.Pool, Resolver: s.Resolver, Loader: loader, Drivers: drivers, Secrets: p.Secrets,
 		Config: p.Config, Central: p.Central, Log: p.Log,
@@ -178,23 +172,24 @@ func Assemble(p Parts) (*System, error) {
 	s.Control = control.New(control.Deps{
 		Store: p.Store, Manager: s.Manager, Pool: s.Pool, Resolver: s.Resolver, Provider: p.Provider, Secrets: p.Secrets,
 		Blobs: p.Blobs, Config: p.Config, Central: p.Central, Identity: people, TestLogin: shared.TestLogin, Refused: refused,
-		Rand: p.Rand, Log: p.Log,
+		Rand: rand.Reader, Log: p.Log,
 		DataBytes: func(ctx context.Context, id core.EnvID) (map[string]int64, error) {
 			return hygiene.DataBytes(ctx, p.Store, id)
 		},
 		SharedHealth: s.Platform.Health, LastSnapshot: s.snapshot.Last, PokePlatform: s.Platform.Poke,
-		Version: p.Version, Files: p.Files, Alerts: s.Observer.Open, TakeSnapshot: s.snapshot.Now,
+		Version: cli.Version, Files: p.Files, Alerts: s.Observer.Open, TakeSnapshot: s.snapshot.Now,
 		OpenPullRequests: func() (map[core.RepoName]intake.Reading, map[core.RepoName]string) {
 			return s.Intake.Open(), s.Intake.Health().Failing
 		},
 		PokeIntake: func(repo core.RepoName) { s.Intake.Poke(repo) },
+		RevokeHost: s.Pool.Revoke,
 		UpdateRunner: func(ctx context.Context, host core.HostID) error {
-			return s.Pool.Update(ctx, host, protocol.Update{Version: p.Version, Build: build.ID()})
+			return s.Pool.Update(ctx, host, protocol.Update{Version: cli.Version, Build: build.ID()})
 		},
 	})
 	s.Hygiene = hygiene.New(hygiene.Deps{
 		Store: p.Store, Pool: s.Pool, Control: s.Control, Reconciler: s.Manager, Resolver: s.Resolver, Drivers: drivers,
-		Blobs: p.Blobs, Notifier: notifier, Config: p.Config, Central: p.Central, Rand: p.Rand, Log: p.Log,
+		Blobs: p.Blobs, Notifier: notifier, Config: p.Config, Central: p.Central, Rand: rand.Reader, Log: p.Log,
 	})
 	s.Control.UseHygiene(s.Hygiene)
 	s.Intake = intake.New(intake.Deps{
@@ -208,7 +203,7 @@ func Assemble(p Parts) (*System, error) {
 	s.Proxy = proxy.New(proxy.Deps{
 		Config: cfg, Store: p.Store, Pool: s.Pool, Auth: edge, Start: s.Control.Start, Metrics: s.Observer.Registerer(), Log: p.Log,
 		Control: api.New(api.Deps{
-			Ops: s.Control, Auth: s.Auth, Quota: cfg.Quota, Passwords: cfg.Auth.Kind != "oidc" && cfg.Auth.Kind != "shared", Version: p.Version, ImageHint: s.imageHint, Static: web.Handler(p.WebDir),
+			Ops: s.Control, Auth: s.Auth, Quota: func(k core.IdentityKind) config.Quota { return p.Config().Quota(k) }, Passwords: !cfg.Auth.Provided(), Version: cli.Version, ImageHint: s.imageHint, Static: web.Handler(p.WebDir),
 			Webhook: func(r *http.Request) error {
 				repo, err := p.Provider.ParseWebhook(r)
 				if err == nil {
@@ -216,7 +211,7 @@ func Assemble(p Parts) (*System, error) {
 				}
 				return err
 			},
-			MCP: mcp.Handler(s.Control, s.Auth, p.Version), Runner: s.Pool.Handler(),
+			MCP: mcp.Handler(s.Control, s.Auth, cli.Version), Runner: s.Pool.Handler(),
 			Health: s.Observer.Healthz(), Ready: s.Observer.Readyz(), Metrics: s.Observer.Metrics(),
 			Local: &bundle.Source{
 				Store: p.Store, Provider: p.Provider, Registry: registry, Resolver: s.Resolver,
@@ -306,8 +301,6 @@ func (s *System) run(ctx context.Context, parts map[string]func(context.Context)
 	}
 	return nil
 }
-
-func databasePath(cfg *config.Config) string { return filepath.Join(cfg.DataDir, "bento.db") }
 
 func exists(path string) bool {
 	_, err := os.Stat(path)

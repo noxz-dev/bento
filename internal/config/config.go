@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -59,10 +60,20 @@ type Config struct {
 	MetricsListen string `yaml:"metrics_listen,omitempty"` // e.g. 127.0.0.1:9090
 }
 
+// DefaultNetworkPool is where project networks get their addresses when no
+// other range is configured.
+const DefaultNetworkPool = "10.231.0.0/16"
+
+// CertificateWarning is how long before its end a certificate has to be renewed.
+const CertificateWarning = 14 * 24 * time.Hour
+
 type Certificate struct {
 	Cert string `yaml:"cert"`
 	Key  string `yaml:"key"`
 }
+
+// DefaultGitAPIVersion is the REST API version of Azure DevOps Server 2022.
+const DefaultGitAPIVersion = "7.0"
 
 type Git struct {
 	Kind              string `yaml:"kind"` // azuredevops
@@ -108,7 +119,7 @@ type Blob struct {
 	AccessKey     string `yaml:"access_key,omitempty"`
 	SecretKeyFile string `yaml:"secret_key_file,omitempty"`
 	SecretKeyEnv  string `yaml:"secret_key_env,omitempty"`
-	Insecure      bool   `yaml:"insecure,omitempty"`
+	Insecure      bool   `yaml:"insecure,omitempty"` // plain HTTP, also when endpoint says https://
 }
 
 // LostWith says whether the snapshots are on the disk they are to replace. A
@@ -118,7 +129,7 @@ func (b Blob) LostWith(dataDir string) bool {
 		return false
 	}
 	rel, err := filepath.Rel(dataDir, b.Dir)
-	return b.Dir == "" || err == nil && filepath.IsLocal(rel)
+	return err == nil && filepath.IsLocal(rel)
 }
 
 type Auth struct {
@@ -131,6 +142,10 @@ type Auth struct {
 	AdminRole        string   `yaml:"admin_role,omitempty"` // role/group claim value; default bento-admin
 	Admins           []string `yaml:"admins,omitempty"`     // e-mail addresses
 }
+
+// Provided reports whether a sign-in provider signs people in. Otherwise Bento
+// does, with passwords.
+func (a Auth) Provided() bool { return a.Kind == "oidc" || a.Kind == "shared" }
 
 type LimitEntry struct {
 	Reserve Bytes   `yaml:"reserve,omitempty"`
@@ -236,6 +251,18 @@ func (s SharedServers) Published(name string, port int) int {
 	return cmp.Or(s.Ports[name][port], port)
 }
 
+// ServerAddress is the host and port where the control service reaches a port of a
+// managed server.
+func (s SharedServers) ServerAddress(name string, port int) string {
+	return net.JoinHostPort(s.BindAddress(), strconv.Itoa(s.Published(name, port)))
+}
+
+// ServiceURL is where the control service reaches a shared service: its own URL,
+// else the address the platform project publishes it on.
+func (s SharedServers) ServiceURL(name string, d core.Descriptor) string {
+	return cmp.Or(d.Shared.URL, "http://"+s.ServerAddress(name, d.Shared.Port))
+}
+
 type AdminEgress struct {
 	Component string `yaml:"component"`
 	Host      string `yaml:"host"`
@@ -303,12 +330,7 @@ func Load(path string) (*Config, error) {
 	return &c, nil
 }
 
-func def[T comparable](p *T, v T) {
-	var zero T
-	if *p == zero {
-		*p = v
-	}
-}
+func def[T comparable](p *T, v T) { *p = cmp.Or(*p, v) }
 
 func (c *Config) ApplyDefaults(dir string) {
 	def(&c.ControlHost, "bento."+c.BaseDomain)
@@ -317,8 +339,8 @@ func (c *Config) ApplyDefaults(dir string) {
 	def(&c.Catalog, "catalog.yaml")
 	def(&c.KeyFile, "secret.key")
 	def(&c.Prefix, core.DefaultEnvPrefix)
-	def(&c.NetworkPool, "10.231.0.0/16")
-	def(&c.Git.APIVersion, "7.0")
+	def(&c.NetworkPool, DefaultNetworkPool)
+	def(&c.Git.APIVersion, DefaultGitAPIVersion)
 	paths := []*string{&c.DataDir, &c.Catalog, &c.KeyFile, &c.Certificate.Cert, &c.Certificate.Key,
 		&c.Git.TokenFile, &c.Git.WebhookSecretFile, &c.Registry.TokenFile, &c.Blob.Dir, &c.Blob.SecretKeyFile,
 		&c.Auth.ClientSecretFile, &c.Alerts.WebhookFile}
@@ -346,9 +368,7 @@ func (c *Config) ApplyDefaults(dir string) {
 	def(&c.Capacity.Max, "auto")
 	def(&c.Capacity.Overcommit, 1.5)
 	def(&c.Capacity.MaxVolume, 50<<30)
-	if c.Capacity.Balance == nil {
-		c.Capacity.Balance = new(true)
-	}
+	def(&c.Capacity.Balance, new(true))
 	h := func(n int) core.Duration { return core.Duration(time.Duration(n) * time.Hour) }
 	p, a := &c.Quotas.People, &c.Quotas.Agents
 	def(&p.Lifetime, h(72))
@@ -364,18 +384,13 @@ func (c *Config) ApplyDefaults(dir string) {
 	def(&c.Intake.CommentsEvery, s(180))
 	def(&c.Intake.ImageEvery, s(30))
 	def(&c.Intake.ImageTimeout, s(1800))
-	yes := true
-	if c.Intake.Suggest == nil {
-		c.Intake.Suggest = &yes
-	}
-	if c.Baseline.Verify == nil {
-		c.Baseline.Verify = &yes
-	}
+	def(&c.Intake.Suggest, new(true))
+	def(&c.Baseline.Verify, new(true))
 	def(&c.Baseline.At, "02:00")
 	def(&c.Lifetime.Grace, s(1800))
 	def(&c.Lifetime.StoppedDestroy, h(14*24))
 	def(&c.Lifetime.History, h(30*24))
-	def(&c.Shared.Address, "host.docker.internal")
+	def(&c.Shared.Address, HostAlias)
 	def(&c.Nginx, c.Registry.URL+"/nginx:stable")
 }
 
@@ -400,8 +415,8 @@ func (c *Config) Validate() error {
 	if c.Git.Kind != "azuredevops" {
 		return fmt.Errorf("git.kind %q is not supported; use azuredevops", c.Git.Kind)
 	}
-	if !regexp.MustCompile(`^[a-z][a-z0-9]{0,9}$`).MatchString(c.Prefix) {
-		return fmt.Errorf("prefix %q must be 1-10 lowercase letters and digits", c.Prefix)
+	if err := CheckPrefix(c.Prefix); err != nil {
+		return err
 	}
 	if c.Capacity.Max != "auto" {
 		if n, err := strconv.Atoi(c.Capacity.Max); err != nil || n < 1 {
@@ -424,6 +439,34 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+var prefixRE = regexp.MustCompile(`^[a-z][a-z0-9]{0,9}$`)
+
+// CheckPrefix refuses what cannot begin the names of an installation's projects.
+func CheckPrefix(prefix string) error {
+	if !prefixRE.MatchString(prefix) {
+		return fmt.Errorf("prefix %q must be 1-10 lowercase letters and digits", prefix)
+	}
+	return nil
+}
+
+// Misread says which settings have no effect because of their format. Bento
+// starts without them.
+func (c *Config) Misread() []string {
+	var out []string
+	if v := c.Git.TokenExpires; v != "" {
+		if _, err := time.Parse(time.DateOnly, v); err != nil {
+			out = append(out, fmt.Sprintf("git.token_expires %q is not a date like 2027-01-31, so nobody is warned before the token ends.", v))
+		}
+	}
+	if _, err := time.Parse("15:04", c.Baseline.At); err != nil {
+		out = append(out, fmt.Sprintf("baseline.at %q is not a time like 02:00, so the nightly check runs at 02:00.", c.Baseline.At))
+	}
+	return out
+}
+
+// Database is the path of the control service's database.
+func (c *Config) Database() string { return filepath.Join(c.DataDir, "bento.db") }
+
 func (c *Config) Naming() core.Naming { return core.Naming{Prefix: c.Prefix} }
 
 // Limit is the effective limit of a component.
@@ -435,9 +478,6 @@ func (c *Config) Limit(component string) core.Limit {
 	}
 	if e.Memory != 0 {
 		d.Memory = e.Memory
-		if e.Reserve == 0 && d.Reserve > e.Memory {
-			d.Reserve = e.Memory
-		}
 	}
 	if e.Reserve != 0 {
 		d.Reserve = e.Reserve
@@ -445,7 +485,8 @@ func (c *Config) Limit(component string) core.Limit {
 	if e.CPUs != 0 {
 		d.CPUs = e.CPUs
 	}
-	return core.Limit{Reserve: int64(d.Reserve), Memory: int64(d.Memory), CPUs: d.CPUs}
+	// Docker refuses a container that reserves more than its limit.
+	return core.Limit{Reserve: int64(min(d.Reserve, d.Memory)), Memory: int64(d.Memory), CPUs: d.CPUs}
 }
 
 func (c *Config) PIDs(component string) int {

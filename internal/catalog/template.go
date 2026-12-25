@@ -57,8 +57,5 @@ func ExpandTemplate(s string, lookup func(key string) (core.Value, error)) (core
 	v.V = out.String()
 	slices.Sort(v.Pieces)
 	v.Pieces = slices.Compact(slices.DeleteFunc(v.Pieces, func(p string) bool { return p == "" || p == v.V }))
-	if len(v.Pieces) == 0 {
-		v.Pieces = nil
-	}
 	return v, nil
 }

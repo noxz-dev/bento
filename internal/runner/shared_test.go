@@ -3,6 +3,7 @@ package runner_test
 import (
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -99,7 +100,7 @@ func TestTwoRunnersOnOneDaemon(t *testing.T) {
 			t.Errorf("%s reports %v, %v", h.opts.HostID, names(list), err)
 		}
 		h.archive.eventually(t, "the log of "+p.Name, func() bool {
-			return slices.ContainsFunc(slicesOf(h.archive.lines), func(l core.LogLine) bool { return l.Text == "I am "+p.EnvName })
+			return slices.ContainsFunc(slices.Concat(slices.Collect(maps.Values(h.archive.lines))...), func(l core.LogLine) bool { return l.Text == "I am "+p.envName })
 		})
 	}
 	running := func(p *project) bool {
@@ -161,18 +162,11 @@ func TestTwoRunnersOnOneDaemon(t *testing.T) {
 	}
 }
 
-func slicesOf(lines map[string][]core.LogLine) (all []core.LogLine) {
-	for _, l := range lines {
-		all = append(all, l...)
-	}
-	return all
-}
-
 // The platform project has no gate and no environment, but data to lose.
 func TestPlatformProject(t *testing.T) {
 	h := newHost(t)
 	p := h.project("", "")
-	p.Name, p.EnvName, p.Revision = h.prefix+"-platform", "platform", 0
+	p.Name, p.envName, p.Revision = h.prefix+"-platform", "platform", 0
 	p.networks = m{"platform": m{}}
 	server := func(name, script string, health *core.Health) {
 		s := shell(script)
@@ -194,7 +188,7 @@ func TestPlatformProject(t *testing.T) {
 		})
 	}
 	want("after the start")
-	if s := p.subnets(t)["platform"]; !netip.MustParsePrefix(runner.DefaultNetworkPool).Contains(s.Addr()) {
+	if s := p.subnets(t)["platform"]; !netip.MustParsePrefix(config.DefaultNetworkPool).Contains(s.Addr()) {
 		t.Errorf("the platform's network has %s", s)
 	}
 	if err := h.runner().Stop(t.Context(), p.Name); err != nil {
@@ -259,7 +253,7 @@ components:
 			rev.Descriptors[name] = cat.Components[name]
 		}
 		out, err := render.Render(render.Input{
-			Config: cfg, Catalog: cat, GateImage: render.GateImage + ":" + h.opts.Version, Revision: rev,
+			Config: cfg, Catalog: cat, GateImage: core.GateImage + ":" + h.opts.Version, Revision: rev,
 			Env:     core.Environment{ID: "gggggg", Name: "front"},
 			Digests: map[string]core.Digest{"api": digest("caddy:2-alpine"), "gateway": digest("nginx:stable-alpine")},
 			Secrets: func(string, string) (string, error) { return "", nil },
@@ -308,7 +302,7 @@ components:
 	}
 
 	_, err := h.runner().Apply(t.Context(), request("second", `server { listen 8080; location / { proxy_pass http://api:3000; no_such_directive on; } }`))
-	if !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(printed(err), "no_such_directive") {
+	if !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(core.OutputOf(err), "no_such_directive") {
 		t.Errorf("a broken config: %v", err)
 	}
 	if got := h.get("gggggg", "gateway", 8080); got != "second" {
@@ -391,7 +385,7 @@ func TestReloadOfAServiceThatJustStarted(t *testing.T) {
 	i := slices.IndexFunc(p.Services, func(e core.ProjectEntry) bool { return e.Service == "front" })
 	p.Services[i].Reload = []string{"sh", "-c", "echo bad config >&2; exit 1"}
 	p.values["back"]["V"] = core.Value{V: "3"}
-	if _, err := h.runner().Apply(t.Context(), p.request()); !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(printed(err), "bad config") {
+	if _, err := h.runner().Apply(t.Context(), p.request()); !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(core.OutputOf(err), "bad config") {
 		t.Errorf("a reload that never works: %v", err)
 	}
 	// The repeated apply replaces nothing, and still owes the reload.

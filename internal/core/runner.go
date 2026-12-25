@@ -13,6 +13,9 @@ import (
 // variable name. They travel in memory only and are never logged or stored.
 type Values map[string]map[string]Value
 
+// Redacted stands in a text for a sensitive value.
+const Redacted = "[redacted]"
+
 type Value struct {
 	V         string `json:"v"`
 	Sensitive bool   `json:"s,omitempty"`
@@ -23,7 +26,7 @@ type Value struct {
 
 func (v Value) String() string {
 	if v.Sensitive {
-		return "[redacted]"
+		return Redacted
 	}
 	return v.V
 }
@@ -33,7 +36,6 @@ func (v Value) GoString() string { return v.String() }
 type Project struct {
 	Name     string         `json:"name"` // docker compose project name
 	Env      EnvID          `json:"env"`  // "" for the platform project
-	EnvName  string         `json:"env_name"`
 	Revision int            `json:"revision"`
 	Compose  []byte         `json:"compose"`
 	Services []ProjectEntry `json:"services"`
@@ -42,8 +44,6 @@ type Project struct {
 // ProjectEntry is what the runner has to know beside the Compose file.
 type ProjectEntry struct {
 	Service string  `json:"service"`
-	Kind    Kind    `json:"kind"`
-	Commit  Commit  `json:"commit,omitempty"`
 	Health  *Health `json:"health,omitempty"` // probed through the gate; nil means running is healthy
 	// Precheck runs in a throwaway container before the service is replaced (nginx -t).
 	Precheck []string `json:"precheck,omitempty"`
@@ -85,14 +85,19 @@ type JobResult struct {
 	ReportName string `json:"report_name,omitempty"`
 }
 
+// How many lines of a log one answer has.
+const (
+	DefaultLogLines = 200
+	MaxLogLines     = 5000
+)
+
 type LogQuery struct {
 	Env       EnvID     `json:"env"`
 	Component string    `json:"component"`
 	Instance  string    `json:"instance,omitempty"` // empty: current
-	Revision  int       `json:"revision,omitempty"`
 	Since     time.Time `json:"since,omitzero"`
 	Until     time.Time `json:"until,omitzero"`
-	Tail      int       `json:"tail,omitempty"` // default 200, at most 5000
+	Tail      int       `json:"tail,omitempty"` // default DefaultLogLines, at most MaxLogLines
 }
 
 type LogPage struct {
@@ -101,11 +106,18 @@ type LogPage struct {
 	Truncated bool        `json:"truncated"`
 }
 
+// Values of ContainerState.Health.
+const (
+	HealthStarting = "starting"
+	Healthy        = "healthy"
+	Unhealthy      = "unhealthy"
+)
+
 type ContainerState struct {
 	Service     string    `json:"service"`
 	Instance    string    `json:"instance"`
-	State       string    `json:"state"`  // docker: created, running, exited, restarting, ...
-	Health      string    `json:"health"` // "starting", "healthy", "unhealthy"
+	State       string    `json:"state"` // docker: created, running, exited, restarting, ...
+	Health      string    `json:"health"`
 	ExitCode    int       `json:"exit_code"`
 	Restarts    int       `json:"restarts"`
 	MemoryBytes int64     `json:"memory_bytes"`
@@ -137,7 +149,7 @@ type HostInfo struct {
 	Platform  bool      `json:"platform"` // runs on the server of the shared servers and the control process
 	StartedAt time.Time `json:"started_at"`
 	// Build is the SHA-256 of the runner's program and Arch what it was built for,
-	// such as linux/amd64. Older runners send neither.
+	// such as linux/amd64.
 	Build string `json:"build,omitempty"`
 	Arch  string `json:"arch,omitempty"`
 	// SelfUpdate: the runner can continue as the program of the control service.

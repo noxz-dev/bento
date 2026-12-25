@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, useTemplateRef } from 'vue'
+import { computed, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, type PullRequest } from '../api.ts'
 import { takeOut } from '../actions.ts'
@@ -13,6 +13,7 @@ import EmptyState from '../components/EmptyState.vue'
 import LoadState from '../components/LoadState.vue'
 import MenuButton, { type MenuItem } from '../components/MenuButton.vue'
 import PullDialog from '../components/PullDialog.vue'
+import SearchBox from '../components/SearchBox.vue'
 import SegmentedControl from '../components/SegmentedControl.vue'
 import StateMark from '../components/StateMark.vue'
 
@@ -51,7 +52,6 @@ function note(p: PullRequest): string {
   return p.asks ? `Asks for ${p.asks}` : ''
 }
 
-// ---- choosing ----
 const ids = ref<string[]>([])
 /** One that was closed meanwhile drops out, and one that the search hides stays. */
 const chosen = computed(() => all.value.filter((p) => ids.value.includes(pullId(p))))
@@ -62,15 +62,6 @@ const menu = (p: PullRequest): MenuItem[] => [
   { label: 'Run it somewhere else', icon: 'box', run: () => open([p]) },
   { label: `Take out of ${p.environment!.name}`, icon: 'close', run: () => takeOut(p.environment!.name, p, reread) },
 ]
-
-const searchBox = useTemplateRef('searchBox')
-function slash(e: KeyboardEvent) {
-  if (e.key !== '/' || e.metaKey || e.ctrlKey || (e.target as HTMLElement).closest('input:not([type=checkbox], [type=radio]), textarea, select, dialog')) return
-  e.preventDefault()
-  searchBox.value?.focus()
-}
-onMounted(() => addEventListener('keydown', slash))
-onUnmounted(() => removeEventListener('keydown', slash))
 </script>
 
 <template>
@@ -81,12 +72,7 @@ onUnmounted(() => removeEventListener('keydown', slash))
     </div>
     <div class="flex flex-wrap items-center gap-2">
       <SegmentedControl v-model="show" label="Show" :choices="shows" />
-      <div class="search-box w-full sm:w-80">
-        <AppIcon name="search" small />
-        <input ref="searchBox" v-model="search" type="search" aria-label="Search pull requests" autocomplete="off" spellcheck="false" placeholder="Title, number, branch or person" aria-keyshortcuts="/">
-        <button v-if="search" type="button" class="icon-button size-6" aria-label="Clear" title="Clear" @click="search = ''; searchBox?.focus()"><AppIcon name="close" small /></button>
-        <kbd v-else class="key pointer-coarse:hidden" aria-hidden="true">/</kbd>
-      </div>
+      <SearchBox v-model="search" slash class="w-full sm:w-80" label="Search pull requests" placeholder="Title, number, branch or person" />
       <p class="sr-only" role="status">{{ search ? `${shown.length} found` : '' }}</p>
     </div>
     <p v-if="list.data.value?.read_at && list.data.value.unread.length" class="notice notice-warn"><AppIcon name="alert" /><span class="min-w-0 wrap-anywhere">Bento cannot read {{ list.data.value.unread.join(', ') }} at the moment. What is shown from there may be old or missing.</span></p>
@@ -116,7 +102,7 @@ onUnmounted(() => removeEventListener('keydown', slash))
                   <a v-if="httpUrl(p.url)" :href="p.url" target="_blank" rel="noopener" class="link whitespace-nowrap">{{ pullName(p) }}<span class="sr-only">, opens in a new tab</span></a><span v-else class="font-medium whitespace-nowrap">{{ pullName(p) }}</span>
                   {{ p.title }}
                   <span v-if="p.draft" class="tag">Draft</span>
-                  <span v-if="p.build === 'failed'" class="tag bg-bad-tint text-bad-ink dark:bg-bad-tint dark:text-bad-ink">Build failed</span>
+                  <span v-if="p.build === 'failed'" class="tag bg-bad-tint text-bad-ink">Build failed</span>
                 </p>
                 <p class="hint wrap-anywhere">{{ p.branch }} at <code class="code" :title="p.head">{{ short(p.head) }}</code></p>
               </td>

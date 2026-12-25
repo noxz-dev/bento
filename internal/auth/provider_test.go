@@ -201,7 +201,11 @@ func newSignInService(t *testing.T) *signInService {
 		case "Bearer json":
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			_, _ = w.Write([]byte(`{"email":"Anna@example.test","name":"Anna","roles":["bento-admin"]}`))
+		case "Bearer unreadable":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"email":"ada@example.test","roles":[{"name":"dev"}]}`))
 		case "Bearer headers":
+			w.Header().Set("Content-Type", "application/json") // of an empty body
 			w.Header().Set("X-Auth-Request-Email", "ben@example.test")
 			w.Header().Set("X-Auth-Request-Groups", "dev, bento-admin")
 		case "Bearer broken":
@@ -286,8 +290,8 @@ func TestSharedServiceAtTheEdge(t *testing.T) {
 	if _, ok, err := askWith(s, envA+"/", ""); ok || err != nil {
 		t.Errorf("redirect answer: %v %v", ok, err)
 	}
-	for _, token := range []string{"Bearer broken", "Bearer nameless"} {
-		if _, ok, err := askWith(s, envA+"/", token); ok || !core.IsReason(err, core.ReasonSharedServerDown) {
+	for token, want := range map[string]string{"Bearer broken": "status 500", "Bearer nameless": "no e-mail address", "Bearer unreadable": "cannot be read"} {
+		if _, ok, err := askWith(s, envA+"/", token); ok || !core.IsReason(err, core.ReasonSharedServerDown) || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v %v", token, ok, err)
 		}
 	}

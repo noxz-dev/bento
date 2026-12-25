@@ -37,6 +37,7 @@ Today the platform is about 20 containers: frontend, APIs, microservices, worker
 ### Decisions at a glance
 
 Topic | Decision | 
+--- | --- | 
 Unit of deployment | One environment is one Compose project on one Docker host | 
 Default isolation | Own stateless containers per environment; own databases and vhost on shared servers | 
 Spec author | The control service only, composed from defaults, pull request tags and explicit API changes | 
@@ -58,13 +59,14 @@ Authentication | Entra ID through the existing token-exchange middleware, which 
 Baseline | Only a set of main images that has run together in bento’s own environment | 
 Schema changes | Compared by migration files. A version that lacks an applied migration needs a data reset | 
 Setup | The catalog is drafted from the existing Compose file and nginx config. Four groups of settings are required, the rest have defaults | 
-Local use | The same binary runs an environment on a developer’s machine, with the same catalog and sign-in. Planned as phase 8 | 
+Local use | The same binary runs an environment on a developer’s machine, with the same catalog and sign-in | 
 
 ## Core concepts
 
 An environment is described as a baseline plus overrides, and the orchestrator's only job is to make running containers match that description.
 
 Term | Meaning | 
+--- | --- | 
 Environment | A named copy of the platform's stateless components, with its own databases and RabbitMQ vhost | 
 Baseline | The version every component runs unless overridden. It is the last set of main commits that ran together successfully, pinned per revision | 
 Override | One component pointed at a branch or a commit | 
@@ -78,6 +80,7 @@ Gate | A small container in every environment that carries all traffic into and 
 ### Component kinds
 
 Kind | Behaviour | Examples | 
+--- | --- | --- | 
 Service | Long-running, has a health check | Frontend, APIs, microservices, workers | 
 Job | Runs to completion and returns an exit code | Migration container, bootstrap and seed jobs, end-to-end test suite | 
 Dependency | Stateful server that services connect to | PostgreSQL, MongoDB, ClickHouse, RabbitMQ | 
@@ -88,6 +91,7 @@ Shared service | Runs once for all environments, outside any of them | The authe
 The mode is set per dependency or shared service in the spec, so one environment can mix them.
 
 Mode | What the environment gets | Use it when | 
+--- | --- | --- | 
 Shared (default) | Its own databases, vhost and credentials on a shared server | The feature changes schema, data or code | 
 Dedicated | Its own server container and volume inside the Compose project | The feature changes the engine version, server settings or topology | 
 
@@ -102,6 +106,7 @@ Bento starts from what the platform already has, a Compose file and an nginx con
 bento init reads the existing files and writes a draft catalog. A person reviews the draft; nothing is applied until then.
 
 It reads | It drafts | 
+--- | --- | 
 Services in the Compose file | One component each, with command, health check and environment | 
 Known database and broker images | Shared dependencies | 
 Environment values that point at a service or a database | Generated values, so nothing is hard-coded to one environment | 
@@ -122,6 +127,7 @@ registry:    { url: registry.internal/platform, token_file: /etc/bento/registry-
 ### Defaults and when to change them
 
 Topic | Out of the box | Change it when | 
+--- | --- | --- | 
 Descriptors | One central catalog file, written by the import. No repository has to change | A team wants to manage its own component. A .bento folder in the repository then replaces the central entry | 
 Runners | One, on the same server | Memory runs out | 
 Shared servers | Created and managed by bento | Suitable servers already exist | 
@@ -153,6 +159,7 @@ The system ships as one Go binary with three roles: the control service, which a
 Clients and pipelines talk only to the control service. Each environment reaches the shared servers only through its gate. The three host boxes are roles: one server can hold all of them.
 
 Component | Lives in | Responsibility | 
+--- | --- | --- | 
 Environment API | Control service | The single entry point for people, agents and pipelines. Enforces identity, rights and limits | 
 Intake | Control service | Watches pull requests through a provider adapter and receives image hints from pipelines. Turns both into intents | 
 Spec store | Embedded SQLite file | Holds specs, revisions, the image index, placements and the audit log | 
@@ -189,6 +196,7 @@ Authenticator | Edge proxy | Authenticates requests for hostnames whose componen
 The design has one topology: a control process and one or more runners. The smallest installation puts the control process and one runner on the same server, and a larger one adds runners on other hosts. Nothing in the control service distinguishes the two cases.
 
 On the server | Runs as | 
+--- | --- | 
 Orchestrator | Two systemd units from the same Go binary: the control process (API, dashboard, edge proxy, MCP server) and a runner. State is one SQLite file | 
 Shared servers | One Compose project named platform, created by the runner on this server at first start: PostgreSQL, MongoDB, ClickHouse and RabbitMQ, each with a memory limit | 
 Environments | One Compose project per environment, started by the runner through the docker compose command | 
@@ -205,7 +213,7 @@ Environments | One Compose project per environment, started by the runner throug
 
 - No inbound ports on runner hosts. Runners connect outward to the control process. Proxied requests to environments travel back through the connections that the runner opened.
 
-- Shared servers. A runner host needs a network path to the shared servers' ports and to nothing else on that machine. Connections use TLS and per-environment credentials.
+- Shared servers. Environments on another host reach the servers that Bento manages through the connection of their runner. That host needs a network path of its own to external servers and external shared services. It needs one to the ports of the managed ones, and to nothing else on that machine, only when shared_servers.address gives them an address of their own. Connections use TLS and per-environment credentials.
 
 - Versions. The control process accepts runners of its own minor version and the one before, so it can be upgraded first and the runners after it. An older runner is refused with the version it needs.
 
@@ -216,6 +224,7 @@ Environments | One Compose project per environment, started by the runner throug
 Nobody writes a spec by hand. The control service composes it from three layers and stores each result as an immutable revision.
 
 Layer | Source | Typical content | 
+--- | --- | --- | 
 1. Defaults | Platform settings and the catalog | Baseline main, shared mode for every dependency, lifetime policy | 
 2. Tags | Pull requests carrying the same [env:<name>] tag | One override per tagged pull request | 
 3. Explicit changes | A person in the dashboard or an agent through the API | Pinned commits, branches without a pull request, dependency modes, lifetime extensions | 
@@ -246,7 +255,7 @@ policy:
   auto_update: true
   idle_stop_after: 4h
   on_schema_conflict: ask  # or: reset
-  lifetime: pull-requests
+  seed: none
 ```
 
 ### Rules
@@ -268,6 +277,7 @@ policy:
 Every environment has a short random ID beside its name, fixed at creation. Names are for people and URLs; databases, vhosts, projects and logs carry the ID.
 
 Resource | Named | 
+--- | --- | 
 Compose project | env-<name>-<id> | 
 Database | env_<id>_<db> | 
 Database user and vhost | env_<id> and env-<id> | 
@@ -284,6 +294,7 @@ Logs and job reports | <name>-<id>/ |
 A pinned baseline and moving branches can disagree. Rules in the resolve step catch this, so an inconsistent environment is never started.
 
 Situation | Rule | 
+--- | --- | 
 A tagged pull request is merged while others are still open | The override keeps its last commit. Once the registry has an image of main that contains the merge commit reported by the Git host, that one component's baseline moves to it and the override is removed. This also works for squash merges, where the branch’s own commits never reach main | 
 The migrator branch lacks a migration that the baseline has | The plan stops with override_behind_baseline and names the missing migrations | 
 The new migrator version lacks a migration that this environment has already applied | The plan stops with data_reset_required. Databases only move forward, so the environment needs a data reset | 
@@ -318,7 +329,7 @@ A set of main images becomes the baseline only after it has run together. Reposi
 
 - If it fails. The previous verified baseline stays in use and operators are alerted.
 
-- Refresh manners. The nightly refresh skips an environment that is running a job, and does not wake a stopped one.
+- Refresh manners. The nightly refresh skips an environment that is running a job or whose policy turns automatic updates off, and does not wake a stopped one.
 
 - Cost. The memory of one environment while the check runs. It is stopped afterwards.
 
@@ -329,6 +340,7 @@ A pull request joins an environment by carrying [env:<name>] in its title. The i
 ### Tag rules
 
 Situation | Effect | 
+--- | --- | 
 First pull request with a new tag | The environment is created with that repository's component as an override | 
 Pull request in another repository with the same tag | Its override is added to the same environment | 
 New commit on a tagged pull request | The override moves to the new commit and the component redeploys | 
@@ -346,6 +358,7 @@ Draft pull requests count, so an environment can exist before review starts. Tit
 The name in the tag is optional. A bare [env] tag asks for an environment and takes its name from the branch.
 
 Tag in the title | Environment name | 
+--- | --- | 
 [env] | Derived from the pull request’s source branch | 
 [env:checkout-v2] | checkout-v2, as written. An explicit name always wins | 
 
@@ -368,6 +381,7 @@ Tag in the title | Environment name |
 Four more paths add a pull request or a branch to an environment without typing a tag. None of them depends on branch names matching across repositories.
 
 Path | Effort | Needs matching branch names | 
+--- | --- | --- | 
 Bare [env] tag | One tag per pull request | Yes | 
 Choosing in Bento | One click per pull request | No | 
 Suggested join | One click | No | 
@@ -420,10 +434,11 @@ From a checkout, bento up creates or joins an environment using what Git already
 A comment on a pull request can create, join or leave an environment. Bento reads the comment, acts on it and answers in the same thread.
 
 Command | Effect | 
+--- | --- | 
 /bento up | Creates the environment named after the branch, or joins it if it exists | 
 /bento join <name> | Adds this pull request to that environment. In a reply to a suggested join the name can be left out | 
 /bento leave | Removes this pull request from its environment | 
-/bento redeploy | Redeploys this pull request’s component | 
+/bento redeploy | Redeploys this pull request’s component, without on-demand jobs | 
 /bento status | Replies with the environment’s state, members and URLs | 
 
 - Strict grammar. Only a comment whose first line starts with /bento and matches a command counts. All other text is ignored, and bento never reacts to its own comments.
@@ -438,7 +453,7 @@ Command | Effect |
 
 - Reading comments. The intake checks the comments of every open pull request every three minutes. The optional “pull request commented on” webhook makes it immediate (Microsoft Learn: service hook events).
 
-- Replayable. Comments stay on the pull request, so membership by tag or comment can always be recomputed, with the last command winning. Joins made by click or CLI live in the store and its snapshots.
+- Replayable. Comments stay on the pull request, so membership by tag or comment can always be recomputed, with the last command winning. Joins made by click or CLI live in the store and its snapshots. A command from before such a join counts no longer, also when bento reads it afterwards.
 
 - Provenance. Bento’s summary comment shows how each pull request joined: tag, comment, dashboard or CLI. Dashboard covers suggested joins and everything chosen from the list of pull requests.
 
@@ -446,7 +461,7 @@ Command | Effect |
 
 The intake reads the same titles and comments again on every poll, so it records what has already been dealt with.
 
-- Destroyed stays destroyed. When somebody destroys an environment, or it expires, its open pull requests are marked as dismissed. Their existing tags and comments no longer count. A new comment command, a changed tag, bento up or choosing the pull request in Bento ends the dismissal. A pull request that somebody takes out of an environment is dismissed in the same way.
+- Destroyed stays destroyed. When somebody destroys an environment, or it expires, its open pull requests are marked as dismissed. Their existing tags and comments no longer count. A new comment command, a changed tag, bento up or choosing the pull request in Bento ends the dismissal. A pull request that somebody takes out of an environment is dismissed in the same way. One that went to another environment before is left alone in both cases.
 
 - One-time commands run once. redeploy and status are recorded by comment ID and ignored when they are more than an hour old, so a restore does not repeat them.
 
@@ -465,6 +480,7 @@ If the Git host cannot be reached, the intake changes nothing. A failed poll is 
 Everything specific to the Git host sits behind nine operations. Azure DevOps Server is the first implementation. An adapter uses only the host’s REST API with an access token: no extension, no marketplace install and no custom pipeline task. Webhooks are optional, because polling already finds every change.
 
 Operation | Used for | 
+--- | --- | 
 List open pull requests | Repository, source branch, title, head commit, draft flag and state | 
 Accept a webhook | Turns a host-specific payload into "poll this repository now" | 
 Resolve a ref | Branch name to head commit, for branches without a pull request | 
@@ -489,7 +505,7 @@ Azure DevOps Server is accessed with a personal access token at the start. A ded
 
 - While it is invalid. The intake pauses and running environments are unaffected. Nothing is destroyed because pull requests could not be read.
 
-- Rotation. A new token is set with one command, without a restart.
+- Rotation. Write the new token to git.token_file. Bento reads it without a restart.
 
 ### Images
 
@@ -521,6 +537,8 @@ The folder sits at the root of the repository and holds everything bento needs t
 - One file, one component. The file name is the component’s name, so the component field can be left out. Most repositories have a single file.
 
 - Where bento looks. First in the branch’s own folder, then in the folder on main, then in the central catalog that bento init wrote. The first one that describes the component is used as a whole; entries are never mixed. The dashboard shows which one applies.
+
+- When main cannot be read. The catalog then shows the central entries only, and says that the rest is missing.
 
 - Optional and gradual. A repository without the folder keeps working from the central catalog. A team can add the folder on a branch and try it in that branch’s environment before merging it.
 
@@ -592,6 +610,7 @@ config:
 ### What a descriptor declares
 
 Field | Purpose | 
+--- | --- | 
 kind | Service or job. Decides how the reconciler waits: health check or exit code | 
 compose | An allowlist of Compose fields: command and static environment. Memory and CPU limits come from the orchestrator’s config. Any field that would weaken the sandbox is rejected | 
 needs | The dependencies, databases and other services the component uses. Drives provisioning and what the gate opens. It does not order services, which start together | 
@@ -641,13 +660,14 @@ A new revision sends a ready environment back through the same steps, and only t
 
 - One at a time per environment. A per-environment lock inside the control process guarantees a single active reconcile per environment.
 
-- Global limit. At most four environments reconcile at once, so a burst of pushes cannot overload the hosts or the shared servers. An environment that waits for an image, for capacity or for an owner’s decision does not hold one of the four places.
+- Global limit. At most four environments reconcile at once, so a burst of pushes cannot overload the hosts or the shared servers. An environment that waits for an image, for capacity or for a person’s decision does not hold one of the four places.
 
 - Coalescing. If several revisions arrive during a run, the next run jumps straight to the newest. A newer revision also ends the wait for an image that only an older one needed.
 
 ### Plan steps
 
 Step | Runs in | Done when | Fails with | 
+--- | --- | --- | --- | 
 1. Resolve | Control service | Every component has a commit, the registry has its image, and the overrides pass the baseline check | image_timeout, image_build_failed, override_behind_baseline, data_reset_required | 
 2. Place | Control service | A runner has reserved memory for the environment | no_capacity or no_host (queued, not failed) | 
 3. Provision | Drivers | Databases, users, vhost and generated credentials exist | provision_failed | 
@@ -666,6 +686,7 @@ The migrating state covers the migrate and bootstrap steps, and starting covers 
 The plan for an update contains only what differs between two revisions.
 
 Change | Plan | 
+--- | --- | 
 A service's commit | Pull the image and recreate that container | 
 The migrator's commit | Run the migrator, then restart the services that declare the migrated databases | 
 A generated config value | Recreate the services that use it | 
@@ -698,6 +719,7 @@ Each environment is one Compose project on exactly one Docker host. A host runne
 ### Runner contract
 
 Direction | Message | Content | 
+--- | --- | --- | 
 Runner to control | Register and heartbeat | Host identity, total memory, Docker version, every 10 seconds | 
 Control to runner | Apply project | Environment, revision and Compose file | 
 Control to runner | Run job | Environment, job component, image and timeout | 
@@ -710,7 +732,7 @@ Control to runner | Prepare project | The project of an environment that is abou
 Control to runner | Read, write or remove volume | The data of a dedicated server, as a stream. Read refuses a volume that is in use | 
 Runner to control | Dial shared server | Only from a host without the shared servers. Carries one connection of an environment to a server that it uses | 
 
-- Host token. A runner joins with a one-time token and receives a token of its own. It renews that token every day, and the one before stops working as soon as the new one is used. A runner that was away for 90 days has to join again, and the System page warns three weeks earlier. The connection is always encrypted with TLS, so no VPN is needed between a runner and the control service.
+- Host token. A runner joins with a one-time token and receives a token of its own. It renews that token every day, and the one before stops working as soon as the new one is used. A runner that was away for 90 days has to join again, and the System page warns three weeks earlier. When an admin revokes the token, the host is disconnected at once. The connection is always encrypted with TLS, so no VPN is needed between a runner and the control service.
 
 - Outbound only. The runner opens every connection to the control service itself. Runner hosts accept no inbound traffic at all: proxied requests to environments travel back through these connections.
 
@@ -735,6 +757,7 @@ Runner to control | Dial shared server | Only from a host without the shared ser
 Docker’s defaults do not give the isolation or the number of networks this design needs. The install command checks the following and shows the changes it would make. It applies them only after confirmation, because Docker has to restart and the server may run other containers. A runner refuses to start on a host that fails a required check.
 
 Setting | Why | 
+--- | --- | 
 Docker 28 or newer | In older releases, machines on the same network segment can reach ports that are published to loopback only | 
 Gateway mode isolated on every project network | On a plain internal network, containers can still reach services on the host through the network’s bridge address, which would include the control service. In isolated mode the bridge has no address | 
 Larger address pools | Docker’s default pools run out at about 30 networks. Each environment needs two, so 25 environments would not fit | 
@@ -797,6 +820,7 @@ The shared servers serve feature environments only. They are separate from any s
 All four drivers implement the same operations: create, check, reset and remove.
 
 Engine | Per environment | Naming | Guard rails on the shared server | 
+--- | --- | --- | --- | 
 PostgreSQL | One database per declared name, one owner role | env_<id>_<db> | Role can only connect to its own databases; connection limit per role | 
 MongoDB | One database per declared name, one user | env_<id>_<db> | User has roles on its own databases only. MongoDB has no per-user resource limits, so heavy cases use dedicated mode | 
 ClickHouse | One database per declared name, one user | env_<id>_<db> | Grants limited to its own databases; memory and query limits per user | 
@@ -837,6 +861,7 @@ The existing migration container is a catalog job with stage: migrate. It migrat
 Data setup has three job stages that always run in the same order. Bootstrap and seed exist in every plan from the first version, even though the seed job does nothing yet.
 
 Stage | Runs | Purpose | Ships as | 
+--- | --- | --- | --- | 
 Migrate | Before services start | Brings every database to the schema of the revision | The existing migration container | 
 Bootstrap | After migrate, before services start | Creates the minimum needed to use the environment: a first admin, a tenant, an API client | A small job owned by the platform team | 
 Seed | After services are healthy | Loads optional data, directly or through the platform's own APIs | A job that does nothing and exits with code 0 | 
@@ -881,7 +906,9 @@ The PostgreSQL databases of an environment and the data of its dedicated servers
 
 In dedicated mode the dependency runs as a container with a named volume inside the environment's Compose project. The catalog entry for the dependency carries the Compose fragment. Everything else is unchanged: same config keys, same migrator run, same reset.
 
-A dependency whose catalog entry lists only dedicated runs that way in every environment, without a request. For such a ClickHouse, full_access: true gives the environment's generated login every right on its server, which replicated tables and cluster queries need. The catalog refuses it for a server that environments could share.
+A dependency whose catalog entry lists only dedicated runs that way in every environment, without a request. For such a ClickHouse, full_access: true gives the environment's generated login every right on its server, which replicated tables and cluster queries need. Turning it off takes them back when the environment is provisioned again. The catalog refuses it for a server that environments could share.
+
+When the entry of a server that environments shared changes to dedicated only, each environment gets its own empty server with its next revision. Bento does not run the shared one any more, so what the environments had on it stays there, and neither an update nor a teardown waits for it.
 
 ## Config and routing
 
@@ -890,6 +917,7 @@ Services stay configured through environment variables, as they are today. The c
 ### Where each value comes from
 
 Value | Source | Example | 
+--- | --- | --- | 
 Static settings | The descriptor's compose.environment | LOG_LEVEL=info | 
 Other services inside the environment | The Compose service name on the project network | API_URL=http://api:8080 | 
 Database and broker URLs | The data and messaging drivers | DATABASE_URL=postgres://env_k3f9q2:...@postgres:5432/env_k3f9q2_app | 
@@ -932,6 +960,8 @@ A shared service is a catalog entry with scope: shared. The mechanism is general
 
 - Follows the verified baseline. A shared service runs the version of the verified baseline and is updated with it, not on every merge. It cannot be overridden by a tag, because a change would hit every environment at once.
 
+- One port. Everything that calls a managed shared service finds it at the shared.port of the central catalog. A version whose .bento folder names another port is reported and not started, and the running one stays.
+
 - Dedicated mode for changes. A feature that changes a shared service gets a private copy inside its own environment, the same mode that dependencies have.
 
 - Knows the environment. Every call from the edge or a gate carries the environment’s name, so a shared service can scope what it returns.
@@ -943,6 +973,7 @@ A shared service is a catalog entry with scope: shared. The mechanism is general
 ### Authentication on this platform
 
 Piece | Today | With bento | 
+--- | --- | --- | 
 Identity provider | Entra ID | Unchanged, with one app registration and one redirect address | 
 Token exchange | A custom middleware in the nginx API gateway turns an Entra token into an internal token | Runs once as a shared service. It is never started inside an environment | 
 Users, permissions and workspaces | Held on the authentication side | Shared, so every environment sees the same people and rights as the development system | 
@@ -981,6 +1012,7 @@ expose: { name: app, auth: self }
 - Own image still possible. A gateway with its own modules is described like any other component.
 
 Alternative | Why it was not chosen | 
+--- | --- | 
 Path routing in bento’s edge proxy | Bento would have to copy what nginx does today, such as rewrites, headers, limits and WebSockets. Environments would stop matching production, and a routing change could not be tested | 
 One shared nginx for all environments | A routing change in one branch would reach everyone, and the config would have to know every environment | 
 Teaching bento’s edge proxy to run nginx configs | Reading the syntax is easy, behaving like nginx is not: location matching, rewrites, variables and modules follow nginx’s own processing order. Small differences would show up only after a merge. It would save one small container per environment. Bento reads nginx configs only for the import, where a directive it does not know becomes a question in the draft | 
@@ -1007,6 +1039,7 @@ Every request enters the environment through its own gateway, which authenticate
 The request path assumes that the middleware or the gateway runs the Entra ID sign-in. If the frontend does it in the browser, its redirect address is the environment’s own hostname, and Entra ID refuses addresses that are not registered.
 
 Who starts the sign-in today | What it means for environments | 
+--- | --- | 
 The middleware or the gateway | Works as described, with one registered address | 
 The frontend, in the browser | Either the sign-in moves to the middleware’s fixed address, or the middleware registers each environment’s address in Entra ID when bento tells it about a new environment, and removes it afterwards | 
 
@@ -1033,6 +1066,7 @@ This is tested by hand in phase 1, before anything is built on it.
 ### What the middleware has to provide
 
 Need | Why | 
+--- | --- | 
 An endpoint that a gateway or the edge proxy can call to authenticate a request | The exchange runs once and is called from each environment’s gateway | 
 A token for a test identity without a browser | Test jobs and agents verify features end to end | 
 Its public keys under a fixed address | Services in every environment verify tokens the same way | 
@@ -1047,6 +1081,7 @@ Every environment is treated as untrusted code. Anyone who can push a branch, a 
 ### What an environment might try
 
 Attempt | What stops it | 
+--- | --- | 
 Reach another environment's services | Each project network is internal. There is no route between environments | 
 Read another environment's data | Per-environment users on every shared server, limited to their own databases and vhost | 
 Reach the host, the control API or the company network | The only way out of the project network is the gate, which forwards to a fixed list | 
@@ -1065,12 +1100,13 @@ Each environment gets one extra container, the gate, started from the bento bina
 The services have no network path of their own to anything outside. Without its gate an environment is fully isolated.
 
 Direction | What the gate allows | 
+--- | --- | 
 In | Streams from the runner to services that declare expose. The gate listens on one loopback port of its host | 
 To the shared servers | TCP to PostgreSQL, MongoDB, ClickHouse and RabbitMQ, reachable inside the environment under the fixed names postgres, mongodb, clickhouse and rabbitmq | 
 Out | HTTP and HTTPS to the hosts listed under egress in a descriptor | 
 To shared services | The shared services a descriptor names under its needs, such as the authentication service, each under a fixed name | 
 
-- No credentials. The gate forwards connections and holds no secret. Database access still needs the environment's own login.
+- No credentials. The gate forwards connections and holds no credentials of databases or services. Its only secret is the key of its own tunnel, on a host without the shared servers. Database access still needs the environment's own login.
 
 - Proxy variables. Services receive the standard proxy variables that point at the gate, with every name inside the environment and every shared server listed as an exception, so calls between services stay direct. A client that ignores the variables cannot connect out at all, which fails safe.
 
@@ -1177,7 +1213,8 @@ No secret is written in readable form to a Compose file, a log or the S3 bucket.
 ### Three parts
 
 Part | Design | Status | 
-Contract: which variables a component needs | A committed .env.schema file in each repository, in the format that Varlock uses. It declares every variable with its type, whether it is required and whether it is sensitive | Proposed | 
+--- | --- | --- | 
+Contract: which variables a component needs | A committed .env.schema file in each repository, in the format that Varlock uses. It declares every variable with its type, whether it is required and whether it is sensitive | Decided | 
 Store: where values live | A SecretSource interface. The built-in implementation keeps values encrypted in the SQLite file, with the key in a separate file | Decided | 
 Delivery: how values reach a container | The control service sends values to the runner over their connection, and the runner hands them to Docker in memory at container start | Decided | 
 
@@ -1198,6 +1235,7 @@ Varlock is a command-line tool and library built around the .env.schema file. Th
 ### Kinds of secret
 
 Kind | Created by | Reaches | 
+--- | --- | --- | 
 Generated credentials: database users, vhost users, bootstrap credentials | The orchestrator, per environment | The components of that one environment. Deleted at teardown | 
 Generated values: a session secret, an encryption key, a password between two components. Written as {{ generated.NAME }} | The orchestrator, per environment | The components of that one environment that name it. Kept over redeploys, replaced by a data reset, deleted at teardown | 
 Named secrets, the same in every environment: sandbox keys for payment or email providers | An admin, with bento secret set or in the dashboard | Only components that an admin has granted that name. Asking for it in the repository is not enough | 
@@ -1234,6 +1272,7 @@ One HTTP API serves the dashboard, the CLI and AI agents. Agents reach it throug
 ### Operations
 
 Operation | Effect | Destructive | 
+--- | --- | --- | 
 List pull requests | Returns the open pull requests of every repository in the catalog, with the environment each one is in | No | 
 Create environment | Creates an environment from a list of overrides, of pull requests, or both. The name is optional and is derived from the branch names when left out. Repeating the call with the same name and content changes nothing | No | 
 Join, leave | Adds an open pull request to an environment or takes it out | No | 
@@ -1277,6 +1316,7 @@ Catalog and schema | Lists components, their kinds and what can be overridden | 
 MCP, the Model Context Protocol, is the common way for coding agents to use outside tools. Bento’s MCP server is part of the control service, so there is nothing extra to install. It offers thirteen tools, one per task an agent has, instead of one per API operation.
 
 Tool | What it does | Destructive | 
+--- | --- | --- | 
 list_components | Lists the catalog and what can be overridden | No | 
 list_environments | Lists environments with state, creator and branches | No | 
 list_pull_requests | Lists the open pull requests with branch, author, components and environment | No | 
@@ -1324,7 +1364,7 @@ Rules for both:
     "api":      { "state": "pending", "commit": "4f9c2e1" }
   },
   "logs": "/environments/checkout-v2/logs?component=migrator&tail=200",
-  "next_actions": ["redeploy", "reset-data"]
+  "next_actions": ["read-logs", "redeploy", "reset-data"]
 }
 ```
 
@@ -1348,7 +1388,7 @@ Every environment accepts all development users through the shared authenticatio
 
 ### Job results
 
-A job run returns its exit code, duration, a log reference and an optional machine-readable report that the job writes to a known path. Reports and logs are stored in the S3 bucket, so they stay available after the environment is destroyed. The end-to-end suite is registered once as a catalog job with stage: on-demand.
+A job run returns its exit code, duration, a log reference and an optional machine-readable report that the job writes to a known path. In place of a report that is too large or cannot be read there is a text that says so. Reports and logs are stored in the S3 bucket, so they stay available after the environment is destroyed. The end-to-end suite is registered once as a catalog job with stage: on-demand.
 
 ## Identity, rights and guardrails
 
@@ -1357,6 +1397,7 @@ Every caller has its own identity. People share all environments: whoever can si
 ### Identities
 
 Identity | Authenticates with | Can do | 
+--- | --- | --- | 
 Person | Entra ID sign-in, or a password of Bento's own when no provider is connected | Everything with every environment | 
 Agent | A token issued per agent, linked to a responsible person or team. bento mcp gets a short-lived one through the person’s login | Everything with environments it created; read the others | 
 Pipeline | A token per repository | Post image hints for its own repository only | 
@@ -1369,15 +1410,16 @@ Admins see everyone who may use Bento, with role, state, environments, agents an
 
 - Without a provider. An admin adds a person and sends them a link, which works once and for seven days. The person chooses a password of at least 12 characters. Bento sends no mail. A forgotten password needs a new link; an admin who is locked out gets one on the server with bento admin-link.
 
-- With a provider. Everyone the provider lets through is added at the first sign-in. A switch admits only people on the list.
+- With a provider. Everyone the provider lets through is added at the first sign-in. A switch admits only people on the list. The admin role from the provider counts only as long as Bento signs people in through one.
 
 - At once. Every request reads the person's record, so taking a role away, blocking or removing counts for sessions that are open already. Blocking stops the person's agents too. Removing deletes their sessions and the tokens of their agents; their environments stay.
 
-- No lock-out. Nobody can block, demote or remove themselves, and what auth.admins names can only be changed there. So one admin always remains.
+- No lock-out. Nobody can block, demote or remove themselves, and what auth.admins names can only be changed there. So one admin always remains. An admin role from the sign-in provider can only be taken away at the provider.
 
 ### Rights in an environment
 
 Who | May | 
+--- | --- | 
 People | Everything with every environment: redeploy, change overrides, roll back, reset data, move, extend and destroy it | 
 An agent | The same except moving, but only with environments it created. It reads the status, logs and history of the others, without the test login | 
 Admins | The same as other people, and also change the environment main, which bento keeps for itself | 
@@ -1397,6 +1439,7 @@ Messages about an environment go to everybody with work in it: its creator, or t
 The numbers below are proposed starting values.
 
 Limit | People | Agents | 
+--- | --- | --- | 
 Default lifetime of an environment created through the API | 72 hours | 8 hours | 
 Longest lifetime after extension | 14 days | 24 hours | 
 Idle time before automatic stop | 4 hours | 1 hour | 
@@ -1425,6 +1468,7 @@ At 10 to 25 environments the limit is host memory, not control-plane throughput.
 A full environment with its own databases needs 8 to 16 GB. The split between databases and stateless services has not been measured; the shared row assumes services are half of the footprint.
 
 Mode | Per environment | 25 environments | 
+--- | --- | --- | 
 Dedicated everything | 8 to 16 GB | 200 to 400 GB | 
 Shared servers (assumed half) | 4 to 8 GB | 100 to 200 GB, plus the shared servers once | 
 
@@ -1454,7 +1498,7 @@ capacity:
   balance: true             # move environments away from busy hosts
 ```
 
-- Reserve and limit. reserve is what placement counts for a component. memory is the hard limit Docker enforces. Separating them keeps placement from overcounting, because limits are sized for peaks.
+- Reserve and limit. reserve is what placement counts for a component. memory is the hard limit Docker enforces, and caps reserve. Separating them keeps placement from overcounting, because limits are sized for peaks.
 
 - Overcommit. Limits may add up to more than the host has, because not every service peaks at once. The factor bounds that. If memory still runs out, environment containers are ended first; the shared servers, the runner and the control process are protected.
 
@@ -1477,6 +1521,7 @@ capacity:
 ### How each part scales
 
 Part | Scales by | Note | 
+--- | --- | --- | 
 Docker hosts | Adding a host with a runner | The runner registers itself; placement uses it at once | 
 Control service | Not needed at this size | One process handles 25 environments with ease. A second instance would first need the store moved to a database server | 
 PostgreSQL | Connection limits per role, small pools in service config | Total connections grow with environments × services × pool size. A pooler is the next step if limits are hit | 
@@ -1495,6 +1540,7 @@ The orchestrator reports its own health, exposes metrics and sends its own alert
 ### Health
 
 Endpoint | Answers | 
+--- | --- | 
 /healthz | The process is running and its main loops are making progress | 
 /readyz | The store is open, at least one runner is connected, every shared server passes its check and the last snapshot is recent. A failing check is named in the response | 
 
@@ -1520,9 +1566,10 @@ The control process serves /metrics in the Prometheus text format. Nothing has t
 
 ### Alerts
 
-Alert rules are built in and need no monitoring system. Notifications go to a chat webhook and to email, configured once in the config file.
+Alert rules are built in and need no monitoring system. Notifications go to a chat webhook and to email, configured once in the config file. Without a channel an alert is only on the System page. It is sent once a channel exists, if it still holds then.
 
 Condition | Raised by | Sent to | 
+--- | --- | --- | 
 Control process unreachable for 2 minutes | Every runner | Operators | 
 Runner silent for 3 minutes | Control process | Operators | 
 Last snapshot older than 30 minutes | Control process | Operators | 
@@ -1567,6 +1614,7 @@ A failure stops the plan at the failing step, records why, and leaves everything
 ### Failures
 
 Failure | Detected by | Behaviour | 
+--- | --- | --- | 
 Image never arrives | Resolver timeout | Environment fails with image_timeout. A redeploy or a new commit resumes it | 
 Migrator exits non-zero | Runner state report | Plan stops before services start. On an update, services keep running on the old revision, but the databases may be migrated halfway. A fixed migration or a data reset resolves it | 
 Service never becomes healthy | Health timeout | Environment fails with health_timeout and names the service. Other services stay up for inspection | 
@@ -1589,6 +1637,7 @@ With everything on one server, an outage of that server stops all environments a
 ### Lifetime
 
 Origin | Stopped when | Destroyed when | 
+--- | --- | --- | 
 Pull request tags | Idle for the configured time | The last tagged pull request is completed or abandoned, plus the grace period | 
 API, by a person or agent | Idle for the configured time | Its lifetime expires, or somebody destroys it | 
 
@@ -1614,7 +1663,7 @@ Each step is idempotent, so an interrupted teardown resumes where it stopped.
 
 ### Orphan sweep
 
-Once an hour a sweep lists what exists and compares it with the spec store: Compose projects on every host, and databases, users and vhosts that carry this installation’s prefix, together with routes. Anything whose ID belongs to no environment and that is older than one hour is removed and logged.
+Once an hour a sweep lists what exists and compares it with the spec store: Compose projects on every host, and databases, users and vhosts that carry this installation’s prefix. Anything whose ID belongs to no environment and that is older than one hour is removed and logged.
 
 The sweep is the one part that deletes without being asked, so it has brakes.
 
@@ -1633,6 +1682,7 @@ The orchestrator is one statically linked Go binary. A server needs Docker with 
 The binary is called bento. The full product name is vconnect bento.
 
 Command | Role | 
+--- | --- | 
 bento serve | Control service, API, dashboard, MCP server and edge proxy. Has no Docker access | 
 bento runner | The runner for one Docker host, on the control server or elsewhere. Connects outward to a serve instance | 
 bento ls, bento logs, bento rm, bento catalog, bento host | Command-line client for the API | 
@@ -1680,6 +1730,7 @@ The dashboard is a Vue single-page app that ships inside the binary. bento serve
 - Development. Vite's dev server runs the app with hot reload and proxies API calls to a local bento serve. A flag makes the binary serve the files from disk instead of the embedded copy.
 
 View | Shows | Actions | 
+--- | --- | --- | 
 Environments | Every environment with state, creator, age, host and reserved memory | Create, stop, start, destroy | 
 Pull requests | Every open pull request with components, author, build and the environment it is in | Create an environment from the chosen ones, add them to one, take one out | 
 Environment detail | Per-component state and commit, revision history, plan preview, URLs | Change overrides, redeploy, refresh baseline, save data, reset data, move to another host, extend lifetime | 
@@ -1699,6 +1750,7 @@ Audit | Who changed what, and when | Read-only |
 The orchestrator uses the existing external S3 bucket for everything that must outlive the server. SQLite stays the working store; the bucket holds copies and large files.
 
 In the bucket | Written | Used for | 
+--- | --- | --- | 
 SQLite snapshots | Every five minutes and at shutdown, as a consistent online copy | Restoring the orchestrator on a fresh server | 
 Job reports | When a job finishes | Test results that agents and the dashboard read | 
 Archived logs | In chunks while a container runs, and when its instance ends | Diagnosis after the containers are gone | 
@@ -1707,7 +1759,7 @@ Archived logs | In chunks while a container runs, and when its instance ends | D
 
 - Layout. One prefix per installation, with state/, jobs/<environment>/<run>/ and logs/<environment>/ beneath it.
 
-- Retention. Every snapshot is kept for 24 hours, then one per day for 30 days. Reports and logs are kept for 30 days after their environment is destroyed. Bucket lifecycle rules can enforce both.
+- Retention. Every snapshot is kept for 24 hours, then one per day for 30 days. The control service removes none in the first hour after a start, because its clock may still be wrong then. Reports and logs are kept for 30 days after their environment is destroyed. Bucket lifecycle rules can enforce both.
 
 - Credentials. An access key limited to the installation's prefix, read from an environment variable or a file.
 
@@ -1718,6 +1770,7 @@ Archived logs | In chunks while a container runs, and when its instance ends | D
 ### Alternatives considered for the store
 
 Alternative | Why not now | 
+--- | --- | 
 Raft-replicated store inside the binary | Needs three servers to survive one failure. On one server it adds complexity and no availability | 
 A separate replicated database server | Adds the database server that the single-binary design avoids | 
 Object storage as the primary store | No queries or transactions. Indexes for the audit log and the image index would be hand-built | 
@@ -1730,13 +1783,14 @@ Two rules keep the first alternative open. Every write goes through Store as an 
 
 - Place the binary and run bento init, which asks for the required settings and drafts the catalog. Point the wildcard DNS record at the server.
 
-- Run the install command and start both units. The first start creates the data directory and the shared servers. It restores the latest SQLite snapshot if the bucket holds one, and begins empty only if the bucket answers that there is none. If the bucket cannot be read, it refuses to start.
+- Run the install command, which starts both units. The first start creates the data directory and the shared servers. It restores the latest SQLite snapshot if the bucket holds one, and begins empty only if the bucket answers that there is none. If the bucket cannot be read, it refuses to start.
 
 Task | Procedure | 
+--- | --- | 
 Update | bento update on the server, or bento update <ssh host> from a computer, then the runners from the dashboard. See below | 
 Back up | Automatic: a snapshot of the SQLite file goes to the S3 bucket every five minutes. Keep the config file with your other infrastructure config | 
 Restore | On a fresh server, start the service with the same config. It fetches the latest snapshot from the bucket, and the reconciler recreates whatever is missing. A note in the bucket tells it when data was reset or loaded after the snapshot, because the credentials of the snapshot do not fit then. That data is reset once more | 
-Add a host | Install Docker there and run bento runner with the control address and a host token | 
+Add a host | Run bento token create runner with the name of the host. There, install Docker, run bento runner join with the address of the server, which asks for the one-time token, and then bento install --role runner | 
 Remove the system | Destroy all environments, stop the service, remove the platform project | 
 
 ### Update Bento itself
@@ -1745,7 +1799,7 @@ The new program updates the old one: copy it to the server and run sudo ./bento 
 
 - Check first. The new program reads the config and the catalog of the server. If it would not start with them, nothing changes.
 
-- Way back. The program, the units and the database are copied to /var/backups/bento, which keeps the last five. If the service does not answer or does not stay up, the update takes itself back. bento update --rollback does it later, including the database when its schema is newer; what happened since the update is lost then, and the command says so.
+- Way back. The program, the units and the database are copied to /var/backups/bento, which keeps the last five. If the service does not answer or does not stay up, the update takes itself back. bento update --rollback does it later, including the database when its schema is newer; what happened since the update is lost then, and the command says so. Once it has stopped the service, neither Ctrl-C nor a lost connection ends the command: it finishes, or takes itself back.
 
 - Runners after it. The System page compares each runner's program with the control service's by checksum. An update makes the runner download the program over its own connection, check the checksum and start it. After three starts without a connection, or five minutes of silence, the runner returns to the last program that worked and reports why. A runner for another processor or system than the control service's is updated by hand, and so is one more than a minor version behind, because it is refused.
 
@@ -1755,7 +1809,7 @@ The new program updates the old one: copy it to the server and run sudo ./bento 
 
 ### What waits for an admin
 
-The System page lists the open alerts and what nobody is alerted about: a changed config or catalog that is not valid and therefore not used, settings that count only after a restart, a certificate or Git token that ends soon, secrets that are missing or not granted, environments on an older catalog, runners of another build, alerts without a channel, and snapshots that stay on the server they are to replace.
+The System page lists the open alerts and what nobody is alerted about: a changed config or catalog that is not valid and therefore not used, a setting whose format cannot be read, settings that count only after a restart, a certificate or Git token that ends soon, secrets that are missing or not granted, a key file that cannot be read, environments on an older catalog, runners of another build, alerts without a channel, and snapshots that stay on the server they are to replace.
 
 Environments keep the catalog they were created with. An edit of the central catalog reaches them with a refresh, and an environment that differs says so.
 
@@ -1763,27 +1817,7 @@ The binary runs on the host under systemd, not in a container. A containerised r
 
 ### Code structure
 
-One Go module. Each replaceable edge is an interface with one implementation today.
-
-Package | Contents | Interface | 
-api | HTTP handlers, identity, rate limits |  | 
-mcp | MCP server and its tools, each built from API operations |  | 
-intake | Polling loop, tag parsing, intents |  | 
-provider/azuredevops | Azure DevOps Server calls | Provider | 
-catalog | Descriptor schema, validation, lint |  | 
-resolver | Image index, ref to commit to image | Registry | 
-reconciler | Plan building, step execution, retries |  | 
-driver/postgres, mongodb, clickhouse, rabbitmq, config, routing | Create, check, reset, remove | Driver | 
-runner | Compose rendering, docker compose calls, state reports, log capture and stream tunnelling | Runner | 
-proxy | Route table and reverse proxy |  | 
-store | SQLite access and schema migrations | Store | 
-blob | Snapshot, report and log storage. S3 and local directory variants | BlobStore | 
-web | Vue app source, its embedded build output and the static file handler | fs.FS | 
-gate | Ingress, forwarding to the shared servers, outbound allowlist | None | 
-secret | Encrypted store, value delivery, log redaction | SecretSource | 
-observe | Health endpoints, metrics, alert rules and notification | None | 
-sim | Simulated world, scenario generator, fault schedule and invariant checks | Implements every interface above in memory | 
-auth | Edge authentication: the call to a shared authentication service, and built-in OpenID Connect | Authenticator | 
+One Go module. Each replaceable edge is an interface in internal/core. [ARCHITECTURE.md](ARCHITECTURE.md) lists the packages and what each one exposes.
 
 - Concurrency. One goroutine per reconciling environment, a per-environment mutex and a pool of four. Every step takes a context, so timeouts and shutdown cancel cleanly.
 
@@ -1804,6 +1838,7 @@ bento local rm                      # removes the containers and their data
 ### What differs from the server
 
 Topic | On the server | In local mode | 
+--- | --- | --- | 
 Processes | Control process and runner under systemd | One background process that ends with the last environment | 
 Images | From the registry only | main images from the same registry, downloaded when missing; the checkout is built by the local Docker | 
 Databases and RabbitMQ | Shared servers | Small containers inside the environment, as in dedicated mode | 
@@ -1815,7 +1850,7 @@ Container hardening | Yes | The same, so a service that breaks under it breaks e
 
 ### Rules
 
-- One command. up gets the catalog, the limits and the tested main versions from the bento server, using the person’s bento login, and downloads missing images with their registry login. Until a bento server exists, a catalog file does the same job. A local environment keeps its versions until bento local up --refresh.
+- One command. up gets the catalog, the limits and the tested main versions from the bento server, using the person’s bento login, and downloads missing images with their registry login. Until a bento server exists, a catalog file does the same job. A local environment keeps its versions until bento local up --refresh, or until up names another source for them.
 
 - Start only what is needed. bento local up api starts the API and everything it needs. Without a name, all components start. This matters because a full environment needs 8 to 16 GB, plus its databases.
 
@@ -1844,6 +1879,7 @@ The control plane is tested by running its real code against a simulated world: 
 ### The simulated world
 
 Real thing | Simulated by | Faults it injects | 
+--- | --- | --- | 
 Git host | An in-memory Provider | Timeouts, stale lists, title edits with no webhook, a rejected token | 
 Registry | An in-memory Registry | An image that appears late or never, a lost image hint | 
 Runners and Docker | An in-memory Runner that holds container states | Slow starts, failing health checks, job exit codes, a crash, a disconnect, a reconnect that reports old state, a cut-off host whose containers keep running | 
@@ -1870,7 +1906,7 @@ Control process | The real code with a real SQLite store | Killed at any step an
 
 - Spec equals reality. A settled environment runs exactly the commits of its latest revision.
 
-- No orphans. Every project, database, vhost and route belongs to a live environment, or is removed by the sweep within its window.
+- No orphans. Every project, database and vhost belongs to a live environment, or is removed by the sweep within its window.
 
 - No crossing. No credential, secret value or route of one environment ever reaches another.
 
@@ -1913,6 +1949,7 @@ Control process | The real code with a real SQLite store | Killed at any step an
 ### Where it runs
 
 When | What | 
+--- | --- | 
 Every change to bento | A few hundred seeds, taking minutes | 
 Every night | Many thousands of seeds. A failure is filed with its seed | 
 After a production bug | The scenario is added as a fixed regression seed before the fix | 
@@ -1926,6 +1963,7 @@ Simulation finds logic errors in the control plane: races, lost updates, wrong o
 The phases are ordered so that each one produces something usable and tests the riskiest assumption still open. The first three give a working environment from an API call; the tag automation and the agent interface build on that.
 
 Phase | Delivers | Done when | 
+--- | --- | --- | 
 1. Catalog | The import from the existing Compose file and nginx config, and the reviewed catalog for every component and dependency. A command-line renderer that turns a hand-written spec into a hardened Compose project on an internal network. By hand: sign-in through the gateway on a second hostname, against the shared middleware | One full environment runs on one host with dedicated dependencies, and a person can sign in to it | 
 2. Data and config | PostgreSQL, MongoDB, ClickHouse and RabbitMQ drivers. The gate's forwarding to the shared servers. Config generation and the secret store. Migrate, bootstrap and seed as gated job stages, and the schema comparison | Two environments run side by side on shared servers with migrated, bootstrapped databases, and neither can reach the other | 
 3. Control service core | Spec store, reconciler, the runner protocol with two runners in tests, S3 snapshots and restore, health endpoints, log capture and the simulation harness with its first invariants. Create, describe, wait, logs and destroy in the API, and the same from a checkout in the CLI | An environment is created and destroyed through the API alone, survives a control service restart, and is restored from a snapshot on a fresh machine | 
@@ -1948,8 +1986,6 @@ None of the open questions blocks phase 1. The first two decide details of phase
 -  Which values go into the limits config? Measuring each service under a normal test run gives the starting numbers, and the server’s memory then decides how many environments fit.
 
 -  Do services declare their own queues and exchanges at startup? If not, the messaging driver needs a definitions step.
-
--  Should the baseline stay pinned until refreshed, or follow main continuously?
 
 -  Which environment paths, if any, must be reachable without sign-in, for example webhook receivers?
 
@@ -1992,6 +2028,7 @@ None of the open questions blocks phase 1. The first two decide details of phase
 ### Risks
 
 Risk | Effect | Mitigation | 
+--- | --- | --- | 
 Noisy neighbour on a shared server | One environment's query or migration slows all others | Per-user limits on every engine; dedicated mode for heavy cases | 
 Long-lived environments drift from main | A feature passes in its environment and breaks after merge | Nightly baseline refresh; the dashboard shows the baseline's age | 
 Tag typo | Two environments are created where one was meant | The report-back comment lists every member of the environment; names are validated | 

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/urls"
 )
 
 // Usage lists the subcommands that act on a running lab.
@@ -212,7 +213,7 @@ func (l *Lab) Run(ctx context.Context, dir string, args []string, out io.Writer)
 		case "merge":
 			_, err = l.Merge(n, *squash)
 		case "comment":
-			_, err = l.Comment(n, *thread, *author, pos[1])
+			err = l.Comment(n, *thread, *author, pos[1])
 		}
 		if err != nil {
 			return err
@@ -267,8 +268,8 @@ func (l *Lab) prURL(repo core.RepoName, n int) string {
 
 func (l *Lab) showStatus(out io.Writer) error {
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintf(w, "Bento config\t%s\nBento address\thttp://%s:%s\nGit host\t%s\nRegistry\t%s\n\n",
-		l.Config, l.cfg.ControlHost, l.BentoAddr[strings.LastIndex(l.BentoAddr, ":")+1:], l.GitURL, l.Registry)
+	fmt.Fprintf(w, "Bento config\t%s\nBento address\t%s\nGit host\t%s\nRegistry\t%s\n\n",
+		l.Config, urls.Control(l.cfg), l.GitURL, l.Registry)
 	fmt.Fprintln(w, "REPOSITORY\tBRANCH\tCOMMIT\tBUILD\tSECONDS\tBENTO\tPROBLEM")
 	for _, b := range l.Builds() {
 		problem, _, _ := strings.Cut(b.Problem, "\n")
@@ -312,30 +313,8 @@ func (l *Lab) showPR(out io.Writer, n int) error {
 
 // Call runs a subcommand in the lab whose folder is labDir.
 func Call(ctx context.Context, labDir string, args []string, out io.Writer) error {
-	s, err := readState(labDir)
+	answer, err := ask(ctx, labDir, args)
 	if err != nil {
-		return fmt.Errorf("no lab runs in %s; start one with: lab up", labDir)
-	}
-	wd, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	body, err := json.Marshal(runRequest{args, wd})
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.Git+"/lab/run", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("the lab in %s does not answer; if it crashed, run: lab clean (%w)", labDir, err)
-	}
-	defer res.Body.Close()
-	var answer runAnswer
-	if err := json.NewDecoder(res.Body).Decode(&answer); err != nil {
 		return err
 	}
 	fmt.Fprint(out, answer.Output)
@@ -343,6 +322,38 @@ func Call(ctx context.Context, labDir string, args []string, out io.Writer) erro
 		return errors.New(answer.Error)
 	}
 	return nil
+}
+
+// ask fails when the lab does not answer, not when the subcommand fails.
+func ask(ctx context.Context, labDir string, args []string) (runAnswer, error) {
+	var answer runAnswer
+	s, err := readState(labDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return answer, fmt.Errorf("no lab runs in %s; start one with: lab up", labDir)
+	}
+	if err != nil {
+		return answer, fmt.Errorf("read what runs in %s: %w", labDir, err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return answer, err
+	}
+	body, err := json.Marshal(runRequest{args, wd})
+	if err != nil {
+		return answer, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.Git+"/lab/run", bytes.NewReader(body))
+	if err != nil {
+		return answer, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return answer, fmt.Errorf("the lab in %s does not answer; if it crashed, run: lab clean (%w)", labDir, err)
+	}
+	defer res.Body.Close()
+	err = json.NewDecoder(res.Body).Decode(&answer)
+	return answer, err
 }
 
 // Clean removes what a lab that did not end properly has left behind.
@@ -367,5 +378,6 @@ func Clean(labDir string) error {
 func Alive(labDir string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return Call(ctx, labDir, []string{"features"}, io.Discard) == nil
+	_, err := ask(ctx, labDir, nil)
+	return err == nil
 }

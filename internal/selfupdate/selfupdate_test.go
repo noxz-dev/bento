@@ -131,6 +131,17 @@ func TestADamagedProgramIsNotStarted(t *testing.T) {
 	}
 }
 
+func TestADamagedRecordIsReported(t *testing.T) {
+	u := setup(t)
+	prepare(t, u, build.ID())
+	if err := os.WriteFile(u.path("state.json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := u.next(); err != nil || ok || !strings.Contains(u.Problem(), "cannot be read") {
+		t.Errorf("%v, %v, %q", ok, err, u.Problem())
+	}
+}
+
 func TestFetch(t *testing.T) {
 	if !Supported() {
 		t.Skip("needs linux")

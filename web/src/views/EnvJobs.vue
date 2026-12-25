@@ -14,7 +14,7 @@ import ReportDialog from '../components/ReportDialog.vue'
 import RunJobDialog from '../components/RunJobDialog.vue'
 import StateMark from '../components/StateMark.vue'
 
-const { env, catalog } = useEnv()
+const { env } = useEnv()
 const runs = useResource(() => api.jobs(env.value.name), {
   key: () => env.value.id,
   every: (runs) => (runs?.some((r) => r.state === 'running') ? 3000 : 30_000),
@@ -22,8 +22,8 @@ const runs = useResource(() => api.jobs(env.value.name), {
 const reread = useDebounced(() => void runs.refresh(), 300)
 onUnmounted(listen({ event: (ev) => { if (ev.env === env.value.id && ev.type === 'job') reread() }, resync: reread }))
 
-const jobs = computed(() => Object.entries(catalog.value?.components ?? {}).filter(([, d]) => d.kind === 'job' && d.stage === 'on-demand').map(([n]) => n).sort())
-const reason = computed(() => blocked('run-job', env.value) ?? (catalog.value && !jobs.value.length ? 'The catalog has no job with stage on-demand.' : undefined))
+const jobs = computed(() => Object.entries(env.value.components).filter(([, c]) => c.stage === 'on-demand').map(([n]) => n).sort())
+const reason = computed(() => blocked('run-job', env.value) ?? (jobs.value.length ? undefined : 'It has no job with stage on-demand.'))
 const run = () => openDialog(RunJobDialog, { env: env.value.name, jobs: jobs.value, after: reread })
 const stages = { migrate: 'Migrate step', bootstrap: 'Bootstrap step', seed: 'Seed step', 'on-demand': 'On demand' }
 </script>
@@ -31,7 +31,7 @@ const stages = { migrate: 'Migrate step', bootstrap: 'Bootstrap step', seed: 'Se
 <template>
   <AppPanel title="Job runs">
     <template #head><p v-if="reason" id="job-why" class="hint">{{ reason }}</p></template>
-    <template v-if="env.role !== 'reader'" #actions><button type="button" class="main-button-small" :disabled="!!reason || !catalog" aria-describedby="job-why" @click="run"><AppIcon name="play" small />Run a job</button></template>
+    <template v-if="env.role !== 'reader'" #actions><button type="button" class="outline-button" :disabled="!!reason" aria-describedby="job-why" @click="run"><AppIcon name="play" small />Run a job</button></template>
     <LoadState :of="runs" what="job runs" v-slot="{ data }">
       <EmptyState v-if="!data.length" title="No job has run here yet">Migrations and other jobs of this environment show up here with their logs and reports.</EmptyState>
       <table v-else class="table folds">
@@ -39,7 +39,7 @@ const stages = { migrate: 'Migrate step', bootstrap: 'Bootstrap step', seed: 'Se
         <thead><tr><th>Job</th><th>Result</th><th class="end">Revision</th><th>Commit</th><th>By</th><th class="end">Started</th><th class="end">Took</th><th><span class="sr-only">Log and report</span></th></tr></thead>
         <tbody>
           <tr v-for="r in data" :key="r.id">
-            <td class="whole"><span class="font-medium">{{ r.component }}</span><p class="hint">{{ stages[r.stage] ?? r.stage }}</p></td>
+            <td class="whole"><span class="font-medium">{{ r.component }}</span><p class="hint">{{ stages[r.stage] }}</p></td>
             <td data-label="Result"><StateMark :state="r.state" /><p v-if="r.exit_code" class="hint">Exit code {{ r.exit_code }}</p></td>
             <td data-label="Revision" class="end tabular-nums">{{ r.revision }}</td>
             <td data-label="Commit"><code class="code" :title="r.commit">{{ short(r.commit) }}</code></td>

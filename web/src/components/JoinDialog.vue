@@ -8,6 +8,7 @@ import AppDialog from './AppDialog.vue'
 import AppIcon from './AppIcon.vue'
 import LoadState from './LoadState.vue'
 import PullDialog from './PullDialog.vue'
+import SearchBox from './SearchBox.vue'
 
 /** Chooses open pull requests for an environment. The next dialog shows what they change. */
 const { env } = defineProps<{ env: Status }>()
@@ -26,7 +27,7 @@ const go = () => openDialog(PullDialog, { pulls: pulls.value, into: env.name })
 <template>
   <AppDialog :title="`Add pull requests to ${env.name}`" wide>
     <LoadState :of="list" what="the pull requests">
-      <div class="search-box"><AppIcon name="search" small /><input v-model="search" type="search" aria-label="Search pull requests" autocomplete="off" spellcheck="false" placeholder="Title, number, branch or person"></div>
+      <SearchBox v-model="search" label="Search pull requests" placeholder="Title, number, branch or person" />
       <p v-if="!shown.length" class="hint py-4 text-center">{{ offered.length ? `Nothing matches “${search}”.` : 'There is no open pull request to add.' }}</p>
       <ul v-else class="card divided">
         <li v-for="p in shown" :key="pullId(p)">

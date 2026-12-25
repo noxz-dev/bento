@@ -14,15 +14,16 @@ import MenuButton, { type MenuItem } from '../components/MenuButton.vue'
 import StateMark from '../components/StateMark.vue'
 
 const props = defineProps<{ env: string }>()
-const catalog = useResource(api.catalog)
+const { data: catalog } = useResource(api.catalog)
 const gone = ref(false)
 
 let during: BentoEvent[] = []
 const status = useResource(async () => {
   during = []
-  const read = await api.environment(props.env)
-  gone.value = false
-  return during.reduce(applyToStatus, read)
+  const answer = await api.environment(props.env)
+  const read = during.reduce(applyToStatus, answer)
+  gone.value = read.state === 'destroyed'
+  return read
 }, {
   key: () => props.env,
   // Container health, memory and restarts change without an event.
@@ -42,13 +43,12 @@ onUnmounted(listen({
 }))
 
 const env = computed(() => status.data.value!)
-const catalogView = computed(() => catalog.data.value)
-provide(currentEnv, { env, catalog: catalogView, refresh: reread })
+provide(currentEnv, { env, catalog, refresh: reread })
 
 const why = (a: EnvAction) => blocked(a, env.value)
 const run = (a: EnvAction) => act(a, env.value, { after: reread })
 
-const change = () => openDialog(ChangeDialog, { env: env.value, catalog: catalogView.value, after: reread })
+const change = () => openDialog(ChangeDialog, { env: env.value, catalog: catalog.value, after: reread })
 
 const menu = computed<MenuItem[]>(() => [
   { label: 'Stop', icon: 'stop', blocked: why('stop'), run: () => run('stop') },
@@ -96,7 +96,7 @@ const tabs = [
           <div class="flex flex-wrap items-center gap-1.5 sm:ml-auto">
             <a v-for="([expose, url], i) in open ? urls : []" :key="expose" :href="url" target="_blank" rel="noopener" :class="i === 0 ? 'main-button-small' : 'outline-button'">Open {{ expose }}<AppIcon name="external" small /><span class="sr-only">, in a new tab</span></a>
             <button v-if="env.state === 'stopped' && !why('start')" type="button" class="main-button-small" @click="run('start')"><AppIcon name="play" small />Start</button>
-            <button v-if="!why('change') && catalogView" type="button" class="outline-button" @click="change">Change overrides</button>
+            <button v-if="!why('change') && catalog" type="button" class="outline-button" @click="change">Change overrides</button>
             <MenuButton v-if="env.role !== 'reader'" label="Actions" :items="menu" />
           </div>
         </div>

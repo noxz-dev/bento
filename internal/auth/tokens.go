@@ -2,9 +2,7 @@ package auth
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"io"
 	"slices"
 	"strings"
@@ -19,8 +17,9 @@ import (
 // at them.
 const TokenPrefix = "bento_"
 
-// Purposes of core.Token this package writes. "agent", "pipeline", "runner" and
-// "join" tokens are written by the control service.
+// Purposes of core.Token, besides PurposeInvite. The control service writes
+// "agent", "pipeline" and "join" tokens, the pool and AdoptLocalRunner "runner"
+// tokens.
 const (
 	PurposeLogin      = "login"
 	PurposeSession    = "session"
@@ -35,12 +34,6 @@ type TokenStore interface {
 	TokenByHash(ctx context.Context, hash string) (core.Token, error)
 	Tokens(ctx context.Context) ([]core.Token, error)
 	DeleteToken(ctx context.Context, id string) error
-}
-
-// HashToken is the form in which every token is stored: hex SHA-256.
-func HashToken(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])
 }
 
 // NewSecret draws a token. The control service uses it for the tokens it creates.
@@ -68,17 +61,13 @@ type Tokens struct {
 	pruned time.Time
 }
 
-func NewTokens(store TokenStore, rand io.Reader) *Tokens {
-	return &Tokens{store: store, rand: rand}
-}
-
 // bound ties a secret to a context, such as one hostname, by making the context
 // part of what is hashed. Presented anywhere else, the secret does not exist.
 func bound(secret string, bind []string) string {
-	return HashToken(strings.Join(append([]string{secret}, bind...), "\x00"))
+	return core.HashToken(strings.Join(append([]string{secret}, bind...), "\x00"))
 }
 
-func (t *Tokens) issue(ctx context.Context, id core.Identity, purpose string, ttl time.Duration, oneTime bool, bind ...string) (string, core.Token, error) {
+func (t *Tokens) issue(ctx context.Context, id core.Identity, purpose string, ttl time.Duration, bind ...string) (string, core.Token, error) {
 	t.prune(ctx)
 	secret, err := NewSecret(t.rand)
 	if err != nil {
@@ -90,7 +79,7 @@ func (t *Tokens) issue(ctx context.Context, id core.Identity, purpose string, tt
 	}
 	now := time.Now()
 	expires := now.Add(ttl)
-	tok := core.Token{ID: tokenID[:12], Hash: bound(secret, bind), Identity: id, Purpose: purpose, OneTime: oneTime, CreatedAt: now, ExpiresAt: &expires}
+	tok := core.Token{ID: tokenID[:12], Hash: bound(secret, bind), Identity: id, Purpose: purpose, CreatedAt: now, ExpiresAt: &expires}
 	if err := t.store.SaveToken(ctx, tok); err != nil {
 		return "", core.Token{}, err
 	}
@@ -108,7 +97,7 @@ func (t *Tokens) find(ctx context.Context, secret string, purposes []string, bin
 	if err != nil {
 		return core.Token{}, false, err
 	}
-	if !slices.Contains(purposes, tok.Purpose) || expired(tok, time.Now()) {
+	if !slices.Contains(purposes, tok.Purpose) || tok.Expired(time.Now()) {
 		return core.Token{}, false, nil
 	}
 	return tok, true, nil
@@ -156,10 +145,6 @@ func (t *Tokens) Runner(ctx context.Context, token string) (core.Identity, error
 	return tok.Identity, nil
 }
 
-func expired(t core.Token, now time.Time) bool {
-	return t.ExpiresAt != nil && !now.Before(*t.ExpiresAt)
-}
-
 // prune deletes expired tokens now and then; a failure only delays it.
 func (t *Tokens) prune(ctx context.Context) {
 	now := time.Now()
@@ -172,21 +157,5 @@ func (t *Tokens) prune(ctx context.Context) {
 	if !due {
 		return
 	}
-	_ = t.deleteWhere(ctx, func(tok core.Token) bool { return expired(tok, now) })
-}
-
-func (t *Tokens) deleteWhere(ctx context.Context, match func(core.Token) bool) error {
-	all, err := t.store.Tokens(ctx)
-	if err != nil {
-		return err
-	}
-	for _, tok := range all {
-		if !match(tok) {
-			continue
-		}
-		if err := t.store.DeleteToken(ctx, tok.ID); err != nil && !core.IsReason(err, core.ReasonNotFound) {
-			return err
-		}
-	}
-	return nil
+	_ = core.DeleteTokens(ctx, t.store, func(tok core.Token) bool { return tok.Expired(now) })
 }

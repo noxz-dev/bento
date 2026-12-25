@@ -15,8 +15,6 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-const maxRetries = 4 // callers retry too
-
 type s3Store struct {
 	client *minio.Client
 	bucket string
@@ -42,7 +40,7 @@ func NewS3(cfg config.Blob) (core.BlobStore, error) {
 		Creds:      credentials.NewStaticV4(cfg.AccessKey, key, ""),
 		Secure:     !cfg.Insecure,
 		Region:     cfg.Region,
-		MaxRetries: maxRetries,
+		MaxRetries: 4, // callers retry too
 	})
 	if err != nil {
 		return nil, fmt.Errorf("blob: %w", err)
@@ -163,7 +161,7 @@ func (s *s3Store) List(ctx context.Context, prefix string) ([]core.BlobInfo, err
 		if strings.HasSuffix(obj.Key, "/") { // folder markers that web consoles create
 			continue
 		}
-		out = append(out, core.BlobInfo{Key: strings.TrimPrefix(obj.Key, s.prefix), Size: obj.Size, ModTime: obj.LastModified})
+		out = append(out, core.BlobInfo{Key: strings.TrimPrefix(obj.Key, s.prefix), ModTime: obj.LastModified})
 	}
 	if err := ctx.Err(); err != nil { // the channel also closes on a cancelled context
 		return nil, fmt.Errorf("list blobs: %w", err)

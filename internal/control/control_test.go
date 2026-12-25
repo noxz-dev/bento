@@ -2,7 +2,9 @@ package control_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"slices"
@@ -70,6 +72,11 @@ func (p *platform) start() {
 			return p.in.Open(), p.in.Health().Failing
 		},
 		Refused: &logs.Refused{}, Log: slog.New(slog.NewTextHandler(p.t.Output(), nil)),
+		DataBytes:    func(context.Context, core.EnvID) (map[string]int64, error) { return nil, nil },
+		SharedHealth: func() map[string]core.SharedHealth { return nil },
+		LastSnapshot: func() time.Time { return time.Time{} },
+		PokePlatform: func() {},
+		Alerts:       func(context.Context) ([]core.Alert, error) { return nil, nil },
 	})
 	p.in = intake.New(intake.Deps{
 		Provider: p.Git, Store: p.Store, Resolver: p.Resolver, Control: p.ops.Intake(), Config: p.Config, Central: p.Central, Identity: identity,
@@ -229,6 +236,14 @@ func TestUpAddsBranchesToAnEnvironment(t *testing.T) {
 		if err != nil {
 			t.Errorf("a join creates what does not exist: %v", err)
 		}
+		dedicated := branch("api", "shop")
+		dedicated.Dependencies = map[string]core.Mode{"postgres": core.ModeDedicated}
+		_, err = p.ops.Create(t.Context(), anna, dedicated)
+		refused(t, err, core.ReasonConfirmNeeded)
+		dedicated.Confirm = true
+		if p.create(anna, dedicated); p.describe(anna, "shop").Dependencies["postgres"] != core.ModeDedicated {
+			t.Error("the confirmed mode was not taken over")
+		}
 		req.Repositories = map[core.RepoName]string{"web": "tests"}
 		p.Push("web", "tests", nil)
 		_, err = p.ops.Create(t.Context(), core.Identity{Kind: core.IdentityAgent, ID: "stranger"}, req)
@@ -305,9 +320,7 @@ func TestMergedPullRequestMovesTheBaseline(t *testing.T) {
 		}
 
 		// A verified baseline that is older than the merge does not take it away.
-		old := p.Baseline()
-		old.Commits["api"] = p.Git.Head("api", "main")
-		older := maps.Clone(old.Commits)
+		older := p.Baseline().Commits
 		older["api"] = first(p, "api")
 		worker := p.Push("worker", "main", nil)
 		older["worker"] = worker
@@ -341,9 +354,12 @@ func TestSchemaConflictAsksAndAResetResolvesIt(t *testing.T) {
 		if len(dry.Plan.Problems) != 1 || dry.Plan.Problems[0].Reason != core.ReasonDataResetRequired || !slices.Equal(dry.Plan.Problems[0].Missing, []string{"db/002.sql"}) {
 			t.Errorf("dry run %+v", dry.Plan)
 		}
+		if len(dry.Plan.Actions) != 1 || dry.Plan.Actions[0].Step != core.StepResolve {
+			t.Errorf("beyond the obstacle: %+v", dry.Plan.Actions)
+		}
 		req.DryRun = false
 		ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "wide", req))
-		res := ok[core.WaitResult](t)(p.ops.Wait(t.Context(), anna, "wide", core.WaitRequest{}))
+		res := ok[core.WaitResult](t)(p.ops.Wait(t.Context(), anna, "wide", core.WaitRequest{Timeout: core.Duration(time.Minute)}))
 		if st := res.Status; !res.Done || st.State != core.StateReady || st.Reason != core.ReasonDataResetRequired || !slices.Contains(st.NextActions, core.ActionResetData) || st.Applied != 1 {
 			t.Errorf("asked with %+v", st)
 		}
@@ -438,7 +454,7 @@ func TestDryRunEqualsExecution(t *testing.T) {
 func TestWaitHonoursCommits(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		c := p.Push("api", "shop", nil)
-		res := p.create(anna, branch("api", "shop"))
+		p.create(anna, branch("api", "shop"))
 		wait := func(limit time.Duration, commits map[core.RepoName]core.Commit) core.WaitResult {
 			t.Helper()
 			return ok[core.WaitResult](t)(p.ops.Wait(t.Context(), anna, "shop", core.WaitRequest{Commits: commits, Timeout: core.Duration(limit)}))
@@ -479,7 +495,6 @@ func TestWaitHonoursCommits(t *testing.T) {
 		if r := wait(time.Hour, map[core.RepoName]core.Commit{"api": bad}); !r.Done || r.Status.State != core.StateFailed || r.Status.Reason != core.ReasonHealthTimeout || !strings.Contains(r.Status.Logs, "component=api") {
 			t.Errorf("failed: %+v", r.Status)
 		}
-		_ = res
 	})
 }
 
@@ -523,12 +538,14 @@ func TestDestroyedStaysDestroyed(t *testing.T) {
 		if res := ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{DryRun: true})); !res.Plan.Destructive || p.named("shop").Goal != core.GoalRunning {
 			t.Errorf("dry run %+v", res)
 		}
+		p.Hosts["h1"].SetConnected(false) // the teardown cannot finish
 		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true}))
 		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true}))
 		p.poll()
 		if e, err := p.Store.EnvironmentByName(t.Context(), "shop"); err == nil && e.Goal != core.GoalDestroyed {
 			t.Fatal("the tag brought it back while the teardown runs")
 		}
+		p.Hosts["h1"].SetConnected(true)
 		p.Await(id, 10*time.Minute, core.StateDestroyed)
 		p.poll()
 		_, err = p.ops.Describe(t.Context(), anna, "shop")
@@ -569,6 +586,39 @@ func (c *raceControl) SyncMembers(ctx context.Context, name string, members []co
 	return c.Control.SyncMembers(ctx, name, members, cause)
 }
 
+func (c *raceControl) FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Override) error {
+	if do := c.before; do != nil {
+		c.before = nil
+		do()
+	}
+	return c.Control.FollowBranches(ctx, id, heads)
+}
+
+func (p *platform) racing(c *raceControl) *intake.Intake {
+	c.Control = p.ops.Intake()
+	return intake.New(intake.Deps{Provider: p.Git, Store: p.Store, Resolver: p.Resolver, Control: c, Config: p.Config, Central: p.Central,
+		Identity: func(core.GitUser) (core.Identity, bool) { return anna, true }})
+}
+
+// The poll read the head of one branch, then somebody chooses another one.
+func TestAPollThatIsLateKeepsTheNewBranch(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "x", nil)
+		y := p.Push("api", "y", nil)
+		p.create(anna, core.CreateRequest{Name: "shop", Overrides: map[string]core.Override{"api": {Ref: "x"}}})
+		p.Push("api", "x", nil)
+		race := &raceControl{before: func() {
+			ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", core.UpdateRequest{Set: map[string]core.Override{"api": {Ref: "y"}}}))
+		}}
+		if err := p.racing(race).PollOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if o := p.named("shop").Layers.Overrides["api"]; race.before != nil || o.Ref != "y" || o.Commit != y {
+			t.Errorf("override %+v, want y at %s", o, y)
+		}
+	})
+}
+
 // The poll read everything, then somebody destroys the environment, then the
 // poll applies what it knows.
 func TestAPollThatIsLateDoesNotRecreate(t *testing.T) {
@@ -579,17 +629,14 @@ func TestAPollThatIsLateDoesNotRecreate(t *testing.T) {
 		first := p.named("shop").ID
 		p.ready(first)
 
-		race := &raceControl{Control: p.ops.Intake()}
-		in := intake.New(intake.Deps{Provider: p.Git, Store: p.Store, Resolver: p.Resolver, Control: race, Config: p.Config, Central: p.Central,
-			Identity: func(core.GitUser) (core.Identity, bool) { return anna, true }})
+		race := &raceControl{}
+		in := p.racing(race)
 		p.Push("api", "a", nil)
 		p.pr("api", 1, anna, "a", "[env:shop]")
 		race.before = func() {
 			ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true}))
 		}
-		if err := in.PollOnce(t.Context()); !core.IsReason(err, core.ReasonConflict) && err == nil {
-			t.Error("the late poll reports nothing")
-		}
+		refused(t, in.PollOnce(t.Context()), core.ReasonConflict)
 		for range 3 {
 			p.poll()
 			if all := ok[[]core.Environment](t)(p.Store.Environments(t.Context(), true)); len(all) != 1 || all[0].Goal != core.GoalDestroyed {
@@ -650,7 +697,7 @@ func TestLogsComeFromTheArchiveWhenTheHostIsGone(t *testing.T) {
 		p.Push("api", "shop", nil)
 		id := p.up(anna, branch("api", "shop"))
 		instance := p.Hosts["h1"].Instances(id)["api"]
-		archive := &logs.Archive{Store: p.Store, Blobs: p.Blobs}
+		archive := &logs.Archive{Store: p.Store, Blobs: p.Blobs, Refused: &logs.Refused{}}
 		err := archive.LogChunk(t.Context(), "h1", core.LogInstance{ID: instance, Env: id, Component: "api", Revision: 1, StartedAt: time.Now()},
 			[]core.LogLine{{At: time.Now(), Stream: "stdout", Text: "archived"}})
 		if err != nil {
@@ -673,6 +720,8 @@ func TestLogsComeFromTheArchiveWhenTheHostIsGone(t *testing.T) {
 		}
 		_, err = p.ops.Logs(t.Context(), ben, "shop", core.LogsRequest{Component: "web"})
 		refused(t, err, core.ReasonRunnerUnavailable)
+		_, err = p.ops.Logs(t.Context(), ben, "shop", core.LogsRequest{})
+		refused(t, err, core.ReasonInvalidRequest)
 		_, err = p.ops.Logs(t.Context(), ben, "shop", core.LogsRequest{Component: "nothing"})
 		refused(t, err, core.ReasonNotFound)
 		p.Hosts["h1"].SetConnected(true)
@@ -681,6 +730,56 @@ func TestLogsComeFromTheArchiveWhenTheHostIsGone(t *testing.T) {
 		p.Hosts["h1"].SetConnected(false)
 		if got := read(core.LogsRequest{Component: "api"}); got != "archived" {
 			t.Errorf("after the destroy: %q", got)
+		}
+	})
+}
+
+type brokenArchive struct{ core.BlobStore }
+
+func (brokenArchive) Get(context.Context, string) (io.ReadCloser, error) {
+	return nil, errors.New("no answer")
+}
+
+func (brokenArchive) List(context.Context, string) ([]core.BlobInfo, error) {
+	return nil, errors.New("no answer")
+}
+
+// The host may have deleted what the archive holds, so without the archive
+// nobody knows whether the container was silent.
+func TestAnArchiveThatFailsIsNoEmptyLog(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.up(anna, core.CreateRequest{Name: "shop"})
+		p.ops.Pool = silentHosts{p.World}
+		silent := core.LogsRequest{Component: "api"}
+		if page := ok[core.LogPage](t)(p.ops.Logs(t.Context(), ben, "shop", silent)); len(page.Lines) != 0 {
+			t.Errorf("page %+v", page)
+		}
+		p.ops.Blobs = brokenArchive{p.Blobs}
+		_, err := p.ops.Logs(t.Context(), ben, "shop", silent)
+		refused(t, err, core.ReasonInternal)
+	})
+}
+
+// silentHosts answer with no lines.
+type silentHosts struct{ core.RunnerPool }
+
+func (h silentHosts) Runner(id core.HostID) (core.Runner, bool) {
+	r, ok := h.RunnerPool.Runner(id)
+	return silentRunner{r}, ok
+}
+
+type silentRunner struct{ core.Runner }
+
+func (silentRunner) Logs(context.Context, core.LogQuery) (core.LogPage, error) {
+	return core.LogPage{}, nil
+}
+
+func TestABrokenDescriptionOnTheBranchIsNamed(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "bad", map[string]string{".bento/extra.yaml": "kinds: service\nimage: reg.test/p/extra\n"})
+		_, err := p.ops.Create(t.Context(), anna, core.CreateRequest{Name: "shop", Overrides: map[string]core.Override{"extra": {Ref: "bad"}}})
+		if e, ok := errors.AsType[*core.Error](err); !ok || e.Reason != core.ReasonInvalidRequest || !strings.Contains(e.Message, "kinds") || e.Component != "extra" {
+			t.Errorf("got %v", err)
 		}
 	})
 }
@@ -755,6 +854,46 @@ func TestEventsReplayAndFollow(t *testing.T) {
 		}
 		cancel()
 		for range events {
+		}
+	})
+}
+
+// bento up ends the dismissal also when only the branch describes the component
+// and the environment is older than the branch.
+func TestUpWithANewComponentEndsTheDismissal(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "a", map[string]string{".bento/extra.yaml": "kind: service\nimage: reg.test/p/extra\nneeds: {}\n"})
+		key := p.pr("api", 1, anna, "a", "[env:other]")
+		p.poll()
+		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "other", core.ConfirmRequest{Confirm: true}))
+		p.poll()
+		p.create(anna, core.CreateRequest{Name: "shop"})
+		res := p.create(anna, core.CreateRequest{Name: "shop", Join: true, Overrides: map[string]core.Override{"extra": {Ref: "a"}}})
+		if r := ok[core.PRRecord](t)(p.Store.PRRecord(t.Context(), key)); r.Dismissed || res.Revision != 2 {
+			t.Errorf("record %+v after %+v", r, res)
+		}
+	})
+}
+
+func TestARefusedRedeployDoesNotSkipJobsLater(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		id := p.up(anna, core.CreateRequest{Name: "shop"})
+		_, err := p.ops.Redeploy(t.Context(), anna, "shop", core.RedeployRequest{Component: "typo", SkipJobWait: true})
+		refused(t, err, core.ReasonNotFound)
+		p.JobTakes("e2e", 10*time.Minute)
+		ok[core.JobRun](t)(p.ops.RunJob(t.Context(), anna, "shop", core.RunJobRequest{Component: "e2e"}))
+		before := p.Hosts["h1"].Instances(id)["web"]
+		redeploy := func(req core.RedeployRequest) {
+			t.Helper()
+			req.Component = "web"
+			ok[core.ChangeResult](t)(p.ops.Redeploy(t.Context(), anna, "shop", req))
+			time.Sleep(3 * time.Minute)
+		}
+		if redeploy(core.RedeployRequest{}); p.Hosts["h1"].Instances(id)["web"] != before {
+			t.Error("the container was replaced under the job")
+		}
+		if redeploy(core.RedeployRequest{SkipJobWait: true}); p.Hosts["h1"].Instances(id)["web"] == before {
+			t.Error("skip_job_wait does not count")
 		}
 	})
 }

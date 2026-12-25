@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -55,7 +56,7 @@ func Open(s engine.Server) (core.Driver, error) {
 		MaxOpenConns: 10,
 		MaxIdleConns: 1,
 		DialContext: func(ctx context.Context, addr string) (net.Conn, error) {
-			raw, err := s.Dial(ctx, "tcp", addr)
+			raw, err := s.Target.Dial(ctx, "tcp", addr)
 			if err != nil || tlsConfig == nil {
 				return raw, err
 			}
@@ -69,7 +70,7 @@ func Open(s engine.Server) (core.Driver, error) {
 		},
 	})
 	if err != nil {
-		return nil, core.Wrap(core.ReasonCatalogInvalid, err, "%s: bad server address %q", s.Dep.Name, addr)
+		return nil, s.BadAddress(addr, err)
 	}
 	return &driver{Server: s, conn: conn}, nil
 }
@@ -99,19 +100,21 @@ func (d *driver) Create(ctx context.Context, t core.Tenant) error {
 	account := fmt.Sprintf("`%s` IDENTIFIED WITH sha256_hash BY '%s' SETTINGS max_memory_usage_for_user = %d READONLY, max_concurrent_queries_for_user = %d READONLY, merge_tree_disk READONLY",
 		user, hex.EncodeToString(hash[:]), int64(memoryLimit), queryLimit)
 	statements := []string{"CREATE USER IF NOT EXISTS " + account, "ALTER USER " + account}
+	var rights []string
 	for _, name := range engines {
-		statements = append(statements, fmt.Sprintf("GRANT TABLE ENGINE ON %s TO `%s`", name, user))
+		rights = append(rights, "TABLE ENGINE ON "+name)
 	}
 	for _, name := range names {
-		statements = append(statements,
-			fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", name),
-			fmt.Sprintf("GRANT %s ON `%s`.* TO `%s`", grants, name, user),
-			fmt.Sprintf("REVOKE CREATE DICTIONARY ON `%s`.* FROM `%s`", name, user))
+		statements = append(statements, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", name))
+		rights = append(rights, fmt.Sprintf("%s ON `%s`.*", grants, name))
 	}
 	if d.Dep.FullAccess {
 		// ClickHouse refuses GRANT ALL when the admin itself lacks a single right.
-		statements = append(statements, fmt.Sprintf("GRANT CURRENT GRANTS ON *.* TO `%s`", user))
+		rights = []string{"CURRENT GRANTS ON *.*"}
 	}
+	// One statement, so a service that runs loses no right in between. It also takes
+	// back what the user got before full_access was turned off.
+	statements = append(statements, fmt.Sprintf("GRANT %s TO `%s` WITH REPLACE OPTION", strings.Join(rights, ", "), user))
 	for _, statement := range statements {
 		if err := d.conn.Exec(ctx, statement); err != nil {
 			return d.Fail(err, "create the databases")

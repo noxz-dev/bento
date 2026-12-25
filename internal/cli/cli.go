@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"bento/internal/api/wire"
 	"bento/internal/build"
@@ -32,31 +33,18 @@ var Version = "dev"
 // The bodies of the three service commands are set by package main, so that this
 // package does not depend on the whole program. They receive the arguments after
 // the command's name.
-var (
-	Serve  = missing("serve")
-	Runner = missing("runner")
-	Gate   = missing("gate")
-)
+var Serve, Runner, Gate func(ctx context.Context, args []string) error
 
 // Local mode is set by package main too. Local receives everything after "bento
 // local"; LocalMCP is the body of bento mcp --local.
 var (
-	Local = func(context.Context, *App, []string) error {
-		return core.Errorf(core.ReasonInternal, "this build of bento has no local mode")
-	}
-	LocalMCP = func(context.Context, *App) error {
-		return core.Errorf(core.ReasonInternal, "this build of bento has no local mode")
-	}
+	Local    func(ctx context.Context, a *App, args []string) error
+	LocalMCP func(ctx context.Context, a *App) error
 )
 
-func missing(name string) func(context.Context, []string) error {
-	return func(context.Context, []string) error {
-		return core.Errorf(core.ReasonInternal, "this build of bento has no %s command", name)
-	}
-}
-
 // Main runs one command and returns the exit code: 0 when it did what was asked,
-// 1 when it failed, 2 for a wrong command line, 3 when a wait ran out of time.
+// 1 when it failed, 2 for a wrong command line, 3 when a wait ran out of time,
+// 130 when it was interrupted.
 func Main(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -72,6 +60,7 @@ func Main(args []string) int {
 		In: os.Stdin, Out: os.Stdout, Err: os.Stderr, Dir: dir, ConfigDir: filepath.Join(configDir, "bento"), Root: "/",
 		Getenv: os.Getenv, GOOS: runtime.GOOS, Interactive: isTerminal(os.Stdin), Terminal: isTerminal(os.Stdout),
 		Exec: runCommand, Start: startCommand, OpenBrowser: openBrowser, Euid: os.Geteuid(), Docker: runner.CLI{}, Lookup: net.DefaultResolver.LookupHost,
+		Settle: 5 * time.Second,
 	}
 	return app.Run(ctx, args)
 }
@@ -93,6 +82,7 @@ type App struct {
 	OpenBrowser func(ctx context.Context, url string) error
 	Docker      runner.Docker
 	Lookup      func(ctx context.Context, host string) ([]string, error)
+	Settle      time.Duration // how long a service has to stay up after its start
 
 	ops     core.Operations   // replaces the login, see With
 	program string            // how messages call the command that comes next
@@ -239,7 +229,7 @@ func commands() []command {
 
 type call struct {
 	*App
-	ctx    context.Context
+	ctx    context.Context // ends when the person interrupts the command
 	cmd    command
 	args   []string
 	flags  *flag.FlagSet
@@ -248,7 +238,8 @@ type call struct {
 	server string
 }
 
-var errUsage = errors.New("wrong command line")
+// ErrUsage ends a command whose command line was wrong, and explained as such.
+var ErrUsage = errors.New("wrong command line")
 
 // exitError ends the command with a code when everything is printed already.
 type exitError int
@@ -284,7 +275,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	c.flags.SetOutput(io.Discard)
 	c.flags.BoolVar(&c.json, "json", false, "print JSON")
 	c.flags.StringVar(&c.server, "server", "", "address of the Bento server")
-	return a.finish(ctx, cmd.run(c), c.json)
+	err := cmd.run(c)
+	return a.finish(c.ctx, err, c.json) // see uninterrupted
 }
 
 // roleUsage is a command line of a server role that asks for help or is wrong.
@@ -312,7 +304,7 @@ func (a *App) explain(r roleUsage) int {
 		fmt.Fprintf(w, "%s: %s\n\n", r.flags.Name(), r.cause)
 	}
 	fmt.Fprintf(w, "Usage: %s [flags]\n\n", r.flags.Name())
-	printFlags(w, r.flags)
+	PrintFlags(w, r.flags)
 	return code
 }
 
@@ -349,7 +341,7 @@ func (a *App) finish(ctx context.Context, err error, asJSON bool) int {
 	if code, ok := errors.AsType[exitError](err); ok {
 		return int(code)
 	}
-	if errors.Is(err, errUsage) {
+	if errors.Is(err, ErrUsage) {
 		return 2
 	}
 	if ctx.Err() != nil {
@@ -405,23 +397,28 @@ func (a *App) usage() {
 	fmt.Fprint(a.Out, "\nServer roles: bento serve, bento runner, bento gate.\nEvery command takes --json, --server and --help.\nBENTO_SERVER and BENTO_TOKEN replace the login, for pipelines and agents.\n")
 }
 
-// parse reads flags and arguments in any order and checks how many there are.
 func (c *call) parse(least, most int) ([]string, error) {
+	return ReadArguments(c.flags, c.args, least, most, func() { c.help(c.Out) }, c.wrong)
+}
+
+// ReadArguments reads flags and arguments in any order and checks how many
+// arguments there are.
+func ReadArguments(flags *flag.FlagSet, args []string, least, most int, help func(), wrong func(format string, a ...any) error) ([]string, error) {
 	var out []string
-	rest := c.args
+	rest := args
 	for {
-		if err := c.flags.Parse(rest); err != nil {
+		if err := flags.Parse(rest); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
-				c.help(c.Out)
+				help()
 				return nil, exitError(0)
 			}
-			return nil, c.wrong("%s", err)
+			return nil, wrong("%s", err)
 		}
-		rest = c.flags.Args()
+		rest = flags.Args()
 		if len(rest) == 0 {
 			break
 		}
-		if n := len(c.args) - len(rest); n > 0 && c.args[n-1] == "--" {
+		if n := len(args) - len(rest); n > 0 && args[n-1] == "--" {
 			out = append(out, rest...)
 			break
 		}
@@ -429,25 +426,40 @@ func (c *call) parse(least, most int) ([]string, error) {
 	}
 	switch {
 	case len(out) < least:
-		return nil, c.wrong("an argument is missing")
+		return nil, wrong("an argument is missing")
 	case len(out) > most:
-		return nil, c.wrong("unexpected argument %q", out[most])
+		return nil, wrong("unexpected argument %q", out[most])
 	}
 	return out, nil
 }
 
+// begin reads the command line and connects to the server.
+func (c *call) begin(least, most int) ([]string, core.Operations, error) {
+	args, err := c.parse(least, most)
+	if err != nil {
+		return nil, nil, err
+	}
+	cl, err := c.client()
+	return args, cl, err
+}
+
 func (c *call) wrong(format string, a ...any) error {
-	fmt.Fprintf(c.Err, "bento %s: %s\n\n", c.cmd.name, fmt.Sprintf(format, a...))
+	fmt.Fprintf(c.Err, "%s %s: %s\n\n", c.prog(), c.cmd.name, fmt.Sprintf(format, a...))
 	c.help(c.Err)
-	return errUsage
+	return ErrUsage
 }
 
 func (c *call) help(w io.Writer) {
-	fmt.Fprintf(w, "%s.\n\nUsage: bento %s [flags]\n\n", c.cmd.summary, strings.TrimSpace(c.cmd.name+" "+c.cmd.args))
-	printFlags(w, c.flags)
+	args := c.cmd.args
+	if c.program != "" { // local mode fills in the environment
+		args = strings.NewReplacer("<environment>", "[--name <environment>]", "[environment]", "[--name <environment>]").Replace(args)
+	}
+	fmt.Fprintf(w, "%s.\n\nUsage: %s %s [flags]\n\n", c.cmd.summary, c.prog(), strings.TrimSpace(c.cmd.name+" "+args))
+	PrintFlags(w, c.flags)
 }
 
-func printFlags(w io.Writer, flags *flag.FlagSet) {
+// PrintFlags lists the flags of a command with their defaults.
+func PrintFlags(w io.Writer, flags *flag.FlagSet) {
 	flags.VisitAll(func(f *flag.Flag) {
 		value, usage := flag.UnquoteUsage(f)
 		line := "  --" + f.Name
@@ -464,32 +476,70 @@ func printFlags(w io.Writer, flags *flag.FlagSet) {
 // confirmFlag adds --yes; confirm asks unless it was given.
 func (c *call) confirmFlag() { c.flags.BoolVar(&c.yes, "yes", false, "do not ask") }
 
-func (c *call) confirm(question string) error {
-	if c.yes {
+func (c *call) confirm(question string) error { return c.Confirm(c.ctx, question, c.yes, c.json) }
+
+// Confirm asks before something that cannot be taken back, unless yes was given.
+// Where nobody can answer, it refuses.
+func (a *App) Confirm(ctx context.Context, question string, yes, asJSON bool) error {
+	if yes {
 		return nil
 	}
-	if !c.Interactive || c.json {
+	if !a.Interactive || asJSON {
 		return advise("Add --yes to do it without a question.", core.Errorf(core.ReasonConfirmNeeded, "%s", question))
 	}
-	answer, err := c.ask(question + " [y/N]")
+	answer, err := a.ask(ctx, question+" [y/N]")
 	if err != nil {
 		return err
 	}
-	if a := strings.ToLower(answer); a != "y" && a != "yes" {
-		fmt.Fprintln(c.Err, "Nothing was changed.")
+	if answer = strings.ToLower(answer); answer != "y" && answer != "yes" {
+		fmt.Fprintln(a.Err, "Nothing was changed.")
 		return exitError(1)
 	}
 	return nil
 }
 
-// ask prints a question and reads one line. It reads byte by byte, because later
-// questions and values come from the same input.
-func (a *App) ask(question string) (string, error) {
+// ask prints a question and returns the line that answers it.
+func (a *App) ask(ctx context.Context, question string) (string, error) {
+	line, err := a.prompt(ctx, question)
+	if ctx.Err() != nil {
+		fmt.Fprintln(a.Err)
+	}
+	return strings.TrimSpace(line), err
+}
+
+func (a *App) prompt(ctx context.Context, question string) (string, error) {
 	fmt.Fprint(a.Err, question+" ")
+	line, err := interruptible(ctx, func() (string, error) { return readLine(a.In) })
+	if err != nil {
+		return "", fmt.Errorf("read the answer: %w", err)
+	}
+	return line, nil
+}
+
+// interruptible returns when ctx ends, although a read of the terminal does not.
+func interruptible(ctx context.Context, read func() (string, error)) (string, error) {
+	var text string
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		text, err = read()
+	}()
+	select {
+	case <-done:
+		return text, err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// readLine reads byte by byte, because later questions and values come from the
+// same input.
+func readLine(in io.Reader) (string, error) {
 	var line []byte
 	buf := make([]byte, 1)
 	for {
-		n, err := a.In.Read(buf)
+		n, err := in.Read(buf)
 		if n == 1 {
 			if buf[0] == '\n' {
 				break
@@ -500,10 +550,10 @@ func (a *App) ask(question string) (string, error) {
 			break
 		}
 		if err != nil {
-			return "", fmt.Errorf("read the answer: %w", err)
+			return "", err
 		}
 	}
-	return strings.TrimSpace(string(line)), nil
+	return strings.TrimSuffix(string(line), "\r"), nil
 }
 
 func (a *App) printJSON(v any) {

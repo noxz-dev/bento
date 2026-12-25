@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/hygiene"
 )
@@ -25,7 +26,6 @@ const (
 	minDisk      = 0.15
 	hysteresis   = 0.02 // a value has to recover by this much before an alert ends
 	tokenWarning = 14 * 24 * time.Hour
-	certWarning  = 14 * 24 * time.Hour
 )
 
 // Audience is who hears about an alert.
@@ -113,8 +113,8 @@ func snapshotOld(f Facts) ([]Finding, bool) {
 }
 
 func gitUnreachable(f Facts) ([]Finding, bool) {
-	if f.Git.TokenRejected { // has its own alert
-		return nil, true
+	if f.Git.TokenRejected { // has its own alert, but the repositories cannot be read either
+		return []Finding{{Unclear: true}}, true
 	}
 	var why []string
 	for _, repo := range slices.Sorted(maps.Keys(f.Git.Failing)) {
@@ -228,7 +228,7 @@ func tokenExpiring(f Facts) ([]Finding, bool) {
 }
 
 func certificateExpiring(f Facts) ([]Finding, bool) {
-	if f.CertificateEnds.IsZero() || f.Now.Before(f.CertificateEnds.Add(-certWarning)) {
+	if f.CertificateEnds.IsZero() || f.Now.Before(f.CertificateEnds.Add(-config.CertificateWarning)) {
 		return nil, true
 	}
 	return []Finding{{Subject: "The certificate expires",
@@ -275,13 +275,13 @@ func clock(t time.Time) string {
 	return t.Local().Format("2006-01-02 15:04 MST")
 }
 
-// ---- evaluation -------------------------------------------------------------------
-
 // alert is what is remembered about a finding, over restarts, so that nobody
 // hears about the same thing twice.
 type alert struct {
 	Since  time.Time `json:"since"`
 	Raised bool      `json:"raised,omitempty"`
+	// Unsent: no channel existed for it. It is sent once there is one.
+	Unsent bool `json:"unsent,omitempty"`
 	// What the end of the alert has to say, and to whom.
 	Audience string     `json:"audience,omitempty"`
 	To       []string   `json:"to,omitempty"`
@@ -293,12 +293,6 @@ type alert struct {
 // Evaluate checks every rule once. An alert is sent once when it is raised and
 // once when it is over. What cannot be delivered is tried again next time.
 func (o *Observer) Evaluate(ctx context.Context) error {
-	select {
-	case o.alerting <- struct{}{}:
-		defer func() { <-o.alerting }()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 	f := o.facts(ctx)
 	f.RegistryErr = o.probeRegistry(ctx)
 	o.repositories(f.Git, f.Now)
@@ -311,7 +305,7 @@ func (o *Observer) Evaluate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if ok && len(raw) > 0 {
+	if ok {
 		if err := json.Unmarshal(raw, &before); err != nil {
 			return core.Wrap(core.ReasonInternal, err, "read the open alerts")
 		}
@@ -332,25 +326,19 @@ func (o *Observer) Evaluate(ctx context.Context) error {
 // Open lists the alerts that are out, the oldest first. One that could not be
 // delivered is among them.
 func (o *Observer) Open(ctx context.Context) ([]core.Alert, error) {
-	raw, ok, err := o.Store.KV(ctx, alertsKey)
-	if err != nil || !ok || len(raw) == 0 {
+	known, _, err := core.LoadKV[map[string]alert](ctx, o.Store, alertsKey)
+	if err != nil {
 		return nil, err
 	}
-	known := map[string]alert{}
-	if err := json.Unmarshal(raw, &known); err != nil {
-		return nil, core.Wrap(core.ReasonInternal, err, "read the open alerts")
-	}
-	channels := o.Config().Alerts
 	var out []core.Alert
 	for key, a := range known {
 		if a.Subject == "" { // not long enough yet
 			continue
 		}
 		rule, _, _ := strings.Cut(key, "/")
-		x := core.Alert{Rule: rule, Title: a.Subject, Text: a.Body, Since: a.Since, Delivered: a.Raised && channels.ReachOperators()}
+		x := core.Alert{Rule: rule, Title: a.Subject, Text: a.Body, Since: a.Since, Delivered: a.Raised && !a.Unsent}
 		if a.Env != "" {
 			x.Environment = a.Audience
-			x.Delivered = a.Raised && (channels.Chat() || channels.SMTP != "" && len(a.To) > 0)
 		}
 		out = append(out, x)
 	}
@@ -366,6 +354,9 @@ func (o *Observer) evaluate(ctx context.Context, r Rule, f Facts, before, after 
 	open := map[string]alert{}
 	for key, a := range before {
 		if rule, _, _ := strings.Cut(key, "/"); rule == r.Name {
+			if a.Env == "" {
+				a.Audience = "" // older versions stored "operators"
+			}
 			open[key] = a
 		}
 	}
@@ -394,27 +385,32 @@ func (o *Observer) evaluate(ctx context.Context, r Rule, f Facts, before, after 
 		case !holds && a.Raised: // it began anew, so what was raised is over
 			open[key] = a
 			continue
-		case holds && !a.Raised:
-			a.Audience, a.Subject, a.Body = string(Operators), n.Subject, strings.TrimSpace(n.Body)
+		case holds && (!a.Raised || a.Unsent):
+			a.Subject, a.Body = n.Subject, strings.TrimSpace(n.Body)
 			if r.Audience == People {
 				a.Audience, a.To, a.Env = n.Env.Name, hygiene.Recipients(*n.Env), n.Env.ID
 			}
-			o.Log.Warn("alert", "rule", r.Name, "subject", n.Subject)
+			if !a.Raised {
+				o.Log.Warn("alert", "rule", r.Name, "subject", n.Subject)
+			}
 			err := o.send(ctx, core.Notification{Audience: a.Audience, To: a.To, Subject: n.Subject, Body: a.Body})
-			a.Raised = err == nil
-			errs = append(errs, err)
+			a.Unsent = errors.Is(err, core.ErrNoChannel)
+			a.Raised = err == nil || a.Unsent
+			if !a.Unsent {
+				errs = append(errs, err)
+			}
 		}
-		if a.Raised || n.Since.IsZero() { // otherwise the facts know when it began
+		if holds || n.Since.IsZero() { // otherwise the facts know when it began
 			after[key] = a
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(open)) {
 		a := open[key]
-		if !a.Raised || a.Env != "" && gone(f, a.Env) { // nobody waits for news of a destroyed environment
+		if !a.Raised || a.Unsent || a.Env != "" && gone(f, a.Env) { // nobody waits for news of a destroyed environment
 			continue
 		}
 		o.Log.Info("alert is over", "rule", r.Name, "subject", a.Subject)
-		if err := o.send(ctx, core.Notification{Audience: a.Audience, To: a.To, Subject: a.Subject, Body: "This is over since " + clock(f.Now) + ".", Resolved: true}); err != nil {
+		if err := o.send(ctx, core.Notification{Audience: a.Audience, To: a.To, Subject: a.Subject, Body: "This is over since " + clock(f.Now) + ".", Resolved: true}); err != nil && !errors.Is(err, core.ErrNoChannel) {
 			errs = append(errs, err)
 			after[key] = a
 		}

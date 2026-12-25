@@ -27,14 +27,6 @@ const (
 
 var actor = core.SystemIdentity.String()
 
-// DriverOpener opens the server of a dependency. Opening does not connect.
-type DriverOpener interface {
-	plan.Outputs
-	Shared(ctx context.Context, dep core.Dependency) (core.Driver, error)
-	// Dedicated reaches the server inside an environment through its host's runner.
-	Dedicated(ctx context.Context, env core.EnvID, dep core.Dependency, r core.Runner) (core.Driver, error)
-}
-
 // Prober checks that a route answers through the edge proxy. Any answer of the
 // component counts; an error page of the proxy does not.
 type Prober interface {
@@ -60,7 +52,6 @@ const (
 
 // StepResult is one executed row, for metrics.
 type StepResult struct {
-	Env      core.EnvID
 	Key      plan.Key
 	Step     core.Step
 	Duration time.Duration
@@ -69,7 +60,7 @@ type StepResult struct {
 
 type Deps struct {
 	Store    core.Store
-	Pool     core.RunnerPool // may be set later with UsePool, because the pool needs the manager too
+	Pool     core.RunnerPool // may be set later, but before Run, because the pool needs the manager too
 	Resolver plan.Resolver
 	Render   plan.Renderer
 	// GateImage is the full reference of the gate image on the runners.
@@ -77,7 +68,7 @@ type Deps struct {
 	// GateService is the container that every project has beside its components
 	// and servers, and that starts first. Default core.GateService.
 	GateService string
-	Drivers     DriverOpener
+	Drivers     *Drivers
 	Secrets     core.SecretSource
 	Prober      Prober
 	Hook        Hook
@@ -88,7 +79,7 @@ type Deps struct {
 	Log         *slog.Logger     // nil: the default logger
 	Observe     func(StepResult) // may be nil
 	// SharedServices is the last check of the shared services, by name:
-	// platform.Platform.Health. nil: their health is not known.
+	// platform.Platform.Health.
 	SharedServices func() map[string]core.SharedHealth
 }
 
@@ -145,9 +136,6 @@ func New(d Deps) *Manager {
 // Planner is what dry runs have to use, so that they show what Run would do.
 func (m *Manager) Planner() *plan.Planner { return m.planner }
 
-// UsePool sets the runner pool. Call it before Run.
-func (m *Manager) UsePool(p core.RunnerPool) { m.Pool = p }
-
 // Run reconciles until ctx ends, and returns when every goroutine has ended.
 func (m *Manager) Run(ctx context.Context) error {
 	envs, err := m.Store.Environments(ctx, false)
@@ -158,8 +146,8 @@ func (m *Manager) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	m.started = time.Now()
 	m.mu.Lock()
+	m.started = time.Now()
 	var early []core.HostID // connected before their records were read
 	for _, h := range hosts {
 		if known := m.hosts[h.ID]; known != nil {
@@ -313,16 +301,6 @@ func (m *Manager) log(e core.Environment) *slog.Logger {
 
 func (m *Manager) project(e core.Environment) string {
 	return m.Config().Naming().Project(e.Name, e.ID)
-}
-
-// hold takes a channel used as a lock.
-func hold(ctx context.Context, lock chan struct{}) (release func(), err error) {
-	select {
-	case lock <- struct{}{}:
-		return func() { <-lock }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }
 
 // rest waits for d unless ctx ends or one of the channels fires first.

@@ -31,7 +31,7 @@ func TestContract(t *testing.T) {
 		t.Run(string(eng), func(t *testing.T) {
 			// Two factories stand for two installations that use one server.
 			factories := map[string]*fake.Factory{}
-			dep := core.Dependency{Name: "db", Engine: eng}
+			dep := core.Dependency{Name: "db", Engine: eng, Ports: []int{1, 2}}
 			server := fake.New(naming).Server("db")
 			open := func(t *testing.T, n core.Naming) core.Driver {
 				if factories[n.Prefix] == nil {
@@ -115,13 +115,10 @@ func open(t *testing.T, f *fake.Factory, dep core.Dependency) core.Driver {
 
 func TestInspection(t *testing.T) {
 	f := fake.New(naming)
-	d := open(t, f, core.Dependency{Name: "db", Engine: core.EnginePostgres})
+	d := open(t, f, core.Dependency{Name: "db", Engine: core.EnginePostgres, Ports: []int{5432}})
 	server := f.Server("db")
 	if err := d.Create(t.Context(), tenant); err != nil {
 		t.Fatal(err)
-	}
-	if !server.Valid(tenant.Env, "first") || server.Valid(tenant.Env, "other") {
-		t.Error("Valid does not follow the password")
 	}
 	s, err := server.Login(d.Outputs("db", tenant)["app.url"].V)
 	if err != nil {
@@ -151,7 +148,7 @@ func TestInspection(t *testing.T) {
 
 func TestCreateFailsHalfway(t *testing.T) {
 	f := fake.New(naming)
-	d := open(t, f, core.Dependency{Name: "db", Engine: core.EnginePostgres})
+	d := open(t, f, core.Dependency{Name: "db", Engine: core.EnginePostgres, Ports: []int{5432}})
 	server := f.Server("db")
 	server.FailNext(fake.OpCreate, 2)
 	if err := d.Create(t.Context(), tenant); !core.IsReason(err, core.ReasonProvisionFailed) {
@@ -174,7 +171,7 @@ func TestCreateFailsHalfway(t *testing.T) {
 
 func TestDownServer(t *testing.T) {
 	f := fake.New(naming)
-	d := open(t, f, core.Dependency{Name: "db", Engine: core.EnginePostgres})
+	d := open(t, f, core.Dependency{Name: "db", Engine: core.EnginePostgres, Ports: []int{5432}})
 	server := f.Server("db")
 	if err := d.Create(t.Context(), tenant); err != nil {
 		t.Fatal(err)
@@ -203,7 +200,7 @@ func TestDownServer(t *testing.T) {
 func TestDedicatedServersAreSeparate(t *testing.T) {
 	f := fake.New(naming)
 	f.ServerName = func(dep core.Dependency, target core.ServerTarget) string { return dep.Name + "/" + target.AdminPass }
-	dep := core.Dependency{Name: "db", Engine: core.EnginePostgres}
+	dep := core.Dependency{Name: "db", Engine: core.EnginePostgres, Ports: []int{5432}}
 	for _, name := range []string{"a", "b"} {
 		if _, err := f.Open(t.Context(), dep, core.ServerTarget{AdminPass: name}); err != nil {
 			t.Fatal(err)

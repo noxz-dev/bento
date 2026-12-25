@@ -16,10 +16,7 @@ var nobody core.Identity // the token says who the caller is
 
 func (c *call) ls() error {
 	mine := c.flags.Bool("mine", false, "only environments you created or have work in")
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -55,11 +52,7 @@ func (c *call) ls() error {
 }
 
 func (c *call) describe() error {
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -100,8 +93,6 @@ func (c *call) describe() error {
 	return nil
 }
 
-// ---- waiting ----------------------------------------------------------------
-
 const (
 	waitStep       = 10 * time.Second // short enough to show progress
 	defaultTimeout = 30 * time.Minute
@@ -117,20 +108,24 @@ func (c *call) follow(name string, commits map[core.RepoName]core.Commit, timeou
 	deadline := time.Now().Add(timeout)
 	last, failures := "", 0
 	for {
-		step := min(waitStep, time.Until(deadline))
-		if step <= 0 {
-			return st, false, nil
-		}
+		step := max(min(waitStep, time.Until(deadline)), time.Millisecond) // the server reads 0 as its default
 		res, err := cl.Wait(c.ctx, nobody, name, core.WaitRequest{Commits: commits, Timeout: core.Duration(step)})
 		if err != nil {
 			// The control service restarts within seconds, and the environment does not care.
 			if failures++; !retriable(err) || failures > 10 || c.ctx.Err() != nil {
 				return st, false, err
 			}
+			left := time.Until(deadline)
+			if left <= 0 {
+				if st.Name != "" {
+					err = nil // the last status says more
+				}
+				return st, false, err
+			}
 			select {
 			case <-c.ctx.Done():
 				return st, false, c.ctx.Err()
-			case <-time.After(3 * time.Second):
+			case <-time.After(min(left, 3*time.Second)):
 			}
 			continue
 		}
@@ -141,6 +136,9 @@ func (c *call) follow(name string, commits map[core.RepoName]core.Commit, timeou
 		if now := progress(st); now != last && !c.json {
 			fmt.Fprintln(c.Err, clean(now))
 			last = now
+		}
+		if time.Until(deadline) <= 0 {
+			return st, false, nil
 		}
 	}
 }
@@ -214,14 +212,11 @@ func (c *call) wait() error {
 	return c.report(st, done)
 }
 
-// ---- changes ----------------------------------------------------------------
-
 type changeFlags struct {
 	dryRun, noWait *bool
 	timeout        *time.Duration
 }
 
-// dryRunFlag is for changes that do not wait for a result.
 func (c *call) dryRunFlag() *bool {
 	return c.flags.Bool("dry-run", false, "print the plan and change nothing")
 }
@@ -231,7 +226,7 @@ func (c *call) checked(res core.ChangeResult) error {
 	switch {
 	case c.json:
 		c.printJSON(res)
-	case len(res.Plan.Actions) > 0:
+	case len(res.Plan.Actions)+len(res.Plan.Problems) > 0:
 		c.printPlan(res.Plan)
 	default:
 		c.say("This would be accepted. Nothing was changed.")
@@ -240,8 +235,7 @@ func (c *call) checked(res core.ChangeResult) error {
 }
 
 func (c *call) changeFlags() changeFlags {
-	f := changeFlags{noWait: c.flags.Bool("no-wait", false, "return as soon as the change is accepted"), timeout: c.flags.Duration("timeout", defaultTimeout, "how long to wait"), dryRun: c.dryRunFlag()}
-	return f
+	return changeFlags{noWait: c.flags.Bool("no-wait", false, "return as soon as the change is accepted"), timeout: c.flags.Duration("timeout", defaultTimeout, "how long to wait"), dryRun: c.dryRunFlag()}
 }
 
 // settle prints a change and waits for it.
@@ -268,11 +262,7 @@ func (c *call) redeploy() error {
 	refresh := c.flags.Bool("refresh", false, "also move the baseline to the newest verified main")
 	skipJobs := c.flags.Bool("skip-job-wait", false, "do not wait for running on-demand jobs")
 	f := c.changeFlags()
-	args, err := c.parse(1, 2)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 2)
 	if err != nil {
 		return err
 	}
@@ -286,11 +276,7 @@ func (c *call) redeploy() error {
 
 func (c *call) refresh() error {
 	f := c.changeFlags()
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -300,11 +286,7 @@ func (c *call) refresh() error {
 
 func (c *call) move() error {
 	f := c.changeFlags()
-	args, err := c.parse(1, 2)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 2)
 	if err != nil {
 		return err
 	}
@@ -353,7 +335,7 @@ func (c *call) rollback() error {
 		return err
 	}
 	res, err := cl.Rollback(c.ctx, nobody, args[0], revision, core.ConfirmRequest{Confirm: c.yes, DryRun: *f.dryRun})
-	if refused := (*core.Error)(nil); errors.As(err, &refused) && refused.Reason == core.ReasonConfirmNeeded {
+	if refused, ok := errors.AsType[*core.Error](err); ok && refused.Reason == core.ReasonConfirmNeeded {
 		if err := c.confirm(refused.Message + ". Roll back?"); err != nil {
 			return err
 		}
@@ -364,11 +346,7 @@ func (c *call) rollback() error {
 
 func (c *call) stop() error {
 	dryRun := c.dryRunFlag()
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -389,11 +367,7 @@ func (c *call) stop() error {
 
 func (c *call) start() error {
 	f := c.changeFlags()
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -406,11 +380,7 @@ func (c *call) resetData() error {
 	data := c.flags.String("data", "", "load this saved `data`")
 	empty := c.flags.Bool("empty", false, "start empty, also when the environment started with saved data")
 	f := c.changeFlags()
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -431,12 +401,8 @@ func (c *call) resetData() error {
 
 func (c *call) rm() error {
 	c.confirmFlag()
-	dryRun := c.flags.Bool("dry-run", false, "print the plan and change nothing")
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	dryRun := c.dryRunFlag()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -444,15 +410,11 @@ func (c *call) rm() error {
 	if err != nil {
 		return err
 	}
-	if *dryRun && c.json {
-		c.printJSON(plan)
-		return nil
+	if *dryRun {
+		return c.checked(plan)
 	}
 	if !c.json {
 		c.printPlan(plan.Plan)
-	}
-	if *dryRun {
-		return nil
 	}
 	c.printOthers(plan)
 	if err := c.confirm("Remove " + args[0] + " and all its data?"); err != nil {

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, type AuditFilter, type BentoEvent } from '../api.ts'
+import { api, type BentoEvent } from '../api.ts'
+import { queryText } from '../format.ts'
 import { listen } from '../live.ts'
 import { useResource, useTask } from '../ui.ts'
 import EmptyState from '../components/EmptyState.vue'
@@ -14,12 +15,11 @@ const router = useRouter()
 const size = 50
 const types: { value: string; label: string }[] = [
   { value: '', label: 'Everything' }, { value: 'state', label: 'State changes' }, { value: 'revision', label: 'Revisions' },
-  { value: 'job', label: 'Job runs' }, { value: 'action', label: 'Actions' }, { value: 'move', label: 'Moves between hosts' }, { value: 'admin', label: 'Admin work' }, { value: 'sweep', label: 'Orphan sweep' },
+  { value: 'job', label: 'Job runs' }, { value: 'action', label: 'Actions' }, { value: 'move', label: 'Moves between hosts' }, { value: 'admin', label: 'Admin work' }, { value: 'sweep', label: 'Orphan sweep' }, { value: 'baseline', label: 'Baseline checks' },
 ]
-const one = (k: string) => (typeof route.query[k] === 'string' ? (route.query[k] as string) : '')
-const filter = computed<AuditFilter>(() => ({ env: one('env'), actor: one('actor'), type: one('type') }))
+const filter = computed(() => ({ env: queryText(route.query.env), actor: queryText(route.query.actor), type: queryText(route.query.type) }))
 const form = ref({ env: '', actor: '', type: '' })
-watch(filter, (f) => { form.value = { env: f.env!, actor: f.actor!, type: f.type! } }, { immediate: true })
+watch(filter, (f) => { form.value = { ...f } }, { immediate: true })
 const filtered = computed(() => !!(filter.value.env || filter.value.actor || filter.value.type))
 
 function apply() {
@@ -41,9 +41,9 @@ const first = useResource(async () => {
 const all = computed(() => [...(first.data.value ?? []), ...older.value])
 const more = useTask()
 async function loadMore() {
-  const key = JSON.stringify(filter.value)
-  const read = await more.run(() => api.audit({ ...filter.value, limit: size, before: all.value.at(-1)!.seq }))
-  if (!read || key !== JSON.stringify(filter.value)) return
+  const last = all.value.at(-1)!
+  const read = await more.run(() => api.audit({ ...filter.value, limit: size, before: last.seq }))
+  if (!read || last !== all.value.at(-1)) return
   older.value = [...older.value, ...read]
   end.value = read.length < size
 }
@@ -51,9 +51,9 @@ async function loadMore() {
 onUnmounted(listen({
   event(ev) {
     const f = filter.value
-    if ((!f.type || f.type === ev.type) && (!f.env || f.env === ev.env_name || f.env === ev.env) && (!f.actor || ev.actor.includes(f.actor))) newer.value++
+    if ((!f.type || f.type === ev.type) && (!f.env || f.env === ev.env_name || f.env === ev.env) && (!f.actor || f.actor === ev.actor)) newer.value++
   },
-  resync() { newer.value++ },
+  resync() {}, // the stream repeats what was missed
 }))
 </script>
 

@@ -15,7 +15,7 @@ import (
 )
 
 func (h *Hygiene) lastDaily(ctx context.Context) (time.Time, error) {
-	sizes, _, err := load[dataSizes](ctx, h.Store, DataSizesKey)
+	sizes, _, err := core.LoadKV[dataSizes](ctx, h.Store, DataSizesKey)
 	return sizes.At, err
 }
 
@@ -42,7 +42,7 @@ func (h *Hygiene) pruneVolumes(ctx context.Context) error {
 		if slices.ContainsFunc(saved, func(d core.SavedData) bool { return string(d.ID) == id }) {
 			continue
 		}
-		if err := h.Blobs.Delete(ctx, v.Key); err != nil && !errors.Is(err, core.ErrBlobNotFound) {
+		if err := h.Blobs.Delete(ctx, v.Key); err != nil {
 			return fmt.Errorf("delete a saved volume without a record: %w", err)
 		}
 	}
@@ -60,7 +60,7 @@ func (h *Hygiene) pruneNotes(ctx context.Context) error {
 		if time.Since(n.ModTime) < blob.KeepDaily+24*time.Hour {
 			continue
 		}
-		if err := h.Blobs.Delete(ctx, n.Key); err != nil && !errors.Is(err, core.ErrBlobNotFound) {
+		if err := h.Blobs.Delete(ctx, n.Key); err != nil {
 			return fmt.Errorf("delete the note about deleted data: %w", err)
 		}
 	}
@@ -77,7 +77,7 @@ func (h *Hygiene) Prune(ctx context.Context) error {
 	}
 	before := time.Now().Add(-h.Config().Lifetime.History.D())
 	for _, e := range envs {
-		if e.State != core.StateDestroyed || e.DestroyedAt == nil || !e.DestroyedAt.Before(before) {
+		if e.DestroyedAt == nil || !e.DestroyedAt.Before(before) {
 			continue
 		}
 		if err := h.deleteBlobs(ctx, e); err != nil {
@@ -93,14 +93,12 @@ func (h *Hygiene) deleteBlobs(ctx context.Context, e core.Environment) error {
 		return err
 	}
 	for _, b := range append(blobs, core.BlobInfo{Key: plan.ResetKey(e.ID)}) {
-		if err := h.Blobs.Delete(ctx, b.Key); err != nil && !errors.Is(err, core.ErrBlobNotFound) {
+		if err := h.Blobs.Delete(ctx, b.Key); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-
-// ---- sizes --------------------------------------------------------------------
 
 // DataSizesKey is the store's entry with the size of every environment's
 // databases. DataBytes reads it.
@@ -113,8 +111,8 @@ type dataSizes struct {
 
 // DataBytes is the size of an environment's data by dependency, as last
 // measured, for core.Status. It is nil before the first measurement.
-func DataBytes(ctx context.Context, s keyValue, id core.EnvID) (map[string]int64, error) {
-	sizes, _, err := load[dataSizes](ctx, s, DataSizesKey)
+func DataBytes(ctx context.Context, s core.Store, id core.EnvID) (map[string]int64, error) {
+	sizes, _, err := core.LoadKV[dataSizes](ctx, s, DataSizesKey)
 	return sizes.Environments[id], err
 }
 
@@ -125,7 +123,7 @@ func (h *Hygiene) MeasureData(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	old, _, err := load[dataSizes](ctx, h.Store, DataSizesKey)
+	old, _, err := core.LoadKV[dataSizes](ctx, h.Store, DataSizesKey)
 	if err != nil {
 		return err
 	}
@@ -151,7 +149,9 @@ func (h *Hygiene) MeasureData(ctx context.Context) error {
 		if err != nil {
 			errs = append(errs, fmt.Errorf("measure %s: %w", dep.Name, err))
 			for _, e := range envs {
-				keep(e.ID, dep.Name)
+				if plan.ModeOf(e.Applied.Provisioned[dep.Name]) != core.ModeDedicated {
+					keep(e.ID, dep.Name)
+				}
 			}
 			continue
 		}
@@ -178,7 +178,7 @@ func (h *Hygiene) MeasureData(ctx context.Context) error {
 			}
 		}
 	}
-	return errors.Join(append(errs, save(ctx, h.Store, DataSizesKey, now))...)
+	return errors.Join(append(errs, core.SaveKV(ctx, h.Store, DataSizesKey, now))...)
 }
 
 func (h *Hygiene) dedicated(ctx context.Context, e core.Environment, dep core.Dependency) ([]core.Tenancy, error) {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"maps"
 	"strings"
 
 	"bento/internal/core"
@@ -14,7 +13,7 @@ import (
 // archive is what a volume looks like on its way to another host or the bucket.
 type archive struct {
 	Server fake.Image
-	Marks  map[string]map[string]string // by database incarnation, without the server
+	Marks  map[string]map[string]string // by incarnation of a database
 }
 
 // Prepare notes the project, which the host then reports.
@@ -31,15 +30,10 @@ func (h *Host) ReadVolume(ctx context.Context, name, volume string, w io.Writer)
 		if c := p.containers[dep]; c != nil && !c.stopped {
 			return core.Errorf(core.ReasonConflict, "volume %s is in use", volume)
 		}
-		out := archive{Server: h.w.Servers.Server(server).Image(), Marks: map[string]map[string]string{}}
+		image := h.w.Servers.Server(server).Image()
 		h.w.mu.Lock()
-		for key, marks := range h.w.marks {
-			if rest, ok := strings.CutPrefix(key, server+"|"); ok {
-				out.Marks[rest] = maps.Clone(marks)
-			}
-		}
+		raw, err := json.Marshal(archive{image, h.w.marks[server]})
 		h.w.mu.Unlock()
-		raw, err := json.Marshal(out)
 		if err != nil {
 			return err
 		}
@@ -73,9 +67,7 @@ func (h *Host) WriteVolume(ctx context.Context, name, volume string, r io.Reader
 		h.w.Servers.Load(server, in.Server)
 		h.w.mu.Lock()
 		defer h.w.mu.Unlock()
-		for rest, marks := range in.Marks {
-			h.w.marks[server+"|"+rest] = maps.Clone(marks)
-		}
+		h.w.marks[server] = in.Marks
 		return nil
 	})
 }
@@ -112,7 +104,7 @@ func (h *Host) volume(ctx context.Context, op, name, volume string, do func(p *p
 	if seen.Err = do(p, dedicatedServer(env, strings.TrimSuffix(volume, "-data"), h.Info.ID)); seen.Err == nil && ctx.Err() != nil {
 		seen.Err = ctx.Err()
 	}
-	h.w.note(op, env, volume)
+	h.w.note(op, volume)
 	h.w.after(seen)
 	if seen.Err != nil {
 		return seen.Err

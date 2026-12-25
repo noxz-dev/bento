@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, useTemplateRef } from 'vue'
+import { computed, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, type BentoEvent, type Summary } from '../api.ts'
 import { act } from '../actions.ts'
@@ -13,6 +13,7 @@ import CreateDialog from '../components/CreateDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
 import LoadState from '../components/LoadState.vue'
 import MenuButton, { type MenuItem } from '../components/MenuButton.vue'
+import SearchBox from '../components/SearchBox.vue'
 import SegmentedControl from '../components/SegmentedControl.vue'
 import StateMark from '../components/StateMark.vue'
 
@@ -52,7 +53,8 @@ const sort = ref<{ key: SortKey; down: boolean }>({ key: 'name', down: false })
 function sortBy(key: SortKey) {
   sort.value = { key, down: sort.value.key === key ? !sort.value.down : key !== 'name' && key !== 'state' }
 }
-const ariaSort = (key: SortKey) => sort.value.key === key ? (sort.value.down ? 'descending' : 'ascending') : undefined
+/** Of what the column shows: ages fall while the times of creation rise. */
+const ariaSort = (key: SortKey) => sort.value.key !== key ? undefined : sort.value.down === (key !== 'created_at') ? 'descending' : 'ascending'
 
 const text = (e: Summary) =>
   [e.name, e.state, person(e.creator), e.creator.id, e.host, ...Object.keys(e.branches), ...Object.values(e.branches)].join(' ').toLowerCase()
@@ -70,15 +72,6 @@ const shows = computed(() => (['all', 'mine', 'attention'] as const).map((value)
   value, label: { all: 'All', mine: 'Mine', attention: 'Needs attention' }[value],
   note: list.data.value && String(list.data.value.filter(filters[value]).length),
 })))
-
-const searchBox = useTemplateRef('searchBox')
-function slash(e: KeyboardEvent) {
-  if (e.key !== '/' || e.metaKey || e.ctrlKey || (e.target as HTMLElement).closest('input, textarea, select, dialog')) return
-  e.preventDefault()
-  searchBox.value?.focus()
-}
-onMounted(() => addEventListener('keydown', slash))
-onUnmounted(() => removeEventListener('keydown', slash))
 
 const menuActions: [EnvAction, Omit<MenuItem, 'run'>][] = [
   ['redeploy', { label: 'Redeploy all', icon: 'refresh' }],
@@ -100,16 +93,11 @@ const create = () => openDialog(CreateDialog)
     <div class="flex flex-wrap items-center gap-x-3 gap-y-2.5">
       <h1 class="page-title">Environments</h1>
       <RouterLink to="/saved-data" class="outline-button ml-auto"><AppIcon name="data" small /><span class="max-sm:sr-only">Saved data</span></RouterLink>
-      <button type="button" class="main-button-small" @click="create"><AppIcon name="plus" small />Create environment</button>
+      <button v-if="list.data.value?.length !== 0" type="button" class="main-button-small" @click="create"><AppIcon name="plus" small />Create environment</button>
     </div>
     <div class="flex flex-wrap items-center gap-2">
       <SegmentedControl v-model="show" label="Show" :choices="shows" />
-      <div class="search-box w-full sm:w-80">
-        <AppIcon name="search" small />
-        <input ref="searchBox" v-model="search" type="search" aria-label="Search environments" autocomplete="off" spellcheck="false" placeholder="Name, branch, component or person" aria-keyshortcuts="/">
-        <button v-if="search" type="button" class="icon-button size-6" aria-label="Clear" title="Clear" @click="search = ''; searchBox?.focus()"><AppIcon name="close" small /></button>
-        <kbd v-else class="key pointer-coarse:hidden" aria-hidden="true">/</kbd>
-      </div>
+      <SearchBox v-model="search" slash class="w-full sm:w-80" label="Search environments" placeholder="Name, branch, component or person" />
       <p class="sr-only" role="status">{{ search ? `${shown.length} found` : '' }}</p>
     </div>
 
@@ -127,14 +115,12 @@ const create = () => openDialog(CreateDialog)
           <caption class="sr-only">Environments</caption>
           <thead>
             <tr>
-              <th :aria-sort="ariaSort('state')"><button type="button" @click="sortBy('state')">State<AppIcon v-if="ariaSort('state')" :name="sort.down ? 'down' : 'up'" small /></button></th>
-              <th :aria-sort="ariaSort('name')"><button type="button" @click="sortBy('name')">Name<AppIcon v-if="ariaSort('name')" :name="sort.down ? 'down' : 'up'" small /></button></th>
+              <th v-for="[key, label] in ([['state', 'State'], ['name', 'Name']] as const)" :key="key" :aria-sort="ariaSort(key)"><button type="button" @click="sortBy(key)">{{ label }}<AppIcon v-if="ariaSort(key)" :name="ariaSort(key) === 'descending' ? 'down' : 'up'" small /></button></th>
               <th>Branches</th>
               <th>Address</th>
               <th>Created by</th>
               <th class="opt">Host</th>
-              <th class="end opt-3" :aria-sort="ariaSort('reserved_bytes')"><button type="button" @click="sortBy('reserved_bytes')">Memory<AppIcon v-if="ariaSort('reserved_bytes')" :name="sort.down ? 'down' : 'up'" small /></button></th>
-              <th class="end opt-2" :aria-sort="ariaSort('created_at')"><button type="button" @click="sortBy('created_at')">Age<AppIcon v-if="ariaSort('created_at')" :name="sort.down ? 'down' : 'up'" small /></button></th>
+              <th v-for="[key, label, opt] in ([['reserved_bytes', 'Memory', 'opt-3'], ['created_at', 'Age', 'opt-2']] as const)" :key="key" class="end" :class="opt" :aria-sort="ariaSort(key)"><button type="button" @click="sortBy(key)">{{ label }}<AppIcon v-if="ariaSort(key)" :name="ariaSort(key) === 'descending' ? 'down' : 'up'" small /></button></th>
               <th class="end opt">Expires</th>
               <th><span class="sr-only">Actions</span></th>
             </tr>

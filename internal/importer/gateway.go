@@ -32,7 +32,7 @@ var knownDirectives = fieldSet(`user worker_processes worker_connections worker_
 	http2 server_names_hash_bucket_size map_hash_bucket_size map_hash_max_size variables_hash_max_size etag if_modified_since`)
 
 func isNginxImage(image string) bool {
-	base := path.Base(untagged(image))
+	base := path.Base(core.ImageRepository(image))
 	return base == "nginx" || base == "nginx-unprivileged"
 }
 
@@ -71,7 +71,7 @@ func (im *importer) gateway() {
 		im.gate = candidates[0]
 	}
 	for _, name := range candidates {
-		if name == im.gate {
+		if name == im.gate && len(im.in.Nginx) > 0 {
 			continue
 		}
 		confs := im.nginxConfs(name)
@@ -82,11 +82,6 @@ func (im *importer) gateway() {
 		im.ask(name, "The nginx config %s was not read. Give it to bento init to have its routes and its port in the draft.", confs[0])
 	}
 	if len(im.in.Nginx) == 0 {
-		if im.gate != "" {
-			conf := im.nginxConfs(im.gate)[0]
-			im.useConf(im.gate, conf)
-			im.ask(im.gate, "The nginx config %s was not read. Give it to bento init to have its routes and its port in the draft.", conf)
-		}
 		return
 	}
 	conf := path.Clean(im.in.NginxPath)
@@ -94,10 +89,7 @@ func (im *importer) gateway() {
 		conf = path.Join(".bento", "nginx.conf")
 	}
 	if im.gate == "" {
-		im.gate = "gateway"
-		if _, taken := im.services[im.gate]; taken {
-			im.gate = "nginx"
-		}
+		im.gate = im.freeName("gateway")
 		im.ask(im.gate, "No service of the Compose file uses this nginx config, so the draft adds one. Does it replace a service that is in the draft as well?")
 	}
 	im.useConf(im.gate, conf)
@@ -106,11 +98,8 @@ func (im *importer) gateway() {
 }
 
 func (im *importer) useConf(name, conf string) {
-	old, existed := im.draft.Catalog.Components[name]
-	d := core.Descriptor{Component: name, Kind: core.KindService, Origin: core.OriginCentral, Nginx: conf}
-	if existed {
-		d.Writable, d.Health = old.Writable, old.Health
-	}
+	old := im.draft.Catalog.Components[name]
+	d := core.Descriptor{Component: name, Kind: core.KindService, Origin: core.OriginCentral, Nginx: conf, Writable: old.Writable, Health: old.Health}
 	// The question about the image does not apply any more.
 	im.draft.Questions = slices.DeleteFunc(im.draft.Questions, func(q Question) bool {
 		return q.Component == name && strings.HasPrefix(q.Text, "The image ")
@@ -192,6 +181,8 @@ func (im *importer) readNginx(name, conf string) {
 			if host != u.Host {
 				im.ask(name, "The config routes to %s, which is called %s in the draft. Change the name in the config.", u.Host, host)
 			}
+		case im.servers[host] != nil:
+			im.ask(name, "The config sends requests to %s on line %d, a database or broker that bento runs. Does an environment need this route?", u.Host, u.Line)
 		case auth[u.Host]:
 		default:
 			im.ask(name, "The config sends requests to %s on line %d, which is not a service of the Compose file. Is it a shared service, or an outside host that needs egress with protocol: tcp?", u.Host, u.Line)
@@ -258,16 +249,12 @@ func (im *importer) expose() {
 		im.ask(names[0], "This is the only service that publishes a port, so the draft gives it the hostname app-<environment>, with sign-in by bento. Is that right?")
 		return
 	}
+	if slices.ContainsFunc(im.ports, func(p published) bool { return p.component == im.gate }) {
+		names = append(names, im.gate)
+	}
 	if len(names) == 0 {
 		im.ask("", "No service publishes a port. Which one do people open in the browser? Give it an expose entry.")
 		return
 	}
-	im.ask("", "Which services do people open in the browser? Give each an expose entry, for example { name: app, port: 8080 }. These publish a port: %s.", strings.Join(append(names, im.gateName()...), ", "))
-}
-
-func (im *importer) gateName() []string {
-	if im.gate == "" {
-		return nil
-	}
-	return []string{im.gate}
+	im.ask("", "Which services do people open in the browser? Give each an expose entry, for example { name: app, port: 8080 }. These publish a port: %s.", strings.Join(names, ", "))
 }

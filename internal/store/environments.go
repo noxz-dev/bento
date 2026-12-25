@@ -12,24 +12,17 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-// CreateEnvironment assigns the first revision number 1 and version 1. Zero
-// timestamps are set to now.
+// CreateEnvironment assigns the first revision number 1 and version 1.
 func (s *Store) CreateEnvironment(ctx context.Context, e core.Environment, first core.Revision, ev core.Event) error {
 	return s.write(ctx, "create environment", func(w *writeTx) error {
 		now := time.Now()
-		e.Version, e.Revision = 1, 1
-		if e.CreatedAt.IsZero() {
-			e.CreatedAt = now
-		}
-		if e.UpdatedAt.IsZero() {
-			e.UpdatedAt = now
-		}
+		e.Version, e.Revision, e.UpdatedAt = 1, 1, now
 		doc, err := encode(e)
 		if err != nil {
 			return err
 		}
 		_, err = w.exec(`INSERT INTO environments (id, name, live, version, created_at, destroyed_at, doc) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			e.ID, e.Name, live(e), e.Version, stamp(e.CreatedAt), destroyedAt(e), doc)
+			e.ID, e.Name, e.Alive(), e.Version, stamp(e.CreatedAt), stampPtr(e.DestroyedAt), doc)
 		if err != nil {
 			return conflict(err, e)
 		}
@@ -95,13 +88,10 @@ func (s *Store) UpdateEnvironment(ctx context.Context, id core.EnvID, fn func(e 
 		if err != nil {
 			return err
 		}
-		changed, err := w.exec(`UPDATE environments SET name = ?, live = ?, version = ?, destroyed_at = ?, doc = ? WHERE id = ? AND version = ?`,
-			e.Name, live(e), e.Version, destroyedAt(e), raw, e.ID, before.Version)
+		_, err = w.exec(`UPDATE environments SET name = ?, live = ?, version = ?, destroyed_at = ?, doc = ? WHERE id = ?`,
+			e.Name, e.Alive(), e.Version, stampPtr(e.DestroyedAt), raw, e.ID)
 		if err != nil {
 			return conflict(err, e)
-		}
-		if changed != 1 {
-			return core.Errorf(core.ReasonConflict, "environment %s changed during the update", e.Name)
 		}
 		if err := w.addEvents(e, revision != nil, now, events...); err != nil {
 			return err
@@ -120,10 +110,9 @@ func (s *Store) Revision(ctx context.Context, id core.EnvID, number int) (core.R
 		`SELECT doc FROM revisions WHERE env = ? AND number = ?`, id, number)
 }
 
-// Revisions returns all of them when limit is 0.
-func (s *Store) Revisions(ctx context.Context, id core.EnvID, limit int) ([]core.Revision, error) {
+func (s *Store) Revisions(ctx context.Context, id core.EnvID) ([]core.Revision, error) {
 	return docs[core.Revision](ctx, s.reader, "list revisions",
-		`SELECT doc FROM revisions WHERE env = ? ORDER BY number DESC LIMIT ?`, id, rowLimit(limit))
+		`SELECT doc FROM revisions WHERE env = ? ORDER BY number DESC`, id)
 }
 
 func (w *writeTx) addRevision(e core.Environment, r core.Revision, now time.Time) error {
@@ -155,22 +144,6 @@ func (w *writeTx) addEvents(e core.Environment, newRevision bool, now time.Time,
 		}
 	}
 	return nil
-}
-
-// live says that e holds its name. A teardown gives the name free at once.
-func live(e core.Environment) bool {
-	return e.Goal != core.GoalDestroyed && e.State != core.StateDestroyed
-}
-
-func destroyedAt(e core.Environment) any {
-	switch {
-	case e.State != core.StateDestroyed:
-		return nil
-	case e.DestroyedAt != nil:
-		return stamp(*e.DestroyedAt)
-	default:
-		return stamp(e.UpdatedAt)
-	}
 }
 
 func conflict(err error, e core.Environment) error {

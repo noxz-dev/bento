@@ -2,6 +2,11 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -18,13 +23,13 @@ type Store interface {
 	Environments(ctx context.Context, includeDestroyed bool) ([]Environment, error)
 	// UpdateEnvironment reads, calls fn, and writes fn's changes with a new
 	// revision (if fn returns one; its Number is assigned) and events in one
-	// transaction. fn may run again on a conflict, so it must be pure. It may
-	// read the store but not write to it: it holds the only writer. Returning
-	// ErrNoChange writes nothing and returns the current value with a nil error.
+	// transaction. fn runs once. It may read the store but not write to it: it
+	// holds the only writer. Returning ErrNoChange writes nothing and returns the
+	// current value with a nil error.
 	UpdateEnvironment(ctx context.Context, id EnvID, fn func(e *Environment) (*Revision, []Event, error)) (Environment, error)
 
 	Revision(ctx context.Context, id EnvID, number int) (Revision, error)
-	Revisions(ctx context.Context, id EnvID, limit int) ([]Revision, error) // newest first
+	Revisions(ctx context.Context, id EnvID) ([]Revision, error) // newest first
 
 	AppendEvent(ctx context.Context, ev Event) error
 	// Events returns records after seq in order; env "" means all.
@@ -34,11 +39,10 @@ type Store interface {
 	// events and must re-read with Events; the channel closes with ctx.
 	Subscribe(ctx context.Context) <-chan Event
 
-	// Dismissals: open pull requests that no longer count after a destroy or expiry.
 	PRRecord(ctx context.Context, key PRKey) (PRRecord, error) // zero record when unknown
 	// UpdatePRRecord applies fn to the current record in one transaction, because
 	// intake and the operations both write it. fn must not use the store.
-	UpdatePRRecord(ctx context.Context, key PRKey, fn func(*PRRecord)) (PRRecord, error)
+	UpdatePRRecord(ctx context.Context, key PRKey, fn func(*PRRecord)) error
 	PRRecords(ctx context.Context) ([]PRRecord, error)
 
 	// Image index: a cache of the registry's answers plus the newest main image.
@@ -56,7 +60,7 @@ type Store interface {
 	SaveGitCache(ctx context.Context, repo RepoName, commit Commit, key string, v []byte) error
 
 	SaveHost(ctx context.Context, h Host) error
-	Hosts(ctx context.Context) ([]Host, error)
+	Hosts(ctx context.Context) ([]Host, error) // by ID
 	DeleteHost(ctx context.Context, id HostID) error
 
 	SaveSavedData(ctx context.Context, d SavedData) error
@@ -91,7 +95,8 @@ type Store interface {
 	ListSecrets(ctx context.Context, scope string) (map[string][]byte, error) // name -> meta
 	DeleteSecrets(ctx context.Context, scope, name string) error              // name "" deletes the scope
 
-	// KV holds small singletons (last snapshot, sweep state, admin link hash).
+	// KV holds small values without a table of their own, such as the last
+	// snapshot, the sweep's state and what intake remembers of each pull request.
 	SetKV(ctx context.Context, key string, v []byte) error
 	KV(ctx context.Context, key string) ([]byte, bool, error)
 
@@ -103,12 +108,58 @@ type Store interface {
 	Close() error
 }
 
-type noChange struct{}
+// Prefixes of the KV keys that belong to one record. The rest of the key is its
+// ID, and PruneHistory removes the entry when the record is gone.
+const (
+	KVPullRequest = "intake-pr:"  // PRKey
+	KVJobRun      = "job/"        // JobRun.ID
+	KVContainers  = "containers/" // EnvID
+)
 
-func (noChange) Error() string { return "no change" }
+// LoadKV reads a JSON record. ok is false when there is none, or an empty one.
+func LoadKV[T any](ctx context.Context, st interface {
+	KV(ctx context.Context, key string) ([]byte, bool, error)
+}, key string) (v T, ok bool, err error) {
+	raw, ok, err := st.KV(ctx, key)
+	if err != nil || !ok || len(raw) == 0 {
+		return v, false, err
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return v, false, Wrap(ReasonInternal, err, "read the record %s", key)
+	}
+	return v, true, nil
+}
 
-// ErrNoChange aborts UpdateEnvironment without an error.
-var ErrNoChange error = noChange{}
+func SaveKV(ctx context.Context, st Store, key string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return Wrap(ReasonInternal, err, "write the record %s", key)
+	}
+	return st.SetKV(ctx, key, raw)
+}
+
+// Cached returns what read answers for a commit, and asks it once: the store keeps
+// the answer. An entry that cannot be read is replaced.
+func Cached[T any](ctx context.Context, st Store, repo RepoName, commit Commit, key string, read func() (T, error)) (T, error) {
+	var v T
+	raw, ok, err := st.GitCache(ctx, repo, commit, key)
+	if err != nil {
+		return v, err
+	}
+	if ok && json.Unmarshal(raw, &v) == nil {
+		return v, nil
+	}
+	if v, err = read(); err != nil {
+		return v, err
+	}
+	if raw, err = json.Marshal(v); err != nil {
+		return v, fmt.Errorf("encode cache entry %s: %w", key, err)
+	}
+	return v, st.SaveGitCache(ctx, repo, commit, key, raw)
+}
+
+// ErrNoChange aborts UpdateEnvironment and UpdateUser without an error.
+var ErrNoChange = errors.New("no change")
 
 type EventFilter struct {
 	Env    EnvID
@@ -124,29 +175,63 @@ type PRRecord struct {
 	Env           EnvID    `json:"env,omitempty"` // current membership
 	JoinedBy      JoinedBy `json:"joined_by,omitempty"`
 	Dismissed     bool     `json:"dismissed,omitempty"`
-	DismissedTag  string   `json:"dismissed_tag,omitempty"` // raw tag at dismissal; a different tag ends it
-	DismissedCmd  string   `json:"dismissed_cmd,omitempty"` // stamp of the dismissal; a command above it ends it
+	DismissedTag  string   `json:"dismissed_tag,omitempty"` // tag in the title at dismissal; a different tag ends it
+	DismissedCmd  string   `json:"dismissed_cmd,omitempty"` // stamp of the last dismissal or join by click; only a command above it counts
 	StoreJoin     EnvID    `json:"store_join,omitempty"`    // joined by click or CLI
 	Suggested     bool     `json:"suggested,omitempty"`     // the one suggestion was posted
 	LastReport    string   `json:"last_report,omitempty"`   // hash of the last report posted
-	LastCommentAt string   `json:"last_comment,omitempty"`  // newest comment ID already read
-	Left          bool     `json:"left,omitempty"`          // last command was leave
+	LastCommentAt string   `json:"last_comment,omitempty"`  // stamp of the newest comment already read
 	// ClosedAt is when intake first missed it among the open ones; zero while it is open.
 	ClosedAt time.Time `json:"closed_at,omitzero"`
+	// Final is the report on the merge until the Git host has taken it.
+	Final *PRReport `json:"final,omitempty"`
 }
 
 // HostTokenLife is how long a runner can be away before it has to join again. A
 // running one renews its token every day.
 const HostTokenLife = 90 * 24 * time.Hour
 
+// Token purposes that several packages handle. They are stored.
+const (
+	PurposeJoin   = "join" // a new host proves itself with it once
+	PurposeRunner = string(IdentityRunner)
+)
+
 type Token struct {
 	ID       string   `json:"id"`
 	Hash     string   `json:"-"`
 	Identity Identity `json:"identity"`
-	Purpose  string   `json:"purpose"` // "login", "agent", "pipeline", "runner", "join", "admin-link", "session"
-	OneTime  bool     `json:"one_time,omitempty"`
+	Purpose  string   `json:"purpose"` // one of internal/auth's purposes, "join", or the kind of an agent, pipeline or runner
 	// Platform lets a join or runner token register the host that runs the shared servers. Nothing else decides that role.
 	Platform  bool       `json:"platform,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+func (t Token) Expired(now time.Time) bool { return t.ExpiresAt != nil && !now.Before(*t.ExpiresAt) }
+
+// HashToken is the form in which every token is stored: hex SHA-256.
+func HashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// DeleteTokens deletes the tokens that match. One that is gone already is no error.
+func DeleteTokens(ctx context.Context, st interface {
+	Tokens(ctx context.Context) ([]Token, error)
+	DeleteToken(ctx context.Context, id string) error
+}, match func(Token) bool) error {
+	all, err := st.Tokens(ctx)
+	if err != nil {
+		return err
+	}
+	for _, t := range all {
+		if !match(t) {
+			continue
+		}
+		if err := st.DeleteToken(ctx, t.ID); err != nil && !IsReason(err, ReasonNotFound) {
+			return err
+		}
+	}
+	return nil
 }

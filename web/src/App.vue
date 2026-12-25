@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { person } from './format.ts'
 import { connection, follow } from './live.ts'
@@ -33,14 +33,14 @@ watch(hasSession, (yes) => {
 })
 watch(() => route.path, closeDialog)
 
-const nav = computed<{ to: string; label: string; icon: IconName }[]>(() => [
+const nav: { to: string; label: string; icon: IconName }[] = [
   { to: '/environments', label: 'Environments', icon: 'box' },
   { to: '/pull-requests', label: 'Pull requests', icon: 'pull' },
   { to: '/capacity', label: 'Capacity', icon: 'gauge' },
   { to: '/catalog', label: 'Catalog', icon: 'book' },
   { to: '/audit', label: 'Audit', icon: 'history' },
   { to: '/settings', label: 'Settings', icon: 'sliders' },
-])
+]
 // Saved data is reached from the environments and belongs to them.
 const inside = (to: string) => route.path.startsWith(to) || to === '/environments' && route.path === '/saved-data'
 const live = {
@@ -84,7 +84,7 @@ const leave = () => signOut().catch(notifyError)
     <section v-if="signedOut" class="mx-auto mt-[18vh] max-w-sm px-6 text-center">
       <h1 class="text-xl leading-tight font-semibold tracking-tight">Sign in to Bento</h1>
       <p class="quiet mt-1.5 text-sm text-pretty">Feature environments for this platform: what runs, where, and with which branches.</p>
-      <a class="main-button mt-5" :href="signInUrl()">Sign in</a>
+      <a class="main-button mt-5" :href="signInUrl(route.fullPath)">Sign in</a>
       <p class="hint mt-6">No sign-in connected yet? Run <code class="code">bento admin-link</code> on the server and open the link it prints.</p>
     </section>
     <section v-else-if="failed" class="mx-auto mt-[18vh] max-w-lg space-y-3 px-4"><h1 class="text-xl font-semibold tracking-tight">Bento cannot be reached</h1><ErrorNotice :error="failed" :retry="begin" /></section>

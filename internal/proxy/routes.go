@@ -3,11 +3,11 @@ package proxy
 import (
 	"context"
 	"maps"
-	"slices"
 	"strings"
 	"sync"
 
 	"bento/internal/core"
+	"bento/internal/reconciler/plan"
 )
 
 // route is one public hostname of one environment.
@@ -16,14 +16,14 @@ type route struct {
 	port      int
 	auth      core.ExposeAuth
 	public    []string
-	revision  int
 }
 
 // site is an environment with its routes by expose name.
 type site struct {
-	env    core.Environment
-	routes map[string]route
-	parts  []string // the services, sorted
+	env      core.Environment
+	revision int // the one that routes and parts are from
+	routes   map[string]route
+	parts    []string // the services, sorted
 	// cold: it has containers again but was not ready since it had none.
 	cold bool
 }
@@ -101,15 +101,15 @@ func (t *table) put(ctx context.Context, env core.Environment) (site, error) {
 	t.mu.RLock()
 	old, ok := t.byName[env.Name]
 	t.mu.RUnlock()
-	s := site{env: env}
-	if ok && old.env.ID == env.ID && old.revision() == number { // revisions never change
+	s := site{env: env, revision: number}
+	if ok && old.env.ID == env.ID && old.revision == number { // revisions never change
 		s.routes, s.parts = old.routes, old.parts
 	} else {
 		rev, err := t.store.Revision(ctx, env.ID, number)
 		if err != nil {
 			return site{}, err
 		}
-		s.routes, s.parts = routesOf(rev), partsOf(rev)
+		s.routes, s.parts = routesOf(rev), plan.Services(rev)
 	}
 	if s.forwards() && !env.State.Settled() {
 		same := ok && old.env.ID == env.ID
@@ -127,13 +127,6 @@ func (t *table) put(ctx context.Context, env core.Environment) (site, error) {
 	}
 	t.byName[env.Name], t.byID[env.ID] = s, env.Name
 	return s, nil
-}
-
-func (s site) revision() int {
-	for _, r := range s.routes {
-		return r.revision
-	}
-	return 0
 }
 
 func (t *table) forget(name string) {
@@ -170,28 +163,10 @@ func (t *table) all(ctx context.Context) error {
 	return nil
 }
 
-func partsOf(rev core.Revision) []string {
-	var out []string
-	for name, d := range rev.Descriptors {
-		if d.Kind != core.KindJob && (d.Scope != core.ScopeShared || rev.Dependencies[name] == core.ModeDedicated) {
-			out = append(out, name)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
-
 func routesOf(rev core.Revision) map[string]route {
 	out := map[string]route{}
-	for name, d := range rev.Descriptors {
-		if d.Expose == nil || d.Kind == core.KindJob || d.Scope == core.ScopeShared && rev.Dependencies[name] != core.ModeDedicated {
-			continue
-		}
-		port := d.Expose.Port
-		if port == 0 {
-			port = 8080
-		}
-		out[d.Expose.Name] = route{component: name, port: port, auth: d.Expose.Auth, public: d.Expose.PublicPaths, revision: rev.Number}
+	for name, x := range plan.Exposes(rev) {
+		out[x.Name] = route{component: name, port: x.Port, auth: x.Auth, public: x.PublicPaths}
 	}
 	return out
 }

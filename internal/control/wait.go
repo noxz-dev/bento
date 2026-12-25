@@ -39,7 +39,7 @@ func (s *Service) Wait(ctx context.Context, actor core.Identity, env string, req
 			return core.WaitResult{}, err
 		}
 		done := settled(e)
-		if done && len(req.Commits) > 0 && alive(e) {
+		if done && len(req.Commits) > 0 && e.Alive() {
 			if done, err = s.has(ctx, e, req.Commits); err != nil {
 				return core.WaitResult{}, err
 			}
@@ -91,7 +91,7 @@ func (s *Service) has(ctx context.Context, e core.Environment, wanted map[core.R
 		}
 		slices.Sort(pins)
 		for _, pin := range slices.Compact(pins) {
-			if found || !commitRE.MatchString(string(want)) {
+			if found || !want.Full() {
 				break
 			}
 			later, err := s.Resolver.Contains(ctx, repo, want, pin)
@@ -107,8 +107,6 @@ func (s *Service) has(ctx context.Context, e core.Environment, wanted map[core.R
 	}
 	return true, nil
 }
-
-// ---- events -------------------------------------------------------------------
 
 const eventPage = 500
 
@@ -166,9 +164,6 @@ func (s *Service) Timeline(ctx context.Context, actor core.Identity, f core.Audi
 		return nil, err
 	}
 	filter := core.EventFilter{Actor: f.Actor, Type: f.Type, Before: f.Before, Limit: f.Limit}
-	if filter.Limit <= 0 || filter.Limit > eventPage {
-		filter.Limit = 100
-	}
 	if f.Env != "" {
 		e, err := s.findAny(ctx, actor, f.Env)
 		if err != nil {
@@ -187,5 +182,5 @@ func (s *Service) Revisions(ctx context.Context, actor core.Identity, env string
 	if err != nil {
 		return nil, err
 	}
-	return s.Store.Revisions(ctx, e.ID, 0)
+	return s.Store.Revisions(ctx, e.ID)
 }

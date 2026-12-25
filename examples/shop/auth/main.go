@@ -65,12 +65,11 @@ type server struct {
 	baseDomain string // environments live below it
 
 	mu   sync.Mutex
-	used map[string]int64  // tickets already redeemed -> expiry
-	envs map[string]notice // by ID
+	used map[string]int64 // tickets already redeemed -> expiry
 }
 
 func main() {
-	kit.Main("auth", strings.TrimSpace(version), run)
+	kit.Main("auth", version, run)
 }
 
 func run(ctx context.Context) error {
@@ -89,7 +88,7 @@ func run(ctx context.Context) error {
 }
 
 func newService(key ed25519.PrivateKey, public, baseDomain string) *server {
-	return &server{key: key, public: public, baseDomain: baseDomain, used: map[string]int64{}, envs: map[string]notice{}}
+	return &server{key: key, public: public, baseDomain: baseDomain, used: map[string]int64{}}
 }
 
 func (s *server) routes() http.Handler {
@@ -101,9 +100,8 @@ func (s *server) routes() http.Handler {
 	})
 	mux.HandleFunc("GET /check", s.check)
 	mux.HandleFunc("POST /redeem", s.redeem)
-	mux.HandleFunc("/test-token", s.testToken)
+	mux.HandleFunc("GET /test-token", s.testToken)
 	mux.HandleFunc("POST /hooks/environment", s.hook)
-	mux.HandleFunc("GET /environments", s.environments)
 	mux.HandleFunc("GET /sign-in", s.signInPage)
 	mux.HandleFunc("POST /sign-in", s.signIn)
 	mux.HandleFunc("GET /auth/start", s.start)
@@ -132,15 +130,6 @@ func (s *server) claims(token, use string) (kit.Claims, person, bool) {
 		return nil, errors.New("unknown key")
 	})
 	return c, person{c.Email, c.Name, c.Workspace, c.Roles}, err == nil
-}
-
-func (s *server) verify(token string, uses ...string) (person, bool) {
-	for _, use := range uses {
-		if _, p, ok := s.claims(token, use); ok {
-			return p, true
-		}
-	}
-	return person{}, false
 }
 
 // spend accepts a ticket once, at the address it was issued for.
@@ -185,13 +174,11 @@ func (s *server) check(w http.ResponseWriter, r *http.Request) {
 	var p person
 	ok := false
 	if token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); bearer {
-		if p, ok = s.verify(token, kit.UseSession); !ok {
-			var c kit.Claims
-			c, p, ok = s.claims(token, kit.UseTest)
-			ok = ok && (c.Environment == r.Header.Get("X-Bento-Environment") || c.Environment == localMode)
-		}
+		var c kit.Claims
+		c, p, ok = s.claims(token, kit.UseTest)
+		ok = ok && (c.Environment == r.Header.Get("X-Bento-Environment") || c.Environment == localMode)
 	} else if c, err := r.Cookie(cookieName); err == nil {
-		p, ok = s.verify(c.Value, kit.UseSession)
+		_, p, ok = s.claims(c.Value, kit.UseSession)
 	}
 	if !ok {
 		kit.Fail(w, http.StatusUnauthorized, "sign in first")
@@ -202,7 +189,7 @@ func (s *server) check(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Auth-Request-Email", p.Email)
 	h.Set("X-Auth-Request-Preferred-Username", p.Name)
 	h.Set("X-Auth-Request-Groups", strings.Join(p.Roles, ","))
-	kit.JSON(w, http.StatusOK, map[string]any{"email": p.Email, "name": p.Name, "roles": p.Roles, "workspace": p.Workspace})
+	kit.JSON(w, http.StatusOK, map[string]any{"email": p.Email, "name": p.Name, "roles": p.Roles})
 }
 
 // testToken signs in the test identity without a browser, for the environment that
@@ -211,7 +198,7 @@ func (s *server) check(w http.ResponseWriter, r *http.Request) {
 func (s *server) testToken(w http.ResponseWriter, r *http.Request) {
 	slog.Info("test token issued", "env", r.Header.Get("X-Bento-Environment"))
 	kit.JSON(w, http.StatusOK, map[string]any{
-		"username": tester.Email, "token": s.issue(tester, kit.UseTest, testTTL, func(c *kit.Claims) { c.Environment = r.Header.Get("X-Bento-Environment") }),
+		"token":      s.issue(tester, kit.UseTest, testTTL, func(c *kit.Claims) { c.Environment = r.Header.Get("X-Bento-Environment") }),
 		"expires_at": time.Now().Add(testTTL).UTC().Format(time.RFC3339),
 	})
 }
@@ -231,24 +218,9 @@ func (s *server) hook(w http.ResponseWriter, r *http.Request) {
 		kit.Fail(w, http.StatusBadRequest, "want event, name, id and hostnames")
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if n.Event == "destroyed" {
-		delete(s.envs, n.ID)
-	} else {
-		s.envs[n.ID] = n
-	}
 	slog.Info("environment "+n.Event, "env", n.Name, "id", n.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
-
-func (s *server) environments(w http.ResponseWriter, _ *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	kit.JSON(w, http.StatusOK, slices.SortedFunc(maps.Values(s.envs), func(a, b notice) int { return strings.Compare(a.Name, b.Name) }))
-}
-
-// ---- browser ------------------------------------------------------------------
 
 // returnTo accepts environments, which live below the base domain, and .localhost
 // names, which always lead to the person's own machine. Without the check the
@@ -284,7 +256,7 @@ func (s *server) signInPage(w http.ResponseWriter, r *http.Request) {
 	// The cookie of this host makes the next environment a redirect, not a page. The
 	// session of an environment does not count: branch code could bring it here.
 	if c, err := r.Cookie(signInName); err == nil {
-		if p, ok := s.verify(c.Value, kit.UseSignIn); ok {
+		if _, p, ok := s.claims(c.Value, kit.UseSignIn); ok {
 			s.back(w, r, u, p)
 			return
 		}
@@ -350,9 +322,10 @@ func (s *server) signOut(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte("Signed out here. The session at the sign-in page stays, as it would with a real identity provider.\n"))
 }
 
-// localPath keeps a redirect on the same host. Browsers read // and /\ as another host.
+// localPath keeps a redirect on the same host. Browsers read // and /\ as
+// another host, and http.Redirect shortens /./\ to the latter.
 func localPath(p string) string {
-	if u, err := url.Parse(p); err != nil || u.IsAbs() || u.Host != "" || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, `/\`) {
+	if u, err := url.Parse(p); err != nil || u.IsAbs() || u.Host != "" || !strings.HasPrefix(p, "/") || strings.Contains(p, `\`) {
 		return "/"
 	}
 	return p

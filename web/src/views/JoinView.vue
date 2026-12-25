@@ -2,6 +2,8 @@
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api.ts'
+import { blocked } from '../access.ts'
+import { queryText } from '../format.ts'
 import { useResource, notify, useTask } from '../ui.ts'
 import AppIcon from '../components/AppIcon.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -11,10 +13,10 @@ import StateMark from '../components/StateMark.vue'
 
 const route = useRoute()
 const router = useRouter()
-const one = (k: string) => (typeof route.query[k] === 'string' ? (route.query[k] as string) : '')
-/** The links of the suggestion comments say number; pr is the shorter way to write one by hand. */
-const number = computed(() => one('number') || one('pr'))
-const link = computed(() => ({ env: one('env'), repo: one('repo'), pr: /^[1-9]\d*$/.test(number.value) ? Number(number.value) : 0 }))
+const link = computed(() => {
+  const number = queryText(route.query.number)
+  return { env: queryText(route.query.env), repo: queryText(route.query.repo), pr: /^[1-9]\d*$/.test(number) ? Number(number) : 0 }
+})
 const complete = computed(() => !!(link.value.env && link.value.repo && link.value.pr))
 
 const view = useResource(async () => {
@@ -31,10 +33,9 @@ const task = useTask()
 const pull = computed(() => `${link.value.repo} #${link.value.pr}`)
 const done = ref(false)
 const refused = computed(() => {
-  const env = view.data.value?.env
-  if (!env) return undefined
-  if (env.state === 'destroying') return `${env.name} is being destroyed.`
-  return undefined
+  if (!view.data.value) return undefined
+  const { env, other } = view.data.value
+  return blocked('change', env) ?? (other && `${other.repo} #${other.number} is in this environment, and an environment runs one pull request of each repository. Take that one out first, or give ${pull.value} an environment of its own.`)
 })
 
 async function join() {
@@ -66,7 +67,6 @@ async function join() {
               <p v-if="data.components.length" class="text-pretty">{{ data.components.length === 1 ? 'This component switches' : 'These components switch' }} to the branch of the pull request and {{ data.components.length === 1 ? 'is' : 'are' }} deployed again: <span class="font-medium">{{ data.components.join(', ') }}</span>.</p>
               <p v-else class="text-pretty">The catalog names no component from {{ link.repo }}, so nothing would be deployed yet.</p>
               <p class="text-pretty">From then on it follows every push. When the pull request is completed or abandoned, it leaves by itself. The data stays.</p>
-              <p v-if="data.other" class="notice notice-warn"><AppIcon name="alert" /><span>{{ data.other.repo }} #{{ data.other.number }} is already in this environment. Two open pull requests of one repository are a conflict, and the environment stays as it is until one leaves.</span></p>
               <p v-if="refused" class="notice"><AppIcon name="info" /><span>{{ refused }}</span></p>
             </template>
             <ErrorNotice v-if="task.error.value" :error="task.error.value" />

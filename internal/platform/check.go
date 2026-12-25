@@ -6,16 +6,13 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/sync/errgroup"
 
-	"bento/internal/config"
 	"bento/internal/core"
 )
 
@@ -25,7 +22,7 @@ type target struct {
 	check   func(ctx context.Context) error
 }
 
-func (p *Platform) targets() []target {
+func (p *Platform) targets(ctx context.Context) []target {
 	cat, cfg := p.Central(), p.Config()
 	var out []target
 	for _, name := range slices.Sorted(maps.Keys(cat.Dependencies)) {
@@ -43,28 +40,25 @@ func (p *Platform) targets() []target {
 		}})
 	}
 	shared := cat.Shared()
+	running, _ := p.running(ctx) // apply reports the error
 	for _, name := range slices.Sorted(maps.Keys(shared)) {
 		if d := shared[name]; d.Shared != nil {
-			out = append(out, target{name, managedService(d), func(ctx context.Context) error { return p.Probe(ctx, d, address(cfg, name, d)) }})
+			if s, ok := running[name]; ok && managedService(d) {
+				d.Health = s.Descriptor.Health
+			}
+			out = append(out, target{name, managedService(d), func(ctx context.Context) error {
+				return p.Probe(ctx, d, strings.TrimSuffix(cfg.Shared.ServiceURL(name, d), "/"))
+			}})
 		}
 	}
 	return out
-}
-
-// address is where the control process reaches a shared service. The platform
-// project publishes its own on the bind address of this host.
-func address(cfg *config.Config, name string, d core.Descriptor) string {
-	if d.Shared.URL != "" {
-		return strings.TrimSuffix(d.Shared.URL, "/")
-	}
-	return "http://" + net.JoinHostPort(cfg.Shared.BindAddress(), strconv.Itoa(cfg.Shared.Published(name, d.Shared.Port)))
 }
 
 // check asks everything shared once, all at the same time. After an apply it
 // repeats that for what bento manages until it answers or the time is over.
 func (p *Platform) check(ctx context.Context, started bool) error {
 	deadline := time.Now().Add(startTimeout)
-	targets := p.targets()
+	targets := p.targets(ctx)
 	results := map[string]error{}
 	pending := targets
 	for {
@@ -123,9 +117,6 @@ func (p *Platform) answered(targets []target, results map[string]error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	health := maps.Clone(p.health)
-	if health == nil {
-		health = map[string]core.SharedHealth{}
-	}
 	for _, t := range targets {
 		if err, checked := results[t.name]; checked && err == nil {
 			health[t.name] = core.SharedHealth{OK: true, At: time.Now()}

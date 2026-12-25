@@ -55,7 +55,7 @@ func ParseEnvSchema(raw []byte) ([]core.SchemaVar, error) {
 		i += value.moreLines
 		decorators(value.comment, pending)
 
-		v := core.SchemaVar{Name: name, Type: pending["type"], Default: value.text}
+		v := core.SchemaVar{Name: name, Default: value.text}
 		v.Required = root["defaultRequired"] != "false"
 		if root["defaultRequired"] == "infer" {
 			v.Required = value.text != "" || value.computed
@@ -164,16 +164,17 @@ func schemaValue(lines []string, at int, first string) (schemaDefault, error) {
 	}
 	if schemaCallRE.MatchString(s) {
 		v.computed = true
-		for depth := strings.Count(s, "(") - strings.Count(s, ")"); depth > 0; {
-			line, ok := nextLine()
-			if !ok {
+		var call schemaCall
+		for {
+			if end := call.close(s); end >= 0 {
+				_, v.comment, _ = strings.Cut(s[end:], "#")
+				return v, nil
+			}
+			var ok bool
+			if s, ok = nextLine(); !ok {
 				return v, errors.New("the closing parenthesis is missing")
 			}
-			depth += strings.Count(line, "(") - strings.Count(line, ")")
-			s = line
 		}
-		_, v.comment, _ = strings.Cut(s, "#")
-		return v, nil
 	}
 	v.text, v.comment, _ = strings.Cut(s, "#")
 	v.text = strings.TrimSpace(v.text)
@@ -184,6 +185,37 @@ func schemaValue(lines []string, at int, first string) (schemaDefault, error) {
 		v.text, v.computed = "", true
 	}
 	return v, nil
+}
+
+// schemaCall finds the end of a call that may cover several lines.
+type schemaCall struct {
+	depth int
+	quote byte
+}
+
+// close returns the index of the parenthesis that ends the call, or -1.
+func (c *schemaCall) close(line string) int {
+	for i := 0; i < len(line); i++ {
+		switch b := line[i]; {
+		case c.quote != 0:
+			if b == '\\' {
+				i++
+			} else if b == c.quote {
+				c.quote = 0
+			}
+		case b == '"' || b == '\'' || b == '`':
+			c.quote = b
+		case b == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t'):
+			return -1
+		case b == '(':
+			c.depth++
+		case b == ')':
+			if c.depth--; c.depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func closing(body, quote string) int {

@@ -23,11 +23,11 @@ const dataWait = 10 * time.Second
 type Pool struct {
 	// Rand makes host tokens; replace it before use in a simulation.
 	Rand io.Reader
-	// Settings is what a host gets when it joins; nil for nothing.
+	// Settings is what a host gets when it joins.
 	Settings func() (protocol.HostSettings, error)
 
 	// Program opens the program a runner on a platform can continue as, for an
-	// update; nil or ok false when there is none.
+	// update; ok is false when there is none.
 	Program func(platform string) (f *os.File, ok bool, err error)
 
 	// DialShared connects to a shared server for an environment of a host, or
@@ -38,7 +38,7 @@ type Pool struct {
 	events  core.RunnerEvents
 	version string
 	tokens  func(ctx context.Context, token string) (core.Identity, error)
-	joinMu  sync.Mutex
+	joinMu  sync.Mutex // held while the tokens of hosts change, and while a connection is accepted for one
 
 	mu    sync.Mutex
 	hosts map[core.HostID]*host
@@ -52,9 +52,8 @@ func New(st core.Store, ev core.RunnerEvents, version string, tokens func(ctx co
 
 type link struct {
 	*protocol.Session
-	process string // Hello.Session of the runner process
-	// platform is the role that the host's token gives it.
-	platform *bool // nil inside the control process, which needs no token
+	process string      // Hello.Session of the runner process
+	token   *core.Token // that opened it; nil inside the control process, which needs none
 }
 
 type host struct {
@@ -68,7 +67,7 @@ type host struct {
 	control  *link
 	data     *link
 	tunnel   *link
-	changed  chan struct{} // closed and replaced when control or data changes
+	changed  chan struct{} // closed and replaced when a link changes
 	projects map[core.EnvID]core.ProjectState
 
 	logMu    sync.Mutex
@@ -106,11 +105,7 @@ func (p *Pool) Observed(id core.HostID, env core.EnvID) (core.ProjectState, bool
 // Update tells a runner to continue as the program of this process. It returns
 // when the runner has downloaded it and is about to restart.
 func (p *Pool) Update(ctx context.Context, id core.HostID, u protocol.Update) error {
-	l, err := (remote{p.host(id)}).control()
-	if err != nil {
-		return err
-	}
-	return l.Call(ctx, protocol.MethodUpdate, u, nil)
+	return remote{p.host(id)}.call(ctx, protocol.MethodUpdate, u, nil)
 }
 
 // Disconnect drops a host's connections, for a host whose token was removed.
@@ -133,9 +128,9 @@ func (p *Pool) Serve(ctx context.Context, id core.HostID, kind string, conn net.
 	return p.serve(ctx, id, nil, kind, conn)
 }
 
-func (p *Pool) serve(ctx context.Context, id core.HostID, platform *bool, kind string, conn net.Conn) error {
+func (p *Pool) serve(ctx context.Context, id core.HostID, token *core.Token, kind string, conn net.Conn) error {
 	h := p.host(id)
-	s := &link{Session: protocol.Client(conn), platform: platform}
+	s := &link{Session: protocol.Client(conn), token: token}
 	var handlers map[string]protocol.Handler
 	switch kind {
 	case protocol.KindControl:
@@ -176,7 +171,7 @@ func (s *link) vouches(h *host, info core.HostInfo) error {
 	if err := h.owns(info.ID); err != nil {
 		return err
 	}
-	if s.platform == nil || *s.platform == info.Platform {
+	if s.token == nil || s.token.Platform == info.Platform {
 		return nil
 	}
 	if info.Platform {
@@ -187,20 +182,23 @@ func (s *link) vouches(h *host, info core.HostInfo) error {
 
 func (p *Pool) controlHandlers(h *host, s *link) map[string]protocol.Handler {
 	return map[string]protocol.Handler{
-		protocol.MethodHello: protocol.Unary(func(_ context.Context, hello protocol.Hello) (protocol.Welcome, error) {
+		protocol.MethodHello: protocol.Unary(func(ctx context.Context, hello protocol.Hello) (struct{}, error) {
 			if err := p.accept(h, s, hello); err != nil {
-				return protocol.Welcome{}, err
+				return struct{}{}, err
 			}
 			h.eventMu.Lock()
 			defer h.eventMu.Unlock()
-			old := h.install(&h.control, s, hello.Session)
+			old, err := p.install(ctx, h, &h.control, s, hello.Session)
+			if err != nil {
+				return struct{}{}, err
+			}
 			// Closing waits for the old connection's reader, never for its handlers.
 			if old != nil {
 				slog.Info("runner connection replaced", "host", h.id)
 				old.Close()
 			}
 			p.events.HostConnected(hello.Info)
-			return protocol.Welcome{Version: p.version}, nil
+			return struct{}{}, nil
 		}),
 		protocol.MethodHeartbeat: protocol.Unary(func(_ context.Context, info core.HostInfo) (struct{}, error) {
 			if err := s.vouches(h, info); err != nil {
@@ -231,26 +229,35 @@ func (h *host) current(s *link, reported core.HostID, f func()) error {
 	}
 	h.eventMu.Lock()
 	defer h.eventMu.Unlock()
-	h.mu.Lock()
-	ok := h.control == s
-	h.mu.Unlock()
-	if !ok {
-		return core.Errorf(core.ReasonConflict, "this connection has been replaced or did not say hello")
+	if !h.holds(&h.control, s) {
+		return errNotCurrent
 	}
 	f()
 	return nil
 }
 
+var errNotCurrent = core.Errorf(core.ReasonConflict, "this connection has been replaced or did not say hello")
+
+func (h *host) holds(slot **link, s *link) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return *slot == s
+}
+
 // hello accepts a connection that needs no report to the reconciler.
 func (p *Pool) hello(h *host, slot **link, s *link) protocol.Handler {
-	return protocol.Unary(func(_ context.Context, hello protocol.Hello) (protocol.Welcome, error) {
+	return protocol.Unary(func(ctx context.Context, hello protocol.Hello) (struct{}, error) {
 		if err := p.accept(h, s, hello); err != nil {
-			return protocol.Welcome{}, err
+			return struct{}{}, err
 		}
-		if old := h.install(slot, s, hello.Session); old != nil {
+		old, err := p.install(ctx, h, slot, s, hello.Session)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if old != nil {
 			old.Close()
 		}
-		return protocol.Welcome{Version: p.version}, nil
+		return struct{}{}, nil
 	})
 }
 
@@ -258,10 +265,7 @@ func (p *Pool) tunnelHandlers(h *host, s *link) map[string]protocol.Handler {
 	return map[string]protocol.Handler{
 		protocol.MethodHello: p.hello(h, &h.tunnel, s),
 		protocol.MethodDialShared: protocol.Pipe(func(ctx context.Context, d protocol.DialShared) (net.Conn, error) {
-			h.mu.Lock()
-			ok := h.tunnel == s
-			h.mu.Unlock()
-			if !ok || p.DialShared == nil {
+			if !h.holds(&h.tunnel, s) || p.DialShared == nil {
 				return nil, core.Errorf(core.ReasonForbidden, "this connection may not reach the shared servers")
 			}
 			return p.DialShared(ctx, h.id, d)
@@ -275,6 +279,9 @@ func (p *Pool) dataHandlers(h *host, s *link) map[string]protocol.Handler {
 		protocol.MethodLogChunk: protocol.Unary(func(ctx context.Context, c protocol.LogChunk) (struct{}, error) {
 			if err := h.owns(c.Instance.Host); err != nil {
 				return struct{}{}, err
+			}
+			if !h.holds(&h.data, s) {
+				return struct{}{}, errNotCurrent
 			}
 			return struct{}{}, h.archive(c, func(lines []core.LogLine) error {
 				return p.events.LogChunk(ctx, h.id, c.Instance, lines)
@@ -306,17 +313,26 @@ func (h *host) archive(c protocol.LogChunk, store func([]core.LogLine) error) er
 	return nil
 }
 
-// install makes s the current link in slot and returns the one it replaced.
-func (h *host) install(slot **link, s *link, process string) (old *link) {
+// install makes s the current link in slot and returns the one it replaced. It
+// refuses a link whose token has ended since it was opened: Revoke either ends the
+// token before that look or finds the link.
+func (p *Pool) install(ctx context.Context, h *host, slot **link, s *link, process string) (old *link, err error) {
+	if s.token != nil {
+		p.joinMu.Lock()
+		defer p.joinMu.Unlock()
+		if _, err := p.hostToken(ctx, s.token.Hash); err != nil {
+			return nil, err
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if *slot == s {
-		return nil
+		return nil, nil
 	}
 	s.process = process
 	old, *slot = *slot, s
 	h.signal()
-	return old
+	return old, nil
 }
 
 func (h *host) signal() {
@@ -324,38 +340,28 @@ func (h *host) signal() {
 	h.changed = make(chan struct{})
 }
 
-func (h *host) ended(slot **link, s *link) {
+// ended empties slot unless another link has replaced s there.
+func (h *host) ended(slot **link, s *link) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if *slot == s {
-		*slot = nil
-		h.signal()
+	if *slot != s {
+		return false
 	}
+	*slot = nil
+	h.signal()
+	return true
 }
 
 func (p *Pool) controlEnded(h *host, s *link) {
 	h.eventMu.Lock()
 	defer h.eventMu.Unlock()
-	h.mu.Lock()
-	gone := h.control == s
-	if gone {
-		h.control = nil
-		h.signal()
-	}
-	h.mu.Unlock()
-	if gone {
+	if h.ended(&h.control, s) {
 		p.events.HostDisconnected(h.id)
 	}
 }
 
 // remote is core.Runner over the current connections of a host.
 type remote struct{ h *host }
-
-func call[Out any](ctx context.Context, l *link, method string, in any) (Out, error) {
-	var out Out
-	err := l.Call(ctx, method, in, &out)
-	return out, err
-}
 
 func (r remote) unavailable() error {
 	return core.Errorf(core.ReasonRunnerUnavailable, "host %s is not connected", r.h.id)
@@ -368,6 +374,14 @@ func (r remote) control() (*link, error) {
 		return nil, r.unavailable()
 	}
 	return r.h.control, nil
+}
+
+func (r remote) call(ctx context.Context, method string, in, out any) error {
+	l, err := r.control()
+	if err != nil {
+		return err
+	}
+	return l.Call(ctx, method, in, out)
 }
 
 func (r remote) data(ctx context.Context) (*link, error) {
@@ -393,52 +407,36 @@ func (r remote) data(ctx context.Context) (*link, error) {
 	}
 }
 
-func (r remote) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResult, error) {
-	l, err := r.control()
-	if err != nil {
-		return core.ApplyResult{}, err
-	}
-	return call[core.ApplyResult](ctx, l, protocol.MethodApply, req)
+func (r remote) Apply(ctx context.Context, req core.ApplyRequest) (out core.ApplyResult, err error) {
+	err = r.call(ctx, protocol.MethodApply, req, &out)
+	return out, err
 }
 
-func (r remote) RunJob(ctx context.Context, req core.JobRequest) (core.JobResult, error) {
-	l, err := r.control()
-	if err != nil {
-		return core.JobResult{}, err
-	}
-	return call[core.JobResult](ctx, l, protocol.MethodRunJob, req)
+func (r remote) RunJob(ctx context.Context, req core.JobRequest) (out core.JobResult, err error) {
+	err = r.call(ctx, protocol.MethodRunJob, req, &out)
+	return out, err
 }
 
 func (r remote) Stop(ctx context.Context, project string) error {
-	l, err := r.control()
-	if err != nil {
-		return err
-	}
-	return l.Call(ctx, protocol.MethodStop, protocol.ProjectName{Project: project}, nil)
+	return r.call(ctx, protocol.MethodStop, protocol.ProjectName{Project: project}, nil)
 }
 
 func (r remote) Remove(ctx context.Context, project string) error {
-	l, err := r.control()
-	if err != nil {
-		return err
-	}
-	return l.Call(ctx, protocol.MethodRemove, protocol.ProjectName{Project: project}, nil)
+	return r.call(ctx, protocol.MethodRemove, protocol.ProjectName{Project: project}, nil)
 }
 
-func (r remote) Projects(ctx context.Context) ([]core.ProjectState, error) {
-	l, err := r.control()
-	if err != nil {
-		return nil, err
-	}
-	return call[[]core.ProjectState](ctx, l, protocol.MethodProjects, struct{}{})
+func (r remote) Projects(ctx context.Context) (out []core.ProjectState, err error) {
+	err = r.call(ctx, protocol.MethodProjects, struct{}{}, &out)
+	return out, err
 }
 
-func (r remote) Logs(ctx context.Context, q core.LogQuery) (core.LogPage, error) {
+func (r remote) Logs(ctx context.Context, q core.LogQuery) (out core.LogPage, err error) {
 	l, err := r.data(ctx)
 	if err != nil {
-		return core.LogPage{}, err
+		return out, err
 	}
-	return call[core.LogPage](ctx, l, protocol.MethodLogs, q)
+	err = l.Call(ctx, protocol.MethodLogs, q, &out)
+	return out, err
 }
 
 func (r remote) OpenStream(ctx context.Context, env core.EnvID, service string, port int) (net.Conn, error) {
@@ -450,19 +448,11 @@ func (r remote) OpenStream(ctx context.Context, env core.EnvID, service string, 
 }
 
 func (r remote) Prepare(ctx context.Context, p core.Project) error {
-	l, err := r.control()
-	if err != nil {
-		return err
-	}
-	return l.Call(ctx, protocol.MethodPrepare, p, nil)
+	return r.call(ctx, protocol.MethodPrepare, p, nil)
 }
 
 func (r remote) RemoveVolume(ctx context.Context, project, volume string) error {
-	l, err := r.control()
-	if err != nil {
-		return err
-	}
-	return l.Call(ctx, protocol.MethodRemoveVolume, protocol.Volume{Project: project, Volume: volume}, nil)
+	return r.call(ctx, protocol.MethodRemoveVolume, protocol.Volume{Project: project, Volume: volume}, nil)
 }
 
 func (r remote) ReadVolume(ctx context.Context, project, volume string, w io.Writer) error {

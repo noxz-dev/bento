@@ -5,8 +5,6 @@ package resolver
 import (
 	"cmp"
 	"context"
-	"encoding/json"
-	"fmt"
 	"maps"
 	"slices"
 
@@ -49,8 +47,6 @@ func (r *Resolver) repositories() []core.RepoName {
 
 func sortedKeys[K cmp.Ordered, V any](m map[K]V) []K { return slices.Sorted(maps.Keys(m)) }
 
-// ---- images ------------------------------------------------------------------
-
 // Images returns the digest of every component whose image exists, and the
 // image references that are not in the registry yet, sorted.
 func (r *Resolver) Images(ctx context.Context, rev core.Revision) (map[string]core.Digest, []string, error) {
@@ -83,11 +79,9 @@ func (r *Resolver) Images(ctx context.Context, rev core.Revision) (map[string]co
 				return err
 			}
 			if failed {
-				e := core.Errorf(core.ReasonImageBuildFailed, "the pipeline of %s reported a failed build of commit %s", d.Repository, pin.Commit.Short())
-				e.Component = name
-				return e
+				return componentError(core.ReasonImageBuildFailed, name, "the pipeline of %s reported a failed build of commit %s", d.Repository, pin.Commit.Short())
 			}
-			missing[i] = d.Image + ":" + string(pin.Commit)
+			missing[i] = core.ImageRef(d.Image, pin.Commit)
 			return nil
 		})
 	}
@@ -125,7 +119,7 @@ func (r *Resolver) image(ctx context.Context, image string, commit core.Commit) 
 const nginxIndex core.Commit = "nginx-image"
 
 func (r *Resolver) nginx(ctx context.Context, component string) (core.Digest, error) {
-	image, tag, digest := splitRef(r.Config.Nginx)
+	image, tag, digest := core.SplitImage(r.Config.Nginx)
 	if digest != "" {
 		return digest, nil
 	}
@@ -137,11 +131,15 @@ func (r *Resolver) nginx(ctx context.Context, component string) (core.Digest, er
 		return "", withComponent(err, component)
 	}
 	if !found {
-		e := core.Errorf(core.ReasonCatalogInvalid, "the image %s that runs nginx components is not in the registry; push it or set nginx_image", r.Config.Nginx)
-		e.Component = component
-		return "", e
+		return "", componentError(core.ReasonCatalogInvalid, component, "the image %s that runs nginx components is not in the registry; push it or set nginx_image", r.Config.Nginx)
 	}
 	return d, r.Store.SaveImage(ctx, r.Config.Nginx, nginxIndex, d)
+}
+
+func componentError(reason core.Reason, component, format string, a ...any) *core.Error {
+	err := core.Errorf(reason, format, a...)
+	err.Component = component
+	return err
 }
 
 func withComponent(err error, component string) error {
@@ -153,8 +151,6 @@ func withComponent(err error, component string) error {
 	return err
 }
 
-// ---- commits behind -------------------------------------------------------------
-
 // Behind counts, for each overridden component, the commits of its baseline
 // that the override does not contain. Components at zero are left out.
 func (r *Resolver) Behind(ctx context.Context, rev core.Revision) (map[string]int, error) {
@@ -165,6 +161,9 @@ func (r *Resolver) Behind(ctx context.Context, rev core.Revision) (map[string]in
 			continue
 		}
 		c, err := r.compare(ctx, rev.Descriptors[name].Repository, base, pin.Commit)
+		if core.IsReason(err, core.ReasonRefNotFound) {
+			continue // the baseline has the component from its former repository
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -177,25 +176,7 @@ func (r *Resolver) Behind(ctx context.Context, rev core.Revision) (map[string]in
 
 // compare caches answers, which never change for two fixed commits.
 func (r *Resolver) compare(ctx context.Context, repo core.RepoName, base, head core.Commit) (core.Comparison, error) {
-	return cached(ctx, r.Store, repo, head, "compare:"+string(base), func() (core.Comparison, error) {
+	return core.Cached(ctx, r.Store, repo, head, "compare:"+string(base), func() (core.Comparison, error) {
 		return r.Provider.Compare(ctx, repo, base, head)
 	})
-}
-
-func cached[T any](ctx context.Context, st core.Store, repo core.RepoName, commit core.Commit, key string, read func() (T, error)) (T, error) {
-	var v T
-	raw, ok, err := st.GitCache(ctx, repo, commit, key)
-	if err != nil {
-		return v, err
-	}
-	if ok && json.Unmarshal(raw, &v) == nil {
-		return v, nil
-	}
-	if v, err = read(); err != nil {
-		return v, err
-	}
-	if raw, err = json.Marshal(v); err != nil {
-		return v, fmt.Errorf("encode cache entry %s: %w", key, err)
-	}
-	return v, st.SaveGitCache(ctx, repo, commit, key, raw)
 }

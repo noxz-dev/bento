@@ -1,6 +1,7 @@
 package logs
 
 import (
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -15,12 +16,7 @@ import (
 	"bento/internal/core"
 )
 
-// The limits of a page are those of the runner, so that both sources answer alike.
-const (
-	defaultTail = 200
-	maxTail     = 5000
-	maxPage     = 6 << 20
-)
+const maxPage = 6 << 20
 
 // Reader answers from the archive.
 type Reader struct{ Blobs core.BlobStore }
@@ -37,11 +33,7 @@ func (r Reader) Page(ctx context.Context, env string, inst core.LogInstance, q c
 		return page, core.Errorf(core.ReasonNotFound, "there is no log of %s any more", inst.ID)
 	}
 	slices.SortFunc(chunks, func(a, b core.BlobInfo) int { return strings.Compare(a.Key, b.Key) })
-	limit := q.Tail
-	if limit <= 0 {
-		limit = defaultTail
-	}
-	limit = min(limit, maxTail)
+	limit := min(cmp.Or(q.Tail, core.DefaultLogLines), core.MaxLogLines)
 	size := 0
 	for _, chunk := range slices.Backward(chunks) {
 		start := startOf(chunk.Key)

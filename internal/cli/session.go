@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"bento/internal/api/wire"
+	"bento/internal/atomicfile"
 	"bento/internal/auth"
 	"bento/internal/client"
 	"bento/internal/core"
@@ -66,16 +67,7 @@ func writePrivate(path string, content []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".new-*") // created with mode 0600
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(content)
-	if err = errors.Join(err, tmp.Close()); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return atomicfile.Write(path, content, 0o600)
 }
 
 func serverURL(raw string) (string, error) {
@@ -210,53 +202,58 @@ func (c *call) browserLogin(server string, noBrowser bool) (auth.LoginResponse, 
 	device, _ := os.Hostname()
 	q := url.Values{"redirect_uri": {redirect}, "state": {state}, "code_challenge": {auth.CodeChallenge(verifier)}, "device": {device}}
 	target := server + "/auth/cli?" + q.Encode()
-	if noBrowser || c.OpenBrowser(ctx, target) != nil {
-		fmt.Fprintf(c.Err, "Open this address in a browser on this machine:\n\n  %s\n\n", target)
+	byHand := make(chan struct{}, 1)
+	if noBrowser {
+		byHand <- struct{}{}
 	} else {
 		fmt.Fprintln(c.Err, "Waiting for the sign-in in your browser.")
+		go func() { // xdg-open may return only when the browser is closed
+			if c.OpenBrowser(ctx, target) != nil {
+				byHand <- struct{}{}
+			}
+		}()
 	}
-	var code string
-	select {
-	case code = <-codes:
-	case <-ctx.Done():
-		if c.ctx.Err() != nil {
-			return none, c.ctx.Err()
+	for {
+		select {
+		case <-byHand:
+			fmt.Fprintf(c.Err, "Open this address in a browser on this machine:\n\n  %s\n\n", target)
+		case code := <-codes:
+			return redeem(ctx, server, auth.LoginRequest{Code: code, Verifier: verifier})
+		case <-ctx.Done():
+			if c.ctx.Err() != nil {
+				return none, c.ctx.Err()
+			}
+			return none, core.Errorf(core.ReasonUnauthorized, "nobody signed in within %s", span(loginTimeout))
 		}
-		return none, core.Errorf(core.ReasonUnauthorized, "nobody signed in within %s", span(loginTimeout))
 	}
-	return redeem(ctx, server, auth.LoginRequest{Code: code, Verifier: verifier})
 }
 
-func redeem(ctx context.Context, server string, req auth.LoginRequest) (auth.LoginResponse, error) {
-	var out auth.LoginResponse
-	return out, postJSON(ctx, server+"/auth/token", req, &out)
-}
-
-// postJSON is for the calls that happen before there is a token.
-func postJSON(ctx context.Context, target string, in, out any) error {
+// redeem gets the token of a login. There is none yet, so package client cannot do it.
+func redeem(ctx context.Context, server string, in auth.LoginRequest) (out auth.LoginResponse, err error) {
 	raw, err := json.Marshal(in)
 	if err != nil {
-		return err
+		return out, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server+"/auth/token", bytes.NewReader(raw))
 	if err != nil {
-		return err
+		return out, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	res, err := (&http.Client{Timeout: 30 * time.Second, Transport: urls.Transport}).Do(req)
 	if err != nil {
-		return fmt.Errorf("the server does not answer: %w", err)
+		return out, fmt.Errorf("the server does not answer: %w", err)
 	}
 	defer res.Body.Close()
 	body := json.NewDecoder(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode != http.StatusOK {
 		var e wire.ErrorBody
 		if body.Decode(&e) == nil && e.Error.Reason != "" {
-			return e.Error.Core()
+			return out, e.Error.Core()
 		}
-		return fmt.Errorf("the server answered with status %d", res.StatusCode)
+		return out, fmt.Errorf("the server answered with status %d", res.StatusCode)
 	}
-	return body.Decode(out)
+	err = body.Decode(&out)
+	return out, err
 }
 
 func (c *call) logout() error {
@@ -267,9 +264,9 @@ func (c *call) logout() error {
 	if err != nil {
 		return err
 	}
-	server := creds.Current
-	if c.server != "" {
-		if server, err = serverURL(c.server); err != nil {
+	server := cmp.Or(c.server, c.Getenv("BENTO_SERVER"), creds.Current)
+	if server != "" {
+		if server, err = serverURL(server); err != nil {
 			return err
 		}
 	}

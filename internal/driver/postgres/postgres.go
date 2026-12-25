@@ -53,26 +53,27 @@ func (d *driver) connect(ctx context.Context, database string) (*pgx.Conn, error
 	addr := d.Target.Addr(d.MainPort())
 	host, portText, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, core.Wrap(core.ReasonCatalogInvalid, err, "%s: bad server address %q", d.Dep.Name, addr)
+		return nil, d.BadAddress(addr, err)
 	}
 	port, err := strconv.ParseUint(portText, 10, 16)
 	if err != nil {
-		return nil, core.Wrap(core.ReasonCatalogInvalid, err, "%s: bad server address %q", d.Dep.Name, addr)
+		return nil, d.BadAddress(addr, err)
 	}
-	cfg, err := pgx.ParseConfig("host=unused sslmode=disable")
+	// PG* variables of the control process fill in what is not set here or below.
+	// Only PGSERVICE cannot be overruled: it still has to name a service that exists.
+	cfg, err := pgx.ParseConfig("host=unused port=5432 sslmode=disable sslrootcert='' sslcertmode=disable sslnegotiation=postgres connect_timeout=10 " +
+		"target_session_attrs=any channel_binding=prefer require_auth='' min_protocol_version=3.0 max_protocol_version=3.0")
 	if err != nil {
 		return nil, err
 	}
-	// Every field is set, so PG* variables of the control process have no effect.
 	cfg.Host, cfg.Port, cfg.Database = host, uint16(port), database
 	cfg.User, cfg.Password = d.Target.AdminUser, d.Target.AdminPass
-	cfg.Fallbacks, cfg.ConnectTimeout = nil, 10*time.Second
 	// Tenants create functions and operators in public that match better than the
 	// ones of the server, and the admin would run them as a superuser. A setting of
 	// the connection wins over what the owner of a database set as its default.
 	cfg.RuntimeParams = map[string]string{"application_name": "bento", "search_path": "pg_catalog, pg_temp"}
-	cfg.DialFunc = d.Dial
-	// Dial decides what a name means; it may exist only on a runner.
+	cfg.DialFunc = d.Target.Dial
+	// The dialer decides what a name means; it may exist only on a runner.
 	cfg.LookupFunc = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
 	if cfg.TLSConfig, err = d.TLS(addr); err != nil {
 		return nil, err
@@ -129,10 +130,7 @@ func (d *driver) Rotate(ctx context.Context, t core.Tenant) error {
 		if err := d.ensureRole(ctx, c, t); err != nil {
 			return err
 		}
-		if err := terminate(ctx, c, d.User(t.Env)); err != nil {
-			return err
-		}
-		return d.create(ctx, c, t)
+		return terminate(ctx, c, d.User(t.Env))
 	})
 }
 

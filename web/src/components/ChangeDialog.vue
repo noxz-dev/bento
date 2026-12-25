@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { api, type CatalogView, type ChangeResult, type Mode, type Policy, type Status, type UpdateRequest } from '../api.ts'
-import { short } from '../format.ts'
+import { changesNothing, short } from '../format.ts'
 import { policyPatch } from '../policy.ts'
 import { newTarget, readTargets } from '../targets.ts'
-import { closeDialog, notify, useTask } from '../ui.ts'
+import { closeDialog, focusMistake, notify, useTask } from '../ui.ts'
 import AppDialog from './AppDialog.vue'
 import AppIcon from './AppIcon.vue'
 import ErrorNotice from './ErrorNotice.vue'
@@ -24,7 +24,9 @@ const errors = ref<Record<number, string>>({})
 const plan = shallowRef<ChangeResult>()
 const task = useTask()
 
-watch([removed, rows, modes, policy], () => { plan.value = undefined }, { deep: true })
+// A plan belongs to the form it was made from.
+let edits = 0
+watch([removed, rows, modes, policy], () => { edits++; plan.value = undefined }, { deep: true })
 
 const changedModes = computed(() => Object.fromEntries(
   Object.entries(modes.value).filter(([n, m]) => m !== (env.dependencies[n] ?? 'shared'))))
@@ -33,7 +35,7 @@ function request(): UpdateRequest | undefined {
   const read = readTargets(rows.value)
   errors.value = read.errors
   if (!read.value) {
-    void nextTick(() => document.querySelector<HTMLElement>('dialog [aria-invalid=true]')?.focus())
+    focusMistake()
     return undefined
   }
   return {
@@ -46,7 +48,10 @@ function request(): UpdateRequest | undefined {
 }
 async function preview() {
   const req = request()
-  if (req) plan.value = await task.run(() => api.update(env.name, { ...req, dry_run: true }))
+  if (!req) return
+  const before = edits
+  const made = await task.run(() => api.update(env.name, { ...req, dry_run: true }))
+  if (edits === before) plan.value = made
 }
 async function apply() {
   const req = request()
@@ -55,7 +60,7 @@ async function apply() {
   notify(`Changing ${env.name}.`)
   after?.()
 }
-const nothing = computed(() => !!plan.value && !plan.value.changed && !plan.value.plan.actions.length)
+const nothing = computed(() => !!plan.value && changesNothing(plan.value))
 </script>
 
 <template>
@@ -66,7 +71,8 @@ const nothing = computed(() => !!plan.value && !plan.value.changed && !plan.valu
         <ul class="card divided">
           <li v-for="[name, c] in current" :key="name" class="flex min-h-10 flex-wrap items-center justify-between gap-x-4 px-3.5 py-1 text-ui">
             <span class="min-w-0 wrap-anywhere"><span class="font-medium">{{ name }}</span> {{ c.ref || 'pinned' }} <code class="code quiet">{{ short(c.commit) }}</code></span>
-            <label class="check"><input v-model="removed" type="checkbox" :value="name">Return to baseline<span class="sr-only">: {{ name }}</span></label>
+            <span v-if="c.source.startsWith('pr:') && !c.pinned" class="hint">Leaves with its pull request</span>
+            <label v-else class="check"><input v-model="removed" type="checkbox" :value="name">Return to baseline<span class="sr-only">: {{ name }}</span></label>
           </li>
         </ul>
       </fieldset>

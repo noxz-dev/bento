@@ -11,7 +11,7 @@ import (
 const followEvery = 2 * time.Second
 
 func (c *call) logs() error {
-	tail := c.flags.Int("tail", 200, "`number` of newest lines")
+	tail := c.flags.Int("tail", core.DefaultLogLines, "`number` of newest lines")
 	sinceFlag := c.flags.String("since", "", "only lines after this `time`, such as 10m or 2027-01-31T14:00:00Z")
 	untilFlag := c.flags.String("until", "", "only lines before this `time`")
 	instance := c.flags.String("instance", "", "an earlier container, by its `id`")
@@ -82,9 +82,12 @@ func (c *call) logs() error {
 			return nil
 		case <-time.After(followEvery):
 		}
-		req.Tail = 5000
+		req.Tail = core.MaxLogLines
 		if page, err = cl.Logs(c.ctx, nobody, env, req); err != nil && !retriable(err) {
 			return err
+		}
+		if page.Truncated {
+			c.warn("more lines came at once than the server returns; some lines are left out here")
 		}
 	}
 }
@@ -122,6 +125,9 @@ func (c *call) jobRun() error {
 	if err != nil {
 		return err
 	}
+	if *report != "" && *noWait {
+		return c.wrong("--report needs the end of the job, so it does not go with --no-wait")
+	}
 	env := args[0]
 	cl, err := c.client()
 	if err != nil {
@@ -134,7 +140,7 @@ func (c *call) jobRun() error {
 	if !c.json {
 		fmt.Fprintf(c.Err, "Job %s started, run %s.\n", args[1], run.ID)
 	}
-	for failures := 0; !*noWait && run.State == "running"; {
+	for failures := 0; !*noWait && run.State == core.JobRunning; {
 		select {
 		case <-c.ctx.Done():
 			return c.ctx.Err()
@@ -149,7 +155,9 @@ func (c *call) jobRun() error {
 		}
 		failures, run = 0, next
 	}
-	if *report != "" && run.ReportRef != "" {
+	if *report != "" && run.ReportRef == "" {
+		c.warn("the job left no report, so %s was not written", *report)
+	} else if *report != "" {
 		_, content, err := cl.JobReport(c.ctx, nobody, env, run.ID)
 		if err != nil {
 			return err
@@ -160,15 +168,17 @@ func (c *call) jobRun() error {
 	}
 	if c.json {
 		c.printJSON(run)
-	} else if run.State != "running" {
-		if page, err := cl.Logs(c.ctx, nobody, env, core.LogsRequest{Component: run.Component, Instance: run.LogRef, Tail: 200}); err == nil {
+	} else if run.State != core.JobRunning {
+		if page, err := cl.Logs(c.ctx, nobody, env, core.LogsRequest{Component: run.Component, Instance: run.LogRef, Tail: core.DefaultLogLines}); err == nil {
 			for _, l := range page.Lines {
 				c.printLine(l)
 			}
+		} else {
+			c.warn("the job's log cannot be read: %v", err)
 		}
 		c.say("%s %s%s", run.Component, run.State, took(run))
 	}
-	if run.State != "running" && run.State != "succeeded" {
+	if run.State != core.JobRunning && run.State != core.JobSucceeded {
 		return exitError(1)
 	}
 	return nil
@@ -188,11 +198,7 @@ func took(run core.JobRun) string {
 }
 
 func (c *call) jobList() error {
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}

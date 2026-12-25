@@ -229,7 +229,7 @@ func (g *Git) Attach(_ context.Context, key core.PRKey, name string, _ []byte) (
 	}
 	return "https://git.example.test/" + key.String() + "/" + name, nil
 }
-func (g *Git) Report(context.Context, core.PRKey, core.Commit, core.PRReport) error {
+func (g *Git) Report(context.Context, core.PRKey, core.PRReport) error {
 	return nil
 }
 

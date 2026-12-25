@@ -12,10 +12,10 @@ import (
 // request: a merged feature stays, so its components follow the baseline again.
 func TestAPinOfARollbackEndsWithThePullRequest(t *testing.T) {
 	// setup leaves an environment of api#1 and migrator#2, rolled back past a push to api.
-	setup := func(t *testing.T, p *platform) (id core.EnvID, one core.Commit, key core.PRKey) {
+	setup := func(t *testing.T, p *platform) (id core.EnvID, one core.Commit) {
 		one = p.Push("api", "gift", nil)
 		p.Push("migrator", "gift", map[string]string{"db/002.sql": "alter"})
-		key = p.pr("api", 1, anna, "gift", "[env:shop]")
+		p.pr("api", 1, anna, "gift", "[env:shop]")
 		p.pr("migrator", 2, anna, "gift", "[env:shop]")
 		p.poll()
 		id = p.named("shop").ID
@@ -28,7 +28,7 @@ func TestAPinOfARollbackEndsWithThePullRequest(t *testing.T) {
 		if e := p.ready(id); p.Hosts["h1"].Running(id)["api"] != one || !e.Layers.Overrides["api"].Pinned {
 			t.Fatalf("not rolled back: %+v", e.Layers)
 		}
-		return id, one, key
+		return id, one
 	}
 	merge := func(p *platform, repo core.RepoName, number int, files map[string]string) core.Commit {
 		at := p.Git.Commit(repo, "main", files)
@@ -41,7 +41,7 @@ func TestAPinOfARollbackEndsWithThePullRequest(t *testing.T) {
 
 	t.Run("merged", func(t *testing.T) {
 		bubble(t, func(t *testing.T, p *platform) {
-			id, one, _ := setup(t, p)
+			id, one := setup(t, p)
 			api := merge(p, "api", 1, nil)
 			migrator := merge(p, "migrator", 2, map[string]string{"db/002.sql": "alter"})
 			// Until main has an image, the environment keeps what the rollback chose.
@@ -62,7 +62,7 @@ func TestAPinOfARollbackEndsWithThePullRequest(t *testing.T) {
 	})
 	t.Run("tag removed", func(t *testing.T) {
 		bubble(t, func(t *testing.T, p *platform) {
-			id, _, _ := setup(t, p)
+			id, _ := setup(t, p)
 			p.pr("api", 1, anna, "gift", "Gift wrap")
 			p.poll()
 			e := p.ready(id)
@@ -73,7 +73,7 @@ func TestAPinOfARollbackEndsWithThePullRequest(t *testing.T) {
 	})
 	t.Run("a pin somebody asked for stays", func(t *testing.T) {
 		bubble(t, func(t *testing.T, p *platform) {
-			id, one, _ := setup(t, p)
+			id, one := setup(t, p)
 			ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", core.UpdateRequest{Set: map[string]core.Override{"api": {Commit: one}}}))
 			p.ready(id)
 			p.Build("api", merge(p, "api", 1, nil))

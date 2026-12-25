@@ -2,7 +2,6 @@ package cli
 
 import (
 	"maps"
-	"path/filepath"
 	"slices"
 
 	"bento/internal/api/wire"
@@ -24,10 +23,7 @@ func (c *call) lint() error {
 	}
 	root := c.Dir
 	if len(args) == 1 {
-		root = args[0]
-		if !filepath.IsAbs(root) {
-			root = filepath.Join(c.Dir, root)
-		}
+		root = c.local(args[0])
 	}
 	name := core.RepoName(*repo)
 	if name == "" {
@@ -55,12 +51,8 @@ func (c *call) lint() error {
 			}
 		}
 		merged := map[string]core.Descriptor{}
-		for n, d := range cat.Components {
-			merged[n] = d
-		}
-		for n, d := range components {
-			merged[n] = d
-		}
+		maps.Copy(merged, cat.Components)
+		maps.Copy(merged, components)
 		for _, p := range catalog.Validate(merged, cat, *registry, *baseDomain) {
 			if _, mine := components[p.Component]; mine || p.Component == "" {
 				problems = append(problems, p)

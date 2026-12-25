@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strconv"
 	"time"
 
@@ -19,10 +18,6 @@ const (
 	// reconnect with the last ID and miss nothing.
 	streamAge = time.Hour
 )
-
-var commitRE = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
-
-func writeOK(w http.ResponseWriter, v any) { wire.WriteJSON(w, http.StatusOK, v) }
 
 func wire404(w http.ResponseWriter, r *http.Request) {
 	wire.WriteError(w, core.Errorf(core.ReasonNotFound, "the API has no %s %s", r.Method, r.URL.Path))
@@ -40,7 +35,7 @@ func (s *server) events(w http.ResponseWriter, r *http.Request, actor core.Ident
 	if id := r.Header.Get("Last-Event-ID"); id != "" { // newer than the address of a reconnecting EventSource
 		n, err := strconv.ParseInt(id, 10, 64)
 		if err != nil || n < 0 {
-			q.fail("Last-Event-ID", "a sequence number")
+			return invalid("the header Last-Event-ID must be a sequence number")
 		}
 		after, resume = n, true
 	}

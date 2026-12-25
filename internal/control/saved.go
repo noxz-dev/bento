@@ -38,7 +38,7 @@ func (s *Service) SaveData(ctx context.Context, actor core.Identity, env string,
 			return func(e *core.Environment) { e.Saving = id }, nil
 		},
 	}
-	release, err := hold(ctx, s.naming)
+	release, err := core.Hold(ctx, s.naming)
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
@@ -47,7 +47,7 @@ func (s *Service) SaveData(ctx context.Context, actor core.Identity, env string,
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
-	_, preview, err := s.change(ctx, e.ID, c)
+	preview, err := s.change(ctx, e.ID, c)
 	if err != nil || req.DryRun {
 		return preview, err
 	}
@@ -63,7 +63,7 @@ func (s *Service) SaveData(ctx context.Context, actor core.Identity, env string,
 		return core.ChangeResult{}, err
 	}
 	c.dryRun, c.noPlan = false, false
-	_, res, err := s.change(ctx, e.ID, c)
+	res, err := s.change(ctx, e.ID, c)
 	if err != nil {
 		// Also when the caller is gone, or a name would be left that nobody saves.
 		if undo := s.Store.DeleteSavedData(context.WithoutCancel(ctx), id); undo != nil {
@@ -133,7 +133,7 @@ func (s *Service) usersOfData(ctx context.Context) (map[core.EnvID]dataUse, erro
 	}
 	out := map[core.EnvID]dataUse{}
 	for _, e := range envs {
-		if !alive(e) {
+		if !e.Alive() {
 			continue
 		}
 		if e.Saving != "" {
@@ -207,7 +207,7 @@ func (s *Service) DeleteSavedData(ctx context.Context, actor core.Identity, name
 	if err := s.changing(actor, false); err != nil {
 		return err
 	}
-	release, err := hold(ctx, s.naming)
+	release, err := core.Hold(ctx, s.naming)
 	if err != nil {
 		return err
 	}
@@ -309,7 +309,7 @@ func (s *Service) ResetData(ctx context.Context, actor core.Identity, env string
 		return core.ChangeResult{}, invalid("choose either saved data or an empty start")
 	}
 	if req.Data != "" && !req.DryRun {
-		release, err := hold(ctx, s.naming) // so that the data is not deleted meanwhile
+		release, err := core.Hold(ctx, s.naming) // so that the data is not deleted meanwhile
 		if err != nil {
 			return core.ChangeResult{}, err
 		}

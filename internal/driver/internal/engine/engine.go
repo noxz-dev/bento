@@ -3,16 +3,13 @@
 package engine
 
 import (
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
 	"net"
 	"net/url"
-	"slices"
 	"strconv"
-	"syscall"
 
 	"bento/internal/core"
 )
@@ -113,68 +110,30 @@ func (s Server) pick(plain, secure string) string {
 	return plain
 }
 
-// MainPort is the first declared port, or the engine's usual one.
-func (s Server) MainPort() int {
-	if len(s.Dep.Ports) > 0 {
-		return s.Dep.Ports[0]
-	}
-	switch s.Dep.Engine {
-	case core.EnginePostgres:
-		return 5432
-	case core.EngineMongoDB:
-		return 27017
-	case core.EngineClickHouse:
-		web, _ := s.ClickHousePorts()
-		return web
-	default:
-		if s.Target.TLS {
-			return 5671
-		}
-		return 5672
-	}
-}
+// MainPort is the first declared port.
+func (s Server) MainPort() int { return s.Dep.Ports[0] }
 
 // ClickHousePorts tells the HTTP and the native port apart. The usual numbers
 // decide, in any order; unusual ones are read as HTTP first, native second.
 func (s Server) ClickHousePorts() (web, native int) {
-	usualWeb, usualNative := []int{8123, 8443}, []int{9000, 9440}
 	var rest []int
 	for _, p := range s.Dep.Ports {
 		switch {
-		case web == 0 && slices.Contains(usualWeb, p):
+		case web == 0 && (p == 8123 || p == 8443):
 			web = p
-		case native == 0 && slices.Contains(usualNative, p):
+		case native == 0 && (p == 9000 || p == 9440):
 			native = p
 		default:
 			rest = append(rest, p)
 		}
 	}
-	take := func(usual []int) int {
-		if len(rest) > 0 {
-			p := rest[0]
-			rest = rest[1:]
-			return p
-		}
-		if s.Target.TLS {
-			return usual[1]
-		}
-		return usual[0]
-	}
 	if web == 0 {
-		web = take(usualWeb)
+		web, rest = rest[0], rest[1:]
 	}
 	if native == 0 {
-		native = take(usualNative)
+		native = rest[0]
 	}
 	return web, native
-}
-
-// Dial connects to an address from Target.Addr, without TLS.
-func (s Server) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
-	if s.Target.Dial == nil {
-		return (&net.Dialer{}).DialContext(ctx, network, addr)
-	}
-	return s.Target.Dial(ctx, network, addr)
 }
 
 // TLS returns nil for a plain server. addr gives the name the certificate must contain.
@@ -184,7 +143,7 @@ func (s Server) TLS(addr string) (*tls.Config, error) {
 	}
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, core.Wrap(core.ReasonCatalogInvalid, err, "%s: bad server address %q", s.Dep.Name, addr)
+		return nil, s.BadAddress(addr, err)
 	}
 	cfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 	if len(s.Target.CA) > 0 {
@@ -194,6 +153,10 @@ func (s Server) TLS(addr string) (*tls.Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+func (s Server) BadAddress(addr string, err error) error {
+	return core.Wrap(core.ReasonCatalogInvalid, err, "%s: bad server address %q", s.Dep.Name, addr)
 }
 
 // Down reports that the server cannot be reached or refuses the admin login.
@@ -219,13 +182,9 @@ func (s Server) Fail(err error, doing string) error {
 }
 
 func lostConnection(err error) bool {
+	// Timeouts, resets and closed connections are all a net.Error.
 	if _, ok := errors.AsType[net.Error](err); ok {
 		return true
 	}
-	for _, e := range []error{io.EOF, io.ErrUnexpectedEOF, io.ErrClosedPipe, net.ErrClosed, syscall.ECONNRESET, syscall.EPIPE, context.DeadlineExceeded} {
-		if errors.Is(err, e) {
-			return true
-		}
-	}
-	return false
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe)
 }

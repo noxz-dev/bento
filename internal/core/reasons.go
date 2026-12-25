@@ -125,7 +125,7 @@ type Error struct {
 	Reason    Reason `json:"reason"`
 	Message   string `json:"message"`
 	Component string `json:"component,omitempty"`
-	// Missing lists migrations for the two schema reasons.
+	// Missing lists what the reason speaks of: migrations, or secrets without a value.
 	Missing []string `json:"missing,omitempty"`
 	// Output is what a program printed, without secrets. A branch controls it,
 	// so it is shown as program output and never as words of Bento.

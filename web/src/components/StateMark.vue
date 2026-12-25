@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-/** Each state has its own shape, so it reads without colour. The label is always beside it. A past state is a record, so it never turns. */
+/** Each kind of state has its own shape, so it reads without colour. The label is always beside it. A past state is a record, so it never turns. */
 const props = defineProps<{ state: string; label?: string; past?: boolean }>()
 
 const looks: Record<string, [shape: string, tone: string]> = {

@@ -7,10 +7,7 @@ import (
 )
 
 func (c *call) dataList() error {
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -45,11 +42,7 @@ func (c *call) dataList() error {
 
 func (c *call) dataSave() error {
 	f := c.changeFlags()
-	args, err := c.parse(2, 2)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(2, 2)
 	if err != nil {
 		return err
 	}
@@ -76,11 +69,7 @@ func (c *call) dataSave() error {
 
 func (c *call) dataRemove() error {
 	c.confirmFlag()
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}

@@ -168,6 +168,9 @@ func actorName(n int) string {
 // environment.
 const ownServer = "own-server"
 
+// maxHosts is how many hosts a run gets. AddHost does nothing beyond it.
+const maxHosts = 4
+
 var (
 	envNames = []string{"alpha", "beta", "gamma", "delta", "omega"}
 	branches = []string{"feature/login", "bugfix/login", "feature/search", "feature/pay", "fix/a-very-long-branch-name-that-has-to-be-cut"}
@@ -329,7 +332,7 @@ func Generate(seed uint64) []Step {
 			st.Who, st.N, st.Alt, st.Name, st.Flag = 0, 0, 0, host, r.IntN(2) == 0
 		case AddHost:
 			st.Who, st.Alt, st.Name, st.N = 0, 0, "", 2+r.IntN(2)
-			hosts = min(hosts+1, 4)
+			hosts = min(hosts+1, maxHosts)
 		case Crash:
 			st.Who, st.Alt, st.Name, st.N, st.D = 0, 0, "", 1+r.IntN(40), between(r, 5*time.Second, 2*time.Minute)
 		case Restart:

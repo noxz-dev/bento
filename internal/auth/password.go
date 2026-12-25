@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -89,16 +88,6 @@ func checkPassword(hash, password string) bool {
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
-// slot waits for a turn to compute a hash.
-func (p *passwords) slot(ctx context.Context) (func(), error) {
-	select {
-	case p.hashing <- struct{}{}:
-		return func() { <-p.hashing }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
 // try counts an attempt. One address gets few for one person; all addresses
 // together get more, so that a stranger cannot easily lock a person out.
 func (p *passwords) try(person, address string) bool {
@@ -136,17 +125,9 @@ func (p *passwords) begin(w http.ResponseWriter, r *http.Request, returnTo strin
 }
 
 func (p *passwords) signInPage(w http.ResponseWriter, r *http.Request, status int, email, returnTo, problem string) {
-	// The answer to the form may lead on to the environment the person came from.
-	var targets []string
-	if next, err := url.Parse(returnTo); err == nil && next.Path == "/auth/env" {
-		if env, ok := p.ReturnTo(r, next.Query().Get("return_to")); ok {
-			targets = []string{p.URL(r, env.Hostname(), "")}
-		}
-	}
 	WritePage(w, status, Page{
-		formTargets: targets,
-		Title:       "Sign in to Bento",
-		Lead:        "With your e-mail address and the password that you chose.",
+		Title: "Sign in to Bento",
+		Lead:  "With your e-mail address and the password that you chose.",
 		Form: &Form{Action: "/auth/login", Button: "Sign in", Error: problem, Fields: map[string]string{"next": returnTo}, Inputs: []Input{
 			{Name: "email", Label: "E-mail", Type: "text", Value: email, Autocomplete: "username"},
 			{Name: "password", Label: "Password", Type: "password", Autocomplete: "current-password"},
@@ -191,7 +172,7 @@ func (p *passwords) verify(ctx context.Context, id, password string) (core.User,
 	if hash == "" {
 		hash = p.nobody
 	}
-	done, err := p.slot(ctx)
+	done, err := core.Hold(ctx, p.hashing)
 	if err != nil {
 		return u, false, err
 	}
@@ -199,8 +180,6 @@ func (p *passwords) verify(ctx context.Context, id, password string) (core.User,
 	ok := len(password) <= maxPassword*4 && checkPassword(hash, password)
 	return u, ok && u.Password != "", nil
 }
-
-// ---- choosing a password --------------------------------------------------------
 
 func choose(action, button, problem string, person string, fields map[string]string, first ...Input) *Form {
 	return &Form{Action: action, Button: button, Error: problem, Fields: fields, Inputs: append(append([]Input{
@@ -265,7 +244,7 @@ func (p *passwords) acceptInvite(w http.ResponseWriter, r *http.Request) {
 		WritePage(w, http.StatusUnauthorized, usedInvite)
 		return
 	}
-	p.save(w, r, tok.Identity, "/")
+	p.save(w, r, tok.Identity)
 }
 
 func (p *passwords) showChange(w http.ResponseWriter, r *http.Request) {
@@ -329,12 +308,12 @@ func (p *passwords) change(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	p.save(w, r, core.Identity{Kind: core.IdentityUser, ID: u.ID, Name: u.Name}, "/")
+	p.save(w, r, core.Identity{Kind: core.IdentityUser, ID: u.ID, Name: u.Name})
 }
 
 // save stores the password, ends every session that began before, and opens one.
-func (p *passwords) save(w http.ResponseWriter, r *http.Request, id core.Identity, next string) {
-	done, err := p.slot(r.Context())
+func (p *passwords) save(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	done, err := core.Hold(r.Context(), p.hashing)
 	if err != nil {
 		p.fail(w, r, err)
 		return
@@ -351,13 +330,13 @@ func (p *passwords) save(w http.ResponseWriter, r *http.Request, id core.Identit
 		})
 	}
 	if err == nil {
-		err = p.Tokens.deleteWhere(r.Context(), func(t core.Token) bool { return SignsIn(t, id) })
+		err = core.DeleteTokens(r.Context(), p.Tokens.store, func(t core.Token) bool { return SignsIn(t, id) })
 	}
 	if err != nil {
 		p.fail(w, r, err)
 		return
 	}
-	p.openSession(w, r, id, passwordSessionTTL, next)
+	p.openSession(w, r, id, passwordSessionTTL, "/")
 }
 
 // SignsIn: the token lets this person in by itself, or leads to one that does.

@@ -41,12 +41,8 @@ const (
 	defaultStartTime = time.Minute
 	gateDialTimeout  = 10 * time.Second
 	publishedWait    = 300 * time.Millisecond
-)
-
-const (
-	starting  = "starting"
-	healthy   = "healthy"
-	unhealthy = "unhealthy"
+	logKeep          = 7 * 24 * time.Hour
+	logCap           = 4 << 30 // bytes on disk
 )
 
 // observer holds what is known about the containers on this host.
@@ -99,26 +95,21 @@ func (r *runner) watchEvents(ctx context.Context) {
 		err := r.docker.Run(ctx, Command{Args: []string{
 			"events", "--filter", "type=container", "--filter", "label=" + labelPrefix + "=" + r.opts.Prefix,
 			"--filter", "label=" + labelHost + "=" + string(r.opts.HostID), "--format", "{{.Action}}",
-		}, Stdout: lineFunc(func(action string) {
+		}, Stdout: &lineWriter{f: func(action string) {
 			if !strings.HasPrefix(action, "exec_") {
 				signal(r.observer.poke)
 			}
-		})})
+		}}})
 		if ctx.Err() != nil {
 			return
 		}
 		slog.Warn("docker events ended", "error", err)
 		signal(r.observer.poke)
-		select {
-		case <-time.After(5 * time.Second):
-		case <-ctx.Done():
-		}
+		pause(ctx, 5*time.Second)
 	}
 }
 
-// lineFunc calls itself for each complete line written to it.
-func lineFunc(f func(line string)) io.Writer { return &lineWriter{f: f} }
-
+// lineWriter calls f for each complete line written to it.
 type lineWriter struct {
 	f   func(string)
 	buf []byte
@@ -143,10 +134,8 @@ func (r *runner) observe(ctx context.Context) {
 			slog.Warn("containers could not be listed", "error", err)
 		}
 		r.opts.Alive() // also after an error: a restart does not help when Docker is down
-		select {
-		case <-ctx.Done():
+		if !pause(ctx, refreshAtMost) {
 			return
-		case <-time.After(refreshAtMost):
 		}
 		select {
 		case <-ctx.Done():
@@ -274,14 +263,14 @@ func (r *runner) states() []core.ProjectState {
 func (o *observer) healthOf(c container) string {
 	switch {
 	case c.State.Status == "created":
-		return starting
+		return core.HealthStarting
 	case !c.State.Running || c.State.Restarting:
-		return unhealthy
+		return core.Unhealthy
 	}
 	if p := o.health[c.ID]; p != nil && p.started.Equal(c.State.StartedAt) {
 		return p.status
 	}
-	return starting
+	return core.HealthStarting
 }
 
 // probe checks each running container's health through its gate.
@@ -317,7 +306,7 @@ func (r *runner) probeDue(ctx context.Context, now time.Time) {
 		}
 		p := o.health[c.ID]
 		if p == nil || !p.started.Equal(c.State.StartedAt) {
-			p = &probed{started: c.State.StartedAt, status: starting}
+			p = &probed{started: c.State.StartedAt, status: core.HealthStarting}
 			o.health[c.ID] = p
 		}
 		if now.Before(p.next) {
@@ -359,14 +348,14 @@ func (p *probed) update(ok bool, now time.Time, start time.Duration) {
 	p.next = now.Add(probeStarting)
 	switch {
 	case ok:
-		p.status, p.fails = healthy, 0
+		p.status, p.fails = core.Healthy, 0
 		p.next = now.Add(probeHealthy)
-	case p.status == healthy:
+	case p.status == core.Healthy:
 		if p.fails++; p.fails >= unhealthyAfter {
-			p.status = unhealthy
+			p.status = core.Unhealthy
 		}
-	case p.status == starting && now.Sub(p.started) > start:
-		p.status = unhealthy
+	case p.status == core.HealthStarting && now.Sub(p.started) > start:
+		p.status = core.Unhealthy
 	}
 }
 
@@ -375,7 +364,7 @@ func (p *probed) update(ok bool, now time.Time, start time.Duration) {
 // project without a gate, such as the platform's, is probed on its published
 // ports.
 func (r *runner) probeOne(ctx context.Context, c container, h *core.Health) bool {
-	image := c.State.Health == nil || c.State.Health.Status == healthy || c.State.Health.Status == "none"
+	image := c.State.Health == nil || c.State.Health.Status == "healthy" || c.State.Health.Status == "none"
 	if h == nil {
 		return image
 	}
@@ -471,8 +460,8 @@ func (r *runner) connect(ctx context.Context, env core.EnvID, service string, po
 		return conn, false, nil
 	}
 	conn.Close()
-	if refusal, ok := asRefusal(err); ok {
-		return nil, true, unhealthy("%s", refusal)
+	if refusal, ok := errors.AsType[*gate.ConnectError](err); ok {
+		return nil, true, unhealthy("%s", refusal.Message)
 	}
 	return nil, false, core.Wrap(core.ReasonGateDown, err, "the gate does not answer")
 }
@@ -525,30 +514,33 @@ func (r *runner) usage(ctx context.Context) {
 			}
 		}
 		o.mu.Unlock()
+		var out string
+		var err error
 		if len(args) > 4 {
-			out, err := output(ctx, r.docker, args...)
-			if err == nil {
-				memory, cpu := map[string]int64{}, map[string]float64{}
-				for line := range strings.Lines(out) {
-					id, use, _ := strings.Cut(strings.TrimSpace(line), "\t")
-					use, percent, _ := strings.Cut(use, "\t")
-					if n, err := strconv.ParseFloat(strings.TrimSuffix(percent, "%"), 64); err == nil {
-						cpu[shortID(id)] = n / 100
-					}
-					used, _, _ := strings.Cut(use, "/")
-					if n, err := config.ParseBytes(used); err == nil {
-						memory[shortID(id)] = int64(n)
-					}
-				}
-				o.mu.Lock()
-				o.memory, o.cpu = memory, cpu
-				o.mu.Unlock()
+			out, err = output(ctx, r.docker, args...)
+			if err != nil && !missing(err) && ctx.Err() == nil {
+				slog.Warn("memory use not read", "error", err)
 			}
 		}
-		select {
-		case <-ctx.Done():
+		if err == nil {
+			memory, cpu := map[string]int64{}, map[string]float64{}
+			for line := range strings.Lines(out) {
+				id, use, _ := strings.Cut(strings.TrimSpace(line), "\t")
+				use, percent, _ := strings.Cut(use, "\t")
+				if n, err := strconv.ParseFloat(strings.TrimSuffix(percent, "%"), 64); err == nil {
+					cpu[shortID(id)] = n / 100
+				}
+				used, _, _ := strings.Cut(use, "/")
+				if n, err := config.ParseBytes(used); err == nil {
+					memory[shortID(id)] = int64(n)
+				}
+			}
+			o.mu.Lock()
+			o.memory, o.cpu = memory, cpu
+			o.mu.Unlock()
+		}
+		if !pause(ctx, refreshEvery) {
 			return
-		case <-time.After(refreshEvery):
 		}
 	}
 }
@@ -674,16 +666,14 @@ func parseTicks(stat string) (t cpuTicks, ok bool) {
 // housekeeping deletes old results, logs and images.
 func (r *runner) housekeeping(ctx context.Context) {
 	for {
-		select {
-		case <-ctx.Done():
+		if !pause(ctx, 10*time.Minute) {
 			return
-		case <-time.After(10 * time.Minute):
 		}
 		r.jobs.prune(time.Now())
 		if list, err := r.ownContainers(ctx, labelRun); err == nil {
 			r.resumeJobs(list)
 		}
-		r.capture.prune(r.opts.LogKeep, r.opts.LogCap)
+		r.capture.prune(logKeep, logCap)
 		if err := r.images.prune(ctx, r.projects.images()); err != nil && ctx.Err() == nil {
 			slog.Warn("images not pruned", "error", err)
 		}

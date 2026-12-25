@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"net/url"
 	"regexp"
 	"slices"
@@ -12,6 +11,8 @@ import (
 	"unicode"
 
 	"bento/internal/core"
+	"bento/internal/resolver"
+	"bento/internal/urls"
 )
 
 // Every comment of bento ends with a signature line. The report has its own,
@@ -140,18 +141,12 @@ func (p *pass) describe(st *core.Status) string {
 			fmt.Fprintf(&b, "\n\nMigrations: %s.", strings.Join(codes(st.Problem.Missing), ", "))
 		}
 		b.WriteString(printed(st.Output))
-		hint := st.Hint
-		if hint == "" {
-			hint = st.Reason.Info().Hint
-		}
-		fmt.Fprintf(&b, "\n\nNext step: %s", hint)
+		fmt.Fprintf(&b, "\n\nNext step: %s", st.Hint)
 	}
-	members := slices.Clone(st.Members)
-	slices.SortFunc(members, func(a, b core.Member) int { return strings.Compare(a.PRKey.String(), b.PRKey.String()) })
-	if len(members) > 0 {
+	if len(st.Members) > 0 {
 		b.WriteString("\n\n| Pull request | Branch | Commit | Joined by |\n| --- | --- | --- | --- |")
 	}
-	for _, m := range members {
+	for _, m := range st.Members {
 		pr := m.PRKey.String()
 		if m.URL != "" {
 			pr = "[" + pr + "](" + m.URL + ")"
@@ -161,7 +156,7 @@ func (p *pass) describe(st *core.Status) string {
 		}
 		behind := 0
 		for _, c := range st.Components {
-			if c.Source == "pr:"+m.PRKey.String() {
+			if c.Source == resolver.MemberSource(m.PRKey) {
 				behind = max(behind, c.Behind)
 			}
 		}
@@ -183,7 +178,7 @@ func (p *pass) suggestion(key core.PRKey, names []string) string {
 	b.WriteString("You already have an environment. Add this pull request to it?\n")
 	for _, n := range names {
 		q := url.Values{"env": {n}, "repo": {string(key.Repo)}, "number": {fmt.Sprint(key.Number)}}
-		fmt.Fprintf(&b, "\n- %s: [open the dashboard](%s/join?%s) to confirm, or comment `/bento join %s`", code(n), p.controlURL(), q.Encode(), n)
+		fmt.Fprintf(&b, "\n- %s: [open the dashboard](%s/join?%s) to confirm, or comment `/bento join %s`", code(n), urls.Control(p.Config), q.Encode(), n)
 	}
 	if len(names) == 1 {
 		b.WriteString("\n\nIn a reply to this comment, `/bento join` is enough.")
@@ -207,18 +202,6 @@ func offers(comments []core.PRComment, thread string) []string {
 	return out
 }
 
-func (in *Intake) controlURL() string {
-	scheme, std := "https", "443"
-	if in.Config.InsecureTLS {
-		scheme, std = "http", "80"
-	}
-	host := in.Config.ControlHost
-	if _, port, err := net.SplitHostPort(in.Config.Listen); err == nil && port != std && !strings.Contains(host, ":") {
-		host = net.JoinHostPort(host, port)
-	}
-	return scheme + "://" + host
-}
-
 func (in *Intake) envURL(name string) string {
-	return in.controlURL() + "/environments/" + url.PathEscape(name)
+	return urls.Control(in.Config) + "/environments/" + url.PathEscape(name)
 }

@@ -165,3 +165,25 @@ func TestCredentialsOfEnvironmentsStayThere(t *testing.T) {
 		t.Errorf("/check accepts a ticket for Bento: %d", res.StatusCode)
 	}
 }
+
+// The address after a sign-in comes from a link, so anybody can choose it.
+func TestCallbackStaysOnItsHost(t *testing.T) {
+	h := newServer(t)
+	for to, want := range map[string]string{
+		"/orders?page=2":        "/orders?page=2",
+		"https://evil.example/": "/",
+		"//evil.example":        "/",
+		`/\evil.example`:        "/",
+		`/./\evil.example`:      "/",
+		`/a/../\evil.example/x`: "/",
+	} {
+		callback := "https://app-x.shop.example/auth/callback?" + url.Values{"to": {to}}.Encode()
+		ticket, _ := signIn(t, h, callback)
+		r := httptest.NewRequest("GET", callback+"&ticket="+ticket, nil)
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("X-Forwarded-Host", "app-x.shop.example")
+		if got := do(h, r).Header.Get("Location"); got != want {
+			t.Errorf("%s leads to %q, want %q", to, got, want)
+		}
+	}
+}

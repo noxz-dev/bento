@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
@@ -80,6 +81,10 @@ func (q *queue) consumeDone(ctx context.Context, done func(context.Context, stri
 	for m := range msgs {
 		if err := done(ctx, string(m.Body)); err != nil {
 			slog.Error("order not marked as processed", "order", string(m.Body), "error", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
 			_ = m.Nack(false, true)
 			continue
 		}

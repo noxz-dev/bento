@@ -4,7 +4,7 @@ import type { ComponentStatus, Member } from '../api.ts'
 import { act, takeOut } from '../actions.ts'
 import { blocked, httpUrl } from '../access.ts'
 import { useEnv } from '../env.ts'
-import { actor, ago, bytes, duration, exact, goDuration, person, short, until } from '../format.ts'
+import { actor, ago, bytes, closeToLimit, duration, exact, goDuration, person, short, until } from '../format.ts'
 import { now, openDialog } from '../ui.ts'
 import AppIcon from '../components/AppIcon.vue'
 import AppPanel from '../components/AppPanel.vue'
@@ -24,18 +24,18 @@ const components = computed(() => Object.entries(env.value.components)
 function source(c: ComponentStatus): string {
   if (!c.override) return 'Baseline'
   const { kind, id } = actor(c.source)
-  return kind === 'pr' ? `Pull request ${id.replace('#', ' #')}` : id || c.source
+  return kind === 'pr' ? `Pull request ${id.replace('#', ' #')}` : id
 }
 const joined: Record<Member['joined_by'], string> = {
   tag: 'by its title tag', comment: 'by a comment', suggestion: 'from the dashboard', cli: 'from the command line',
 }
 const prState: Record<Member['state'], string> = { open: 'Open', completed: 'Merged', abandoned: 'Abandoned' }
-const why = (a: 'refresh' | 'redeploy' | 'extend') => blocked(a, env.value)
+const why = (a: 'change' | 'refresh' | 'redeploy' | 'extend') => blocked(a, env.value)
 const updating = computed(() => env.value.applied_revision > 0 && env.value.applied_revision !== env.value.revision)
-/** The answer names what is not shared; the sizes name every database. */
+/** The sizes can name a database that nothing uses any more. */
 const dependencies = computed(() => [...new Set([...Object.keys(env.value.dependencies), ...Object.keys(env.value.data_bytes)])].sort()
   .map((d) => [d, env.value.dependencies[d] ?? 'shared'] as const))
-const idle = computed(() => goDuration(env.value.policy?.idle_stop_after))
+const idle = computed(() => goDuration(env.value.policy.idle_stop_after))
 </script>
 
 <template>
@@ -67,7 +67,7 @@ const idle = computed(() => goDuration(env.value.policy?.idle_stop_after))
               <td class="whole"><span class="flex items-center gap-2"><i class="size-2.5 shrink-0 rounded-[3px]" :class="c.override ? 'bg-accent-500 dark:bg-accent-400' : 'bg-zinc-200 dark:bg-zinc-700'" aria-hidden="true" /><span class="font-medium wrap-anywhere">{{ name }}</span><span v-if="c.kind === 'job'" class="tag">Job</span></span></td>
               <td data-label="State">
                 <StateMark :state="c.state" />
-                <p v-if="c.exit_code && c.state !== 'healthy'" class="hint">Exit code {{ c.exit_code }}</p>
+                <p v-if="c.exit_code" class="hint">Exit code {{ c.exit_code }}</p>
                 <p v-if="c.restarts" class="hint">{{ c.restarts === 1 ? '1 restart' : `${c.restarts} restarts` }}</p>
               </td>
               <td data-label="Commit"><code class="code" :title="c.commit">{{ short(c.commit) }}</code><p v-if="c.override && c.ref" class="hint wrap-anywhere">{{ c.ref }}</p></td>
@@ -80,11 +80,11 @@ const idle = computed(() => goDuration(env.value.policy?.idle_stop_after))
               <td data-label="Memory" class="end whitespace-nowrap tabular-nums" :class="{ none: !c.memory_bytes }">
                 <template v-if="c.memory_bytes">
                   {{ bytes(c.memory_bytes) }} <span class="quiet">of {{ bytes(c.limit_bytes) }}</span>
-                  <span class="mt-1 block h-1 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700" aria-hidden="true"><i class="block h-full rounded-full" :class="c.memory_bytes > (c.limit_bytes ?? 0) * 0.9 ? 'bg-warn' : 'bg-zinc-400 dark:bg-zinc-500'" :style="{ width: `${Math.min(100, (100 * c.memory_bytes) / (c.limit_bytes || c.memory_bytes))}%` }" /></span>
+                  <span class="mt-1 block h-1 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700" aria-hidden="true"><i class="block h-full rounded-full" :class="closeToLimit(c.memory_bytes, c.limit_bytes ?? 0) ? 'bg-warn' : 'bg-zinc-400 dark:bg-zinc-500'" :style="{ width: `${Math.min(100, (100 * c.memory_bytes) / (c.limit_bytes || c.memory_bytes))}%` }" /></span>
                 </template>
               </td>
               <td class="buttons"><span class="inline-flex">
-                <button v-if="c.kind === 'service' && env.role !== 'reader' && !why('redeploy')" type="button" class="icon-button size-7" :aria-label="`Redeploy ${name}`" title="Redeploy" @click="act('redeploy', env, { component: name, after: refresh })"><AppIcon name="refresh" small /></button>
+                <button v-if="c.kind === 'service' && !why('redeploy')" type="button" class="icon-button size-7" :aria-label="`Redeploy ${name}`" title="Redeploy" @click="act('redeploy', env, { component: name, after: refresh })"><AppIcon name="refresh" small /></button>
                 <RouterLink class="quiet-button" :to="{ name: 'logs', params: { env: env.name }, query: { component: name } }">Logs<span class="sr-only"> of {{ name }}</span></RouterLink>
               </span></td>
             </tr>
@@ -93,10 +93,10 @@ const idle = computed(() => goDuration(env.value.policy?.idle_stop_after))
       </AppPanel>
 
       <AppPanel title="Pull requests">
-        <template v-if="env.role === 'editor' && env.state !== 'destroying'" #actions><button type="button" class="outline-button" @click="openDialog(JoinDialog, { env })">Add pull requests</button></template>
-        <p v-if="!env.members.length" class="hint px-3.5 py-3">None. Add open ones here, or put <code class="code">[env:{{ env.name }}]</code> in the title of a pull request.</p>
+        <template v-if="!why('change')" #actions><button type="button" class="outline-button" @click="openDialog(JoinDialog, { env })">Add pull requests</button></template>
+        <p v-if="!env.members.length" class="hint px-3.5 py-3">None. <template v-if="env.name === 'main'">This environment runs main only.</template><template v-else>Add open ones here, or put <code class="code">[env:{{ env.name }}]</code> in the title of a pull request.</template></p>
         <ul class="divided text-ui">
-          <li v-for="m in env.members" :key="m.repo + m.number" class="flex items-start gap-2 px-3.5 py-2">
+          <li v-for="m in env.members" :key="`${m.repo}#${m.number}`" class="flex items-start gap-2 px-3.5 py-2">
             <div class="min-w-0 flex-1">
               <p>
                 <a v-if="httpUrl(m.url)" :href="m.url" target="_blank" rel="noopener" class="link">{{ m.repo }} #{{ m.number }}</a><span v-else class="font-medium">{{ m.repo }} #{{ m.number }}</span>
@@ -142,10 +142,10 @@ const idle = computed(() => goDuration(env.value.policy?.idle_stop_after))
           <dt>Reserved</dt><dd>{{ env.reserved_bytes ? bytes(env.reserved_bytes) : 'Nothing' }}</dd>
           <template v-for="[d, mode] in dependencies" :key="d"><dt>{{ d }}</dt><dd>{{ mode === 'dedicated' ? 'Dedicated' : 'Shared' }}<span v-if="env.data_bytes[d]" class="quiet">, {{ bytes(env.data_bytes[d]) }}</span></dd></template>
           <template v-if="env.data"><dt>Started with</dt><dd class="wrap-anywhere"><RouterLink to="/saved-data" class="link">{{ env.data }}</RouterLink></dd></template>
-          <dt>Baseline</dt><dd>{{ env.baseline?.ref }}, <span :title="exact(env.baseline?.pinned_at)">{{ ago(env.baseline?.pinned_at, now) }}</span></dd>
-          <dt>New commits</dt><dd>{{ env.policy?.auto_update ? 'Deployed by themselves' : 'Not followed' }}</dd>
-          <dt>Migrations differ</dt><dd>{{ env.policy?.on_schema_conflict === 'reset' ? 'Resets the data' : 'Asks first' }}</dd>
-          <dt>Seed set</dt><dd>{{ env.policy?.seed || 'none' }}</dd>
+          <dt>Baseline</dt><dd>{{ env.baseline.ref }}, <span :title="exact(env.baseline.pinned_at)">{{ ago(env.baseline.pinned_at, now) }}</span></dd>
+          <dt>New commits</dt><dd>{{ env.policy.auto_update ? 'Deployed by themselves' : 'Not followed' }}</dd>
+          <dt>Migrations differ</dt><dd>{{ env.policy.on_schema_conflict === 'reset' ? 'Resets the data' : 'Asks first' }}</dd>
+          <dt>Seed set</dt><dd>{{ env.policy.seed || 'none' }}</dd>
         </dl>
       </AppPanel>
     </div>

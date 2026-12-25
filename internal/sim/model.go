@@ -65,12 +65,6 @@ type model struct {
 	db    map[core.Commit]map[string]string
 	// built lists the images in the registry.
 	built map[string]bool // "component commit"
-	// broken commits never work.
-	broken map[core.Commit]bool
-
-	// byAPI holds when an environment was last asked for through the API,
-	// destroyed when one was last destroyed through it, both by name.
-	byAPI, destroyed map[string]time.Time
 	// living are the environments the model saw alive, as it saw them last.
 	// One that is destroyed without a step of the scenario has expired.
 	living map[core.EnvID]core.Environment
@@ -87,8 +81,7 @@ type model struct {
 func newModel() *model {
 	return &model{
 		line: map[core.RepoName][]core.Commit{}, files: map[string]map[string]string{}, db: map[core.Commit]map[string]string{},
-		built: map[string]bool{}, broken: map[core.Commit]bool{}, byAPI: map[string]time.Time{}, destroyed: map[string]time.Time{},
-		living: map[core.EnvID]core.Environment{}, merged: map[core.EnvID][]*held{}, pinned: map[core.EnvID]map[string]bool{}, revisions: map[core.EnvID]map[int]string{},
+		built: map[string]bool{}, living: map[core.EnvID]core.Environment{}, merged: map[core.EnvID][]*held{}, pinned: map[core.EnvID]map[string]bool{}, revisions: map[core.EnvID]map[int]string{},
 	}
 }
 
@@ -131,8 +124,6 @@ func (m *model) imageSince(cat core.Catalog, repo core.RepoName, c core.Commit) 
 	}
 	return false
 }
-
-// ---- what a pull request asks for ------------------------------------------------
 
 type wish int
 
@@ -236,8 +227,6 @@ func (m *model) forget(all bool, now time.Time) {
 		}
 	}
 	if all {
-		clear(m.byAPI)
-		clear(m.destroyed)
 		clear(m.merged)
 		clear(m.pinned)
 		for _, p := range m.pulls {
@@ -245,8 +234,6 @@ func (m *model) forget(all bool, now time.Time) {
 		}
 	}
 }
-
-// ---- the Git host ---------------------------------------------------------------
 
 func branchKey(repo core.RepoName, branch string) string { return string(repo) + " " + branch }
 

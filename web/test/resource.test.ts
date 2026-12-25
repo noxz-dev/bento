@@ -4,12 +4,12 @@ import { useResource } from '../src/ui.ts'
 
 vi.stubGlobal('document', { hidden: false, addEventListener() {}, removeEventListener() {} })
 
-function setup(key = ref('a')) {
+function setup() {
+  const key = ref('a')
   const answers: ((v: string) => void)[] = []
-  const scope = effectScope()
-  const res = scope.run(() => useResource(() => new Promise<string>((ok) => answers.push(ok)), { key: () => key.value }))!
+  const res = effectScope().run(() => useResource(() => new Promise<string>((ok) => answers.push(ok)), { key: () => key.value }))!
   const answer = async (i: number, v: string) => { answers[i]!(v); await nextTick(); await nextTick() }
-  return { res, key, scope, answer }
+  return { res, key, answer }
 }
 
 test('an answer is shown although a newer request is already running', async () => {

@@ -1,11 +1,14 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -114,6 +117,49 @@ func TestLogFileSurvivesACrash(t *testing.T) {
 	}
 }
 
+// The part of a line that still fitted on a full disk must not spoil the next line.
+func TestLogFileOnAFullDisk(t *testing.T) {
+	f, err := createLog(filepath.Join(t.TempDir(), "c1"), logMeta{LogInstance: core.LogInstance{ID: "c1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(100, 0).UTC()
+	put := func(texts ...string) error {
+		var lines []core.LogLine
+		for _, text := range texts {
+			lines = append(lines, line(at, "stdout", text))
+		}
+		return f.append(lines)
+	}
+	if err := put("before"); err != nil {
+		t.Fatal(err)
+	}
+
+	var free syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &free); err != nil {
+		t.Fatal(err)
+	}
+	full := syscall.Rlimit{Cur: 1000, Max: free.Max}
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &full); err != nil {
+		t.Fatal(err)
+	}
+	err = put("complete", strings.Repeat("x", 2000))
+	if serr := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &free); serr != nil {
+		t.Fatal(serr)
+	}
+	if err == nil {
+		t.Fatal("the disk was not full")
+	}
+
+	if err := put("after"); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := f.tail(core.LogQuery{})
+	if want := []string{"before", "complete", "after"}; err != nil || !slices.EqualFunc(got, want, func(l core.LogLine, text string) bool { return l.Text == text }) {
+		t.Errorf("stored: %v, %v", got, err)
+	}
+}
+
 func TestLogSegments(t *testing.T) {
 	root := t.TempDir()
 	start := time.Now().Add(-time.Hour)
@@ -178,7 +224,7 @@ func TestLogSegments(t *testing.T) {
 	if len(removed) != 1 || removed[0] != old {
 		t.Errorf("removed %d logs", len(removed))
 	}
-	if _, err := os.Stat(old.dir); !os.IsNotExist(err) {
+	if _, err := os.Stat(old.dir); !errors.Is(err, fs.ErrNotExist) {
 		t.Error("an old log is still on disk")
 	}
 	if got, _, _ = f.tail(core.LogQuery{Tail: 1}); len(got) != 1 || number(got[0]) != 29 {

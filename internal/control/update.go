@@ -1,7 +1,6 @@
 package control
 
 import (
-	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -39,13 +38,12 @@ func (s *Service) Update(ctx context.Context, actor core.Identity, env string, r
 	if u.empty() && len(u.remove) == 0 && len(u.dependencies) == 0 && u.policy == nil {
 		return core.ChangeResult{}, invalid("the request changes nothing")
 	}
-	_, res, err := s.change(ctx, e.ID, change{
+	return s.change(ctx, e.ID, change{
 		actor: actor, cause: core.Cause{Actor: actor.String(), Intent: "update"}, say: u.describe(), dryRun: req.DryRun,
 		prepare: func(ctx context.Context, e core.Environment, rev core.Revision) (edit, error) {
 			return s.prepareUpdate(ctx, e, rev, u)
 		},
 	})
-	return res, err
 }
 
 func (u update) describe() string {
@@ -62,7 +60,7 @@ func (u update) describe() string {
 	if u.policy != nil {
 		parts = append(parts, "changed the policy")
 	}
-	return "Updated: " + cmp.Or(strings.Join(parts, "; "), "nothing")
+	return "Updated: " + strings.Join(parts, "; ")
 }
 
 func (s *Service) prepareUpdate(ctx context.Context, e core.Environment, rev core.Revision, u update) (edit, error) {
@@ -74,7 +72,7 @@ func (s *Service) prepareUpdate(ctx context.Context, e core.Environment, rev cor
 	if next.Layers.Dependencies, err = modes(e.Layers.Dependencies, u.dependencies); err != nil {
 		return nil, err
 	}
-	if !maps.Equal(next.Layers.Dependencies, layers(e).Dependencies) && !u.confirm && !u.dryRun {
+	if !maps.Equal(next.Layers.Dependencies, e.Layers.Dependencies) && !u.confirm && !u.dryRun {
 		return nil, core.Errorf(core.ReasonConfirmNeeded, "changing the mode of a dependency deletes its data in this environment%s", hits(e, u.actor))
 	}
 	if next.Layers.Policy, err = s.patched(e.Layers.Policy, u.policy, e.Creator, u.actor); err != nil {
@@ -97,12 +95,10 @@ func (s *Service) prepareUpdate(ctx context.Context, e core.Environment, rev cor
 	if err != nil {
 		return nil, err
 	}
-	for name, o := range set {
-		next.Layers.Overrides[name] = o
-	}
+	maps.Copy(next.Layers.Overrides, set)
 	l := next.Layers
 	return func(e *core.Environment) {
-		e.Layers.Overrides, e.Layers.Dependencies, e.Layers.Policy = maps.Clone(l.Overrides), maps.Clone(l.Dependencies), l.Policy
+		e.Layers.Overrides, e.Layers.Dependencies, e.Layers.Policy = l.Overrides, l.Dependencies, l.Policy
 		if u.start {
 			e.Goal = core.GoalRunning
 		}

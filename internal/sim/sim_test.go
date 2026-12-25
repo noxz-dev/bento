@@ -14,25 +14,23 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"bento/internal/core"
+	"bento/internal/reconciler/plan"
+	"bento/internal/reconciler/reconcilertest"
 )
 
 var (
-	seedsFlag   = flag.String("sim.seeds", os.Getenv("BENTO_SIM_SEEDS"), "seeds to run, such as 7 or 1-300 or 3,9,20-40; the default is a short list. A long list needs a longer -timeout")
+	seedsFlag   = flag.String("sim.seeds", "", "seeds to run, such as 7 or 1-300 or 3,9,20-40; the default is a short list. A long list needs a longer -timeout")
 	keepFlag    = flag.String("sim.keep", "", "play only these steps of the seed, by index, as a failure report says")
-	workersFlag = flag.Int("sim.workers", envInt("BENTO_SIM_WORKERS", max(1, runtime.NumCPU()/2)), "seeds that run at once")
+	workersFlag = flag.Int("sim.workers", max(1, runtime.NumCPU()/2), "seeds that run at once")
 	shrinkFlag  = flag.Duration("sim.shrink", 3*time.Minute, "real time to spend on making a failing scenario shorter; 0 leaves it as it is")
 	limitFlag   = flag.Duration("sim.limit", Limit, "real time one run may take before the test ends with the stacks of all goroutines")
-	procsFlag   = flag.Int("sim.procs", envInt("BENTO_SIM_PROCS", 1), "processors for each seed: 1 repeats exactly, more find races that need real parallelism and may not repeat")
+	procsFlag   = flag.Int("sim.procs", 1, "processors for each seed: 1 repeats exactly, more find races that need real parallelism and may not repeat")
 	detailFlag  = flag.Bool("sim.detail", false, "a failure also prints every revision, event and status")
 )
-
-func envInt(name string, otherwise int) int {
-	if n, err := strconv.Atoi(os.Getenv(name)); err == nil && n > 0 {
-		return n
-	}
-	return otherwise
-}
 
 func TestMain(m *testing.M) {
 	flag.Parse()
@@ -122,6 +120,9 @@ func TestSeeds(t *testing.T) {
 		}
 		return
 	}
+	if *workersFlag < 1 {
+		t.Fatalf("-sim.workers=%d plays no seed", *workersFlag)
+	}
 	began := time.Now()
 	var virtual, failed atomic.Int64
 	work := make(chan uint64)
@@ -130,7 +131,7 @@ func TestSeeds(t *testing.T) {
 		workers.Go(func() {
 			for seed := range work {
 				t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
-					out, err := child("^TestSeeds$", seed, *keepFlag, *shrinkFlag).CombinedOutput()
+					out, err := child(seed, *keepFlag, *shrinkFlag, *limitFlag).CombinedOutput()
 					var report []string
 					for _, line := range strings.Split(string(out), "\n") {
 						if rest, ok := strings.CutPrefix(line, virtualMark); ok {
@@ -162,9 +163,9 @@ var childFlag = flag.Bool("sim.child", false, "run the seeds in this process; Te
 const virtualMark, traceMark = "simulated nanoseconds: ", "trace: "
 
 // child is this test binary again, for one seed and with Procs processors.
-func child(test string, seed uint64, keep string, shrink time.Duration) *exec.Cmd {
-	cmd := exec.Command(os.Args[0], "-test.run="+test, "-test.v", "-test.timeout=0", "-sim.child", fmt.Sprintf("-sim.seeds=%d", seed),
-		"-sim.keep="+keep, "-sim.shrink="+shrink.String(), "-sim.limit="+limitFlag.String(), fmt.Sprintf("-sim.procs=%d", Procs), fmt.Sprintf("-sim.detail=%v", Detail))
+func child(seed uint64, keep string, shrink, limit time.Duration) *exec.Cmd {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSeeds$", "-test.v", "-test.timeout=0", "-sim.child", fmt.Sprintf("-sim.seeds=%d", seed),
+		"-sim.keep="+keep, "-sim.shrink="+shrink.String(), "-sim.limit="+limit.String(), fmt.Sprintf("-sim.procs=%d", Procs), fmt.Sprintf("-sim.detail=%v", Detail))
 	cmd.Env = append(os.Environ(), fmt.Sprintf("GOMAXPROCS=%d", Procs))
 	return cmd
 }
@@ -210,7 +211,7 @@ func TestSameSeedSameTrace(t *testing.T) {
 			var both sync.WaitGroup
 			for i := range traces {
 				both.Go(func() {
-					out, err := child("^TestSeeds$", seed, "", 0).CombinedOutput()
+					out, err := child(seed, "", 0, *limitFlag).CombinedOutput()
 					if err != nil {
 						t.Errorf("seed %d: %v\n%s", seed, err, out)
 					}
@@ -298,6 +299,39 @@ func TestCheckerCanFail(t *testing.T) {
 			t.Fatal(res.Report(nil))
 		}
 	})
+	// The runner is given the password long after it was logged.
+	t.Run("password-logged-early", func(t *testing.T) {
+		t.Parallel()
+		var once sync.Once
+		bad := Sabotage{before: func(s *Sim, c *reconcilertest.Call) bool {
+			if c.Op == "create" {
+				once.Do(func() {
+					s.log.Info("a tenant", "password", must(plan.Credentials{Secrets: s.w.Secrets}.Tenant(outside(), c.Env, "postgres")))
+				})
+			}
+			return false
+		}}
+		steps := []Step{{Gap: time.Second, Kind: ServerDown, Name: "rabbitmq", D: 5 * time.Minute}, tour[0], tour[3]}
+		res := Run(t, 1, steps, bad)
+		if !slices.ContainsFunc(res.Violations, func(v Violation) bool { return v.Invariant == "Secrets stay hidden" }) {
+			t.Fatalf("the password in the log was not found, only: %v", res.Violations)
+		}
+	})
+	// The table leaves "Data stays" to "Order".
+	t.Run("move-without-data", func(t *testing.T) {
+		t.Parallel()
+		steps := []Step{{Gap: time.Second, Kind: Create, Who: 1, Name: "scratch", Branch: ownServer}, tour[3]}
+		for host := range 2 { // it is already on one of them
+			steps = append(steps, Step{Gap: 10 * time.Second, Kind: Move, Who: 1, Name: "scratch", N: host + 1}, tour[3])
+		}
+		if res := Run(t, 1, steps, Sabotage{}); res.Failed() {
+			t.Fatal(res.Report(nil))
+		}
+		res := Run(t, 1, steps, Sabotage{before: skipOp("write volume")})
+		if !slices.ContainsFunc(res.Violations, func(v Violation) bool { return v.Invariant == "Order" }) {
+			t.Fatalf("the lost data was not found, only: %v", res.Violations)
+		}
+	})
 	for inv, bad := range Sabotages {
 		t.Run(strings.ReplaceAll(inv, " ", "-"), func(t *testing.T) {
 			t.Parallel()
@@ -324,16 +358,62 @@ func TestShrink(t *testing.T) {
 	if !res.Failed() {
 		t.Fatal("the broken world passed")
 	}
-	keep, small := Shrink(t, res, bad, time.Minute)
+	keep, small := Shrink(t, res, bad, 3*time.Minute)
 	if !small.Failed() || len(keep) > 3 || len(keep) != len(small.Steps) {
 		t.Fatalf("%d steps were shrunk to %d, failed: %v", len(steps), len(keep), small.Failed())
 	}
 	if report := small.Report(keep); !strings.Contains(report, "Stop keeps data") || !strings.Contains(report, "trace (") {
 		t.Fatalf("the report does not show what broke:\n%s", report)
 	}
-	if cmd := Command(7, keep); !strings.Contains(cmd, "-sim.seeds=7 -sim.keep="+joinInts(keep)) {
+	if cmd := Command(7, []int{0, 2}); !strings.Contains(cmd, "-sim.seeds=7 -sim.keep=0,2") {
 		t.Fatalf("the command does not say how to repeat it: %s", cmd)
 	}
+}
+
+// TestShrinkNeedsLaterStep: the step that broke the invariant is not the last
+// one that matters, because the fault has to last through the gap after it.
+func TestShrinkNeedsLaterStep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("left out with -short")
+	}
+	t.Parallel()
+	bad := Sabotage{before: func(s *Sim, c *reconcilertest.Call) bool {
+		if c.Op == "apply" && !s.link("h1").reachable() {
+			s.violate("Order", "an apply while h1 is cut off")
+		}
+		return false
+	}}
+	steps := []Step{
+		{Gap: time.Second, Kind: MainMoves, Repo: "web", Build: BuildOK},
+		{Gap: time.Second, Kind: CutRunner, Name: "h1", D: 20 * time.Minute},
+		tour[0],
+		{Gap: 8 * time.Minute, Kind: Settle},
+	}
+	res := Run(t, 1, steps, bad)
+	if !res.Failed() || res.Violations[0].Step != 2 {
+		t.Fatalf("the broken world has to fail after step 2: %v", res.Violations)
+	}
+	if keep, small := Shrink(t, res, bad, 3*time.Minute); !small.Failed() || !slices.Equal(keep, []int{1, 2, 3}) {
+		t.Fatalf("shrunk to the steps %v, failed: %v", keep, small.Failed())
+	}
+}
+
+// TestJobOnReachableHost starts a job while one run of it is on a host that is
+// cut off and one on a host that is not.
+func TestJobOnReachableHost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newSim(t, 1, Sabotage{})
+		s.addHost("h3", 4*gib)
+		s.link("h1").setCut(true)
+		for n := range 30 { // the order of a map must not matter
+			for _, host := range []core.HostID{"h1", "h2", "h3"} {
+				s.seen.jobStarts(&reconcilertest.Call{Op: "job", Env: "k3f9q2", Host: host, Job: &core.JobRequest{RunID: "on-" + string(host), Component: fmt.Sprint("job-", n)}})
+			}
+			if len(s.broken()) != n+1 {
+				t.Fatalf("the run on h2 was not found when one started on h3: %v", s.broken())
+			}
+		}
+	})
 }
 
 func TestTable(t *testing.T) {
@@ -512,7 +592,7 @@ func TestPrint(t *testing.T) {
 	}
 }
 
-var stuckFlag = flag.Uint64("sim.stuck", 0, "make the scenario of this seed shorter, which does not end; each try is a process of its own")
+var stuckFlag = flag.Uint64("sim.stuck", 0, "make the scenario of this seed shorter, which does not end; each try is a process of its own and may take -sim.limit, which is one minute here unless it is set. A long scenario needs a longer -sim.shrink")
 
 // TestShrinkStuck shortens a scenario that spins. Such a run cannot be ended
 // from inside, so every try runs this test binary again and waits for it to
@@ -522,21 +602,35 @@ func TestShrinkStuck(t *testing.T) {
 	if seed == 0 {
 		t.Skip("needs -sim.stuck")
 	}
-	keep, _ := parseKeep(*keepFlag)
+	keep, err := parseKeep(*keepFlag)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if keep == nil {
 		for i := range Generate(seed) {
 			keep = append(keep, i)
 		}
 	}
+	// A try that spins takes the whole limit, and the usual one is longer than
+	// the time to spend.
+	limit := time.Minute
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "sim.limit" {
+			limit = *limitFlag
+		}
+	})
 	spins := func(candidate []int) bool {
-		err := child("^TestSeeds$", seed, joinInts(candidate), 0).Run()
+		err := child(seed, joinInts(candidate), 0, limit).Run()
 		var exit *exec.ExitError
 		return errors.As(err, &exit) && exit.ExitCode() == stuckExit
+	}
+	if !spins(keep) {
+		t.Fatalf("seed %d ends within %s with these steps", seed, limit)
 	}
 	keep = Minimize(keep, time.Now().Add(*shrinkFlag), spins)
 	t.Logf("seed %d still spins with %d steps:", seed, len(keep))
 	for _, st := range pickSteps(Generate(seed), keep) {
 		t.Logf("  %s", st)
 	}
-	t.Logf("repeat it with: %s -sim.limit=%s", Command(seed, keep), limitFlag)
+	t.Logf("repeat it with: %s -sim.limit=%s", Command(seed, keep), limit)
 }

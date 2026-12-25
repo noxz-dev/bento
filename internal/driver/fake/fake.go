@@ -266,12 +266,6 @@ func (s *Server) Tenant(env core.EnvID) (Tenant, bool) {
 	return Tenant{}, false
 }
 
-// Valid reports whether the password opens the environment's login right now.
-func (s *Server) Valid(env core.EnvID, password string) bool {
-	t, ok := s.Tenant(env)
-	return ok && t.User != "" && t.Password == password
-}
-
 // Login opens a session the way a service does, from a URL among Driver.Outputs.
 func (s *Server) Login(rawURL string) (*Session, error) {
 	u, err := url.Parse(rawURL)

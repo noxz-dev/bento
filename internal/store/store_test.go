@@ -48,7 +48,7 @@ func wantReason(t *testing.T, err error, r core.Reason) {
 func create(t *testing.T, s *store.Store, id core.EnvID, name string) {
 	t.Helper()
 	must(t, s.CreateEnvironment(t.Context(),
-		core.Environment{ID: id, Name: name, State: core.StateRequested, Goal: core.GoalRunning},
+		core.Environment{ID: id, Name: name, State: core.StateRequested, Goal: core.GoalRunning, CreatedAt: time.Now()},
 		core.Revision{Cause: core.Cause{Actor: "user:anna", Intent: "create"}},
 		core.Event{Type: "action", Actor: "user:anna", Message: "created"}))
 }
@@ -128,7 +128,7 @@ func TestNameIsFreeAfterDestroy(t *testing.T) {
 	if _, err := s.EnvironmentByName(ctx, "checkout"); err != nil {
 		t.Errorf("a destroying environment still holds its name: %v", err)
 	}
-	must(t, update(s, "aaaaaa", func(e *core.Environment) { e.State = core.StateDestroyed }))
+	must(t, update(s, "aaaaaa", func(e *core.Environment) { now := time.Now(); e.State, e.DestroyedAt = core.StateDestroyed, &now }))
 	_, err := s.EnvironmentByName(ctx, "checkout")
 	wantReason(t, err, core.ReasonNotFound)
 
@@ -160,7 +160,7 @@ func TestUpdateEnvironment(t *testing.T) {
 	if !reflect.DeepEqual(got, stored) {
 		t.Errorf("returned value differs from the stored one:\n%+v\n%+v", got, stored)
 	}
-	revs, err := s.Revisions(ctx, "aaaaaa", 0)
+	revs, err := s.Revisions(ctx, "aaaaaa")
 	must(t, err)
 	if len(revs) != 2 || revs[0].Number != 2 || revs[1].Number != 1 {
 		t.Errorf("revisions %+v", revs)
@@ -423,10 +423,7 @@ func TestRecordsKeepEveryField(t *testing.T) {
 	pr, host, job, inst := filled[core.PRRecord](), filled[core.Host](), filled[core.JobRun](), filled[core.LogInstance]()
 	token, base := filled[core.Token](), filled[core.Baseline]()
 	must(t, s.CreateEnvironment(ctx, env, rev, ev))
-	{
-		_, err := s.UpdatePRRecord(ctx, pr.PRKey, func(r *core.PRRecord) { *r = pr })
-		must(t, err)
-	}
+	must(t, s.UpdatePRRecord(ctx, pr.PRKey, func(r *core.PRRecord) { *r = pr }))
 	must(t, s.SaveHost(ctx, host))
 	must(t, s.SaveJobRun(ctx, job))
 	must(t, s.SaveLogInstance(ctx, inst))
@@ -444,6 +441,10 @@ func TestRecordsKeepEveryField(t *testing.T) {
 		}
 	}
 	gotEnv, err := s.Environment(ctx, env.ID)
+	if gotEnv.UpdatedAt.IsZero() {
+		t.Error("the time of the last change was not stored")
+	}
+	env.UpdatedAt = gotEnv.UpdatedAt // the store sets it
 	check(gotEnv, env, err)
 	gotRev, err := s.Revision(ctx, env.ID, 1)
 	check(gotRev, rev, err)
@@ -558,7 +559,7 @@ func TestRecords(t *testing.T) {
 
 func TestOneTimeTokenIsRedeemedOnce(t *testing.T) {
 	s, ctx := open(t), t.Context()
-	must(t, s.SaveToken(ctx, core.Token{ID: "t1", Hash: "h1", OneTime: true}))
+	must(t, s.SaveToken(ctx, core.Token{ID: "t1", Hash: "h1"}))
 	const n = 8
 	errs := make([]error, n)
 	var wg sync.WaitGroup
@@ -658,7 +659,7 @@ func TestPruneHistoryKeepsTheRevisionsThatAreNeeded(t *testing.T) {
 	}
 	must(t, s.PruneHistory(ctx, cutoff))
 
-	revs, err := s.Revisions(ctx, "living", 0)
+	revs, err := s.Revisions(ctx, "living")
 	must(t, err)
 	var got []int
 	for _, r := range revs {
@@ -682,7 +683,7 @@ func TestPruneHistoryKeepsTheRevisionsThatAreNeeded(t *testing.T) {
 			t.Errorf("build of %s: %v, %v, want %v", commit, failed, err, want)
 		}
 	}
-	if revs, err = s.Revisions(ctx, "living", 0); err != nil || len(revs) != 10+3 {
+	if revs, err = s.Revisions(ctx, "living"); err != nil || len(revs) != 10+3 {
 		t.Errorf("%d revisions of an old environment, want the ten newest, the first and those in use: %v", len(revs), err)
 	}
 }
@@ -714,8 +715,7 @@ func TestPruneHistoryRemovesTheNotesOfWhatIsGone(t *testing.T) {
 		{core.PRRecord{ClosedAt: old, Env: "gonenv"}, false},
 	} {
 		key := core.PRKey{Repo: "api", Number: i + 1}
-		_, err := s.UpdatePRRecord(ctx, key, func(r *core.PRRecord) { *r = tt.rec })
-		must(t, err)
+		must(t, s.UpdatePRRecord(ctx, key, func(r *core.PRRecord) { *r = tt.rec }))
 		kept["intake-pr:"+key.String()] = tt.keep
 	}
 	for key := range kept {

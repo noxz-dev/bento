@@ -15,7 +15,7 @@ import (
 func TestRenewIfDue(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "token")
 	var calls []string
-	refuse := false
+	refuse, refuseStored := false, false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in protocol.RenewRequest
 		json.NewDecoder(r.Body).Decode(&in)
@@ -24,7 +24,7 @@ func TestRenewIfDue(t *testing.T) {
 		if in.Stored && string(now) != "fresh\n" {
 			t.Errorf("reported as stored too early: %q", now)
 		}
-		if refuse {
+		if refuse || refuseStored && in.Stored {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -58,6 +58,8 @@ func TestRenewIfDue(t *testing.T) {
 		t.Errorf("%q", calls)
 	}
 	run(-time.Hour, false, "fresh", 2)
+	refuseStored = true // the token is renewed all the same
+	run(25*time.Hour, false, "fresh", 2)
 	refuse = true
 	run(25*time.Hour, true, "present", 1)
 }

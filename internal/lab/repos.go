@@ -16,6 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"bento/internal/core"
+	"bento/internal/provider/checkout"
 	"bento/internal/provider/fakehost"
 )
 
@@ -44,14 +45,14 @@ func (l *Lab) Repositories() []core.RepoName { return slices.Clone(l.repos) }
 // and a small library; each repository gets its own copy, so it builds alone.
 func (l *Lab) exampleFiles(repo core.RepoName) (map[string][]byte, error) {
 	shop := filepath.Join(l.examples, "shop")
-	files, err := readTree(filepath.Join(shop, string(repo)))
+	files, err := readTree(filepath.Join(shop, string(repo)), clutter...)
 	if err != nil {
 		return nil, err
 	}
 	if files["main.go"] == nil {
 		return files, nil
 	}
-	kit, err := readTree(filepath.Join(shop, "kit"))
+	kit, err := readTree(filepath.Join(shop, "kit"), clutter...)
 	if err != nil {
 		return nil, err
 	}
@@ -66,16 +67,20 @@ func (l *Lab) exampleFiles(repo core.RepoName) (map[string][]byte, error) {
 	return files, nil
 }
 
-func readTree(root string) (map[string][]byte, error) {
+// clutter is what builds and the Finder leave beside the examples.
+var clutter = []string{"bin", ".DS_Store"}
+
+func readTree(root string, skip ...string) (map[string][]byte, error) {
 	files := map[string][]byte{}
 	return files, filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && slices.Contains([]string{".git", "bin"}, d.Name()) {
+		skipped := slices.Contains(skip, d.Name())
+		if d.IsDir() && skipped {
 			return filepath.SkipDir
 		}
-		if !d.Type().IsRegular() || d.Name() == ".DS_Store" {
+		if !d.Type().IsRegular() || skipped {
 			return nil
 		}
 		rel, err := filepath.Rel(root, p)
@@ -86,8 +91,6 @@ func readTree(root string) (map[string][]byte, error) {
 		return err
 	})
 }
-
-// ---- pushes -----------------------------------------------------------------------
 
 // Push commits file changes to a branch, which starts at main when it is new,
 // and queues a build. A nil content deletes the file. The registry and sign-in
@@ -121,7 +124,6 @@ func (l *Lab) Files(ctx context.Context, repo core.RepoName, at core.Commit) (ma
 // Feature is a patch set over one or more repositories, a folder below
 // /examples/features.
 type Feature struct {
-	Name   string `yaml:"-"`
 	Branch string `yaml:"branch"`
 	Title  string `yaml:"title"`
 	Author string `yaml:"author"`
@@ -130,7 +132,7 @@ type Feature struct {
 }
 
 func (l *Lab) Feature(name string) (Feature, error) {
-	f := Feature{Name: name, Files: map[core.RepoName]map[string][]byte{}}
+	f := Feature{Files: map[core.RepoName]map[string][]byte{}}
 	root := filepath.Join(l.examples, "features", path.Base(name))
 	raw, err := os.ReadFile(filepath.Join(root, "feature.yaml"))
 	if err != nil {
@@ -146,7 +148,7 @@ func (l *Lab) Feature(name string) (Feature, error) {
 	}
 	for _, d := range dirs {
 		if d.IsDir() {
-			if f.Files[core.RepoName(d.Name())], err = readTree(filepath.Join(root, d.Name())); err != nil {
+			if f.Files[core.RepoName(d.Name())], err = readTree(filepath.Join(root, d.Name()), clutter...); err != nil {
 				return f, err
 			}
 		}
@@ -205,7 +207,6 @@ func (l *Lab) OpenFeature(name, branch, tag string) (map[core.RepoName]int, erro
 	return out, nil
 }
 
-// ---- pull requests ------------------------------------------------------------------
 //
 // Numbers are unique across repositories, as on the real host.
 
@@ -246,31 +247,24 @@ func (l *Lab) Reactivate(number int) error {
 
 // Merge completes a pull request, which is a push to its target branch.
 func (l *Lab) Merge(number int, squash bool) (core.Commit, error) {
-	var commit core.Commit
-	err := l.onPR(number, func(repo core.RepoName) (err error) {
-		if commit, err = l.Host.Merge(repo, number, squash); err != nil {
-			return err
-		}
-		p, err := l.Host.PullRequest(repo, number)
-		if err == nil {
-			l.pushed(repo, p.Target, commit)
-		}
-		return err
-	})
+	p, err := l.PR(number)
+	if err != nil {
+		return "", err
+	}
+	commit, err := l.Host.Merge(p.Repo, number, squash)
+	if err == nil {
+		l.pushed(p.Repo, p.Target, commit)
+	}
 	return commit, err
 }
 
 // Comment writes on a pull request. thread 0 starts a thread.
-func (l *Lab) Comment(number, thread int, author, text string) (fakehost.Comment, error) {
-	var c fakehost.Comment
-	err := l.onPR(number, func(repo core.RepoName) (err error) {
-		c, err = l.Host.CommentOn(repo, number, thread, user(author), text)
+func (l *Lab) Comment(number, thread int, author, text string) error {
+	return l.onPR(number, func(repo core.RepoName) error {
+		_, err := l.Host.CommentOn(repo, number, thread, user(author), text)
 		return err
 	})
-	return c, err
 }
-
-// ---- working copies -------------------------------------------------------------------
 
 // CloneURL is the address Azure DevOps would give for a repository. It answers
 // git ls-remote, which bento up needs, but neither fetch nor push.
@@ -320,20 +314,15 @@ func (l *Lab) WriteCheckout(ctx context.Context, repo core.RepoName, branch, dir
 // PushCheckout brings the files of a working copy, committed or not, to the
 // same branch on the Git host. It stands in for git push.
 func (l *Lab) PushCheckout(ctx context.Context, dir string) (core.RepoName, string, core.Commit, error) {
-	remote, err := command(ctx, dir, nil, "git", "remote", "get-url", "origin")
+	c, err := checkout.Open(ctx, dir)
 	if err != nil {
 		return "", "", "", err
 	}
-	repo := core.RepoName(path.Base(remote))
-	branch, err := command(ctx, dir, nil, "git", "symbolic-ref", "--short", "HEAD")
-	if err != nil {
-		return repo, "", "", err
+	repo, branch := c.Repo, c.Branch
+	if branch == "" {
+		return repo, "", "", fmt.Errorf("%s has no branch checked out", dir)
 	}
-	root, err := command(ctx, dir, nil, "git", "rev-parse", "--show-toplevel")
-	if err != nil {
-		return repo, branch, "", err
-	}
-	list, err := command(ctx, root, nil, "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	list, err := command(ctx, c.Dir, nil, "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	if err != nil {
 		return repo, branch, "", err
 	}
@@ -352,7 +341,7 @@ func (l *Lab) PushCheckout(ctx context.Context, dir string) (core.RepoName, stri
 		changed[name] = nil // gone, unless the working copy has it
 	}
 	for name := range strings.SplitSeq(strings.Trim(list, "\x00"), "\x00") {
-		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(name)))
+		raw, err := os.ReadFile(filepath.Join(c.Dir, filepath.FromSlash(name)))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}

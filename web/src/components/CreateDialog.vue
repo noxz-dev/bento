@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, type ChangeResult, type CreateRequest, type Mode } from '../api.ts'
 import { duration, goDuration } from '../format.ts'
-import { loadMe, me } from '../session.ts'
+import { me } from '../session.ts'
 import { newTarget, readTargets, validName } from '../targets.ts'
-import { closeDialog, notify, useResource, useTask } from '../ui.ts'
+import { closeDialog, focusMistake, notify, useResource, useTask } from '../ui.ts'
 import { defaultPolicy, policyPatch } from '../policy.ts'
 import AppDialog from './AppDialog.vue'
 import AppIcon from './AppIcon.vue'
@@ -20,14 +20,13 @@ import TargetRows from './TargetRows.vue'
 /** `data` is saved data to start with. */
 const props = defineProps<{ data?: string }>()
 const router = useRouter()
-loadMe().catch(() => {}) // the count of owned environments may be old
 const catalog = useResource(api.catalog)
 const rows = ref([newTarget()])
 const name = ref('')
 const hours = ref(0)
 const start = ref(props.data ?? '')
 const modes = ref<Record<string, Mode>>({})
-const usual = defaultPolicy(me.value.identity, me.value.quota)
+const usual = defaultPolicy(me.value.quota)
 const policy = ref({ ...usual })
 const errors = ref<Record<number, string>>({})
 const plan = shallowRef<ChangeResult>()
@@ -40,7 +39,8 @@ const nameOk = computed(() => !name.value || validName(name.value))
 const nameError = ref(false)
 
 // A plan belongs to the form it was made from.
-watch([rows, name, hours, modes, policy, start], () => { plan.value = undefined }, { deep: true })
+let edits = 0
+watch([rows, name, hours, modes, policy, start], () => { edits++; plan.value = undefined }, { deep: true })
 
 function request(): CreateRequest | undefined {
   const read = readTargets(rows.value)
@@ -51,9 +51,10 @@ function request(): CreateRequest | undefined {
   }
   nameError.value = !nameOk.value
   if (Object.keys(errors.value).length || nameError.value) {
-    void nextTick(() => document.querySelector<HTMLElement>('dialog [aria-invalid=true]')?.focus())
+    focusMistake()
     return undefined
   }
+  asked.value = name.value
   const dedicated = Object.fromEntries(Object.entries(modes.value).filter(([, m]) => m === 'dedicated'))
   return {
     ...read.value!,
@@ -66,10 +67,15 @@ function request(): CreateRequest | undefined {
 }
 async function preview() {
   const req = request()
-  if (req) plan.value = await task.run(() => api.create({ ...req, dry_run: true }))
+  if (!req) return
+  const before = edits
+  const made = await task.run(() => api.create({ ...req, dry_run: true }))
+  if (edits === before) plan.value = made
 }
+/** The name in the newest request. */
+const asked = ref('')
 /** Set when the wanted name belongs to an environment with other branches. */
-const taken = computed(() => (task.error.value?.reason === 'conflict' ? name.value : ''))
+const taken = computed(() => (task.error.value?.reason === 'conflict' && name.value === asked.value ? name.value : ''))
 async function create(join = false) {
   const req = request()
   const made = req && (await task.run(() => api.create({ ...req, join: join || undefined })))
@@ -83,7 +89,7 @@ async function create(join = false) {
 <template>
   <AppDialog title="Create an environment" wide>
     <LoadState :of="catalog" what="the catalog" v-slot="{ data }">
-      <form id="create" class="space-y-4" novalidate @submit.prevent="plan ? create() : preview()">
+      <form class="space-y-4" novalidate @submit.prevent="plan ? create() : preview()">
         <div>
           <TargetRows v-model="rows" :catalog="data" :errors="errors" />
           <p class="hint mt-1">Everything else runs from the verified baseline of main. Only pushed commits count. Is there a pull request already? <RouterLink to="/pull-requests" class="link">Choose from the open ones</RouterLink>.</p>

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -19,21 +20,17 @@ func TestLocalTools(t *testing.T) {
 	var got mcp.LocalStart
 	answer := struct {
 		working bool
+		took    time.Duration
 		err     error
 	}{}
 	start := func(_ context.Context, in mcp.LocalStart) (core.ChangeResult, []string, bool, error) {
 		got = in
+		time.Sleep(answer.took)
 		return core.ChangeResult{Name: "shop", Changed: true}, []string{"mind the memory"}, answer.working, answer.err
 	}
-	server, client := sdk.NewInMemoryTransports()
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() { defer close(done); _ = mcp.ServeLocal(ctx, ops, start, nil, "test", server) }()
-	s, err := sdk.NewClient(&sdk.Implementation{Name: "agent"}, nil).Connect(t.Context(), client, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Close(); cancel(); <-done }()
+	s := connectTo(t, func(ctx context.Context, server sdk.Transport) error {
+		return mcp.ServeLocal(ctx, ops, start, nil, "test", server)
+	})
 
 	list, err := s.ListTools(t.Context(), nil)
 	if err != nil {
@@ -56,6 +53,12 @@ func TestLocalTools(t *testing.T) {
 	}
 	if got.Directory != "/work/api" || !got.Refresh || len(got.With) != 1 || len(got.Components) != 1 {
 		t.Errorf("the input arrives as %+v", got)
+	}
+	answer.took = 50 * time.Millisecond
+	use(t, s, "start_environment", args{})
+	waits := ops.Calls("Wait")
+	if limit := waits[len(waits)-1].Args[1].(core.WaitRequest).Timeout.D(); limit > time.Minute-answer.took || limit < 50*time.Second {
+		t.Errorf("after a build of %s it waits for %s", answer.took, limit)
 	}
 	answer.working = true
 	if text, failed := use(t, s, "start_environment", args{}); failed || !strings.Contains(text, "again") {

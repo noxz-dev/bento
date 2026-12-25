@@ -95,18 +95,16 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func isExit(err error) (*ExitError, bool) { return errors.AsType[*ExitError](err) }
-
 var missingRE = regexp.MustCompile(`(?i)no such (container|image|volume|network|object)|not found`)
 
 // missing reports whether docker said that the object does not exist. A daemon
 // that is away says "no such file", about its socket.
 func missing(err error) bool {
-	e, ok := isExit(err)
+	e, ok := errors.AsType[*ExitError](err)
 	return ok && missingRE.MatchString(e.Stderr)
 }
 
-// docker runs a command and returns its output.
+// output runs a docker command and returns what it printed.
 func output(ctx context.Context, d Docker, args ...string) (string, error) {
 	var out bytes.Buffer
 	err := d.Run(ctx, Command{Args: args, Stdout: &out})
@@ -197,19 +195,19 @@ func (c container) published(port int) string {
 
 func shortID(id string) string { return id[:min(12, len(id))] }
 
-// inspect returns the containers that still exist.
-func inspect(ctx context.Context, d Docker, ids ...string) ([]container, error) {
+// inspect returns those that still exist of the objects of a kind, such as container.
+func inspect[T any](ctx context.Context, d Docker, kind string, ids ...string) ([]T, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	raw, err := output(ctx, d, append([]string{"container", "inspect"}, ids...)...)
+	raw, err := output(ctx, d, append([]string{kind, "inspect"}, ids...)...)
 	if err != nil && !missing(err) {
-		return nil, fmt.Errorf("inspect containers: %w", err)
+		return nil, fmt.Errorf("inspect %ss: %w", kind, err)
 	}
-	var list []container
+	var list []T
 	if raw != "" {
 		if err := json.Unmarshal([]byte(raw), &list); err != nil {
-			return nil, fmt.Errorf("read docker inspect: %w", err)
+			return nil, fmt.Errorf("read docker %s inspect: %w", kind, err)
 		}
 	}
 	return list, nil
@@ -225,5 +223,5 @@ func containers(ctx context.Context, d Docker, labels ...string) ([]container, e
 	if err != nil {
 		return nil, fmt.Errorf("list containers: %w", err)
 	}
-	return inspect(ctx, d, strings.Fields(ids)...)
+	return inspect[container](ctx, d, "container", strings.Fields(ids)...)
 }

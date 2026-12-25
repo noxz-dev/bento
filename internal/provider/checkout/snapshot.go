@@ -8,8 +8,6 @@ import (
 	"context"
 	"maps"
 	"net/http"
-	"path"
-	"slices"
 	"strings"
 
 	"bento/internal/catalog"
@@ -29,18 +27,13 @@ type Snapshot struct {
 	Compared map[core.Commit]core.Comparison `json:"compared,omitempty"`
 }
 
-const (
-	folder     = ".bento"
-	schemaFile = ".env.schema"
-)
+// NoCache makes the loader ask the provider every time.
+type NoCache struct{ core.Store }
 
-// noCache makes the loader ask the provider every time.
-type noCache struct{ core.Store }
-
-func (noCache) GitCache(context.Context, core.RepoName, core.Commit, string) ([]byte, bool, error) {
+func (NoCache) GitCache(context.Context, core.RepoName, core.Commit, string) ([]byte, bool, error) {
 	return nil, false, nil
 }
-func (noCache) SaveGitCache(context.Context, core.RepoName, core.Commit, string, []byte) error {
+func (NoCache) SaveGitCache(context.Context, core.RepoName, core.Commit, string, []byte) error {
 	return nil
 }
 
@@ -55,22 +48,11 @@ func (r recorder) ReadFiles(ctx context.Context, repo core.RepoName, at core.Com
 	if err != nil {
 		return nil, err
 	}
-	files := map[string][]byte{}
-	for name, content := range got {
-		name = strings.TrimPrefix(name, "/")
-		switch {
-		case p != folder:
-			name = p
-		case !strings.HasPrefix(name, p+"/"):
-			name = path.Join(p, name)
-		}
-		files[name] = content
-	}
 	if r.read[at] == nil {
 		r.read[at] = map[string][]byte{}
 	}
-	maps.Copy(r.read[at], files)
-	return files, nil
+	maps.Copy(r.read[at], got)
+	return got, nil
 }
 
 // Take reads a repository at a commit, with main for what the commit lacks. It
@@ -78,24 +60,20 @@ func (r recorder) ReadFiles(ctx context.Context, repo core.RepoName, at core.Com
 func Take(ctx context.Context, p core.Provider, central core.Catalog, repo core.RepoName, at, main core.Commit) (Snapshot, map[string]core.Descriptor, error) {
 	s := Snapshot{Repo: repo, Commit: at, Files: map[string][]byte{}, Hashes: map[string][]core.FileHash{}}
 	rec := recorder{p, map[core.Commit]map[string][]byte{}}
-	l := &catalog.Loader{Provider: rec, Store: noCache{}, Central: func() core.Catalog { return central }}
+	l := &catalog.Loader{Provider: rec, Store: NoCache{}, Central: func() core.Catalog { return central }}
 	ds, err := l.Load(ctx, repo, at, main)
 	if err != nil {
 		return s, nil, err
 	}
 	own := rec.read[at]
-	component := func(p string) (string, bool) {
-		ext := path.Ext(p)
-		return strings.TrimSuffix(path.Base(p), ext), path.Dir(p) == folder && (ext == ".yaml" || ext == ".yml")
-	}
 	described := map[string]bool{}
 	for p := range own {
-		if name, ok := component(p); ok {
+		if name, ok := catalog.DescriptorName(p); ok {
 			described[name] = true
 		}
 	}
 	for p, content := range rec.read[main] {
-		if name, ok := component(p); p != schemaFile && !(ok && described[name]) {
+		if name, ok := catalog.DescriptorName(p); !ok || !described[name] {
 			s.Files[p] = content
 		}
 	}
@@ -160,7 +138,7 @@ func (p *Provider) ReadFiles(_ context.Context, repo core.RepoName, at core.Comm
 
 func (p *Provider) ListHashes(_ context.Context, repo core.RepoName, at core.Commit, dir string) ([]core.FileHash, error) {
 	s, err := p.at(repo, at)
-	return slices.Clone(s.Hashes[dir]), err
+	return s.Hashes[dir], err
 }
 
 // Compare answers from what is known. Two commits that nobody compared count as
@@ -196,6 +174,6 @@ func (p *Provider) Attach(context.Context, core.PRKey, string, []byte) (string, 
 	return "", none()
 }
 func (p *Provider) Reply(context.Context, core.PRKey, string, string) error { return none() }
-func (p *Provider) Report(context.Context, core.PRKey, core.Commit, core.PRReport) error {
+func (p *Provider) Report(context.Context, core.PRKey, core.PRReport) error {
 	return none()
 }

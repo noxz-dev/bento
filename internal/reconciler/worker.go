@@ -90,6 +90,7 @@ func (w *worker) pass(ctx context.Context) time.Duration {
 			return backoffMin
 		}
 		if e, err = w.m.Store.Environment(ctx, w.id); err != nil {
+			w.m.Log.Error("read environment", "env", w.id, "error", err)
 			return backoffMin
 		}
 	}
@@ -116,6 +117,7 @@ func (w *worker) pass(ctx context.Context) time.Duration {
 	var move leaving
 	if e.Goal == core.GoalRunning && !exhausted(e) {
 		if move, err = w.m.mustLeave(ctx, e); err != nil {
+			w.m.log(e).Error("decide on the host", "error", err)
 			return backoffMin
 		}
 	}
@@ -193,7 +195,7 @@ func (w *worker) due(e core.Environment, move leaving) bool {
 
 // work holds one of the slots for one run.
 func (w *worker) work(ctx context.Context, e core.Environment, move leaving) time.Duration {
-	release, err := hold(ctx, w.m.slots)
+	release, err := core.Hold(ctx, w.m.slots)
 	if err != nil {
 		return checkEvery
 	}

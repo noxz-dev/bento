@@ -21,13 +21,17 @@ var (
 	hostKey     = regexp.MustCompile(`(?i)(^|_)(HOST|HOSTS|HOSTNAME|ADDR|ADDRESS|SERVER|SERVERS|ENDPOINT|UPSTREAM|BROKER|BROKERS|NODES)$`)
 	userKey     = regexp.MustCompile(`(?i)(USER|USERNAME|LOGIN)$`)
 	nameKey     = regexp.MustCompile(`(?i)(DB|DATABASE|DBNAME|DB_NAME|DATABASE_NAME)$`)
+	plainName   = regexp.MustCompile(`(?i)^(DB|DATABASE)_?(NAME|DATABASE)?$`) // names no engine and no other service
+	dsnHostRE   = regexp.MustCompile(`(?i)(?:^|[;\s])(?:host|server|data source)\s*=\s*([A-Za-z0-9._-]+)`)
+	loginRE     = regexp.MustCompile(`([?&](user|username|password|database)=)([^&]*)`)
+	passwordRE  = regexp.MustCompile(`(?i)(?:^|[?&;,\s])[\w.-]*(?:passw(?:or)?d|pwd|secret|token|(?:api|access|account)[_-]?key)\s*=\s*([^&;,\s]+)`)
 	databaseRE  = regexp.MustCompile(`[^a-z0-9_]+`)
 	plainScheme = map[core.Engine][]string{
 		core.EnginePostgres: {"postgres", "postgresql"}, core.EngineMongoDB: {"mongodb"},
 		core.EngineClickHouse: {"clickhouse"}, core.EngineRabbitMQ: {"amqp"},
 	}
 	engineHints = map[core.Engine]*regexp.Regexp{
-		core.EnginePostgres: regexp.MustCompile(`(?i)PG|POSTGRES|SQL`), core.EngineMongoDB: regexp.MustCompile(`(?i)MONGO`),
+		core.EnginePostgres: regexp.MustCompile(`(?i)PG|POSTGRES|(^|_)P?SQL_`), core.EngineMongoDB: regexp.MustCompile(`(?i)MONGO`),
 		core.EngineClickHouse: regexp.MustCompile(`(?i)CLICKHOUSE|(^|_)CH_`), core.EngineRabbitMQ: regexp.MustCompile(`(?i)RABBIT|AMQP|MQ|BROKER`),
 	}
 )
@@ -68,16 +72,10 @@ func (im *importer) setEnvironment(d *core.Descriptor, svc fields) {
 		case strings.Contains(out, "{{"):
 			d.Config[key] = out
 		default:
-			d.Compose.Environment[key] = value
+			d.Compose.Environment[key] = out
 		}
 	}
 	v.needs(svc)
-	if len(d.Config) == 0 {
-		d.Config = nil
-	}
-	if len(d.Compose.Environment) == 0 {
-		d.Compose.Environment = nil
-	}
 }
 
 func hasPassword(value string) bool {
@@ -86,7 +84,7 @@ func hasPassword(value string) bool {
 			return true
 		}
 	}
-	return false
+	return slices.ContainsFunc(passwordRE.FindAllStringSubmatch(value, -1), func(m []string) bool { return !strings.HasPrefix(m[1], "{{") })
 }
 
 // secret replaces a value with a reference to a named secret.
@@ -140,6 +138,12 @@ func (v *values) findHosts(key, value string) {
 			v.need(h, "")
 		}
 	}
+	for _, m := range dsnHostRE.FindAllStringSubmatch(value, -1) {
+		if h := v.im.resolveName(m[1]); v.isServer(h) {
+			v.need(h, "")
+			v.im.ask(v.d.Component, "%s is a connection string for %s, whose login and databases differ per environment. Can it be written with {{ %s.user }}, {{ %s.password }} and {{ %s.<database>.name }}?", key, h, h, h, h)
+		}
+	}
 	if h := v.im.resolveName(value); hostKey.MatchString(key) && v.isServer(h) {
 		v.need(h, "")
 	}
@@ -162,6 +166,8 @@ func (v *values) rewrite(key, value string) string {
 	}
 	if h := v.im.resolveName(value); hostKey.MatchString(key) && v.isComponent(h) {
 		return v.serviceHost(h)
+	} else if hostKey.MatchString(key) && v.isServer(h) {
+		return h
 	}
 	return v.login(key, value)
 }
@@ -228,7 +234,8 @@ func (v *values) serverURL(key, whole, u, scheme, user, host, port, dbPath, quer
 		v.im.ask(v.d.Component, "%s is not a plain amqp URL. The draft keeps its form with a generated login; the virtual host differs per environment. Is that enough?", key)
 		return scheme + "://{{ " + host + ".user }}:{{ " + host + ".password }}@" + hostPort(host, port) + dbPath + query
 	}
-	if database == "" {
+	query, named := v.query(host, query)
+	if database = cmp.Or(database, named); database == "" {
 		if database = s.database; database != "" && len(marked(database)) == 0 && plain {
 			v.im.ask(v.d.Component, "%s names no database. The draft uses %q, the one %s creates. Is that right?", key, database, host)
 		}
@@ -236,7 +243,10 @@ func (v *values) serverURL(key, whole, u, scheme, user, host, port, dbPath, quer
 	name := v.need(host, database)
 	if name == "" {
 		v.im.ask(v.d.Component, "%s points at %s without a database the draft could name. Which one is it?", key, host)
-		return u
+		if user != "" {
+			user += "@"
+		}
+		return scheme + "://" + user + hostPort(host, port) + dbPath + query
 	}
 	if plain && (query == "" || s.engine == core.EngineMongoDB) {
 		if query != "" {
@@ -258,6 +268,29 @@ func (v *values) serverURL(key, whole, u, scheme, user, host, port, dbPath, quer
 		out += dbPath
 	}
 	return out + query
+}
+
+// query replaces the login in a query string, and the database of ClickHouse,
+// which it also returns as the original has it.
+func (v *values) query(host, query string) (out, database string) {
+	s := v.im.servers[host]
+	out = loginRE.ReplaceAllStringFunc(query, func(p string) string {
+		m := loginRE.FindStringSubmatch(p)
+		switch name, value := m[2], m[3]; {
+		case value == "":
+		case name == "password" && value == s.password:
+			return m[1] + "{{ " + host + ".password }}"
+		case strings.HasPrefix(name, "user") && value == s.user:
+			return m[1] + "{{ " + host + ".user }}"
+		case name == "database" && s.engine == core.EngineClickHouse:
+			if db := v.need(host, value); db != "" {
+				database = value
+				return m[1] + "{{ " + host + "." + db + ".name }}"
+			}
+		}
+		return p
+	})
+	return out, database
 }
 
 // options lists the names in a query string; a value could be a secret.
@@ -290,7 +323,8 @@ func (v *values) login(key, value string) string {
 			return "password"
 		case s.user != "" && value == s.user && userKey.MatchString(key):
 			return "user"
-		case s.engine != core.EngineRabbitMQ && nameKey.MatchString(key):
+		case s.engine != core.EngineRabbitMQ && nameKey.MatchString(key) &&
+			(value == s.database || plainName.MatchString(key) || engineHints[s.engine].MatchString(key)):
 			return "database"
 		}
 		return ""
@@ -314,6 +348,11 @@ func (v *values) login(key, value string) string {
 		match = hinted
 	}
 	if len(match) == 0 {
+		for _, dep := range slices.Sorted(maps.Keys(v.dbs)) {
+			if nameKey.MatchString(key) && v.im.servers[dep].engine != core.EngineRabbitMQ {
+				v.im.ask(v.d.Component, "%s looks like the name of a database. If it is one of %s, move it to config as {{ %s.<database>.name }}.", key, dep, dep)
+			}
+		}
 		return value
 	}
 	dep := match[0]

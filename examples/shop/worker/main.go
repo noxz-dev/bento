@@ -25,6 +25,11 @@ import (
 //go:embed VERSION
 var version string
 
+const (
+	ordersQueue = "orders"      // from the api
+	doneQueue   = "orders-done" // back to it
+)
+
 type line struct {
 	Label string `json:"label" bson:"label"`
 	Cents int64  `json:"cents" bson:"cents"`
@@ -121,7 +126,7 @@ func (w *worker) consume(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, name := range []string{"orders", "orders-done"} {
+	for _, name := range []string{ordersQueue, doneQueue} {
 		if _, err := ch.QueueDeclare(name, true, false, false, false, nil); err != nil {
 			return err
 		}
@@ -129,7 +134,7 @@ func (w *worker) consume(ctx context.Context) error {
 	if err := ch.Qos(1, 0, false); err != nil {
 		return err
 	}
-	msgs, err := ch.ConsumeWithContext(ctx, "orders", "", false, false, false, false, nil)
+	msgs, err := ch.ConsumeWithContext(ctx, ordersQueue, "", false, false, false, false, nil)
 	if err != nil {
 		return err
 	}
@@ -142,7 +147,7 @@ func (w *worker) consume(ctx context.Context) error {
 		}
 		err := w.process(ctx, j)
 		if err == nil {
-			err = ch.PublishWithContext(ctx, "", "orders-done", false, false,
+			err = ch.PublishWithContext(ctx, "", doneQueue, false, false,
 				amqp.Publishing{ContentType: "text/plain", DeliveryMode: amqp.Persistent, Body: []byte(j.ID)})
 		}
 		if err != nil {

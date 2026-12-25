@@ -12,10 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/netip"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,8 +21,11 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"bento/internal/atomicfile"
 	"bento/internal/blob"
+	"bento/internal/config"
 	"bento/internal/core"
+	"bento/internal/runner"
 	"bento/internal/secret"
 	"bento/internal/store"
 )
@@ -38,6 +39,8 @@ func (h home) file(parts ...string) string {
 
 func (h home) env(name string) string { return h.file("envs", name) }
 
+func (h home) specFile(name string) string { return filepath.Join(h.env(name), "spec.json") }
+
 // settings may be set by hand in config.yaml; everything has a default.
 type settings struct {
 	Prefix      string `yaml:"prefix"`       // of containers, networks and volumes
@@ -48,11 +51,10 @@ type settings struct {
 const (
 	defaultPrefix = "local"
 	defaultPort   = 7700
-	defaultPool   = "10.231.0.0/16"
 )
 
 func (h home) settings() (settings, error) {
-	s := settings{Prefix: defaultPrefix, NetworkPool: defaultPool}
+	s := settings{Prefix: defaultPrefix, NetworkPool: config.DefaultNetworkPool}
 	raw, err := os.ReadFile(h.file("config.yaml"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return s, err
@@ -63,14 +65,14 @@ func (h home) settings() (settings, error) {
 	if err := yaml.Unmarshal(raw, &s); err != nil {
 		return s, bad("%v", err)
 	}
-	if !regexp.MustCompile(`^[a-z][a-z0-9]{0,9}$`).MatchString(s.Prefix) {
-		return s, bad("prefix %q must be 1-10 lowercase letters and digits", s.Prefix)
+	if err := config.CheckPrefix(s.Prefix); err != nil {
+		return s, bad("%v", err)
 	}
 	if s.Port < 0 || s.Port > 65535 {
 		return s, bad("port %d does not exist", s.Port)
 	}
-	if _, err := netip.ParsePrefix(s.NetworkPool); err != nil {
-		return s, bad("network_pool %q must be a range such as %s", s.NetworkPool, defaultPool)
+	if _, err := runner.ParsePool(s.NetworkPool); err != nil {
+		return s, bad("%v", err)
 	}
 	return s, nil
 }
@@ -80,26 +82,12 @@ func write(path string, content []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".new-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(content)
-	if err == nil {
-		err = tmp.Sync() // without it a power cut can leave the new name with nothing in it
-	}
-	if err = errors.Join(err, tmp.Close()); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return atomicfile.Write(path, content, 0o600)
 }
-
-// ---- environments on disk ----------------------------------------------------
 
 func (h home) spec(name string) (Spec, error) {
 	var s Spec
-	raw, err := os.ReadFile(filepath.Join(h.env(name), "spec.json"))
+	raw, err := os.ReadFile(h.specFile(name))
 	if errors.Is(err, fs.ErrNotExist) {
 		return s, core.Errorf(core.ReasonNotFound, "there is no local environment %s", name)
 	}
@@ -117,7 +105,7 @@ func (h home) save(s Spec) error {
 	if err != nil {
 		return err
 	}
-	return write(filepath.Join(h.env(s.Name), "spec.json"), raw)
+	return write(h.specFile(s.Name), raw)
 }
 
 // names lists the environments that have a description, sorted.
@@ -128,11 +116,10 @@ func (h home) names() ([]string, error) {
 	}
 	var out []string
 	for _, e := range entries {
-		if _, err := os.Stat(filepath.Join(h.env(e.Name()), "spec.json")); err == nil {
+		if _, err := os.Stat(h.specFile(e.Name())); err == nil {
 			out = append(out, e.Name())
 		}
 	}
-	slices.Sort(out)
 	return out, nil
 }
 
@@ -211,8 +198,6 @@ func (h home) lock(ctx context.Context, name string, wait bool) (release func(),
 	}
 	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
 }
-
-// ---- secrets -----------------------------------------------------------------
 
 // vault opens a database with secrets in it. A lost key is replaced only
 // together with the database.
@@ -298,14 +283,10 @@ func (o ownSecrets) allow(ctx context.Context, name string, components []string)
 	if err != nil {
 		return err
 	}
-	if !known || len(before) == 0 {
+	if !known {
 		return core.Errorf(core.ReasonInvalidRequest, "the secret %s has no value on this machine; set one with: %s", name, setCommand(name, components))
 	}
-	value, err := o.src.Named(ctx, name, before[0])
-	if err != nil {
-		return err
-	}
-	return o.set(ctx, name, value, components)
+	return o.src.GrantNamed(ctx, name, slices.Concat(before, components), "local")
 }
 
 // lacking says what to do when some of the components do not get a secret.
@@ -352,12 +333,6 @@ func (s secrets) NamedVersion(ctx context.Context, name string) (string, error) 
 	return s.own.NamedVersion(ctx, name)
 }
 
-func (s secrets) ListNamed(ctx context.Context) ([]core.SecretInfo, error) {
-	return s.own.ListNamed(ctx)
-}
-
-// ---- small things --------------------------------------------------------------
-
 func hash(parts ...string) string {
 	h := sha256.New()
 	for _, p := range parts {
@@ -366,9 +341,9 @@ func hash(parts ...string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// randomID is part of the host name of an environment's runner. Two
-// environments of the same name, in two config directories, must not take each
-// other's containers for their own.
-func randomID() string { return strings.ToLower(rand.Text()[:8]) }
-
-func newHost(env string) core.HostID { return core.HostID(env + "-" + randomID()) }
+// newHost names the runner of an environment. The name has a random part, because
+// two environments of the same name, in two config directories, must not take
+// each other's containers for their own.
+func newHost(env string) core.HostID {
+	return core.HostID(env + "-" + strings.ToLower(rand.Text()[:8]))
+}

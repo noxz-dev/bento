@@ -26,10 +26,9 @@ func pair(t *testing.T, handlers map[string]protocol.Handler) (*protocol.Session
 	pipe, b := net.Pipe()
 	a := &wire{Conn: pipe, frozen: make(chan struct{}), closed: make(chan struct{})}
 	client, server := protocol.Client(a), protocol.Server(b)
-	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); server.Serve(ctx, handlers) }()
-	t.Cleanup(func() { client.Close(); cancel(); <-done })
+	go func() { defer close(done); server.Serve(t.Context(), handlers) }()
+	t.Cleanup(func() { client.Close(); <-done })
 	return client, a
 }
 
@@ -308,17 +307,17 @@ func (w *wire) Close() error {
 func TestCheckVersion(t *testing.T) {
 	for _, tc := range []struct {
 		control, runner string
-		ok              bool
+		install         string // what a refusal asks for; empty: accepted
 	}{
-		{"1.4.2", "1.4.0", true}, {"v1.4.2", "1.3.9", true}, {"1.4.2", "v1.4.2-rc.1", true},
-		{"1.4.2", "1.2.0", false}, {"1.4.2", "1.5.0", false}, {"2.0.0", "1.9.0", false},
-		{"dev", "0.1.0", true}, {"1.4.2", "dev", true}, {"1.4.2", "", false}, {"1.4.2", "junk", false},
+		{"1.4.2", "1.4.0", ""}, {"v1.4.2", "1.3.9", ""}, {"1.4.2", "v1.4.2-rc.1", ""},
+		{"1.4.2", "1.2.0", "1.4"}, {"1.4.2", "1.5.0", "1.4"}, {"2.0.0", "1.9.0", "2.0"},
+		{"dev", "0.1.0", ""}, {"1.4.2", "dev", ""}, {"1.4.2", "", "1.4"}, {"1.4.2", "junk", "1.4"},
 	} {
 		err := protocol.CheckVersion(tc.control, tc.runner)
-		if (err == nil) != tc.ok {
+		if (err == nil) != (tc.install == "") {
 			t.Errorf("control %s, runner %s: %v", tc.control, tc.runner, err)
 		}
-		if err != nil && !strings.Contains(err.Error(), "1.4") && !strings.Contains(err.Error(), "2.0") {
+		if err != nil && !strings.Contains(err.Error(), "install bento "+tc.install+" ") {
 			t.Errorf("%v does not name the version needed", err)
 		}
 	}

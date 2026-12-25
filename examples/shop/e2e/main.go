@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -27,7 +26,7 @@ import (
 var version string
 
 func main() {
-	kit.Main("e2e", strings.TrimSpace(version), run)
+	kit.Main("e2e", version, run)
 }
 
 func run(ctx context.Context) error {
@@ -99,7 +98,7 @@ func (t *tester) run(ctx context.Context) testSuite {
 	return suite
 }
 
-// do sends a request through the gateway and decodes a JSON answer into out.
+// do sends a request, with the token once there is one, and decodes a JSON answer into out.
 func (t *tester) do(ctx context.Context, method, address string, body, out any) (*http.Response, error) {
 	var content io.Reader
 	if body != nil {
@@ -199,7 +198,7 @@ func (t *tester) placeOrder(ctx context.Context) error {
 	if _, err := t.do(ctx, "GET", t.app+"/api/options", nil, &t.options); err != nil {
 		return err
 	}
-	body := map[string]any{"product": "teapot", "quantity": 2}
+	body := map[string]any{"product": "teapot", "quantity": 2, "cents": -1} // the price is not the customer's to set
 	want := 2 * 2400
 	for _, o := range t.options {
 		body[o.Field] = true
@@ -273,8 +272,6 @@ func (t *tester) event(ctx context.Context) error {
 	return nil
 }
 
-// ---- report -------------------------------------------------------------------
-
 type testSuite struct {
 	XMLName  xml.Name   `xml:"testsuite"`
 	Name     string     `xml:"name,attr"`
@@ -300,6 +297,5 @@ func writeReport(s testSuite) error {
 	if err != nil {
 		return err
 	}
-	dir := kit.EnvOr("REPORT_DIR", "/bento/report")
-	return os.WriteFile(filepath.Join(dir, "junit.xml"), append([]byte(xml.Header), raw...), 0o644)
+	return os.WriteFile("/bento/report/junit.xml", append([]byte(xml.Header), raw...), 0o644)
 }

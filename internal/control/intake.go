@@ -35,14 +35,14 @@ func (c intakeControl) SyncMembers(ctx context.Context, name string, members []c
 			return core.Environment{}, err
 		}
 		if e != nil {
-			_, _, err := s.change(ctx, e.ID, change{
+			_, err := s.change(ctx, e.ID, change{
 				actor: core.SystemIdentity, cause: cause, say: told(cause, layer), noPlan: true,
 				prepare: func(ctx context.Context, e core.Environment, rev core.Revision) (edit, error) {
-					return s.synced(ctx, e, rev, members, layer)
+					return s.synced(ctx, e, rev, layer)
 				},
 			})
 			if core.IsReason(err, core.ReasonConflict) {
-				if now, err := s.Store.Environment(ctx, e.ID); err == nil && !alive(now) {
+				if now, err := s.Store.Environment(ctx, e.ID); err == nil && !now.Alive() {
 					continue // destroyed in between; the records decide whether it may come back
 				}
 			}
@@ -55,9 +55,6 @@ func (c intakeControl) SyncMembers(ctx context.Context, name string, members []c
 		if first < 0 {
 			return core.Environment{}, core.Errorf(core.ReasonNotFound, "there is no environment %s", name)
 		}
-		if err := core.ValidateEnvName(name); err != nil {
-			return core.Environment{}, err
-		}
 		res, err := s.create(ctx, newborn{
 			name: name, creator: members[first].Author, cause: cause, say: "Created for pull request " + members[first].PRKey.String(), noPlan: true,
 			layers: func(_ context.Context, empty core.Environment) (core.Layers, error) {
@@ -66,7 +63,7 @@ func (c intakeControl) SyncMembers(ctx context.Context, name string, members []c
 				return l, nil
 			},
 			expires: func(time.Time) (*time.Time, error) { return nil, nil }, // the pull requests keep it alive
-			allowed: func(ctx context.Context) error { return s.newcomers(ctx, nil, members) },
+			allowed: func(ctx context.Context) error { return s.newcomers(ctx, nil, layer) },
 		})
 		if errors.Is(err, errTaken) {
 			continue
@@ -79,7 +76,7 @@ func (c intakeControl) SyncMembers(ctx context.Context, name string, members []c
 	return core.Environment{}, core.Errorf(core.ReasonConflict, "the environment %s changes too often", name)
 }
 
-func (s *Service) synced(ctx context.Context, e core.Environment, rev core.Revision, members []core.Member, layer map[string]core.Member) (edit, error) {
+func (s *Service) synced(ctx context.Context, e core.Environment, rev core.Revision, members map[string]core.Member) (edit, error) {
 	if err := s.newcomers(ctx, e.Layers.Members, members); err != nil {
 		return nil, err
 	}
@@ -97,7 +94,7 @@ func (s *Service) synced(ctx context.Context, e core.Environment, rev core.Revis
 		}
 	}
 	return func(e *core.Environment) {
-		e.Layers.Members = maps.Clone(layer)
+		e.Layers.Members = maps.Clone(members)
 		for name := range taken {
 			delete(e.Layers.Overrides, name)
 		}
@@ -121,7 +118,7 @@ func told(cause core.Cause, members map[string]core.Member) string {
 	switch {
 	case cause.Intent == "override-updated":
 		what = "is at commit " + members[key].Head.Short()
-	case what == "" || key == cause.Actor:
+	case what == "":
 		return "The pull requests changed"
 	}
 	return "Pull request " + key + " " + what
@@ -129,7 +126,7 @@ func told(cause core.Cause, members map[string]core.Member) string {
 
 func (c intakeControl) SetConflict(ctx context.Context, id core.EnvID, message string) error {
 	_, err := c.s.Store.UpdateEnvironment(ctx, id, func(e *core.Environment) (*core.Revision, []core.Event, error) {
-		if e.Conflict == message || !alive(*e) {
+		if e.Conflict == message || !e.Alive() {
 			return nil, nil, core.ErrNoChange
 		}
 		e.Conflict = message
@@ -144,7 +141,7 @@ func (c intakeControl) SetConflict(ctx context.Context, id core.EnvID, message s
 
 func (c intakeControl) MoveMerged(ctx context.Context, id core.EnvID, key core.PRKey, commit core.Commit) error {
 	s := c.s
-	_, _, err := s.change(ctx, id, change{
+	_, err := s.change(ctx, id, change{
 		actor: core.SystemIdentity, cause: core.Cause{Actor: resolver.MemberSource(key), Intent: "merged"}, noPlan: true,
 		say: fmt.Sprintf("Pull request %s is on main; its components follow the baseline at commit %s", key, commit.Short()),
 		prepare: func(ctx context.Context, e core.Environment, rev core.Revision) (edit, error) {
@@ -188,17 +185,17 @@ func (c intakeControl) MoveMerged(ctx context.Context, id core.EnvID, key core.P
 	return err
 }
 
-func (c intakeControl) FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Commit) error {
-	_, _, err := c.s.change(ctx, id, change{
+func (c intakeControl) FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Override) error {
+	_, err := c.s.change(ctx, id, change{
 		actor: core.SystemIdentity, cause: core.Cause{Actor: core.SystemIdentity.String(), Intent: "override-updated"}, noPlan: true,
 		say: "New commits on the branch of " + strings.Join(slices.Sorted(maps.Keys(heads)), ", "),
 		prepare: always(func(e *core.Environment) {
 			for name, head := range heads {
-				o, ok := e.Layers.Overrides[name]
-				if !ok || o.Pinned || o.Ref == "" || o.Commit == head {
+				o := e.Layers.Overrides[name]
+				if o.Pinned || o.Ref != head.Ref || o.Commit == head.Commit {
 					continue
 				}
-				o.Commit = head
+				o.Commit = head.Commit
 				e.Layers.Overrides[name] = o
 				e.Goal = core.GoalRunning
 			}
@@ -212,7 +209,7 @@ func (c intakeControl) Redeploy(ctx context.Context, id core.EnvID, components [
 	if len(components) > 0 {
 		say = "Redeployed " + strings.Join(components, ", ")
 	}
-	_, _, err := c.s.change(ctx, id, change{
+	_, err := c.s.change(ctx, id, change{
 		actor: actor, cause: core.Cause{Actor: actor.String(), Intent: "redeploy"}, say: say, again: true, noPlan: true,
 		prepare: func(_ context.Context, _ core.Environment, rev core.Revision) (edit, error) {
 			return redeploy(rev, components)

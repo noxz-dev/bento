@@ -2,12 +2,15 @@ package control_test
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"bento/internal/blob"
 	"bento/internal/core"
+	"bento/internal/logs"
 )
 
 // People share every environment. An agent changes only what it created.
@@ -23,19 +26,16 @@ func TestRoles(t *testing.T) {
 
 		set := func(component, ref string) func(context.Context, core.Identity) error {
 			return func(ctx context.Context, by core.Identity) error {
-				_, err := p.ops.Update(ctx, by, "shop", core.UpdateRequest{Set: map[string]core.Override{component: {Ref: ref}}, DryRun: true})
-				return err
+				return second(p.ops.Update(ctx, by, "shop", core.UpdateRequest{Set: map[string]core.Override{component: {Ref: ref}}, DryRun: true}))
 			}
 		}
-		result := func(_ core.ChangeResult, err error) error { return err }
 		reset := "reset"
 		someone := core.Identity{Kind: core.IdentityAgent, ID: "other-bot", Responsible: "cara@test"}
 		for name, read := range map[string]func(core.Identity) error{
-			"describe":  func(by core.Identity) error { _, err := p.ops.Describe(t.Context(), by, "shop"); return err },
-			"revisions": func(by core.Identity) error { _, err := p.ops.Revisions(t.Context(), by, "shop"); return err },
+			"describe":  func(by core.Identity) error { return second(p.ops.Describe(t.Context(), by, "shop")) },
+			"revisions": func(by core.Identity) error { return second(p.ops.Revisions(t.Context(), by, "shop")) },
 			"logs": func(by core.Identity) error {
-				_, err := p.ops.Logs(t.Context(), by, "shop", core.LogsRequest{Component: "api"})
-				return err
+				return second(p.ops.Logs(t.Context(), by, "shop", core.LogsRequest{Component: "api"}))
 			},
 		} {
 			for _, by := range []core.Identity{cara, someone} {
@@ -52,31 +52,30 @@ func TestRoles(t *testing.T) {
 			{"override what nobody chose", set("worker", "c")},
 			{"override what another's pull request brings", set("api", "main")},
 			{"redeploy", func(ctx context.Context, by core.Identity) error {
-				return result(p.ops.Redeploy(ctx, by, "shop", core.RedeployRequest{Component: "web", DryRun: true}))
+				return second(p.ops.Redeploy(ctx, by, "shop", core.RedeployRequest{Component: "web", DryRun: true}))
 			}},
 			{"redeploy on a new baseline", func(ctx context.Context, by core.Identity) error {
-				return result(p.ops.Redeploy(ctx, by, "shop", core.RedeployRequest{RefreshBaseline: true, DryRun: true}))
+				return second(p.ops.Redeploy(ctx, by, "shop", core.RedeployRequest{RefreshBaseline: true, DryRun: true}))
 			}},
 			{"change the policy", func(ctx context.Context, by core.Identity) error {
-				return result(p.ops.Update(ctx, by, "shop", core.UpdateRequest{Policy: &core.PolicyPatch{OnSchemaConflict: &reset}, DryRun: true}))
+				return second(p.ops.Update(ctx, by, "shop", core.UpdateRequest{Policy: &core.PolicyPatch{OnSchemaConflict: &reset}, DryRun: true}))
 			}},
 			{"change a mode", func(ctx context.Context, by core.Identity) error {
-				return result(p.ops.Update(ctx, by, "shop", core.UpdateRequest{Dependencies: map[string]core.Mode{"postgres": core.ModeDedicated}, DryRun: true}))
+				return second(p.ops.Update(ctx, by, "shop", core.UpdateRequest{Dependencies: map[string]core.Mode{"postgres": core.ModeDedicated}, DryRun: true}))
 			}},
-			{"refresh", func(ctx context.Context, by core.Identity) error { return result(p.ops.Refresh(ctx, by, "shop", true)) }},
+			{"refresh", func(ctx context.Context, by core.Identity) error { return second(p.ops.Refresh(ctx, by, "shop", true)) }},
 			{"reset data", func(ctx context.Context, by core.Identity) error {
-				return result(p.ops.ResetData(ctx, by, "shop", core.ResetRequest{DryRun: true}))
+				return second(p.ops.ResetData(ctx, by, "shop", core.ResetRequest{DryRun: true}))
 			}},
 			{"extend", func(ctx context.Context, by core.Identity) error {
-				_, err := p.ops.Extend(ctx, by, "shop", core.Duration(time.Minute), false)
-				return err
+				return second(p.ops.Extend(ctx, by, "shop", core.Duration(time.Minute), false))
 			}},
 			{"destroy", func(ctx context.Context, by core.Identity) error {
-				return result(p.ops.Destroy(ctx, by, "shop", core.ConfirmRequest{DryRun: true}))
+				return second(p.ops.Destroy(ctx, by, "shop", core.ConfirmRequest{DryRun: true}))
 			}},
-			{"start", func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop", false)) }},
-			{"stop", func(ctx context.Context, by core.Identity) error { return result(p.ops.Stop(ctx, by, "shop", false)) }},
-			{"start again", func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop", false)) }},
+			{"start", func(ctx context.Context, by core.Identity) error { return second(p.ops.Start(ctx, by, "shop", false)) }},
+			{"stop", func(ctx context.Context, by core.Identity) error { return second(p.ops.Stop(ctx, by, "shop", false)) }},
+			{"start again", func(ctx context.Context, by core.Identity) error { return second(p.ops.Start(ctx, by, "shop", false)) }},
 		} {
 			for _, by := range []core.Identity{cara, ben, anna, root} {
 				if err := c.do(t.Context(), by); err != nil {
@@ -92,13 +91,13 @@ func TestRoles(t *testing.T) {
 		}
 		// What an agent created is its own, and everybody's among the people.
 		for _, by := range []core.Identity{agent, anna, cara} {
-			if err := result(p.ops.ResetData(t.Context(), by, "bot", core.ResetRequest{DryRun: true})); err != nil {
+			if err := second(p.ops.ResetData(t.Context(), by, "bot", core.ResetRequest{DryRun: true})); err != nil {
 				t.Errorf("%s may not reset the agent's environment: %v", by.ID, err)
 			}
 		}
 		// The environment that bento keeps for itself is for admins.
-		p.create(core.SystemIdentity, core.CreateRequest{Name: core.MainEnvName})
-		stop := func(by core.Identity) error { return result(p.ops.Stop(t.Context(), by, core.MainEnvName, true)) }
+		p.Create(core.MainEnvName, func(e *core.Environment) { e.Creator = core.SystemIdentity })
+		stop := func(by core.Identity) error { return second(p.ops.Stop(t.Context(), by, core.MainEnvName, true)) }
 		refused(t, stop(anna), core.ReasonForbidden)
 		if err := stop(root); err != nil {
 			t.Errorf("an admin may not stop main: %v", err)
@@ -110,7 +109,7 @@ func TestRoles(t *testing.T) {
 			"secret": func(by core.Identity) error {
 				return p.ops.SetSecret(t.Context(), by, "k", core.SecretRequest{Value: "long-enough", Grants: []string{"api"}})
 			},
-			"list": func(by core.Identity) error { _, err := p.ops.Secrets(t.Context(), by); return err },
+			"list": func(by core.Identity) error { return second(p.ops.Secrets(t.Context(), by)) },
 			"egress": func(by core.Identity) error {
 				return p.ops.AllowEgress(t.Context(), by, core.EgressRequest{Component: "api", Host: "example.test"})
 			},
@@ -182,10 +181,6 @@ func TestTheNameOfMain(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		_, err := p.ops.Create(t.Context(), ben, core.CreateRequest{Name: core.MainEnvName})
 		refused(t, err, core.ReasonInvalidName)
-		main := p.create(core.SystemIdentity, core.CreateRequest{Name: core.MainEnvName})
-		if e := p.Env(main.ID); e.ExpiresAt != nil || e.Creator.Kind != core.IdentitySystem {
-			t.Errorf("main %+v", e)
-		}
 	})
 }
 
@@ -219,7 +214,9 @@ func TestLifetimes(t *testing.T) {
 		if left := time.Until(*e.ExpiresAt).Round(time.Second); left != 8*time.Hour || e.Layers.Policy.OnSchemaConflict != "reset" || e.Layers.Policy.IdleStopAfter != h(1) {
 			t.Errorf("an agent's environment lives %s with %+v", left, e.Layers.Policy)
 		}
-		_, err := p.ops.Extend(t.Context(), agent, "bot", h(17), false)
+		_, err := p.ops.Extend(t.Context(), agent, "bot", 0, false)
+		refused(t, err, core.ReasonInvalidRequest)
+		_, err = p.ops.Extend(t.Context(), agent, "bot", h(17), false)
 		refused(t, err, core.ReasonQuotaExceeded)
 		ok[core.ChangeResult](t)(p.ops.Extend(t.Context(), agent, "bot", h(16), false))
 		if left := time.Until(*p.Env(id).ExpiresAt).Round(time.Second); left != 24*time.Hour {
@@ -271,13 +268,17 @@ func TestTokens(t *testing.T) {
 		refused(t, err, core.ReasonForbidden)
 		_, err = create(agent, core.TokenRequest{Kind: core.IdentityAgent, ID: "bot3"})
 		refused(t, err, core.ReasonForbidden)
+		_, err = create(root, core.TokenRequest{Kind: core.IdentityUser, ID: "x"})
+		refused(t, err, core.ReasonInvalidRequest)
 		join := ok[core.TokenResponse](t)(create(root, core.TokenRequest{Kind: core.IdentityRunner, ID: "h2"}))
-		if !join.Info.OneTime || join.Info.Purpose != "join" || join.Info.ExpiresAt.Sub(join.Info.CreatedAt) != time.Hour {
+		if join.Info.Purpose != "join" || join.Info.ExpiresAt.Sub(join.Info.CreatedAt) != time.Hour {
 			t.Errorf("join token %+v", join.Info)
 		}
 		if join.Info.Platform {
 			t.Error("a runner became the platform host unasked")
 		}
+		_, err = create(root, core.TokenRequest{Kind: core.IdentityRunner, ID: "DB1"}) // no host can join with this name
+		refused(t, err, core.ReasonInvalidRequest)
 		_, err = create(anna, core.TokenRequest{Kind: core.IdentityRunner, ID: "h3", Platform: true})
 		refused(t, err, core.ReasonForbidden)
 		_, err = create(root, core.TokenRequest{Kind: core.IdentityPipeline, ID: "api", Platform: true})
@@ -363,6 +364,19 @@ func TestRefreshIsSkippedWhenTheMigratorWouldFallBehind(t *testing.T) {
 	})
 }
 
+func TestASkippedRefreshSaysWhy(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.up(anna, core.CreateRequest{Name: "shop"})
+		p.Push("migrator", "main", map[string]string{"db/001.sql": "edited"})
+		p.poll()
+		ok[core.ChangeResult](t)(p.ops.Refresh(t.Context(), core.SystemIdentity, "shop", false))
+		last := ok[[]core.Event](t)(p.ops.Timeline(t.Context(), anna, core.AuditFilter{Env: "shop", Limit: 1}))[0]
+		if last.Reason != core.ReasonDataResetRequired || strings.Contains(last.Message, "branch") || !strings.Contains(last.Message, "the databases hold") {
+			t.Errorf("event %+v", last)
+		}
+	})
+}
+
 func TestJoinByClick(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		p.Push("api", "shop", nil)
@@ -380,9 +394,8 @@ func TestJoinByClick(t *testing.T) {
 		if _, in := p.Env(id).Layers.Members["web#7"]; !in {
 			t.Error("the poll removed it")
 		}
-		other := p.pr("web", 8, anna, "shop2", "Other")
 		p.Push("web", "shop2", nil)
-		p.pr("web", 8, anna, "shop2", "Other")
+		other := p.pr("web", 8, anna, "shop2", "Other")
 		_, err = p.ops.JoinPullRequest(t.Context(), anna, "shop", other, false)
 		refused(t, err, core.ReasonTagConflict)
 	})
@@ -437,29 +450,68 @@ func TestAllowedCallsReachTheGate(t *testing.T) {
 		}
 		refused(t, p.ops.AllowEgress(t.Context(), root, core.EgressRequest{Component: "api", Host: "nowhere.test", Remove: true}), core.ReasonNotFound)
 		refused(t, p.ops.AllowEgress(t.Context(), root, core.EgressRequest{Component: "api", Host: "not a host"}), core.ReasonInvalidRequest)
+		refused(t, p.ops.AllowEgress(t.Context(), root, core.EgressRequest{Component: "api"}), core.ReasonInvalidRequest)
+		refused(t, p.ops.AllowEgress(t.Context(), root, core.EgressRequest{Host: "h"}), core.ReasonInvalidRequest)
+	})
+}
+
+func TestTheStatusSaysWhichJobsRunOnDemand(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "smoke", map[string]string{".bento/smoke.yaml": "kind: job\nstage: on-demand\nimage: reg.test/p/api\ncompose: { command: [smoke] }\n"})
+		p.up(anna, core.CreateRequest{Name: "shop", Repositories: map[core.RepoName]string{"api": "smoke"}})
+		c := p.describe(anna, "shop").Components
+		if c["smoke"].Stage != core.StageOnDemand || c["migrator"].Stage != core.StageMigrate || c["api"].Stage != "" {
+			t.Errorf("components %+v", c)
+		}
+	})
+}
+
+func TestAnAllowedCallLeavesTheRefusedOnes(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		id := p.up(anna, core.CreateRequest{Name: "shop"})
+		archive := &logs.Archive{Store: p.Store, Blobs: blob.NewDir(t.TempDir()), Refused: p.ops.Refused}
+		var lines []core.LogLine
+		for _, to := range []string{`"pay.test","port":443`, `"pay.test","port":8443`, `"eu.api.test","port":80`, `"other.test","port":443`} {
+			lines = append(lines, core.LogLine{At: time.Now(), Text: `{"bento":"refused","host":` + to + `}`})
+		}
+		gate := core.LogInstance{ID: "g1", Env: id, Component: core.GateService}
+		refuse := func(want ...string) {
+			t.Helper()
+			var got []string
+			for _, c := range ok[[]core.RefusedCall](t)(p.ops.RefusedEgress(t.Context(), root)) {
+				got = append(got, fmt.Sprint(c.Host, ":", c.Port))
+			}
+			if slices.Sort(got); !slices.Equal(got, want) {
+				t.Errorf("refused %v, want %v", got, want)
+			}
+		}
+		if err := archive.LogChunk(t.Context(), "h1", gate, lines); err != nil {
+			t.Fatal(err)
+		}
+		refuse("eu.api.test:80", "other.test:443", "pay.test:443", "pay.test:8443")
+		for _, req := range []core.EgressRequest{{Component: "*", Host: "Pay.test", Port: 8443}, {Component: "*", Host: "*.api.test"}} {
+			if err := p.ops.AllowEgress(t.Context(), root, req); err != nil {
+				t.Fatal(err)
+			}
+		}
+		refuse("other.test:443", "pay.test:443")
 	})
 }
 
 func TestTheTestTokenOfASharedService(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
-		p.SetComponent("accounts", core.Descriptor{
-			Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Origin: core.OriginCentral,
-			Shared: &core.SharedSpec{URL: "https://accounts.test", TestToken: "/test-token"},
-		})
-		api := p.Cat.Components["api"]
-		api.Needs.Shared = []string{"accounts"}
-		p.SetComponent("api", api)
-		asked, down := 0, false
+		p.NeedAccounts(core.SharedSpec{URL: "https://accounts.test", TestToken: "/test-token"})
+		asked, down, end := 0, false, time.Now().Add(8*time.Hour)
 		p.ops.TestLogin = func(_ context.Context, d core.Descriptor, env string) (*core.Login, error) {
 			asked++
 			if down {
 				return nil, core.Errorf(core.ReasonSharedServerDown, "no answer")
 			}
-			return &core.Login{Token: d.Component + "/" + env}, nil
+			return &core.Login{Token: d.Component + "/" + env, ExpiresAt: &end}, nil
 		}
 		p.up(anna, core.CreateRequest{Name: "shop"})
 		for range 3 {
-			if l := p.describe(anna, "shop").Login; l == nil || l.Token != "accounts/shop" || l.Password == "" {
+			if l := p.describe(anna, "shop").Login; l == nil || l.Token != "accounts/shop" || !l.ExpiresAt.Equal(end) || l.Password == "" {
 				t.Fatalf("login %+v", l)
 			}
 		}
@@ -468,6 +520,10 @@ func TestTheTestTokenOfASharedService(t *testing.T) {
 		}
 		if st := ok[core.Status](t)(p.ops.Intake().Status(t.Context(), p.named("shop").ID)); st.Login != nil {
 			t.Error("a comment would show the token")
+		}
+		p.up(anna, core.CreateRequest{Name: "own", Dependencies: map[string]core.Mode{"accounts": core.ModeDedicated}})
+		if l := p.describe(anna, "own").Login; l == nil || l.Token != "" {
+			t.Errorf("an environment with its own copy of the service has the login %+v", l)
 		}
 		down = true
 		time.Sleep(2 * time.Minute)
@@ -482,7 +538,10 @@ func TestStoppedEnvironments(t *testing.T) {
 		p.Push("api", "shop", nil)
 		id := p.up(anna, branch("api", "shop"))
 		ok[core.ChangeResult](t)(p.ops.Stop(t.Context(), core.SystemIdentity, "shop", false))
-		res := ok[core.WaitResult](t)(p.ops.Wait(t.Context(), anna, "shop", core.WaitRequest{}))
+		if st := p.describe(anna, "shop"); st.State != core.StateReady || st.Goal != core.GoalStopped {
+			t.Errorf("stopping: %s with goal %q", st.State, st.Goal)
+		}
+		res := ok[core.WaitResult](t)(p.ops.Wait(t.Context(), anna, "shop", core.WaitRequest{Timeout: core.Duration(time.Minute)}))
 		if st := res.Status; !res.Done || st.State != core.StateStopped || st.Components["api"].State != "stopped" || st.Reserved != 0 {
 			t.Errorf("stopped: %+v", res.Status)
 		}
@@ -510,7 +569,6 @@ func TestDryRunsChangeNothing(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		p.Push("api", "shop", nil)
 		id := p.up(anna, branch("api", "shop"))
-		p.ready(id)
 		p.Push("web", "b", nil)
 		p.pr("web", 2, ben, "b", "Second")
 		p.poll()

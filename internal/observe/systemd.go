@@ -11,19 +11,17 @@ import (
 )
 
 // Systemd tells the service manager that the process is up and alive. Without
-// a socket it does nothing. The runner can use it, too.
+// a socket it does nothing.
 type Systemd struct {
 	socket   string
 	interval time.Duration // within which systemd expects a sign of life; zero for never
 }
 
 // SystemdFromEnv reads what systemd passes to a service with Type=notify and WatchdogSec.
-func SystemdFromEnv() Systemd { return systemdFrom(os.Getenv, os.Getpid()) }
-
-func systemdFrom(getenv func(string) string, pid int) Systemd {
-	s := Systemd{socket: getenv("NOTIFY_SOCKET")}
-	usec, err := strconv.ParseInt(getenv("WATCHDOG_USEC"), 10, 64)
-	if owner := getenv("WATCHDOG_PID"); err == nil && usec > 0 && (owner == "" || owner == strconv.Itoa(pid)) {
+func SystemdFromEnv() Systemd {
+	s := Systemd{socket: os.Getenv("NOTIFY_SOCKET")}
+	usec, err := strconv.ParseInt(os.Getenv("WATCHDOG_USEC"), 10, 64)
+	if owner := os.Getenv("WATCHDOG_PID"); err == nil && usec > 0 && (owner == "" || owner == strconv.Itoa(os.Getpid())) {
 		s.interval = time.Duration(usec) * time.Microsecond
 	}
 	return s

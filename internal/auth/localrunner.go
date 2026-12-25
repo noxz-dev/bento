@@ -2,9 +2,9 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -26,12 +26,12 @@ func localRunnerPath(cfg *config.Config) string {
 // CreateLocalRunner gives the runner on the control server a host token without a
 // join: bento install calls it before the control service has ever run. The hash
 // waits in the data directory until AdoptLocalRunner reads it.
-func CreateLocalRunner(cfg *config.Config, host core.HostID, rand io.Reader) (token string, err error) {
-	secret, err := NewSecret(rand)
+func CreateLocalRunner(cfg *config.Config, host core.HostID) (token string, err error) {
+	secret, err := NewSecret(rand.Reader)
 	if err != nil {
 		return "", err
 	}
-	raw, err := json.Marshal(localRunnerFile{Host: host, Hash: HashToken(secret)})
+	raw, err := json.Marshal(localRunnerFile{Host: host, Hash: core.HashToken(secret)})
 	if err != nil {
 		return "", err
 	}
@@ -54,20 +54,19 @@ func AdoptLocalRunner(ctx context.Context, cfg *config.Config, store TokenStore)
 		return core.Wrap(core.ReasonInternal, err, "read the local runner's registration")
 	}
 	var f localRunnerFile
-	if err := json.Unmarshal(raw, &f); err != nil || f.Host == "" || len(f.Hash) != len(HashToken("")) {
+	if err := json.Unmarshal(raw, &f); err != nil || f.Host == "" || len(f.Hash) != len(core.HashToken("")) {
 		return core.Wrap(core.ReasonInternal, err, "the local runner's registration is damaged; run bento install again")
 	}
 	id := core.Identity{Kind: core.IdentityRunner, ID: string(f.Host)}
 	now := time.Now()
 	end := now.Add(core.HostTokenLife)
 	tokenID := "local-" + f.Hash[:12]
-	err = store.SaveToken(ctx, core.Token{ID: tokenID, Hash: f.Hash, Identity: id, Purpose: string(core.IdentityRunner), Platform: true, CreatedAt: now, ExpiresAt: &end})
+	err = store.SaveToken(ctx, core.Token{ID: tokenID, Hash: f.Hash, Identity: id, Purpose: core.PurposeRunner, Platform: true, CreatedAt: now, ExpiresAt: &end})
 	if err != nil {
 		return err
 	}
-	t := &Tokens{store: store}
-	err = t.deleteWhere(ctx, func(old core.Token) bool {
-		return old.Purpose == string(core.IdentityRunner) && old.Identity.Same(id) && old.ID != tokenID
+	err = core.DeleteTokens(ctx, store, func(old core.Token) bool {
+		return old.Purpose == core.PurposeRunner && old.Identity.Same(id) && old.ID != tokenID
 	})
 	if err != nil {
 		return err

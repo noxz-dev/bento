@@ -4,8 +4,8 @@ import { blocked, httpUrl, nextSteps, readOnly, type EnvAction } from '../src/ac
 import { build, catalog, people } from '../mock/data.ts'
 
 const { anna, jonas, admin } = people
-const at = (role: Role, state: State = 'ready') => ({ role, state })
-const all: EnvAction[] = ['start', 'stop', 'redeploy', 'run-job', 'change', 'modes', 'policy', 'refresh', 'rollback', 'save-data', 'move', 'reset-data', 'extend', 'destroy']
+const at = (role: Role, state: State = 'ready') => ({ name: 'shop', role, state })
+const all: EnvAction[] = ['start', 'stop', 'redeploy', 'run-job', 'change', 'refresh', 'rollback', 'save-data', 'move', 'reset-data', 'extend', 'destroy']
 const allowed = (role: Role, state: State) => all.filter((a) => !blocked(a, at(role, state)))
 
 describe('blocked', () => {
@@ -17,6 +17,9 @@ describe('blocked', () => {
     expect(allowed('editor', 'ready')).toEqual(all.filter((a) => a !== 'start'))
     expect(allowed('editor', 'failed')).not.toContain('run-job')
     expect(allowed('editor', 'failed')).toContain('reset-data')
+  })
+  it('leaves main without branches, also for admins', () => {
+    expect(all.filter((a) => blocked(a, { ...at('editor'), name: 'main' }))).toEqual(['start', 'change'])
   })
   it('allows nothing on an environment that is going away', () => {
     expect(allowed('editor', 'destroying')).toEqual([])

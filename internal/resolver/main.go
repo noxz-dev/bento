@@ -2,8 +2,6 @@ package resolver
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"slices"
 	"time"
 
@@ -22,34 +20,18 @@ func headsKey(repo core.RepoName) string { return "main-heads:" + string(repo) }
 // heads are the commits seen at the tip of the default branch, oldest first.
 // Everything older than the newest commit with an image is forgotten.
 func (r *Resolver) heads(ctx context.Context, repo core.RepoName) ([]core.Commit, error) {
-	raw, ok, err := r.Store.KV(ctx, headsKey(repo))
-	if err != nil || !ok {
-		return nil, err
-	}
-	var out []core.Commit
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("read %s: %w", headsKey(repo), err)
-	}
-	return out, nil
-}
-
-func (r *Resolver) saveHeads(ctx context.Context, repo core.RepoName, heads []core.Commit) error {
-	raw, err := json.Marshal(heads)
-	if err != nil {
-		return err
-	}
-	return r.Store.SetKV(ctx, headsKey(repo), raw)
+	heads, _, err := core.LoadKV[[]core.Commit](ctx, r.Store, headsKey(repo))
+	return heads, err
 }
 
 // TrackMain records the current head of a repository's default branch and
 // moves each of its components to the newest recorded commit that has an image.
 func (r *Resolver) TrackMain(ctx context.Context, repo core.RepoName) error {
-	select {
-	case r.tracking <- struct{}{}:
-		defer func() { <-r.tracking }()
-	case <-ctx.Done():
-		return ctx.Err()
+	release, err := core.Hold(ctx, r.tracking)
+	if err != nil {
+		return err
 	}
+	defer release()
 	branch, err := r.Provider.DefaultBranch(ctx, repo)
 	if err != nil {
 		return err
@@ -65,7 +47,7 @@ func (r *Resolver) TrackMain(ctx context.Context, repo core.RepoName) error {
 	if len(heads) == 0 || heads[len(heads)-1] != head {
 		heads = append(heads, head)
 		heads = heads[max(0, len(heads)-maxHeads):]
-		if err := r.saveHeads(ctx, repo, heads); err != nil {
+		if err := core.SaveKV(ctx, r.Store, headsKey(repo), heads); err != nil {
 			return err
 		}
 	}
@@ -78,8 +60,9 @@ func (r *Resolver) TrackMain(ctx context.Context, repo core.RepoName) error {
 		return err
 	}
 	oldest := len(heads) - 1 // of the commits still needed
+	central := r.Central()
 	for _, name := range sortedKeys(ds) {
-		if !buildable(ds[name]) {
+		if !buildable(ds[name]) || central.Foreign(name, repo) {
 			continue
 		}
 		at := slices.Index(heads, newest[name])
@@ -99,7 +82,7 @@ func (r *Resolver) TrackMain(ctx context.Context, repo core.RepoName) error {
 		oldest = min(oldest, max(at, 0))
 	}
 	if oldest > 0 {
-		return r.saveHeads(ctx, repo, heads[oldest:])
+		return core.SaveKV(ctx, r.Store, headsKey(repo), heads[oldest:])
 	}
 	return nil
 }
@@ -142,8 +125,9 @@ func (r *Resolver) built(ctx context.Context, repo core.RepoName, at core.Commit
 	if err != nil {
 		return false, err
 	}
+	central := r.Central()
 	for _, name := range sortedKeys(ds) {
-		if !buildable(ds[name]) {
+		if central.Foreign(name, repo) {
 			continue
 		}
 		if ok, err := r.hasImage(ctx, ds[name], at); err != nil || !ok {
@@ -214,9 +198,8 @@ func (r *Resolver) onMain(ctx context.Context) (on map[string]core.Commit, known
 			continue
 		}
 		for name, d := range ds {
-			owner, listed := central.Components[name]
 			switch {
-			case on[name] != "" || listed && owner.Repository != repo:
+			case on[name] != "" || central.Foreign(name, repo):
 			case buildable(d):
 				on[name] = head
 			default:

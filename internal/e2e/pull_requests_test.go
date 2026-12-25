@@ -111,11 +111,7 @@ func (s *stack) passes(t *testing.T, name string) {
 	t.Helper()
 	var run core.JobRun
 	s.cliJSON(t, &run, "job", "run", name, "e2e")
-	s.checkReport(t, s.cli(t, "job", "report", name, run.ID))
-}
-
-func (s *stack) checkReport(t *testing.T, raw string) {
-	t.Helper()
+	raw := s.cli(t, "job", "report", name, run.ID)
 	var report struct {
 		Tests    int `xml:"tests,attr"`
 		Failures int `xml:"failures,attr"`
@@ -191,10 +187,18 @@ func (s *stack) graceEnds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	destroyed := false
 	for _, e := range events {
-		if e.State == core.StateDestroying && e.At.Sub(s.abandonedAt) < grace {
-			t.Errorf("destroyed %s after the last pull request, before the grace of %s", e.At.Sub(s.abandonedAt), grace)
+		if e.State != core.StateDestroying {
+			continue
 		}
+		destroyed = true
+		if after := e.At.Sub(s.abandonedAt); after < grace {
+			t.Errorf("destroyed %s after the last pull request, before the grace of %s", after, grace)
+		}
+	}
+	if !destroyed {
+		t.Errorf("the history does not say when it was destroyed: %+v", events)
 	}
 	s.gone(t, st)
 	if left := s.resources(t, string(st.ID)); len(left) > 0 {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { onUnmounted } from 'vue'
 import { closeDialog, notify, useTask } from '../ui.ts'
 import AppDialog from './AppDialog.vue'
 import ErrorNotice from './ErrorNotice.vue'
@@ -6,14 +7,16 @@ import ErrorNotice from './ErrorNotice.vue'
 /** For changes the API offers no plan for. */
 const { work, done, after } = defineProps<{
   title: string; text: string; verb: string; danger?: boolean
-  work: () => Promise<unknown>; done: string; after?: () => void
+  work: (closed: AbortSignal) => Promise<unknown>; done?: string; after?: () => void
 }>()
 const task = useTask()
+const closed = new AbortController()
+onUnmounted(() => closed.abort())
 async function go() {
-  await task.run(work)
+  await task.run(() => work(closed.signal))
   if (task.error.value) return
   closeDialog()
-  notify(done)
+  if (done) notify(done)
   after?.()
 }
 </script>

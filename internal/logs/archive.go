@@ -46,7 +46,7 @@ var instanceRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 type Archive struct {
 	Store   core.Store
 	Blobs   core.BlobStore
-	Refused *Refused // may be nil
+	Refused *Refused
 
 	mu    sync.Mutex
 	known map[string]entry // running instances; an ended one is forgotten
@@ -88,7 +88,7 @@ func (a *Archive) LogChunk(ctx context.Context, host core.HostID, inst core.LogI
 	if len(lines) == 0 {
 		return nil
 	}
-	if a.Refused != nil && inst.Component == core.GateService && inst.Env != "" {
+	if inst.Component == core.GateService && inst.Env != "" {
 		a.Refused.scan(seen.name, lines)
 	}
 	raw, err := encode(lines)

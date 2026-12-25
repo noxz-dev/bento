@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/driver"
 )
 
 const (
@@ -110,6 +111,29 @@ func (c *Container) Dial(ctx context.Context, network, addr string) (net.Conn, e
 // Target is how a driver reaches the container.
 func (c *Container) Target() core.ServerTarget {
 	return core.ServerTarget{Addr: c.Addr, Dial: (&net.Dialer{}).DialContext, AdminUser: AdminUser, AdminPass: AdminPass}
+}
+
+// Open returns a driver for an installation with that naming.
+func Open(t *testing.T, n core.Naming, dep core.Dependency, target core.ServerTarget) core.Driver {
+	t.Helper()
+	d, err := driver.NewFactory(n).Open(t.Context(), dep, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// Subject puts the container under the contract.
+func (c *Container) Subject(dep core.Dependency, login func(ctx context.Context, url string) (Session, error)) Subject {
+	return Subject{
+		Open: func(t *testing.T, n core.Naming) core.Driver { return Open(t, n, dep, c.Target()) },
+		OpenBroken: func(t *testing.T, n core.Naming, after int) core.Driver {
+			target := c.Target()
+			target.Dial = CutAfter(target.Dial, after)
+			return Open(t, n, dep, target)
+		},
+		Login: login,
+	}
 }
 
 // Ready waits until the driver's Check passes.

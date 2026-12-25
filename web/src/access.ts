@@ -3,8 +3,8 @@
 import type { CatalogView, Identity, Member, NextAction, Status, Summary } from './api.ts'
 
 export type EnvAction =
-  | 'start' | 'stop' | 'redeploy' | 'run-job' | 'change' | 'modes' | 'policy' | 'refresh'
-  | 'rollback' | 'save-data' | 'move' | 'reset-data' | 'extend' | 'destroy'
+  | 'start' | 'stop' | 'redeploy' | 'run-job' | 'change' | 'refresh' | 'rollback'
+  | 'save-data' | 'move' | 'reset-data' | 'extend' | 'destroy'
 
 /** People share every environment but the one that Bento keeps for itself. */
 export const readOnly = 'Bento keeps this environment for itself. Only an admin can change it.'
@@ -14,11 +14,13 @@ export type Blocked = string | undefined
 
 const inProgress = new Set(['requested', 'resolving', 'provisioning', 'migrating', 'starting'])
 
-export function blocked(action: EnvAction, env: Pick<Summary, 'role' | 'state'>): Blocked {
+export function blocked(action: EnvAction, env: Pick<Summary, 'name' | 'role' | 'state'>): Blocked {
   if (env.state === 'destroying') return 'This environment is being destroyed.'
   if (env.state === 'destroyed') return 'This environment is destroyed.'
   if (env.role === 'reader') return readOnly
   switch (action) {
+    case 'change':
+      return env.name === 'main' ? 'This environment runs main only.' : undefined
     case 'start':
       return env.state === 'stopped' ? undefined : 'It is not stopped.'
     case 'stop':

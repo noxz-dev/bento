@@ -4,7 +4,7 @@ export interface MenuItem { label: string; icon?: IconName; blocked?: string; da
 </script>
 
 <script setup lang="ts">
-import { nextTick, ref, useId, useTemplateRef } from 'vue'
+import { ref, useId, useTemplateRef } from 'vue'
 import AppIcon from './AppIcon.vue'
 
 defineProps<{ label: string; items: MenuItem[]; iconOnly?: boolean }>()
@@ -13,10 +13,9 @@ const button = useTemplateRef('button')
 const menu = useTemplateRef('menu')
 const open = ref(false)
 
-async function onToggle(e: ToggleEvent) {
+function onToggle(e: ToggleEvent) {
   open.value = e.newState === 'open'
   if (!open.value) return
-  await nextTick()
   const [b, m] = [button.value!.getBoundingClientRect(), menu.value!]
   const below = innerHeight - b.bottom > m.offsetHeight + 12
   m.style.top = `${Math.max(8, below ? b.bottom + 4 : b.top - m.offsetHeight - 4)}px`

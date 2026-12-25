@@ -87,9 +87,7 @@ func New(d Deps) http.Handler {
 	s := &server{Deps: d, webhooks: rate.NewLimiter(5, 20)}
 	mux := http.NewServeMux()
 	s.routes(mux)
-	mux.HandleFunc(Base+"/", func(w http.ResponseWriter, r *http.Request) {
-		wire.WriteError(w, core.Errorf(core.ReasonNotFound, "the API has no %s %s", r.Method, r.URL.Path))
-	})
+	mux.HandleFunc(Base+"/", wire404)
 	var signIn http.Handler
 	if d.Fixed == nil {
 		signIn = d.Auth.Routes()
@@ -229,7 +227,9 @@ func (s *server) authenticate(r *http.Request) (core.Identity, error) {
 
 func (s *server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	if r.Context().Err() != nil {
-		return // nobody is listening
+		// Either the client left, or the service stops and the client still listens.
+		wire.WriteError(w, core.Errorf(core.ReasonInternal, "the request was stopped before it was done"))
+		return
 	}
 	if e, ok := errors.AsType[*core.Error](err); !ok || e.Reason == core.ReasonInternal {
 		s.Log.ErrorContext(r.Context(), "request failed", "method", r.Method, "path", r.URL.Path, "error", err)

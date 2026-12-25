@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -86,19 +87,20 @@ func stuck(seed uint64, steps []Step, at int, ask *atomic.Bool, logs *logBuffer)
 	}
 	time.Sleep(200 * time.Millisecond)
 	path := filepath.Join(os.TempDir(), fmt.Sprintf("bento-sim-stuck-%d.txt", seed))
-	if f, err := os.Create(path); err == nil {
-		if world, err := os.ReadFile(worldPath(seed)); err == nil {
-			fmt.Fprintf(f, "The world:\n%s\n\n", world)
-		}
-		pprof.Lookup("goroutine").WriteTo(f, 2)
-		if logs != nil {
-			fmt.Fprintf(f, "\n\nThe end of the log of the control process:\n%s\n", logs.tail(200))
-		}
-		f.Close()
+	f, err := os.Create(path)
+	if err != nil {
+		f, path = os.Stderr, "above, because "+err.Error()
+	}
+	if world, err := os.ReadFile(worldPath(seed)); err == nil {
+		fmt.Fprintf(f, "The world:\n%s\n\n", world)
+	}
+	pprof.Lookup("goroutine").WriteTo(f, 2)
+	if logs != nil {
+		fmt.Fprintf(f, "\n\nThe end of the log of the control process:\n%s\n", logs.tail(200))
 	}
 	repeat := "a fixed scenario, see the test that ran it"
 	if keep, ok := stepsOf(seed, steps); ok {
-		repeat = Command(seed, keep)
+		repeat = Command(seed, keep) + fmt.Sprintf("\nMake it shorter with: go test ./internal/sim -run 'TestShrinkStuck$' -sim.stuck=%d -v", seed)
 	}
 	fmt.Fprintf(os.Stderr, "seed %d (%d steps) did not end within %s of real time. It is in %s.\nEither code spins without waiting, which keeps simulated time still, or something never stops.\nThe world, the stacks of all goroutines and the log: %s\nRepeat it with: %s\n",
 		seed, len(steps), Limit, where, path, repeat)
@@ -340,8 +342,6 @@ func (s *Sim) firstSweep(since time.Time) time.Time {
 	return time.Now()
 }
 
-// ---- breaking the world on purpose -------------------------------------------------
-
 // Sabotage is a world that misbehaves in one way, to prove that a check fails
 // when it has to. The control process stays as it is.
 type Sabotage struct {
@@ -386,10 +386,9 @@ var Sabotages = map[string]Sabotage{
 	}},
 	"Spec equals reality": {Name: "a runner that starts another commit", before: func(s *Sim, c *reconcilertest.Call) bool {
 		if c.Op == "apply" {
-			for i, e := range c.Apply.Project.Services {
-				if e.Service == "web" {
-					c.Apply.Project.Services[i].Commit = "0000000000000000000000000000000000000000"
-				}
+			p := &c.Apply.Project
+			if commit := reconcilertest.CommitOf(*p, "web"); commit != "" {
+				p.Compose = bytes.ReplaceAll(p.Compose, []byte(commit), []byte("another"))
 			}
 		}
 		return false
@@ -425,8 +424,6 @@ var Sabotages = map[string]Sabotage{
 	"No lost intent":      {Name: "a Git host that never shows a change", staleGit: true},
 	"Report agrees":       {Name: "a Git host that forgets what bento reports", deafGit: true},
 }
-
-// ---- reading a result ---------------------------------------------------------------
 
 // Report describes a failed run for a person: what broke, the steps, and how
 // to see it again.
@@ -510,12 +507,10 @@ func Command(seed uint64, keep []int) string {
 	return cmd + " -v"
 }
 
-func sinceStart(s *Sim) time.Duration { return time.Since(s.began).Truncate(time.Second) }
-
 // picture describes the environments and pull requests for a failure report.
 func (s *Sim) picture() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "  after %s\n", sinceStart(s))
+	fmt.Fprintf(&b, "  after %s\n", time.Since(s.began).Truncate(time.Second))
 	for _, e := range s.everything() {
 		if e.State == core.StateDestroyed && time.Since(e.UpdatedAt) > time.Hour {
 			continue

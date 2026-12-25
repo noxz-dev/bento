@@ -7,10 +7,7 @@ import (
 )
 
 func (c *call) showSystem() error {
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -56,10 +53,7 @@ func (c *call) showSystem() error {
 func short12(id string) string { return id[:min(12, len(id))] }
 
 func (c *call) snapshot() error {
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -80,25 +74,34 @@ func (c *call) hostUpdate() error {
 		return err
 	}
 	if !*all {
-		return c.updateRunner(cl, core.HostID(args[0]))
+		h, err := c.updateRunner(cl, core.HostID(args[0]))
+		return c.done(err, "%s runs bento %s.", h.ID, h.Version)
 	}
 	s, err := cl.System(c.ctx, nobody)
 	if err != nil {
 		return err
 	}
-	done := 0
+	updated, manual := []core.HostID{}, map[core.HostID]string{}
 	for _, h := range s.Hosts {
 		switch {
 		case h.CanUpdate:
-			if err := c.updateRunner(cl, h.ID); err != nil {
+			if h, err = c.updateRunner(cl, h.ID); err != nil {
 				return err
 			}
-			done++
+			updated = append(updated, h.ID)
+			if !c.json {
+				c.say("%s runs bento %s.", h.ID, h.Version)
+			}
 		case h.Manual != "":
-			c.say("%s: %s", h.ID, h.Manual)
+			manual[h.ID] = h.Manual
+			if !c.json {
+				c.say("%s: %s", h.ID, h.Manual)
+			}
 		}
 	}
-	if done == 0 {
+	if c.json {
+		c.printJSON(map[string]any{"updated": updated, "manual": manual})
+	} else if len(updated) == 0 {
 		c.say("There is nothing to update from here.")
 	}
 	return nil
@@ -106,31 +109,31 @@ func (c *call) hostUpdate() error {
 
 // updateRunner waits until the runner is back, so that a program that does not
 // work stops at the first host.
-func (c *call) updateRunner(cl core.Operations, id core.HostID) error {
+func (c *call) updateRunner(cl core.Operations, id core.HostID) (h core.HostVersion, err error) {
 	if err := cl.UpdateHost(c.ctx, nobody, id); err != nil {
-		return err
+		return h, err
 	}
 	for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); {
 		select {
 		case <-c.ctx.Done():
-			return c.ctx.Err()
+			return h, c.ctx.Err()
 		case <-time.After(time.Second):
 		}
 		s, err := cl.System(c.ctx, nobody)
 		if err != nil {
-			return err
+			return h, err
 		}
-		for _, h := range s.Hosts {
+		for _, h = range s.Hosts {
 			if h.ID != id || !h.Connected {
 				continue
 			}
 			if h.State == core.VersionCurrent {
-				return c.done(nil, "%s runs bento %s.", id, h.Version)
+				return h, nil
 			}
 			if h.Problem != "" {
-				return core.Errorf(core.ReasonConflict, "%s went back to bento %s: %s", id, h.Version, h.Problem)
+				return h, core.Errorf(core.ReasonConflict, "%s went back to bento %s: %s", id, h.Version, h.Problem)
 			}
 		}
 	}
-	return core.Errorf(core.ReasonConflict, "%s is not back after two minutes; look at journalctl -u bento-runner there", id)
+	return h, core.Errorf(core.ReasonConflict, "%s is not back after two minutes; look at journalctl -u bento-runner there", id)
 }

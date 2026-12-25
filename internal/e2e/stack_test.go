@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -15,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -28,8 +26,7 @@ import (
 	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/lab"
-	"bento/internal/render"
-	"bento/internal/urls"
+	"bento/internal/lab/labtest"
 )
 
 const (
@@ -88,8 +85,8 @@ func start(t *testing.T, ctx context.Context) *stack {
 
 	s.version = versionOf(dir)
 	built := make(chan error, 2)
-	go func() { built <- buildBento(ctx, s.bento, s.version) }()
-	go func() { built <- buildBento(ctx, s.linux(), s.version, "GOOS=linux", "GOARCH="+s.docker.arch) }()
+	go func() { built <- labtest.Build(ctx, s.bento, s.version) }()
+	go func() { built <- labtest.Build(ctx, s.linux(), s.version, "GOOS=linux", "GOARCH="+s.docker.arch) }()
 
 	ports, err := lab.FreePorts(1)
 	if err != nil {
@@ -127,7 +124,7 @@ func start(t *testing.T, ctx context.Context) *stack {
 	if err := s.lab.WaitBuilds(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.lab.Connect(ctx, s.token(t)); err != nil {
+	if err := s.lab.Connect(ctx, labtest.Token(t, s.home, s.server)); err != nil {
 		t.Fatal(err)
 	}
 	step("every image of main is built")
@@ -152,16 +149,7 @@ func start(t *testing.T, ctx context.Context) *stack {
 
 // versionOf keeps the gate image of a stack apart from those of other installations.
 func versionOf(dir string) string {
-	return "0.1.0-" + strings.TrimPrefix(filepath.Base(dir), "bento-e2e-")
-}
-
-func buildBento(ctx context.Context, out, version string, env ...string) error {
-	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags", "-s -w -X bento/internal/cli.Version="+version, "-o", out, "bento/cmd/bento")
-	cmd.Env = append(append(cmd.Environ(), "CGO_ENABLED=0"), env...)
-	if raw, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("build bento: %w\n%s", err, raw)
-	}
-	return nil
+	return "0.1.0-" + strings.TrimPrefix(filepath.Base(dir), stackDirs)
 }
 
 // linux is the build that the gate runs.
@@ -186,7 +174,7 @@ func (s *stack) close(t *testing.T) {
 	if err := s.lab.Close(); err != nil {
 		t.Error(err)
 	}
-	s.docker.removeGateImage(t, render.GateImage+":"+s.version)
+	s.docker.removeGateImage(t, core.GateImage+":"+s.version)
 	if left := s.docker.leftovers(t, s.lab.Prefix, s.lab.ID, s.lab.Registry); len(left) > 0 {
 		t.Errorf("left on Docker: %s", strings.Join(left, ", "))
 	}
@@ -208,8 +196,6 @@ func (s *stack) keepLogs(t *testing.T) {
 		}
 	}
 }
-
-// ---- processes ------------------------------------------------------------------
 
 // process is a bento process in a group of its own, so that what it started can
 // be ended after it was killed.
@@ -282,7 +268,7 @@ func (s *stack) startControl(t *testing.T) {
 		if !s.control.running() {
 			t.Fatalf("control ended:\n%s", s.log("control", 30))
 		}
-		res, err := browser(nil).Get(s.server + "/healthz")
+		res, err := labtest.Browser(nil).Get(s.server + "/healthz")
 		if err != nil {
 			return err
 		}
@@ -298,7 +284,7 @@ func (s *stack) startControl(t *testing.T) {
 func (s *stack) metricsAreGuarded(t *testing.T) {
 	t.Helper()
 	for address, want := range map[string]int{s.server + "/metrics": http.StatusUnauthorized, "http://" + s.metrics + "/metrics": http.StatusOK} {
-		res, err := browser(nil).Get(address)
+		res, err := labtest.Browser(nil).Get(address)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -332,7 +318,7 @@ func (s *stack) join(t *testing.T, host core.HostID, pool string) {
 	if !s.personal(host) {
 		args = append(args, "--config", s.runnerFile(host), "--data-dir", filepath.Join(s.dir, string(host), "data"))
 	}
-	if out := s.run(t, join.Token, nil, args...); out.code != 0 {
+	if out := s.run(t, join.Token, args...); out.code != 0 {
 		t.Fatalf("join %s: %s", host, out)
 	}
 }
@@ -352,8 +338,6 @@ func (s *stack) startRunner(t *testing.T, host core.HostID) {
 	}
 	s.runners[host] = s.spawn(t, string(host), env, args...) // it finds the gate's build beside its own
 }
-
-// ---- command line ---------------------------------------------------------------
 
 type output struct {
 	args           []string
@@ -377,10 +361,10 @@ func (s *stack) command(ctx context.Context, env []string, args ...string) *exec
 	return cmd
 }
 
-func (s *stack) run(t *testing.T, stdin string, env []string, args ...string) output {
+func (s *stack) run(t *testing.T, stdin string, args ...string) output {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	cmd := s.command(s.ctx, env, args...)
+	cmd := s.command(s.ctx, nil, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(stdin), &stdout, &stderr
 	err := cmd.Run()
 	if exit := new(exec.ExitError); err != nil && !errors.As(err, &exit) {
@@ -392,7 +376,7 @@ func (s *stack) run(t *testing.T, stdin string, env []string, args ...string) ou
 // cli runs a command that has to succeed.
 func (s *stack) cli(t *testing.T, args ...string) string {
 	t.Helper()
-	out := s.run(t, "", nil, args...)
+	out := s.run(t, "", args...)
 	if out.code != 0 {
 		t.Fatal(out)
 	}
@@ -407,100 +391,14 @@ func (s *stack) cliJSON(t *testing.T, into any, args ...string) {
 	}
 }
 
-// ---- signing in -----------------------------------------------------------------
-
-// browser keeps cookies and finds names below .localhost, like a real one.
-func browser(jar http.CookieJar) *http.Client {
-	return &http.Client{Timeout: 30 * time.Second, Transport: urls.Transport, Jar: jar}
-}
-
-var (
-	urlRE    = regexp.MustCompile(`http://\S+`)
-	actionRE = regexp.MustCompile(`<form[^>]*action="([^"]+)"`)
-	inputRE  = regexp.MustCompile(`<input[^>]*>`)
-	nameRE   = regexp.MustCompile(`\bname="([^"]*)"`)
-	valueRE  = regexp.MustCompile(`\bvalue="([^"]*)"`)
-)
-
 // signIn opens the admin link in a browser and signs the command line in there.
 func (s *stack) signIn(t *testing.T) {
 	t.Helper()
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	web := browser(jar)
-	s.web = web
-	link := urlRE.FindString(s.cli(t, "admin-link", "--config", s.lab.Config))
-	s.submit(t, web, link)
-
-	cmd := s.command(s.ctx, nil, "login", s.server, "--no-browser")
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	var said bytes.Buffer
-	buf := make([]byte, 4096)
-	for urlRE.FindString(said.String()) == "" || !strings.HasSuffix(said.String(), "\n") {
-		n, err := stderr.Read(buf)
-		said.Write(buf[:n])
-		if err != nil {
-			t.Fatalf("bento login printed no address: %v", err)
-		}
-	}
-	s.submit(t, web, urlRE.FindString(said.String()))
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("bento login: %v", err)
-	}
-	s.admin = client.New(s.server, client.Static(s.token(t)))
+	s.web = labtest.SignIn(t, s.server, s.cli(t, "admin-link", "--config", s.lab.Config), s.command(s.ctx, nil, "login", s.server, "--no-browser"))
+	s.admin = client.New(s.server, client.Static(labtest.Token(t, s.home, s.server)))
 	me, err := s.admin.Me(s.ctx)
 	if err != nil || me.Identity.ID != lab.Email("ada") {
 		t.Fatalf("signed in as %+v, %v", me.Identity, err)
-	}
-}
-
-// submit opens a page and sends its form, as a person who presses the button.
-func (s *stack) submit(t *testing.T, web *http.Client, address string) {
-	t.Helper()
-	res, err := web.Get(address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	page, err := io.ReadAll(res.Body)
-	res.Body.Close()
-	action := actionRE.FindSubmatch(page)
-	if err != nil || action == nil {
-		t.Fatalf("no form on the page of a sign-in link (status %d, %v)", res.StatusCode, err)
-	}
-	target, err := res.Request.URL.Parse(html.UnescapeString(string(action[1])))
-	if err != nil {
-		t.Fatal(err)
-	}
-	form := url.Values{}
-	for _, tag := range inputRE.FindAll(page, -1) {
-		if name := nameRE.FindSubmatch(tag); name != nil {
-			value := ""
-			if v := valueRE.FindSubmatch(tag); v != nil {
-				value = html.UnescapeString(string(v[1]))
-			}
-			form.Set(string(name[1]), value)
-		}
-	}
-	req, err := http.NewRequestWithContext(s.ctx, http.MethodPost, target.String(), strings.NewReader(form.Encode()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Origin", s.server)
-	if res, err = web.Do(req); err != nil {
-		t.Fatal(err)
-	}
-	res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("the sign-in form was answered with status %d", res.StatusCode)
 	}
 }
 
@@ -512,58 +410,22 @@ func (s *stack) visit(t *testing.T, address string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	web := browser(jar)
-	res, err := web.Get(address)
+	web := labtest.Browser(jar)
+	at, _, target := labtest.Form(t, web, address)
+	form := url.Values{"email": {lab.Email("ada")}, "return_to": {at.Query().Get("return_to")}}
+	res, err := web.PostForm(target, form)
 	if err != nil {
-		t.Fatal(err)
-	}
-	page, err := io.ReadAll(res.Body)
-	res.Body.Close()
-	action := actionRE.FindSubmatch(page)
-	if err != nil || action == nil {
-		t.Fatalf("%s did not lead to a sign-in form (status %d, %v):\n%s", address, res.StatusCode, err, page)
-	}
-	target, err := res.Request.URL.Parse(html.UnescapeString(string(action[1])))
-	if err != nil {
-		t.Fatal(err)
-	}
-	form := url.Values{"email": {lab.Email("ada")}, "return_to": {res.Request.URL.Query().Get("return_to")}}
-	if res, err = web.PostForm(target.String(), form); err != nil {
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
-	page, err = io.ReadAll(res.Body)
+	page, err := io.ReadAll(res.Body)
 	if err != nil || res.StatusCode != http.StatusOK || res.Request.URL.String() != address {
 		t.Fatalf("the sign-in ended at %s with status %d, %v, want %s", res.Request.URL, res.StatusCode, err, address)
 	}
 	return string(page)
 }
 
-// token is what bento login stored for the person.
-func (s *stack) token(t *testing.T) string {
-	t.Helper()
-	dir := filepath.Join(s.home, ".config")
-	if runtime.GOOS == "darwin" {
-		dir = filepath.Join(s.home, "Library", "Application Support")
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, "bento", "credentials.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var c struct {
-		Servers map[string]struct {
-			Token string `json:"token"`
-		} `json:"servers"`
-	}
-	if err := json.Unmarshal(raw, &c); err != nil || c.Servers[s.server].Token == "" {
-		t.Fatalf("bento login stored no token (%v)", err)
-	}
-	return c.Servers[s.server].Token
-}
-
-// ---- stacks of test processes that died -----------------------------------------
-
-const stackDirs = "bento-e2e-*"
+const stackDirs = "bento-e2e-"
 
 var groupsMu sync.Mutex
 
@@ -598,7 +460,7 @@ func killGroups(dir string) {
 // reapDeadStacks cleans up after a run that was killed before it could.
 func reapDeadStacks(t *testing.T) {
 	t.Helper()
-	dirs, err := filepath.Glob(filepath.Join(os.TempDir(), stackDirs))
+	dirs, err := filepath.Glob(filepath.Join(os.TempDir(), stackDirs+"*"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -617,7 +479,7 @@ func reapDeadStacks(t *testing.T) {
 			t.Logf("not everything is gone: %v", err)
 			continue
 		}
-		_, _ = docker(context.Background(), "rmi", render.GateImage+":"+versionOf(dir))
+		_, _ = docker(context.Background(), "rmi", core.GateImage+":"+versionOf(dir))
 		if err := os.RemoveAll(dir); err != nil {
 			t.Log(err)
 		}

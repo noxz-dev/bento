@@ -22,7 +22,7 @@
 </form>
 <p id="message" role="status"></p>
 <table><thead><tr><th>Order</th><th>Product</th><th>Extras</th><th>Total</th><th>Status</th></tr></thead><tbody id="orders"></tbody></table>
-<footer>frontend <b id="frontend-version">{{.Version}}</b>, api <b id="api-version">?</b></footer>
+<footer>frontend <b>{{.Version}}</b>, api <b id="api-version">?</b></footer>
 <script>
 const api = {{.API}}
 const $ = id => document.getElementById(id)
@@ -50,8 +50,11 @@ async function refresh() {
     o.id, o.quantity + ' × ' + o.product,
     options.filter(x => o[x.field]).map(x => x.label).join(', '), money(o.cents), o.status,
   ])))
-  if (orders.some(o => o.status === 'pending')) setTimeout(refresh, 1000)
+  if (orders.some(o => o.status === 'pending')) setTimeout(poll, 1000)
 }
+
+// One failed poll must not end the updates.
+const poll = () => refresh().catch(() => setTimeout(poll, 1000))
 
 $('order').addEventListener('submit', async e => {
   e.preventDefault()
@@ -61,8 +64,8 @@ $('order').addEventListener('submit', async e => {
   try {
     const order = await call('/orders', body)
     say('Order ' + order.id + ' is placed.')
-    await refresh()
-  } catch (err) { say('Not placed. ' + err.message) }
+  } catch (err) { return say('Not placed. ' + err.message) }
+  poll()
 })
 
 async function start() {

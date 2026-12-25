@@ -14,8 +14,8 @@ import (
 // Platform is what the program was built for, such as linux/amd64.
 const Platform = runtime.GOOS + "/" + runtime.GOARCH
 
-// Open returns the file this process was started from, also after an update has
-// put another one in its place.
+// Open returns the file of this program. On Linux it is the one this process was
+// started from, also after an update has put another one in its place.
 func Open() (*os.File, error) {
 	if runtime.GOOS == "linux" {
 		return os.Open("/proc/self/exe")

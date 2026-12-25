@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -77,12 +78,7 @@ func (c *capture) open() error {
 	return nil
 }
 
-func (c *capture) wake() {
-	select {
-	case c.fresh <- struct{}{}:
-	default:
-	}
-}
+func (c *capture) wake() { signal(c.fresh) }
 
 func (c *capture) get(ct container, revision int) (*instance, error) {
 	c.mu.Lock()
@@ -95,7 +91,7 @@ func (c *capture) get(ct container, revision int) (*instance, error) {
 			ID: ct.short(), Env: core.EnvID(ct.label(labelEnv)), Component: ct.component(),
 			Revision: revision, Host: c.host, StartedAt: ct.State.StartedAt,
 		},
-		Project: ct.label(labelProject), ContainerID: ct.ID,
+		Project: ct.label(labelProject),
 	})
 	if err != nil {
 		return nil, err
@@ -140,7 +136,7 @@ func (c *capture) follow(ctx context.Context, inst *instance, id string) {
 		inst.mu.Unlock()
 		c.read(readCtx, inst, id, true)
 		stop()
-		list, err := inspect(ctx, c.docker, id)
+		list, err := inspect[container](ctx, c.docker, "container", id)
 		if ctx.Err() != nil {
 			return
 		}
@@ -160,9 +156,7 @@ func (c *capture) follow(ctx context.Context, inst *instance, id string) {
 			}
 			inst.mu.Unlock()
 		}
-		select {
-		case <-time.After(500 * time.Millisecond):
-		case <-ctx.Done():
+		if !pause(ctx, 500*time.Millisecond) {
 			return
 		}
 	}
@@ -453,16 +447,11 @@ func (c *capture) uploadRound(ctx context.Context) (more bool) {
 func (c *capture) instances() []*instance {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]*instance, 0, len(c.logs))
-	for _, inst := range c.logs {
-		out = append(out, inst)
-	}
-	slices.SortFunc(out, func(a, b *instance) int { return a.info().StartedAt.Compare(b.info().StartedAt) })
-	return out
+	return slices.SortedFunc(maps.Values(c.logs), func(a, b *instance) int { return a.info().StartedAt.Compare(b.info().StartedAt) })
 }
 
 func (c *capture) prune(keep time.Duration, limit int64) {
-	files := make([]*logFile, 0)
+	var files []*logFile
 	for _, inst := range c.instances() {
 		files = append(files, inst.logFile)
 	}
@@ -479,7 +468,7 @@ func (c *capture) page(q core.LogQuery) (core.LogPage, error) {
 	for _, inst := range c.instances() { // oldest first: the last match is the current one
 		m := inst.info()
 		if m.Env != q.Env || (q.Component != "" && m.Component != q.Component) ||
-			(q.Instance != "" && m.ID != shortID(q.Instance)) || (q.Revision != 0 && m.Revision != q.Revision) {
+			(q.Instance != "" && m.ID != shortID(q.Instance)) {
 			continue
 		}
 		found = inst

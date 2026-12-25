@@ -2,6 +2,7 @@ package reconciler_test
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"sync"
@@ -17,7 +18,7 @@ import (
 type slowed struct {
 	core.Store
 	readKV  func(key string)
-	saveJob func(core.JobRun)
+	saveJob func(core.JobRun) error
 }
 
 func (s *slowed) KV(ctx context.Context, key string) ([]byte, bool, error) {
@@ -29,7 +30,9 @@ func (s *slowed) KV(ctx context.Context, key string) ([]byte, bool, error) {
 
 func (s *slowed) SaveJobRun(ctx context.Context, j core.JobRun) error {
 	if s.saveJob != nil {
-		s.saveJob(j)
+		if err := s.saveJob(j); err != nil {
+			return err
+		}
 	}
 	return s.Store.SaveJobRun(ctx, j)
 }
@@ -144,7 +147,7 @@ func TestTwoJobsThatStartTogetherBothHoldTheUpdate(t *testing.T) {
 		w.Store = s
 		m := w.Start()
 		id := ready(t, w, "shop")
-		s.saveJob = func(j core.JobRun) {
+		s.saveJob = func(j core.JobRun) error {
 			mu.Lock()
 			var d time.Duration
 			if j.Component == "e2e" && j.FinishedAt == nil && len(delays) > 0 {
@@ -152,11 +155,12 @@ func TestTwoJobsThatStartTogetherBothHoldTheUpdate(t *testing.T) {
 			}
 			mu.Unlock()
 			time.Sleep(d)
+			return nil
 		}
 		var started sync.WaitGroup
 		for range 2 {
 			started.Go(func() {
-				if _, err := m.RunJob(context.Background(), id, core.RunJobRequest{Component: "e2e"}, "user:anna@test"); err != nil {
+				if _, err := m.RunJob(t.Context(), id, core.RunJobRequest{Component: "e2e"}, "user:anna@test"); err != nil {
 					t.Error(err)
 				}
 			})
@@ -235,10 +239,8 @@ func TestASeedJobGetsTheSeedSet(t *testing.T) {
 			if c.Job != nil {
 				mu.Lock()
 				defer mu.Unlock()
-				for name, v := range c.Job.Values[c.Job.Component] {
-					if name == "BENTO_PARAM_SEED" {
-						got[string(c.Env)+c.Job.Component] = v.V
-					}
+				if v, ok := c.Job.Values[c.Job.Component]["BENTO_PARAM_SEED"]; ok {
+					got[string(c.Env)+c.Job.Component] = v.V
 				}
 			}
 		}
@@ -262,6 +264,34 @@ func TestTheManagerShowsThatItsLoopRuns(t *testing.T) {
 		time.Sleep(time.Hour)
 		if since := time.Since(m.LastPass()); since < time.Hour {
 			t.Errorf("a loop that ended made a pass %s ago", since)
+		}
+	})
+}
+
+func TestAResultThatCannotBeStoredIsStoredLater(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		s := &slowed{Store: w.Store}
+		w.Store = s
+		m := w.Start()
+		id := ready(t, w, "shop")
+		w.JobTakes("e2e", time.Minute)
+		full := time.Now().Add(5 * time.Minute)
+		s.saveJob = func(j core.JobRun) error {
+			if j.FinishedAt != nil && time.Now().Before(full) {
+				return errors.New("the disk is full")
+			}
+			return nil
+		}
+		j, err := m.RunJob(t.Context(), id, core.RunJobRequest{Component: "e2e"}, "user:anna@test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Minute)
+		if j, err = w.Store.JobRun(t.Context(), j.ID); err != nil || j.State != "succeeded" {
+			t.Errorf("run %+v, %v", j, err)
+		}
+		if raw, _, _ := w.Store.KV(t.Context(), "job/"+j.ID); len(raw) > 0 {
+			t.Errorf("the request is left: %s", raw)
 		}
 	})
 }

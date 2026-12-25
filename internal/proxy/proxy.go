@@ -57,7 +57,7 @@ type Deps struct {
 	Control http.Handler
 	// Start is Operations.Start, for visits to a stopped environment.
 	Start   func(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error)
-	Metrics prometheus.Registerer // nil for none
+	Metrics prometheus.Registerer
 	Log     *slog.Logger
 }
 
@@ -79,9 +79,7 @@ func New(d Deps) *Proxy {
 	}
 	p := &Proxy{Deps: d, sites: auth.SitesOf(d.Config), table: newTable(d.Store), origin: http.NewCrossOriginProtection(), used: map[core.EnvID]time.Time{},
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "bento_proxy_requests_total", Help: "Requests to environments, by environment and status class."}, []string{"env", "class"})}
-	if d.Metrics != nil {
-		d.Metrics.MustRegister(p.requests)
-	}
+	d.Metrics.MustRegister(p.requests)
 	p.reverse = &httputil.ReverseProxy{
 		Rewrite: p.rewrite,
 		Transport: &http.Transport{
@@ -360,7 +358,9 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 // unreachable runs when no answer came back from the component.
 func (p *Proxy) unreachable(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
-		return // the browser is gone
+		// Without a status a browser that still listens, because Bento stops, would read success.
+		w.WriteHeader(http.StatusBadGateway)
+		return
 	}
 	t := r.Context().Value(targetKey{}).(target)
 	p.Log.DebugContext(r.Context(), "environment did not answer", "env", t.env.ID, "component", t.component, "error", err)

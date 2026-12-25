@@ -31,9 +31,13 @@ func (c *call) init() error {
 	if _, err := c.parse(0, 0); err != nil {
 		return err
 	}
-	if *compose == "" && settings[0].value == "" {
-		if k, err := c.readCheckout(); err == nil {
+	if *compose == "" && *nginx == "" && settings[0].value == "" {
+		k, err := c.repository()
+		if err == nil {
 			return c.initRepository(k, *file)
+		}
+		if k.root != "" {
+			return err
 		}
 	}
 	return c.initServer(*dir, *compose, *nginx, settings[:len(required)], settings[len(required):])
@@ -48,7 +52,7 @@ func (c *call) initRepository(k checkout, file string) error {
 		return core.Errorf(core.ReasonUnauthorized, "the folder is written from the central catalog, so sign in first or name the file with --catalog")
 	}
 	repo := k.repo
-	if r, ok := knownRepository(core.CatalogView{Components: cat.Components}, repo); ok {
+	if r, ok := cat.Repository(repo); ok {
 		repo = r
 	}
 	files, err := importer.WriteFolder(k.root, cat, repo)
@@ -100,7 +104,7 @@ func (c *call) fill(settings []setting, values map[string]string) error {
 			if s.preset != "" {
 				question += " [" + s.preset + "]"
 			}
-			answer, err := c.ask(question + ":")
+			answer, err := c.ask(c.ctx, question+":")
 			if err != nil {
 				return err
 			}
@@ -131,7 +135,7 @@ func (c *call) initServer(dir, compose, nginx string, required, snapshots []sett
 	bucket := slices.ContainsFunc(snapshots, func(s setting) bool { return s.value != "" })
 	if !bucket && c.Interactive {
 		var err error
-		if endpoint.value, err = c.ask(endpoint.question + ". Empty keeps them on this server, where they are lost with it:"); err != nil {
+		if endpoint.value, err = c.ask(c.ctx, endpoint.question+". Empty keeps them on this server, where they are lost with it:"); err != nil {
 			return err
 		}
 		bucket = endpoint.value != ""
@@ -143,9 +147,12 @@ func (c *call) initServer(dir, compose, nginx string, required, snapshots []sett
 	}
 	if compose == "" && c.Interactive {
 		var err error
-		if compose, err = c.ask("Compose file of the platform, empty to start with an empty catalog:"); err != nil {
+		if compose, err = c.ask(c.ctx, "Compose file of the platform, empty to start with an empty catalog:"); err != nil {
 			return err
 		}
+	}
+	if nginx != "" && compose == "" {
+		return c.wrong("--nginx needs --compose")
 	}
 
 	draft, err := c.draft(compose, nginx, values["registry"])

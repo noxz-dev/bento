@@ -39,33 +39,42 @@ func Join(ctx context.Context, o JoinOptions) (out protocol.JoinResponse, err er
 	if err := storable(o.TokenFile); err != nil {
 		return out, err
 	}
-	u, err := url.JoinPath(o.ControlURL, protocol.JoinPath)
-	if err != nil {
+	in := protocol.JoinRequest{Token: o.Token, Host: o.HostID, Platform: o.Platform, OwnLogin: o.OwnLogin, Renews: true}
+	if err := post(ctx, o.HTTPClient, o.ControlURL, protocol.JoinPath, "", in, &out); err != nil {
 		return out, err
 	}
-	body, err := json.Marshal(protocol.JoinRequest{Token: o.Token, Host: o.HostID, Platform: o.Platform, OwnLogin: o.OwnLogin, Renews: true})
+	return out, storeToken(o.TokenFile, out.Token)
+}
+
+// post sends one request to the control process. hostToken is empty for a host
+// that has none yet.
+func post(ctx context.Context, client *http.Client, controlURL, path, hostToken string, in, out any) error {
+	u, err := url.JoinPath(controlURL, path)
 	if err != nil {
-		return out, err
+		return err
+	}
+	body, err := json.Marshal(in)
+	if err != nil {
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
-		return out, err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	client := o.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
+	if hostToken != "" {
+		req.Header.Set("Authorization", "Bearer "+hostToken)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return out, err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return out, protocol.ResponseError(resp)
+		return protocol.ResponseError(resp)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return out, fmt.Errorf("read the answer: %w", err)
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("read the answer: %w", err)
 	}
-	return out, writeFile(o.TokenFile, []byte(out.Token+"\n"))
+	return nil
 }

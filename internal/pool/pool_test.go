@@ -98,6 +98,7 @@ func agent(id core.HostID, process string, r core.Runner, dial func(context.Cont
 			p, err := r.Projects(ctx)
 			return core.StateReport{Host: id, Projects: p}, err
 		},
+		OnLink: func(string, error) {},
 	}
 }
 
@@ -251,7 +252,6 @@ func TestReplacedConnection(t *testing.T) {
 		if got := ev.links(); !slices.Equal(got, []string{"connected h1 true", "connected h1 true"}) {
 			t.Errorf("events %v", got)
 		}
-		time.Sleep(2 * time.Minute)
 	})
 }
 
@@ -286,8 +286,10 @@ func TestTunnelConnection(t *testing.T) {
 		if _, err := a.DialShared(ctx, protocol.DialShared{Env: "k3f9q2", Name: "mongodb"}); !core.IsReason(err, core.ReasonForbidden) {
 			t.Errorf("a refused server: %v", err)
 		}
+		n.mu.Lock()
+		n.down = true
+		n.mu.Unlock()
 		n.pool.Disconnect("h1")
-		n.cut(true)
 		short, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
 		if _, err := a.DialShared(short, protocol.DialShared{Name: "postgres"}); err == nil {
@@ -332,6 +334,9 @@ func TestHostMustMatchItsToken(t *testing.T) {
 		defer data.Close()
 		if err := data.Call(ctx, protocol.MethodLogChunk, protocol.LogChunk{Instance: core.LogInstance{Host: "h2"}}, nil); !core.IsReason(err, core.ReasonForbidden) {
 			t.Errorf("logs of another host: %v", err)
+		}
+		if err := data.Call(ctx, protocol.MethodLogChunk, protocol.LogChunk{Instance: core.LogInstance{Host: "h1"}}, nil); !core.IsReason(err, core.ReasonConflict) {
+			t.Errorf("logs before hello: %v", err)
 		}
 	})
 }
@@ -381,17 +386,17 @@ func TestJoinAndConnectOverHTTP(t *testing.T) {
 	past := time.Now().Add(-time.Minute)
 	h1 := core.Identity{Kind: core.IdentityRunner, ID: "h1"}
 	st := &tokenStore{hosts: []core.Host{{HostInfo: core.HostInfo{ID: "known"}}}, tokens: map[string]core.Token{
-		"j0":  {ID: "j0", Hash: pool.HashToken("join-0"), Purpose: "join", OneTime: true, Identity: core.Identity{Kind: core.IdentityRunner}},
-		"j4":  {ID: "j4", Hash: pool.HashToken("join-4"), Purpose: "join", OneTime: true, Platform: true, Identity: core.Identity{Kind: core.IdentityRunner, ID: "p1"}},
-		"j1":  {ID: "j1", Hash: pool.HashToken("join-1"), Purpose: "join", OneTime: true, Identity: h1},
-		"j2":  {ID: "j2", Hash: pool.HashToken("join-2"), Purpose: "join", ExpiresAt: &past},
-		"j3":  {ID: "j3", Hash: pool.HashToken("join-3"), Purpose: "join", Identity: core.Identity{Kind: core.IdentityRunner, ID: "other"}},
-		"old": {ID: "old", Hash: pool.HashToken("old"), Purpose: "runner", Identity: h1},
-		"usr": {ID: "usr", Hash: pool.HashToken("user"), Purpose: "login", Identity: core.Identity{Kind: core.IdentityUser, ID: "h1"}},
+		"j0":  {ID: "j0", Hash: core.HashToken("join-0"), Purpose: "join", Identity: core.Identity{Kind: core.IdentityRunner}},
+		"j4":  {ID: "j4", Hash: core.HashToken("join-4"), Purpose: "join", Platform: true, Identity: core.Identity{Kind: core.IdentityRunner, ID: "p1"}},
+		"j1":  {ID: "j1", Hash: core.HashToken("join-1"), Purpose: "join", Identity: h1},
+		"j2":  {ID: "j2", Hash: core.HashToken("join-2"), Purpose: "join", ExpiresAt: &past},
+		"j3":  {ID: "j3", Hash: core.HashToken("join-3"), Purpose: "join", Identity: core.Identity{Kind: core.IdentityRunner, ID: "other"}},
+		"old": {ID: "old", Hash: core.HashToken("old"), Purpose: "runner", Identity: h1},
+		"usr": {ID: "usr", Hash: core.HashToken("user"), Purpose: "login", Identity: core.Identity{Kind: core.IdentityUser, ID: "h1"}},
 	}}
 	ev := newEvents()
 	ev.pool = pool.New(st, ev, "1.0.0", func(ctx context.Context, token string) (core.Identity, error) {
-		t, err := st.TokenByHash(ctx, pool.HashToken(token))
+		t, err := st.TokenByHash(ctx, core.HashToken(token))
 		if err != nil {
 			return core.Identity{}, core.Errorf(core.ReasonUnauthorized, "unknown token")
 		}
@@ -569,7 +574,7 @@ func TestTheRegistryLoginTravelsOnlyInPrivate(t *testing.T) {
 		"encrypted, with an own login": {from: "10.0.0.9:1", host: "bento.test", tls: true, own: true, code: 200},
 	} {
 		t.Run(name, func(t *testing.T) {
-			st.tokens["j"] = core.Token{ID: "j", Hash: pool.HashToken("join"), Purpose: "join", Identity: core.Identity{Kind: core.IdentityRunner, ID: "h1"}}
+			st.tokens["j"] = core.Token{ID: "j", Hash: core.HashToken("join"), Purpose: "join", Identity: core.Identity{Kind: core.IdentityRunner, ID: "h1"}}
 			body, _ := json.Marshal(protocol.JoinRequest{Token: "join", OwnLogin: tc.own})
 			r := httptest.NewRequest("POST", protocol.JoinPath, bytes.NewReader(body))
 			r.RemoteAddr, r.Host = tc.from, tc.host
@@ -602,12 +607,12 @@ func TestRenewingAHostToken(t *testing.T) {
 	h1 := core.Identity{Kind: core.IdentityRunner, ID: "h1"}
 	ahead := time.Now().Add(time.Hour) // the clock was set back since then
 	st := &tokenStore{tokens: map[string]core.Token{
-		"now":   {ID: "now", Hash: pool.HashToken("now"), Purpose: "runner", Identity: h1, Platform: true, CreatedAt: ahead},
-		"other": {ID: "other", Hash: pool.HashToken("other"), Purpose: "runner", Identity: core.Identity{Kind: core.IdentityRunner, ID: "h2"}},
-		"usr":   {ID: "usr", Hash: pool.HashToken("user"), Purpose: "login", Identity: core.Identity{Kind: core.IdentityUser, ID: "h1"}},
+		"now":   {ID: "now", Hash: core.HashToken("now"), Purpose: "runner", Identity: h1, Platform: true, CreatedAt: ahead},
+		"other": {ID: "other", Hash: core.HashToken("other"), Purpose: "runner", Identity: core.Identity{Kind: core.IdentityRunner, ID: "h2"}},
+		"usr":   {ID: "usr", Hash: core.HashToken("user"), Purpose: "login", Identity: core.Identity{Kind: core.IdentityUser, ID: "h1"}},
 	}}
 	p := pool.New(st, newEvents(), "1.0.0", func(ctx context.Context, token string) (core.Identity, error) {
-		t, err := st.TokenByHash(ctx, pool.HashToken(token))
+		t, err := st.TokenByHash(ctx, core.HashToken(token))
 		if err != nil {
 			return core.Identity{}, core.Errorf(core.ReasonUnauthorized, "unknown token")
 		}
@@ -635,7 +640,7 @@ func TestRenewingAHostToken(t *testing.T) {
 	renew(next, true, 200)
 	renew("now", false, 401)
 	renew("other", true, 200)
-	stored, err := st.TokenByHash(t.Context(), pool.HashToken(next))
+	stored, err := st.TokenByHash(t.Context(), core.HashToken(next))
 	if err != nil || !stored.Platform || !stored.Identity.Same(h1) || stored.ExpiresAt == nil || !stored.CreatedAt.After(ahead) {
 		t.Errorf("%+v, %v", stored, err)
 	}

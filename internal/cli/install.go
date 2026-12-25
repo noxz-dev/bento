@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,10 +22,12 @@ import (
 )
 
 const (
-	controlUser = "bento"
-	runnerUser  = "bento-runner"
-	unitDir     = "/etc/systemd/system"
-	daemonFile  = "/etc/docker/daemon.json"
+	controlUser    = "bento"
+	runnerUser     = "bento-runner"
+	controlService = "bento.service"
+	runnerService  = "bento-runner.service"
+	unitDir        = "/etc/systemd/system"
+	daemonFile     = "/etc/docker/daemon.json"
 )
 
 type unit struct {
@@ -118,6 +119,15 @@ type step struct {
 	apply func() error
 }
 
+// installResult is what bento install --json prints.
+type installResult struct {
+	Steps     []string        `json:"steps"`
+	Docker    json.RawMessage `json:"docker,omitempty"` // the settings that Docker gets
+	Changed   bool            `json:"changed"`
+	Dashboard string          `json:"dashboard,omitempty"`
+	Access    *access         `json:"access,omitempty"`
+}
+
 func (c *call) install() error {
 	role := c.flags.String("role", "both", "control, runner or both")
 	configPath := c.flags.String("config", c.path(config.DefaultPath), "config `file` of the control service")
@@ -151,24 +161,27 @@ func (c *call) install() error {
 	}
 
 	var cfg *config.Config
-	var pool string
 	if control {
 		var err error
 		if cfg, err = config.Load(*configPath); err != nil {
 			return err
 		}
-		pool = cfg.NetworkPool
-	} else {
-		rc, err := LoadRunnerConfig(*runnerPath)
-		if err != nil {
-			return err
-		}
-		pool = rc.NetworkPool
 	}
+	var rc RunnerConfig
 	var daemon *daemonChange
 	if run {
 		var err error
-		if daemon, err = c.checkDocker(pool, *userns); err != nil {
+		rc, err = LoadRunnerConfig(*runnerPath)
+		if control && errors.Is(err, fs.ErrNotExist) {
+			rc, err = RunnerConfig{Host: hostID(), TokenFile: runnerDataDir + "/token", DataDir: runnerDataDir}, nil
+		}
+		if err != nil {
+			return err
+		}
+		if control {
+			rc.NetworkPool = cfg.NetworkPool
+		}
+		if daemon, err = c.checkDocker(rc.NetworkPool, *userns); err != nil {
 			return err
 		}
 	}
@@ -178,14 +191,14 @@ func (c *call) install() error {
 		steps = append(steps, c.controlSteps(cfg, *configPath, *binary)...)
 	}
 	if run {
-		steps = append(steps, c.runnerSteps(cfg, *runnerPath, *binary)...)
+		steps = append(steps, c.runnerSteps(cfg, rc, *runnerPath, *binary)...)
 	}
 	var units []string
 	if control {
-		units = append(units, "bento.service")
+		units = append(units, controlService)
 	}
 	if run {
-		units = append(units, "bento-runner.service")
+		units = append(units, runnerService)
 	}
 	steps = append(steps, step{"reload systemd", func() error { return c.system("systemctl", "daemon-reload") }})
 	if !*noStart {
@@ -197,49 +210,72 @@ func (c *call) install() error {
 		}})
 	}
 
-	c.say("bento install will:")
+	var out installResult
+	say := c.say
+	if c.json {
+		say = func(string, ...any) {}
+	}
+	say("bento install will:")
 	for _, s := range steps {
-		c.say("  - %s", s.text)
+		out.Steps = append(out.Steps, s.text)
+		say("  - %s", s.text)
 	}
 	if daemon != nil {
-		c.say("\nDocker needs other settings. %s would change from\n%s\nto\n%s", daemonFile, indent(daemon.before), indent(daemon.after))
-		c.say("Docker has to restart for this. %d containers run on this server, and all of them stop for a moment.", daemon.running)
+		out.Docker = json.RawMessage(daemon.after)
+		say("\nDocker needs other settings. %s would change from\n%s\nto\n%s", daemonFile, indent(daemon.before), indent(daemon.after))
+		say("Docker has to restart for this. %d containers run on this server, and all of them stop for a moment.", daemon.running)
 	}
 	if *dryRun {
-		c.say("\nNothing was changed.")
+		say("\nNothing was changed.")
+		if c.json {
+			c.printJSON(out)
+		}
 		return nil
 	}
-	if daemon != nil {
+	if daemon != nil && !*changeDocker {
 		// A question of its own, because other people's containers may run here.
-		if !*changeDocker {
-			if !c.Interactive {
-				return core.Errorf(core.ReasonConfirmNeeded, "Docker needs other settings and a restart. Add --change-docker to allow both")
-			}
-			yes := c.yes
-			c.yes = false
-			err := c.confirm("Change the Docker settings and restart Docker?")
-			if c.yes = yes; err != nil {
-				return err
-			}
+		if !c.Interactive || c.json {
+			return core.Errorf(core.ReasonConfirmNeeded, "Docker needs other settings and a restart. Add --change-docker to allow both")
 		}
-		if err := c.applyDaemon(daemon); err != nil {
+		yes := c.yes
+		c.yes = false
+		err := c.confirm("Change the Docker settings and restart Docker?")
+		if c.yes = yes; err != nil {
 			return err
 		}
 	}
 	if err := c.confirm("Install Bento?"); err != nil {
 		return err
 	}
+	if daemon != nil {
+		if err := c.applyDaemon(daemon); err != nil {
+			return err
+		}
+	}
 	for _, s := range steps {
 		if err := s.apply(); err != nil {
 			return fmt.Errorf("%s: %w", s.text, err)
 		}
 	}
-	c.say("\nDone.")
+	out.Changed = true
+	say("\nDone.")
 	if control {
-		c.say("The dashboard is at %s", urls.Control(cfg))
+		out.Dashboard = urls.Control(cfg)
+		say("The dashboard is at %s", out.Dashboard)
 		if cfg.Auth.Kind == "admin-link" {
-			return c.printAdminLink(cfg)
+			if !c.json {
+				return c.printAdminLink(cfg)
+			}
+			link, err := auth.CreateAdminLink(cfg)
+			if err != nil {
+				return err
+			}
+			a := c.access(cfg, link)
+			out.Access = &a
 		}
+	}
+	if c.json {
+		c.printJSON(out)
 	}
 	return nil
 }
@@ -306,14 +342,14 @@ func (c *call) controlSteps(cfg *config.Config, configPath, binary string) []ste
 		c.directory(cfg.DataDir, controlUser),
 		{"create the key " + cfg.KeyFile + ", unless it exists. Back it up: without it nobody can read the stored secrets", func() error {
 			// A new key next to an old database could not read it.
-			_, err := os.Stat(filepath.Join(cfg.DataDir, "bento.db"))
+			_, err := os.Stat(cfg.Database())
 			if _, err := secret.LoadKeys(cfg.KeyFile, errors.Is(err, fs.ErrNotExist)); err != nil {
 				return err
 			}
 			return c.system("chown", controlUser+":"+controlUser, cfg.KeyFile)
 		}},
 		{"let the group " + controlUser + " read the config and the files it names", func() error { return c.shareConfig(cfg, configPath) }},
-		c.writeUnit("bento.service", controlUnit, unit{binary, configPath, cfg.DataDir}),
+		c.writeUnit(controlService, controlUnit, unit{binary, configPath, cfg.DataDir}),
 	}
 }
 
@@ -346,26 +382,21 @@ func (c *call) shareConfig(cfg *config.Config, configPath string) error {
 	return nil
 }
 
-func (c *call) runnerSteps(cfg *config.Config, runnerPath, binary string) []step {
+func (c *call) runnerSteps(cfg *config.Config, rc RunnerConfig, runnerPath, binary string) []step {
 	steps := []step{
-		c.userSteps(runnerUser, runnerDataDir, "docker"),
-		c.directory(c.path(runnerDataDir), runnerUser),
+		c.userSteps(runnerUser, rc.DataDir, "docker"),
+		c.directory(c.path(rc.DataDir), runnerUser),
 	}
-	tokenFile, registryLogin := runnerDataDir+"/token", runnerDataDir+"/"+registryLoginFile
+	registryLogin := filepath.Join(rc.DataDir, registryLoginFile)
 	if cfg != nil { // the runner beside the control service needs no join
 		steps = append(steps,
 			step{"let " + runnerUser + " read the registry token", func() error { return c.system("usermod", "--append", "--groups", controlUser, runnerUser) }},
-			step{"register this server as the host " + string(hostID()) + ", unless it is one", func() error {
-				rc, err := LoadRunnerConfig(runnerPath)
-				if err != nil {
-					rc = RunnerConfig{Host: hostID(), TokenFile: tokenFile, DataDir: runnerDataDir}
-				}
+			step{"register this server as the host " + string(rc.Host) + ", unless it is one", func() error {
 				rc.Server, rc.Insecure = urls.Control(cfg), cfg.InsecureTLS
 				rc.Platform, rc.Prefix, rc.Registry, rc.SandboxRuntime = true, cfg.Prefix, cfg.Registry.ForRunners(), cfg.SandboxRuntime
-				rc.NetworkPool = cfg.NetworkPool
 				rc.AlertWebhook, rc.AlertFile = cfg.Alerts.Webhook, cfg.Alerts.WebhookFile
 				if _, err := os.Stat(c.path(rc.TokenFile)); errors.Is(err, fs.ErrNotExist) {
-					token, err := auth.CreateLocalRunner(cfg, rc.Host, rand.Reader)
+					token, err := auth.CreateLocalRunner(cfg, rc.Host)
 					if err != nil {
 						return err
 					}
@@ -377,18 +408,16 @@ func (c *call) runnerSteps(cfg *config.Config, runnerPath, binary string) []step
 			}})
 	}
 	return append(steps,
-		step{"give " + tokenFile + " to " + runnerUser + " only", func() error { return c.system("chown", runnerUser+":"+runnerUser, c.path(tokenFile)) }},
+		step{"give " + rc.TokenFile + " to " + runnerUser + " only", func() error { return c.system("chown", runnerUser+":"+runnerUser, c.path(rc.TokenFile)) }},
 		step{"give " + registryLogin + " to " + runnerUser + " only, if the host got one when it joined", func() error {
 			if _, err := os.Stat(c.path(registryLogin)); errors.Is(err, fs.ErrNotExist) {
 				return nil
 			}
 			return c.system("chown", runnerUser+":"+runnerUser, c.path(registryLogin))
 		}},
-		c.writeUnit("bento-runner.service", runnerUnit, unit{binary, runnerPath, runnerDataDir}),
+		c.writeUnit(runnerService, runnerUnit, unit{binary, runnerPath, rc.DataDir}),
 	)
 }
-
-// ---- Docker -----------------------------------------------------------------
 
 type daemonChange struct {
 	before, after string
@@ -404,12 +433,12 @@ func (c *call) checkDocker(networkPool string, userns bool) (*daemonChange, erro
 		case r.OK:
 		case r.Required:
 			return nil, advise(r.Fix, core.Errorf(core.ReasonInvalidRequest, "%s", r.Message))
+		case len(r.DaemonConfig) == 0:
+			c.warn("%s %s", r.Message, r.Fix)
 		case r.Name == "userns-remap" && !userns:
 			c.warn("%s %s Or add --userns-remap.", r.Message, r.Fix)
-		case len(r.DaemonConfig) > 0:
-			maps.Copy(add, r.DaemonConfig)
 		default:
-			c.warn("%s %s", r.Message, r.Fix)
+			maps.Copy(add, r.DaemonConfig)
 		}
 	}
 	if len(add) == 0 {
@@ -429,9 +458,10 @@ func (c *call) checkDocker(networkPool string, userns bool) (*daemonChange, erro
 	maps.Copy(after, add)
 	change := &daemonChange{before: pretty(current), after: pretty(after)}
 	var out bytes.Buffer
-	if err := c.Docker.Run(c.ctx, runner.Command{Args: []string{"ps", "--quiet"}, Stdout: &out}); err == nil {
-		change.running = len(strings.Fields(out.String()))
+	if err := c.Docker.Run(c.ctx, runner.Command{Args: []string{"ps", "--quiet"}, Stdout: &out}); err != nil {
+		return nil, fmt.Errorf("count the containers that a restart of Docker stops: %w", err)
 	}
+	change.running = len(strings.Fields(out.String()))
 	return change, nil
 }
 
@@ -440,16 +470,18 @@ func (c *call) applyDaemon(d *daemonChange) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	back := "Remove " + daemonFile
 	if raw, err := os.ReadFile(path); err == nil {
 		if err := os.WriteFile(path+".before-bento", raw, 0o644); err != nil {
 			return err
 		}
+		back = "Copy " + daemonFile + ".before-bento back over it"
 	}
 	if err := os.WriteFile(path, []byte(d.after+"\n"), 0o644); err != nil {
 		return err
 	}
 	if err := c.system("systemctl", "restart", "docker"); err != nil {
-		return core.Wrap(core.ReasonApplyFailed, err, "Docker did not start with the new settings; the old ones are in %s.before-bento", daemonFile)
+		return advise(back+" and restart Docker.", core.Wrap(core.ReasonApplyFailed, err, "Docker did not start with the new settings in %s", daemonFile))
 	}
 	return nil
 }
@@ -460,8 +492,6 @@ func pretty(v any) string {
 }
 
 func indent(s string) string { return "  " + strings.ReplaceAll(s, "\n", "\n  ") }
-
-// ---- admin link -------------------------------------------------------------
 
 func (c *call) adminLink() error {
 	configPath := c.flags.String("config", c.path(config.DefaultPath), "config `file` of the control service")
@@ -476,7 +506,7 @@ func (c *call) adminLink() error {
 }
 
 func (c *call) printAdminLink(cfg *config.Config) error {
-	link, err := auth.CreateAdminLink(cfg, rand.Reader)
+	link, err := auth.CreateAdminLink(cfg)
 	if err != nil {
 		return err
 	}

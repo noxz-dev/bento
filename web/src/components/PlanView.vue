@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, useTemplateRef } from 'vue'
 import type { ChangeResult } from '../api.ts'
-import { bytes, person, sentence } from '../format.ts'
+import { bytes, changesNothing, person, sentence, stepNames } from '../format.ts'
 import AppIcon from './AppIcon.vue'
 
 const props = defineProps<{ result: ChangeResult; lost?: string[]; danger?: boolean; belowForm?: boolean }>()
@@ -11,11 +11,7 @@ const el = useTemplateRef('el')
 onMounted(() => { if (props.belowForm) el.value!.scrollIntoView({ block: 'nearest' }) })
 // Whoever deletes data hears whose work goes with it.
 const hits = computed(() => (props.danger || plan.value.destructive) ? props.result.others.map((o) => person(o)) : [])
-const nothing = computed(() => !props.result.changed && !plan.value.actions.length)
-const stepNames: Record<string, string> = {
-  resolve: 'Resolve', place: 'Place', provision: 'Provision', render: 'Render', migrate: 'Migrate',
-  bootstrap: 'Bootstrap', start: 'Start', seed: 'Seed', expose: 'Expose', report: 'Report', teardown: 'Tear down',
-}
+const nothing = computed(() => changesNothing(props.result))
 </script>
 
 <template>
@@ -40,8 +36,8 @@ const stepNames: Record<string, string> = {
       <h3 class="label mb-1.5">Plan</h3>
       <ol class="card divided">
         <li v-for="(a, i) in plan.actions" :key="i" class="grid grid-cols-[5.5rem_minmax(0,1fr)] gap-2 px-3 py-1.5">
-          <span class="quiet">{{ stepNames[a.step] ?? a.step }}</span>
-          <span class="wrap-anywhere"><span v-if="a.component" class="font-medium">{{ a.component }}</span> {{ a.description }} <span v-if="a.destructive" class="tag bg-bad-tint text-bad-ink dark:bg-bad-tint dark:text-bad-ink">Deletes data</span></span>
+          <span class="quiet">{{ stepNames[a.step] }}</span>
+          <span class="wrap-anywhere"><span v-if="a.component" class="font-medium">{{ a.component }}</span> {{ a.description }} <span v-if="a.destructive" class="tag bg-bad-tint text-bad-ink">Deletes data</span></span>
         </li>
       </ol>
     </div>

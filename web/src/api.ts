@@ -1,5 +1,5 @@
-// The HTTP API as the dashboard sees it. Types mirror internal/core (ops.go,
-// environment.go, catalog.go, ports.go); docs/ARCHITECTURE.md lists the paths.
+// The HTTP API as the dashboard sees it. The types follow internal/core, and Me
+// follows internal/api; docs/ARCHITECTURE.md lists the paths.
 // Go encodes an empty slice or map as null, so every answer is completed here
 // and the rest of the app never checks for it.
 
@@ -35,7 +35,7 @@ export interface Identity {
 export interface Quota {
   lifetime?: Duration
   max_lifetime?: Duration
-  idle_stop?: Duration
+  idle_stop: Duration
   changes_per_minute?: number
 }
 export interface Me {
@@ -88,6 +88,8 @@ export interface Summary {
 export interface ComponentStatus {
   state: ComponentState
   kind: Kind
+  /** Of a job. */
+  stage?: Stage
   commit: string
   ref?: string
   source: string
@@ -264,8 +266,6 @@ export interface Revision {
   created_at: Time
   baseline: Baseline
   components: Record<string, Pin>
-  /** As read at the pinned commits. */
-  descriptors: Record<string, Descriptor>
   dependencies: Record<string, Mode>
   policy: Policy
   rollback_of?: number
@@ -276,7 +276,7 @@ export interface BentoEvent {
   at: Time
   env?: string
   env_name?: string
-  type: 'state' | 'revision' | 'job' | 'action' | 'move' | 'sweep' | 'admin'
+  type: 'state' | 'revision' | 'job' | 'action' | 'move' | 'admin' | 'sweep' | 'baseline'
   actor: string
   state?: State
   step?: Step
@@ -350,7 +350,7 @@ export interface Descriptor {
   shared?: { url?: string; port?: number; authorize?: string; sign_in?: string; test_token?: string; env_hook?: string }
   origin?: 'branch' | 'main' | 'central'
   nginx_conf?: string
-  schema_vars?: { name: string; required: boolean; sensitive: boolean; type?: string; default?: string }[]
+  schema_vars?: { name: string; required: boolean; sensitive: boolean; default?: string }[]
 }
 export interface Dependency {
   name: string
@@ -390,6 +390,8 @@ export interface CatalogView {
   dependencies: Record<string, Dependency>
   limits: Record<string, Limit>
   base_domain: string
+  /** Why components described in .bento folders are missing. */
+  incomplete?: string
 }
 
 export interface HostView {
@@ -476,7 +478,7 @@ export interface HostVersion {
   docker_version: string
   connected: boolean
   started_at: Time
-  state: 'current' | 'outdated' | 'same_version' | 'unknown'
+  state: 'current' | 'outdated' | 'same_version'
   can_update: boolean
   /** What to do when Bento cannot update it from here. */
   manual?: string
@@ -495,8 +497,6 @@ export interface SystemView {
   last_snapshot?: Time
   snapshot_to: string
   key_file: string
-  config_file?: string
-  catalog_file: string
   certificate_ends?: Time
   git_token_ends?: Time
 }
@@ -505,7 +505,6 @@ export interface Token {
   identity: Identity
   purpose: string
   platform?: boolean
-  one_time?: boolean
   created_at: Time
   expires_at?: Time
 }
@@ -564,7 +563,7 @@ export async function send(method: string, path: string, body?: unknown, init: R
     })
   } catch (e) {
     if (init.signal?.aborted) throw e
-    throw new ApiError(0, 'unreachable', 'The Bento server does not answer.', 'Check your connection, then try again.')
+    throw new ApiError(0, 'unreachable', 'The Bento server does not answer', 'Check your connection, then try again.')
   }
   if (res.ok) return res
   if (res.status === 401) onSignedOut()
@@ -572,7 +571,7 @@ export async function send(method: string, path: string, body?: unknown, init: R
   throw new ApiError(
     res.status,
     err?.reason ?? 'internal',
-    err?.message ?? `The server answered with status ${res.status}.`,
+    err?.message ?? `The server answered with status ${res.status}`,
     err?.hint ?? 'Try again. If it fails again, ask an admin to read the control service log.',
     err?.missing ?? [],
     err?.component,
@@ -608,15 +607,13 @@ const change = (c: ChangeResult): ChangeResult => ({
   others: list(c.others),
   plan: {
     ...c.plan,
-    actions: list(c.plan?.actions),
-    recreates: list(c.plan?.recreates),
-    notes: list(c.plan?.notes),
-    problems: list(c.plan?.problems),
-    destructive: c.plan?.destructive ?? false,
-    memory_bytes: c.plan?.memory_bytes ?? 0,
+    actions: list(c.plan.actions),
+    recreates: list(c.plan.recreates),
+    notes: list(c.plan.notes),
+    problems: list(c.plan.problems),
   },
 })
-const revision = (r: Revision): Revision => ({ ...r, components: map(r.components), descriptors: map(r.descriptors), dependencies: map(r.dependencies) })
+const revision = (r: Revision): Revision => ({ ...r, components: map(r.components), dependencies: map(r.dependencies) })
 const capacity = (c: CapacityView): CapacityView => ({
   ...c,
   hosts: list(c.hosts).map((h) => ({ ...h, environments: list(h.environments) })),
@@ -628,7 +625,7 @@ const capacity = (c: CapacityView): CapacityView => ({
 const dependency = (d: Dependency): Dependency => ({ ...d, modes: list(d.modes), ports: list(d.ports) })
 const catalog = (c: CatalogView): CatalogView => ({
   ...c,
-  components: Object.fromEntries(Object.entries(map(c.components)).map(([n, d]) => [n, { ...d, needs: d.needs ?? {} }])),
+  components: map(c.components),
   dependencies: Object.fromEntries(Object.entries(map(c.dependencies)).map(([n, d]) => [n, dependency(d)])),
   limits: map(c.limits),
 })
@@ -639,7 +636,7 @@ const post = (env: string, action: string, body?: object) =>
 export const api = {
   me: () => get<Me>('/me'),
 
-  environments: () => get<Summary[] | null>('/environments').then((l) => list(l).map(summary)),
+  environments: () => get<Summary[]>('/environments').then((l) => l.map(summary)),
   environment: (env: string) => get<Status>(envPath(env)).then(status),
   create: (req: CreateRequest) => call<ChangeResult>('POST', '/environments', req).then(change),
   update: (env: string, req: UpdateRequest) => call<ChangeResult>('PATCH', envPath(env), req).then(change),
@@ -654,7 +651,7 @@ export const api = {
   /** Without a host, Bento picks one. */
   move: (env: string, host: string, dry_run = false) => post(env, 'move', { host: host || undefined, dry_run }),
   saveData: (env: string, name: string, dry_run = false) => post(env, 'save-data', { name, dry_run }),
-  savedData: () => get<SavedData[] | null>('/saved-data').then((l) => list(l).map((d) => ({ ...d, dependencies: list(d.dependencies), left_out: list(d.left_out), environments: list(d.environments) }))),
+  savedData: () => get<SavedData[]>('/saved-data').then((l) => l.map((d) => ({ ...d, dependencies: list(d.dependencies), left_out: list(d.left_out), environments: list(d.environments) }))),
   deleteSavedData: (name: string) => call<void>('DELETE', `/saved-data/${enc(name)}`),
   extend: (env: string, by: Duration) => post(env, 'extend', { by }),
   join: (env: string, repo: string, number: number) => post(env, 'join', { repo, number }),
@@ -664,13 +661,12 @@ export const api = {
     ...v, unread: list(v.unread), pull_requests: list(v.pull_requests).map((p) => ({ ...p, components: list(p.components) })),
   })),
 
-  revisions: (env: string) => get<Revision[] | null>(envPath(env, '/revisions')).then((l) => list(l).map(revision)),
-  audit: (f: AuditFilter) => get<BentoEvent[] | null>('/audit' + query(f)).then(list),
-  logs: (env: string, q: LogsQuery) =>
-    get<LogPage>(envPath(env, '/logs') + query(q)).then((p) => ({ ...p, lines: list(p.lines) })),
+  revisions: (env: string) => get<Revision[]>(envPath(env, '/revisions')).then((l) => l.map(revision)),
+  audit: (f: AuditFilter) => get<BentoEvent[]>('/audit' + query(f)),
+  logs: (env: string, q: LogsQuery) => get<LogPage>(envPath(env, '/logs') + query(q)),
   logInstances: (env: string, component: string) =>
-    get<LogInstance[] | null>(envPath(env, '/logs/instances') + query({ component })).then(list),
-  jobs: (env: string) => get<JobRun[] | null>(envPath(env, '/jobs')).then(list),
+    get<LogInstance[]>(envPath(env, '/logs/instances') + query({ component })),
+  jobs: (env: string) => get<JobRun[]>(envPath(env, '/jobs')),
   runJob: (env: string, req: RunJobRequest) => call<JobRun>('POST', envPath(env, '/jobs'), req),
   reportUrl: (env: string, id: string) => base + envPath(env, `/jobs/${enc(id)}/report`),
   report: (env: string, id: string) => send('GET', envPath(env, `/jobs/${enc(id)}/report`)).then((r) => r.text()),
@@ -681,7 +677,7 @@ export const api = {
   drainHost: (host: string, drain: boolean) => call<void>('POST', `/hosts/${enc(host)}/drain`, { drain }),
   removeHost: (host: string) => call<void>('DELETE', `/hosts/${enc(host)}`),
 
-  secrets: () => get<SecretInfo[] | null>('/secrets').then((l) => list(l).map((s) => ({ ...s, grants: list(s.grants), used_by: list(s.used_by), environments: list(s.environments) }))),
+  secrets: () => get<SecretInfo[]>('/secrets').then((l) => l.map((s) => ({ ...s, grants: list(s.grants), used_by: list(s.used_by), environments: list(s.environments) }))),
   /** An empty value keeps the one that is set. */
   setSecret: (name: string, value: string, grants: string[]) => call<void>('PUT', `/secrets/${enc(name)}`, { value, grants }),
   deleteSecret: (name: string) => call<void>('DELETE', `/secrets/${enc(name)}`),
@@ -696,10 +692,10 @@ export const api = {
   system: () => get<SystemView>('/system').then((v) => ({ ...v, hosts: list(v.hosts), alerts: list(v.alerts), notices: list(v.notices) })),
   updateHost: (host: string) => call<void>('POST', `/hosts/${enc(host)}/update`, {}),
   snapshot: () => call<void>('POST', '/snapshot', {}),
-  tokens: () => get<Token[] | null>('/tokens').then(list),
+  tokens: () => get<Token[]>('/tokens'),
   createToken: (req: TokenRequest) => call<{ token: string; info: Token }>('POST', '/tokens', req),
   deleteToken: (id: string) => call<void>('DELETE', `/tokens/${enc(id)}`),
-  refusedCalls: () => get<RefusedCall[] | null>('/egress').then(list),
+  refusedCalls: () => get<RefusedCall[]>('/egress'),
   allowEgress: (req: EgressRequest) => call<void>('POST', '/egress', req),
   confirmSweep: () => call<SweepReport>('POST', '/sweep/confirm', {}).then((r) => ({ ...r, orphans: list(r.orphans), removed: list(r.removed) })),
   verifyBaseline: () => call<void>('POST', '/baseline/verify', {}),

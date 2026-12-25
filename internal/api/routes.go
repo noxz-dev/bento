@@ -3,19 +3,15 @@ package api
 import (
 	"mime"
 	"net/http"
-	"slices"
+	"strings"
 	"time"
 
-	"bento/internal/config"
 	"bento/internal/core"
 )
 
 const (
-	defaultWait = time.Minute
-	maxWait     = 5 * time.Minute
+	maxWait = 5 * time.Minute
 
-	defaultTail = 200
-	maxTail     = 5000
 	maxLogBytes = 4 << 20
 	maxLine     = 64 << 10
 
@@ -62,17 +58,22 @@ type Quota struct {
 	ChangesPerMinute int           `json:"changes_per_minute,omitempty"`
 }
 
-func quota(q config.Quota) Quota { return Quota(q) }
-
-// change adapts an operation on one environment that takes a JSON body.
-func change[T any](op func(r *http.Request, actor core.Identity, env string, req T) (core.ChangeResult, error)) operation {
+// with adapts an operation that takes a JSON body.
+func with[T any](op func(r *http.Request, actor core.Identity, req T) (any, error)) operation {
 	return func(actor core.Identity, r *http.Request) (any, error) {
 		req, err := body[T](r)
 		if err != nil {
 			return nil, err
 		}
-		return result(op(r, actor, r.PathValue("env"), req))
+		return op(r, actor, req)
 	}
+}
+
+// change adapts a change of one environment that takes a JSON body.
+func change[T any](op func(r *http.Request, actor core.Identity, env string, req T) (core.ChangeResult, error)) operation {
+	return with(func(r *http.Request, actor core.Identity, req T) (any, error) {
+		return result(op(r, actor, r.PathValue("env"), req))
+	})
 }
 
 // result keeps a typed value from being sent when there is an error.
@@ -100,7 +101,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	s.handle(mux, "GET /me", caller, func(actor core.Identity, r *http.Request) (any, error) {
 		me := Me{Identity: actor, Password: s.Passwords && actor.Kind == core.IdentityUser, Version: s.Version}
 		if s.Quota != nil {
-			me.Quota = quota(s.Quota(actor.Kind))
+			me.Quota = Quota(s.Quota(actor.Kind))
 		}
 		return me, nil
 	})
@@ -128,13 +129,9 @@ func (s *server) routes(mux *http.ServeMux) {
 	s.handle(mux, "GET /environments", caller, func(actor core.Identity, r *http.Request) (any, error) {
 		return list(ops.List(r.Context(), actor))
 	})
-	s.handle(mux, "POST /environments", caller, func(actor core.Identity, r *http.Request) (any, error) {
-		req, err := body[core.CreateRequest](r)
-		if err != nil {
-			return nil, err
-		}
+	s.handle(mux, "POST /environments", caller, with(func(r *http.Request, actor core.Identity, req core.CreateRequest) (any, error) {
 		return result(ops.Create(r.Context(), actor, req))
-	})
+	}))
 	s.handle(mux, "GET /environments/{env}", caller, func(actor core.Identity, r *http.Request) (any, error) {
 		return result(ops.Describe(r.Context(), actor, r.PathValue("env")))
 	})
@@ -149,7 +146,10 @@ func (s *server) routes(mux *http.ServeMux) {
 		}
 		return result(ops.Destroy(r.Context(), actor, r.PathValue("env"), req))
 	})
-	s.handleRaw(mux, "POST /environments/{env}/wait", caller, s.wait)
+	s.handle(mux, "POST /environments/{env}/wait", caller, with(func(r *http.Request, actor core.Identity, req core.WaitRequest) (any, error) {
+		req.Timeout = min(req.Timeout, core.Duration(maxWait))
+		return result(ops.Wait(r.Context(), actor, r.PathValue("env"), req))
+	}))
 
 	s.handleRaw(mux, "GET /events", caller, s.events)
 	s.handleRaw(mux, "GET /environments/{env}/events", caller, s.events)
@@ -169,10 +169,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	s.handle(mux, "GET /environments/{env}/logs", caller, func(actor core.Identity, r *http.Request) (any, error) {
 		q := query(r, "component", "instance", "revision", "since", "until", "tail")
 		req := core.LogsRequest{Component: q.str("component"), Instance: q.str("instance"), Revision: int(q.number("revision")),
-			Since: q.time("since"), Until: q.time("until"), Tail: bounded(q.number("tail"), defaultTail, maxTail)}
-		if q.err == nil && req.Component == "" && req.Instance == "" {
-			q.err = invalid("query parameter component is missing")
-		}
+			Since: q.time("since"), Until: q.time("until"), Tail: bounded(q.number("tail"), core.DefaultLogLines, core.MaxLogLines)}
 		if q.err != nil {
 			return nil, q.err
 		}
@@ -193,13 +190,9 @@ func (s *server) routes(mux *http.ServeMux) {
 	s.handle(mux, "GET /environments/{env}/jobs", caller, func(actor core.Identity, r *http.Request) (any, error) {
 		return list(ops.JobRuns(r.Context(), actor, r.PathValue("env")))
 	})
-	s.handle(mux, "POST /environments/{env}/jobs", caller, func(actor core.Identity, r *http.Request) (any, error) {
-		req, err := body[core.RunJobRequest](r)
-		if err != nil {
-			return nil, err
-		}
+	s.handle(mux, "POST /environments/{env}/jobs", caller, with(func(r *http.Request, actor core.Identity, req core.RunJobRequest) (any, error) {
 		return result(ops.RunJob(r.Context(), actor, r.PathValue("env"), req))
-	})
+	}))
 	s.handle(mux, "GET /environments/{env}/jobs/{id}", caller, func(actor core.Identity, r *http.Request) (any, error) {
 		return result(ops.JobRun(r.Context(), actor, r.PathValue("env"), r.PathValue("id")))
 	})
@@ -254,9 +247,6 @@ func (s *server) routes(mux *http.ServeMux) {
 		return nil, ops.DeleteSavedData(r.Context(), actor, r.PathValue("name"))
 	})
 	s.handle(mux, "POST /environments/{env}/extend", caller, change(func(r *http.Request, actor core.Identity, env string, req extendRequest) (core.ChangeResult, error) {
-		if req.By <= 0 {
-			return core.ChangeResult{}, invalid("by must be a duration such as 24h")
-		}
 		return ops.Extend(r.Context(), actor, env, req.By, req.DryRun)
 	}))
 	s.handle(mux, "POST /environments/{env}/join", caller, change(func(r *http.Request, actor core.Identity, env string, req joinRequest) (core.ChangeResult, error) {
@@ -271,16 +261,12 @@ func (s *server) routes(mux *http.ServeMux) {
 		}
 		return ops.LeavePullRequest(r.Context(), actor, env, req.PRKey, req.DryRun)
 	}))
-	s.handle(mux, "POST /environments/{env}/comments", caller, func(actor core.Identity, r *http.Request) (any, error) {
-		req, err := body[core.PreviewComment](r)
-		if err != nil {
-			return nil, err
-		}
+	s.handle(mux, "POST /environments/{env}/comments", caller, with(func(r *http.Request, actor core.Identity, req core.PreviewComment) (any, error) {
 		if req.Repo == "" || req.Number < 1 {
 			return nil, invalid("repo and number are required")
 		}
 		return result(ops.CommentOnPreview(r.Context(), actor, r.PathValue("env"), req))
-	})
+	}))
 	s.handle(mux, "GET /pull-requests", caller, func(actor core.Identity, r *http.Request) (any, error) {
 		view, err := ops.PullRequests(r.Context(), actor)
 		if err != nil {
@@ -300,154 +286,88 @@ func (s *server) routes(mux *http.ServeMux) {
 	})
 	s.handle(mux, "GET /schema", caller, func(core.Identity, *http.Request) (any, error) { return schemas() })
 
-	s.handle(mux, "POST /hosts/{host}/drain", admin, func(actor core.Identity, r *http.Request) (any, error) {
-		req, err := body[drainRequest](r)
-		if err != nil {
-			return nil, err
-		}
+	s.handle(mux, "POST /hosts/{host}/drain", admin, with(func(r *http.Request, actor core.Identity, req drainRequest) (any, error) {
 		return nil, ops.DrainHost(r.Context(), actor, core.HostID(r.PathValue("host")), req.Drain)
-	})
+	}))
 	s.handle(mux, "DELETE /hosts/{host}", admin, func(actor core.Identity, r *http.Request) (any, error) {
 		return nil, ops.RemoveHost(r.Context(), actor, core.HostID(r.PathValue("host")))
 	})
 	s.handle(mux, "GET /secrets", admin, func(actor core.Identity, r *http.Request) (any, error) {
 		return list(ops.Secrets(r.Context(), actor))
 	})
-	s.handle(mux, "PUT /secrets/{name}", admin, func(actor core.Identity, r *http.Request) (any, error) {
-		req, err := body[core.SecretRequest](r)
-		if err != nil {
-			return nil, err
-		}
+	s.handle(mux, "PUT /secrets/{name}", admin, with(func(r *http.Request, actor core.Identity, req core.SecretRequest) (any, error) {
 		return nil, ops.SetSecret(r.Context(), actor, r.PathValue("name"), req)
-	})
+	}))
 	s.handle(mux, "DELETE /secrets/{name}", admin, func(actor core.Identity, r *http.Request) (any, error) {
 		return nil, ops.DeleteSecret(r.Context(), actor, r.PathValue("name"))
 	})
 	s.handle(mux, "GET /tokens", person, func(actor core.Identity, r *http.Request) (any, error) {
 		return list(ops.Tokens(r.Context(), actor))
 	})
-	s.handle(mux, "POST /tokens", person, func(actor core.Identity, r *http.Request) (any, error) {
-		req, err := body[core.TokenRequest](r)
-		if err != nil {
-			return nil, err
-		}
-		if !slices.Contains([]core.IdentityKind{core.IdentityAgent, core.IdentityPipeline, core.IdentityRunner}, req.Kind) {
-			return nil, invalid("kind must be agent, pipeline or runner")
-		}
+	s.handle(mux, "POST /tokens", person, with(func(r *http.Request, actor core.Identity, req core.TokenRequest) (any, error) {
 		if req.Kind != core.IdentityAgent {
 			if err := admin.check(actor); err != nil {
 				return nil, err
 			}
 		}
 		return result(ops.CreateToken(r.Context(), actor, req))
-	})
+	}))
 	s.handle(mux, "DELETE /tokens/{id}", person, func(actor core.Identity, r *http.Request) (any, error) {
 		return nil, ops.DeleteToken(r.Context(), actor, r.PathValue("id"))
 	})
 	s.handle(mux, "GET /egress", caller, func(actor core.Identity, r *http.Request) (any, error) {
 		return list(ops.RefusedEgress(r.Context(), actor))
 	})
-	s.handle(mux, "POST /egress", admin, func(actor core.Identity, r *http.Request) (any, error) {
-		req, err := body[core.EgressRequest](r)
-		if err != nil {
-			return nil, err
-		}
-		if req.Component == "" || req.Host == "" {
-			return nil, invalid("component and host are required")
-		}
+	s.handle(mux, "POST /egress", admin, with(func(r *http.Request, actor core.Identity, req core.EgressRequest) (any, error) {
 		return nil, ops.AllowEgress(r.Context(), actor, req)
-	})
-	s.handle(mux, "POST /sweep/confirm", admin, func(actor core.Identity, r *http.Request) (any, error) {
-		if _, err := body[emptyRequest](r); err != nil {
-			return nil, err
-		}
+	}))
+	s.handle(mux, "POST /sweep/confirm", admin, with(func(r *http.Request, actor core.Identity, _ emptyRequest) (any, error) {
 		return result(ops.ConfirmSweep(r.Context(), actor))
-	})
-	s.handle(mux, "POST /baseline/verify", admin, func(actor core.Identity, r *http.Request) (any, error) {
-		if _, err := body[emptyRequest](r); err != nil {
-			return nil, err
-		}
+	}))
+	s.handle(mux, "POST /baseline/verify", admin, with(func(r *http.Request, actor core.Identity, _ emptyRequest) (any, error) {
 		return nil, ops.VerifyBaseline(r.Context(), actor)
-	})
+	}))
 
 	s.handle(mux, "GET /system", admin, func(actor core.Identity, r *http.Request) (any, error) {
 		return result(ops.System(r.Context(), actor))
 	})
-	s.handleRaw(mux, "POST /hosts/{host}/update", admin, func(w http.ResponseWriter, r *http.Request, actor core.Identity) error {
-		if _, err := body[emptyRequest](r); err != nil {
-			return err
-		}
-		// The runner downloads the program before it answers.
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(maxWait * 2))
-		if err := ops.UpdateHost(r.Context(), actor, core.HostID(r.PathValue("host"))); err != nil {
-			return err
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusNoContent)
-		return nil
-	})
-	s.handle(mux, "POST /snapshot", admin, func(actor core.Identity, r *http.Request) (any, error) {
-		if _, err := body[emptyRequest](r); err != nil {
-			return nil, err
-		}
+	s.handle(mux, "POST /hosts/{host}/update", admin, with(func(r *http.Request, actor core.Identity, _ emptyRequest) (any, error) {
+		return nil, ops.UpdateHost(r.Context(), actor, core.HostID(r.PathValue("host")))
+	}))
+	s.handle(mux, "POST /snapshot", admin, with(func(r *http.Request, actor core.Identity, _ emptyRequest) (any, error) {
 		return nil, ops.Snapshot(r.Context(), actor)
-	})
+	}))
 	s.handle(mux, "GET /users", admin, func(actor core.Identity, r *http.Request) (any, error) {
 		return result(ops.Users(r.Context(), actor))
 	})
-	s.handle(mux, "POST /users", admin, func(actor core.Identity, r *http.Request) (any, error) {
-		req, err := body[core.InviteRequest](r)
-		if err != nil {
-			return nil, err
-		}
+	s.handle(mux, "POST /users", admin, with(func(r *http.Request, actor core.Identity, req core.InviteRequest) (any, error) {
 		return result(ops.InviteUser(r.Context(), actor, req))
-	})
-	s.handle(mux, "PATCH /users/{id}", admin, func(actor core.Identity, r *http.Request) (any, error) {
-		req, err := body[core.UserPatch](r)
-		if err != nil {
-			return nil, err
-		}
+	}))
+	s.handle(mux, "PATCH /users/{id}", admin, with(func(r *http.Request, actor core.Identity, req core.UserPatch) (any, error) {
 		return result(ops.ChangeUser(r.Context(), actor, r.PathValue("id"), req))
-	})
+	}))
 	s.handle(mux, "DELETE /users/{id}", admin, func(actor core.Identity, r *http.Request) (any, error) {
 		return nil, ops.RemoveUser(r.Context(), actor, r.PathValue("id"))
 	})
-	s.handle(mux, "POST /users/{id}/link", admin, func(actor core.Identity, r *http.Request) (any, error) {
-		if _, err := body[emptyRequest](r); err != nil {
-			return nil, err
-		}
+	s.handle(mux, "POST /users/{id}/link", admin, with(func(r *http.Request, actor core.Identity, _ emptyRequest) (any, error) {
 		return result(ops.UserLink(r.Context(), actor, r.PathValue("id")))
-	})
-	s.handle(mux, "POST /users/{id}/sign-out", person, func(actor core.Identity, r *http.Request) (any, error) {
-		if _, err := body[emptyRequest](r); err != nil {
-			return nil, err
-		}
+	}))
+	s.handle(mux, "POST /users/{id}/sign-out", person, with(func(r *http.Request, actor core.Identity, _ emptyRequest) (any, error) {
 		return nil, ops.SignOutUser(r.Context(), actor, r.PathValue("id"))
-	})
-	s.handle(mux, "PUT /access", admin, func(actor core.Identity, r *http.Request) (any, error) {
-		req, err := body[core.AccessRequest](r)
-		if err != nil {
-			return nil, err
-		}
+	}))
+	s.handle(mux, "PUT /access", admin, with(func(r *http.Request, actor core.Identity, req core.AccessRequest) (any, error) {
 		return nil, ops.SetAccess(r.Context(), actor, req)
-	})
+	}))
 
-	s.handle(mux, "POST /images", pipeline, func(actor core.Identity, r *http.Request) (any, error) {
-		req, err := body[ImageHint](r)
-		if err != nil {
-			return nil, err
-		}
+	s.handle(mux, "POST /images", pipeline, with(func(r *http.Request, actor core.Identity, req ImageHint) (any, error) {
 		if string(req.Repository) != actor.ID {
 			return nil, core.Errorf(core.ReasonForbidden, "this token may only report images of the repository %q", actor.ID)
 		}
-		if !commitRE.MatchString(string(req.Commit)) {
+		if !req.Commit.Full() {
 			return nil, invalid("commit must be a full commit hash")
 		}
-		if s.ImageHint == nil {
-			return nil, core.Errorf(core.ReasonNotFound, "image hints are not used by this installation")
-		}
 		return nil, s.ImageHint(r.Context(), req)
-	})
+	}))
 	mux.HandleFunc("POST "+Base+"/webhooks/git", s.webhook)
 }
 
@@ -470,27 +390,6 @@ func (s *server) webhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *server) wait(w http.ResponseWriter, r *http.Request, actor core.Identity) error {
-	req, err := body[core.WaitRequest](r)
-	if err != nil {
-		return err
-	}
-	switch {
-	case req.Timeout <= 0:
-		req.Timeout = core.Duration(defaultWait)
-	case req.Timeout.D() > maxWait:
-		req.Timeout = core.Duration(maxWait)
-	}
-	// The server's write timeout is shorter than a wait may be.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(req.Timeout.D() + writeGrace))
-	res, err := s.Ops.Wait(r.Context(), actor, r.PathValue("env"), req)
-	if err != nil {
-		return err
-	}
-	writeOK(w, res)
-	return nil
-}
-
 func bounded(n int64, def, limit int) int {
 	switch {
 	case n == 0:
@@ -509,7 +408,7 @@ func boundLogs(p core.LogPage) core.LogPage {
 	size := 0
 	for i := len(p.Lines) - 1; i >= 0; i-- {
 		if len(p.Lines[i].Text) > maxLine {
-			p.Lines[i].Text = p.Lines[i].Text[:maxLine] + "... (cut)"
+			p.Lines[i].Text = strings.ToValidUTF8(p.Lines[i].Text[:maxLine], "") + "... (cut)"
 		}
 		if size += len(p.Lines[i].Text) + 80; size > maxLogBytes {
 			p.Lines, p.Truncated = p.Lines[i+1:], true

@@ -11,7 +11,6 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,10 +37,11 @@ type Control interface {
 	SetConflict(ctx context.Context, id core.EnvID, message string) error // "" clears
 	// MoveMerged moves the baseline of the pull request's components to commit and removes the member.
 	MoveMerged(ctx context.Context, id core.EnvID, key core.PRKey, commit core.Commit) error
-	// FollowBranches reports new heads of the branches API overrides follow. The key of heads is the component.
-	FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Commit) error
+	// FollowBranches reports new heads of the branches API overrides follow: by component, the
+	// override with the newest commit. One that follows another branch by now stays.
+	FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Override) error
 	Redeploy(ctx context.Context, id core.EnvID, components []string, actor core.Identity) error
-	Status(ctx context.Context, id core.EnvID) (core.Status, error)
+	Status(ctx context.Context, id core.EnvID) (core.Status, error) // the members in a fixed order
 }
 
 // Resolver is the part of resolver.Resolver the intake uses.
@@ -63,9 +63,9 @@ type Deps struct {
 
 // Health is the state of the polling, for alerts.
 type Health struct {
-	LastPoll      time.Time                `json:"last_poll"` // last pass that read every repository
-	TokenRejected bool                     `json:"token_rejected"`
-	Failing       map[core.RepoName]string `json:"failing,omitempty"`
+	LastPoll      time.Time // last pass that read every repository
+	TokenRejected bool
+	Failing       map[core.RepoName]string
 }
 
 type Intake struct {
@@ -97,17 +97,12 @@ func New(d Deps) *Intake {
 // Poke asks for a poll of one repository now. It never blocks, and unknown
 // names do nothing.
 func (in *Intake) Poke(repo core.RepoName) {
-	known := core.RepoName("")
-	for name := range in.Central().Repositories() {
-		if strings.EqualFold(string(name), string(repo)) {
-			known = name
-		}
-	}
-	if known == "" {
+	repo, known := in.Central().Repository(repo)
+	if !known {
 		return
 	}
 	in.mu.Lock()
-	in.poked[known] = true
+	in.poked[repo] = true
 	in.mu.Unlock()
 	select {
 	case in.wake <- struct{}{}:
@@ -153,14 +148,15 @@ func (in *Intake) Run(ctx context.Context) error {
 		in.log(in.pass(ctx, sc))
 		in.lastPass.Store(time.Now().UnixNano())
 	}
-	pass(scope{comments: true})
 	comments := time.Now()
+	pass(scope{comments: true})
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tick.C:
-			sc := scope{comments: time.Since(comments) >= commentsEvery}
+			// A tick comes a little early or late, and must not put it off to the next one.
+			sc := scope{comments: time.Since(comments) > commentsEvery-pollEvery/2}
 			if sc.comments {
 				comments = time.Now()
 			}

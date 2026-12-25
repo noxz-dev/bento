@@ -1,6 +1,7 @@
 package fakehost
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io"
@@ -80,8 +81,8 @@ func (h *Host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name, tail, _ := strings.Cut(rest, "/")
 	body, err := h.route(w, r, name, strings.Split(tail, "/"))
 	if err != nil {
-		var re *restError
-		if !errors.As(err, &re) {
+		re, ok := errors.AsType[*restError](err)
+		if !ok {
 			re = &restError{status: http.StatusBadRequest, TypeKey: "ArgumentException", Message: err.Error()}
 		}
 		writeJSON(w, re.status, re)
@@ -204,7 +205,8 @@ func (h *Host) pullRoute(r *http.Request, p *pull, parts []string) (any, error) 
 		if c.Author.Name != h.botUser.Name {
 			return nil, &restError{status: http.StatusForbidden, TypeKey: "GitNeedsPermissionException", Message: "only the author can edit a comment"}
 		}
-		return wireComment(*c), p.editComment(num(1), num(3), in.Content)
+		err := p.editComment(num(1), num(3), in.Content)
+		return wireComment(*c), err
 	}
 	return nil, missing("", "no such resource")
 }
@@ -320,11 +322,7 @@ func wireState(s core.PRState) string {
 }
 
 func wireUser(u User) object {
-	d := u.Display
-	if d == "" {
-		d = u.Name
-	}
-	return object{"id": u.Name, "uniqueName": u.Name, "displayName": d}
+	return object{"id": u.Name, "uniqueName": u.Name, "displayName": cmp.Or(u.Display, u.Name)}
 }
 
 func wirePull(p *pull) object {

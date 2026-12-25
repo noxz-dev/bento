@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/hex"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -21,8 +21,6 @@ import (
 	"bento/internal/core"
 	"bento/internal/reconciler/plan"
 )
-
-// ---- views --------------------------------------------------------------------
 
 // Catalog shows the central catalog together with what main describes in its
 // .bento folders, as a new environment would get it.
@@ -44,6 +42,10 @@ func (s *Service) Catalog(ctx context.Context, actor core.Identity) (core.Catalo
 	}
 	if err != nil {
 		s.Log.Warn("read the descriptors of main; the catalog shows the central file only", "error", err)
+		out.Incomplete = "internal error"
+		if e, ok := errors.AsType[*core.Error](err); ok {
+			out.Incomplete = e.Message
+		}
 	}
 	for name := range out.Components {
 		out.Limits[name] = cfg.Limit(name)
@@ -95,19 +97,13 @@ func (s *Service) Capacity(ctx context.Context, actor core.Identity) (core.Capac
 		}
 	}
 	maps.Copy(out.Shared, s.Manager.SharedHealth())
-	if s.SharedHealth != nil {
-		maps.Copy(out.Shared, s.SharedHealth())
-	}
+	maps.Copy(out.Shared, s.SharedHealth())
 	out.MaxEnvs, _ = strconv.Atoi(cfg.Capacity.Max) // 0 when only memory limits it
-	if s.LastSnapshot != nil {
-		if at := s.LastSnapshot(); !at.IsZero() {
-			out.LastSnapshot = &at
-		}
+	if at := s.LastSnapshot(); !at.IsZero() {
+		out.LastSnapshot = &at
 	}
 	return out, nil
 }
-
-// ---- admin work -----------------------------------------------------------------
 
 func (s *Service) adminWork(actor core.Identity) error {
 	if err := admin(actor); err != nil {
@@ -149,16 +145,12 @@ func (s *Service) RemoveHost(ctx context.Context, actor core.Identity, host core
 	if _, connected := s.Pool.Runner(host); connected {
 		return core.Errorf(core.ReasonConflict, "host %s is connected; drain it and stop its runner first", host)
 	}
-	tokens, err := s.Store.Tokens(ctx)
+	err = core.DeleteTokens(ctx, s.Store, func(t core.Token) bool { return t.Purpose == core.PurposeJoin && t.Identity.ID == string(host) })
 	if err != nil {
 		return err
 	}
-	for _, t := range tokens {
-		if t.Identity.Kind == core.IdentityRunner && t.Identity.ID == string(host) {
-			if err := s.Store.DeleteToken(ctx, t.ID); err != nil && !core.IsReason(err, core.ReasonNotFound) {
-				return err
-			}
-		}
+	if err := s.RevokeHost(ctx, host); err != nil {
+		return err
 	}
 	if err := s.Manager.ForgetHost(ctx, host); err != nil {
 		return err
@@ -166,14 +158,9 @@ func (s *Service) RemoveHost(ctx context.Context, actor core.Identity, host core
 	return s.note(ctx, actor, "Removed host %s", host)
 }
 
-var secretRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`)
-
 func (s *Service) SetSecret(ctx context.Context, actor core.Identity, name string, req core.SecretRequest) error {
 	if err := s.adminWork(actor); err != nil {
 		return err
-	}
-	if !secretRE.MatchString(name) {
-		return invalid("the secret name %q may hold letters, digits, dots, hyphens and underscores", name)
 	}
 	grants := slices.Clone(req.Grants)
 	for _, g := range grants {
@@ -193,6 +180,11 @@ func (s *Service) SetSecret(ctx context.Context, actor core.Identity, name strin
 		}
 		return s.renewUsers(ctx, actor, name, nil)
 	}
+	release, err := core.Hold(ctx, s.settings)
+	if err != nil {
+		return err
+	}
+	defer release()
 	all, err := s.Deps.Secrets.ListNamed(ctx)
 	if err != nil {
 		return err
@@ -201,19 +193,36 @@ func (s *Service) SetSecret(ctx context.Context, actor core.Identity, name strin
 	if i < 0 {
 		return invalid("the secret %s does not exist yet, so it needs a value", name)
 	}
-	before := all[i].Grants
-	if slices.Equal(before, grants) {
+	// Components that may still run as the grants were before, also after a change
+	// that ended halfway.
+	key := "grants-behind/" + name
+	behind, _, err := core.LoadKV[[]string](ctx, s.Store, key)
+	if err != nil {
+		return err
+	}
+	if before := all[i].Grants; !slices.Equal(before, grants) {
+		for _, component := range slices.Concat(before, grants) {
+			if slices.Contains(before, component) != slices.Contains(grants, component) {
+				behind = append(behind, component)
+			}
+		}
+		if err := core.SaveKV(ctx, s.Store, key, behind); err != nil {
+			return err
+		}
+		if err := s.Deps.Secrets.GrantNamed(ctx, name, grants, actor.String()); err != nil {
+			return err
+		}
+		if err := s.note(ctx, actor, "Granted the secret %s to %s", name, to); err != nil {
+			return err
+		}
+	}
+	if len(behind) == 0 {
 		return nil
 	}
-	if err := s.Deps.Secrets.GrantNamed(ctx, name, grants, actor.String()); err != nil {
+	if err := s.renewUsers(ctx, actor, name, func(component string) bool { return slices.Contains(behind, component) }); err != nil {
 		return err
 	}
-	if err := s.note(ctx, actor, "Granted the secret %s to %s", name, to); err != nil {
-		return err
-	}
-	return s.renewUsers(ctx, actor, name, func(component string) bool {
-		return slices.Contains(before, component) != slices.Contains(grants, component)
-	})
+	return s.Store.SetKV(ctx, key, nil)
 }
 
 // Secrets lists the named secrets with what uses them, and the names that
@@ -234,7 +243,7 @@ func (s *Service) Secrets(ctx context.Context, actor core.Identity) ([]core.Secr
 	uses := map[string]use{}
 	add := func(ds map[string]core.Descriptor, env string) {
 		for component, d := range ds {
-			for _, name := range namedSecrets(d) {
+			for _, name := range NamedSecrets(d) {
 				u, seen := uses[name]
 				if !seen {
 					u = use{map[string]bool{}, map[string]bool{}}
@@ -249,9 +258,6 @@ func (s *Service) Secrets(ctx context.Context, actor core.Identity) ([]core.Secr
 	}
 	add(s.Central().Components, "")
 	for _, e := range envs {
-		if e.State == core.StateDestroyed {
-			continue
-		}
 		rev, err := s.Store.Revision(ctx, e.ID, e.Revision)
 		if err != nil {
 			return nil, err
@@ -288,9 +294,6 @@ func (s *Service) ConfirmSweep(ctx context.Context, actor core.Identity) (core.S
 	if err := s.adminWork(actor); err != nil {
 		return core.SweepReport{}, err
 	}
-	if s.hygiene == nil {
-		return core.SweepReport{}, core.Errorf(core.ReasonNotFound, "this installation does not sweep")
-	}
 	if err := s.note(ctx, actor, "Confirmed the orphan sweep"); err != nil {
 		return core.SweepReport{}, err
 	}
@@ -301,16 +304,11 @@ func (s *Service) VerifyBaseline(ctx context.Context, actor core.Identity) error
 	if err := s.adminWork(actor); err != nil {
 		return err
 	}
-	if s.hygiene == nil {
-		return core.Errorf(core.ReasonNotFound, "this installation does not check its baseline")
-	}
 	if err := s.hygiene.RequestBaselineCheck(ctx); err != nil {
 		return err
 	}
 	return s.note(ctx, actor, "Asked for a check of the baseline")
 }
-
-// ---- outbound calls -------------------------------------------------------------
 
 func (s *Service) RefusedEgress(_ context.Context, actor core.Identity) ([]core.RefusedCall, error) {
 	if err := caller(actor); err != nil {
@@ -337,26 +335,18 @@ func (s *Service) AllowEgress(ctx context.Context, actor core.Identity, req core
 	if entry.Port < 0 || entry.Port > 65535 {
 		return invalid("port %d does not exist", entry.Port)
 	}
-	release, err := hold(ctx, s.egress)
+	release, err := core.Hold(ctx, s.settings)
 	if err != nil {
 		return err
 	}
 	defer release()
-	allowed, err := plan.AllowedEgress(ctx, s.Store)
+	allowed, _, err := core.LoadKV[[]config.AdminEgress](ctx, s.Store, plan.EgressKey)
 	if err != nil {
 		return err
 	}
-	// Components whose gates may still have an older list, because a change ended
-	// halfway. Whoever changes or repeats anything finishes that as well.
-	var behind []string
-	raw, ok, err := s.Store.KV(ctx, egressBehindKey)
+	behind, _, err := core.LoadKV[[]string](ctx, s.Store, egressBehindKey) // their gates may still have an older list
 	if err != nil {
 		return err
-	}
-	if ok && len(raw) > 0 {
-		if err := json.Unmarshal(raw, &behind); err != nil {
-			return core.Wrap(core.ReasonInternal, err, "read the unfinished change of the outbound calls")
-		}
 	}
 	at := slices.IndexFunc(allowed, func(o config.AdminEgress) bool {
 		return o.Component == entry.Component && o.Host == entry.Host && o.Port == entry.Port
@@ -376,10 +366,10 @@ func (s *Service) AllowEgress(ctx context.Context, actor core.Identity, req core
 		if !slices.Contains(behind, entry.Component) {
 			behind = append(behind, entry.Component)
 		}
-		if err := s.setJSON(ctx, egressBehindKey, behind); err != nil {
+		if err := core.SaveKV(ctx, s.Store, egressBehindKey, behind); err != nil {
 			return err
 		}
-		if err := s.setJSON(ctx, plan.EgressKey, next); err != nil {
+		if err := core.SaveKV(ctx, s.Store, plan.EgressKey, next); err != nil {
 			return err
 		}
 		what := "Allowed"
@@ -394,24 +384,23 @@ func (s *Service) AllowEgress(ctx context.Context, actor core.Identity, req core
 			return err
 		}
 	}
-	if len(behind) == 0 {
-		return nil
+	if len(behind) > 0 {
+		if err := s.renewGates(ctx, actor, behind); err != nil {
+			return err
+		}
+		if err := s.Store.SetKV(ctx, egressBehindKey, nil); err != nil {
+			return err
+		}
 	}
-	if err := s.renewGates(ctx, actor, behind); err != nil {
-		return err
+	if !req.Remove {
+		s.Refused.Forget(func(host string, port int) bool {
+			return catalog.Covers(entry.Host, host) && (port == entry.Port || entry.Port == 0 && (port == 80 || port == 443))
+		})
 	}
-	return s.Store.SetKV(ctx, egressBehindKey, nil)
+	return nil
 }
 
 const egressBehindKey = "egress-behind"
-
-func (s *Service) setJSON(ctx context.Context, key string, v any) error {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return core.Wrap(core.ReasonInternal, err, "write the record %s", key)
-	}
-	return s.Store.SetKV(ctx, key, raw)
-}
 
 // renewGates replaces the gates of the running environments that have one of
 // the components. The others get the present list when they start.
@@ -428,13 +417,11 @@ func (s *Service) renewGates(ctx context.Context, actor core.Identity, component
 // stopped environment gets the present value when it starts, and a job when it runs.
 // which limits it to some components; nil means all of them.
 func (s *Service) renewUsers(ctx context.Context, actor core.Identity, secret string, which func(component string) bool) error {
-	if s.PokePlatform != nil {
-		s.PokePlatform()
-	}
+	s.PokePlatform()
 	return s.renew(ctx, core.Cause{Actor: actor.String(), Intent: "secret"}, "The secret "+secret+" changed", func(rev core.Revision) []string {
 		var out []string
 		for _, name := range slices.Sorted(maps.Keys(rev.Descriptors)) {
-			if d := rev.Descriptors[name]; d.Kind != core.KindJob && slices.Contains(namedSecrets(d), secret) && (which == nil || which(name)) {
+			if d := rev.Descriptors[name]; d.Kind != core.KindJob && slices.Contains(NamedSecrets(d), secret) && (which == nil || which(name)) {
 				out = append(out, name)
 			}
 		}
@@ -442,8 +429,8 @@ func (s *Service) renewUsers(ctx context.Context, actor core.Identity, secret st
 	})
 }
 
-// namedSecrets are the named secrets that the configuration of a component refers to.
-func namedSecrets(d core.Descriptor) []string {
+// NamedSecrets are the named secrets that the configuration of a component refers to.
+func NamedSecrets(d core.Descriptor) []string {
 	var found []string
 	for _, value := range d.Config {
 		// A template that is not valid is reported where it is rendered.
@@ -468,7 +455,7 @@ func (s *Service) renew(ctx context.Context, cause core.Cause, say string, which
 		if e.Goal != core.GoalRunning {
 			continue
 		}
-		_, _, err = s.change(ctx, e.ID, change{
+		_, err = s.change(ctx, e.ID, change{
 			actor: core.SystemIdentity, cause: cause, say: say, noPlan: true,
 			prepare: func(_ context.Context, e core.Environment, rev core.Revision) (edit, error) {
 				names := which(rev)
@@ -483,7 +470,7 @@ func (s *Service) renew(ctx context.Context, cause core.Cause, say string, which
 			},
 		})
 		if err != nil {
-			if now, gone := s.Store.Environment(ctx, e.ID); core.IsReason(gone, core.ReasonNotFound) || gone == nil && !alive(now) {
+			if now, gone := s.Store.Environment(ctx, e.ID); core.IsReason(gone, core.ReasonNotFound) || gone == nil && !now.Alive() {
 				continue
 			}
 			return err
@@ -492,8 +479,6 @@ func (s *Service) renew(ctx context.Context, cause core.Cause, say string, which
 	return nil
 }
 
-// ---- tokens ---------------------------------------------------------------------
-
 const (
 	agentTTL    = 90 * 24 * time.Hour
 	pipelineTTL = 365 * 24 * time.Hour
@@ -501,19 +486,14 @@ const (
 	// A new host proves itself once with a join token and then gets its own.
 	joinTTL    = time.Hour
 	maxJoinTTL = 7 * 24 * time.Hour
-	joinToken  = "join"
 )
-
-// mcpPrefix and a person's ID make the ID of the agent that acts for that person
-// over MCP. Its rights follow the ID, so nobody else may have it.
-const mcpPrefix = "mcp-"
 
 var tokenIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9@._/-]{0,127}$`)
 
 // listed are the purposes that people handle. Sessions, sign-in codes and the
 // like are left out.
 func listed(t core.Token) bool {
-	return slices.Contains([]string{auth.PurposeLogin, string(core.IdentityAgent), string(core.IdentityPipeline), string(core.IdentityRunner), joinToken}, t.Purpose)
+	return slices.Contains([]string{auth.PurposeLogin, string(core.IdentityAgent), string(core.IdentityPipeline), core.PurposeRunner, core.PurposeJoin}, t.Purpose)
 }
 
 // ownToken: a person's sign-ins and the agents that person answers for.
@@ -535,7 +515,7 @@ func (s *Service) Tokens(ctx context.Context, actor core.Identity) ([]core.Token
 	now := time.Now()
 	out := []core.Token{}
 	for _, t := range all {
-		expired := t.ExpiresAt != nil && !t.ExpiresAt.After(now)
+		expired := t.Expired(now)
 		if !expired && listed(t) && (actor.Admin || ownToken(t, actor)) {
 			t.Hash = ""
 			out = append(out, t)
@@ -553,7 +533,7 @@ func (s *Service) CreateToken(ctx context.Context, actor core.Identity, req core
 		return core.TokenResponse{}, core.Errorf(core.ReasonForbidden, "an agent cannot create tokens")
 	}
 	req.ID = strings.TrimSpace(req.ID)
-	if !(req.Kind == core.IdentityRunner && req.ID == "") && !tokenIDRE.MatchString(req.ID) {
+	if req.Kind != core.IdentityRunner && !tokenIDRE.MatchString(req.ID) {
 		return core.TokenResponse{}, invalid("the ID %q may hold letters, digits and @ . _ / -", req.ID)
 	}
 	if req.Platform && req.Kind != core.IdentityRunner {
@@ -576,9 +556,14 @@ func (s *Service) CreateToken(ctx context.Context, actor core.Identity, req core
 		if !actor.Admin && t.Identity.Responsible != actor.ID {
 			return core.TokenResponse{}, core.Errorf(core.ReasonForbidden, "only an admin can make somebody else responsible for an agent")
 		}
-		if person, ok := strings.CutPrefix(req.ID, mcpPrefix); ok && person != strings.ToLower(t.Identity.Responsible) {
+		if person, ok := strings.CutPrefix(req.ID, core.MCPAgentPrefix); ok && person != t.Identity.Responsible {
 			return core.TokenResponse{}, core.Errorf(core.ReasonForbidden, "the ID %s is for the MCP client of %s; choose another ID", req.ID, person)
 		}
+		release, err := core.Hold(ctx, s.settings) // until the token is stored
+		if err != nil {
+			return core.TokenResponse{}, err
+		}
+		defer release()
 		other, err := s.responsible(ctx, req.ID)
 		if err != nil && !core.IsReason(err, core.ReasonNotFound) {
 			return core.TokenResponse{}, err
@@ -593,9 +578,14 @@ func (s *Service) CreateToken(ctx context.Context, actor core.Identity, req core
 			return core.TokenResponse{}, err
 		}
 	case core.IdentityRunner:
-		t.Purpose, t.OneTime, ttl, longest = joinToken, true, joinTTL, maxJoinTTL
+		t.Purpose, ttl, longest = core.PurposeJoin, joinTTL, maxJoinTTL
 		if err := admin(actor); err != nil {
 			return core.TokenResponse{}, err
+		}
+		if req.ID != "" {
+			if err := core.ValidateHostName(req.ID); err != nil {
+				return core.TokenResponse{}, err
+			}
 		}
 		t.Platform = req.Platform
 	default:
@@ -617,7 +607,7 @@ func (s *Service) CreateToken(ctx context.Context, actor core.Identity, req core
 	if _, err := io.ReadFull(s.Rand, id[:]); err != nil {
 		return core.TokenResponse{}, core.Wrap(core.ReasonInternal, err, "draw an identifier")
 	}
-	t.ID, t.Hash = hex.EncodeToString(id[:]), auth.HashToken(secret)
+	t.ID, t.Hash = hex.EncodeToString(id[:]), core.HashToken(secret)
 	if err := s.Store.SaveToken(ctx, t); err != nil {
 		return core.TokenResponse{}, err
 	}
@@ -636,13 +626,9 @@ func (s *Service) responsible(ctx context.Context, agent string) (string, error)
 		return "", err
 	}
 	id := core.Identity{Kind: core.IdentityAgent, ID: agent}
-	person, mcp := strings.CutPrefix(agent, mcpPrefix)
 	now := time.Now()
 	for _, t := range tokens {
-		if mcp && strings.ToLower(t.Identity.Responsible) != person {
-			continue // from before the rule about these IDs
-		}
-		if t.Identity.Same(id) && (t.ExpiresAt == nil || t.ExpiresAt.After(now)) {
+		if t.Identity.Same(id) && !t.Expired(now) {
 			return t.Identity.Responsible, nil
 		}
 	}
@@ -651,7 +637,7 @@ func (s *Service) responsible(ctx context.Context, agent string) (string, error)
 		return "", err
 	}
 	for _, e := range envs {
-		if o := e.Creator; o.Same(id) && !(mcp && strings.ToLower(o.Responsible) != person) {
+		if o := e.Creator; o.Same(id) {
 			return o.Responsible, nil
 		}
 	}
@@ -670,8 +656,14 @@ func (s *Service) DeleteToken(ctx context.Context, actor core.Identity, id strin
 	if i < 0 || actor.Kind == core.IdentityAgent || (!actor.Admin && !ownToken(all[i], actor)) {
 		return core.Errorf(core.ReasonNotFound, "you have no token %s", id)
 	}
-	if err := s.Store.DeleteToken(ctx, id); err != nil {
+	t := all[i]
+	if t.Purpose == core.PurposeRunner {
+		err = s.RevokeHost(ctx, core.HostID(t.Identity.ID))
+	} else {
+		err = s.Store.DeleteToken(ctx, id)
+	}
+	if err != nil {
 		return err
 	}
-	return s.note(ctx, actor, "Deleted a %s token of %s", all[i].Purpose, all[i].Identity.ID)
+	return s.note(ctx, actor, "Deleted a %s token of %s", t.Purpose, t.Identity.ID)
 }

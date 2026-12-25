@@ -2,11 +2,28 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 )
+
+func TestSchemaVersionSaysWhatIsWrong(t *testing.T) {
+	dir := t.TempDir()
+	short := filepath.Join(dir, "short")
+	if err := os.WriteFile(short, []byte("text"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SchemaVersion(short); err == nil || !strings.Contains(err.Error(), "is not a database") {
+		t.Errorf("a short file: %v", err)
+	}
+	if _, err := SchemaVersion(dir); !errors.Is(err, syscall.EISDIR) { // it opens, and reading it fails
+		t.Errorf("a read error: %v", err)
+	}
+}
 
 func TestSchemaVersionReadsTheLog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bento.db")

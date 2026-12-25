@@ -19,8 +19,8 @@ export function useChoice<T extends string>(key: string, choices: readonly T[], 
   return choice
 }
 
-/** An on/off choice that outlives the window. */
-export function usePreference(key: string, fallback: boolean): Ref<boolean> {
-  const choice = useChoice(key, ['on', 'off'], fallback ? 'on' : 'off')
+/** An on/off choice that outlives the window, and starts as off. */
+export function usePreference(key: string): Ref<boolean> {
+  const choice = useChoice(key, ['on', 'off'], 'off')
   return computed({ get: () => choice.value === 'on', set: (on) => (choice.value = on ? 'on' : 'off') })
 }

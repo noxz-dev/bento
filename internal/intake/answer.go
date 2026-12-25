@@ -36,16 +36,17 @@ func (p *pass) answer() {
 		p.fail(p.replies(pl, status))
 	}
 	for _, pl := range p.pulls {
-		if r, ok := p.report(pl, status(pl.group)); ok {
-			p.fail(p.post(pl, r))
+		if pl.moved == "" { // its last report is in the record
+			if r, ok := p.report(pl, status(pl.group)); ok {
+				p.fail(p.post(pl, r))
+			}
 		}
 		if pl.State == core.PROpen {
 			p.fail(p.suggest(pl))
 		}
 	}
+	p.fail(p.postFinal())
 }
-
-// ---- replies to commands -----------------------------------------------------------
 
 // replies carries out and answers the open commands of a pull request, each once.
 // What fails stays open for the next pass, until it is too old.
@@ -59,7 +60,10 @@ func (p *pass) replies(pl *pull, status func(*group) *core.Status) error {
 			if c.Answer == "" {
 				text := c.Refusal
 				if text == "" {
-					text = p.carryOut(pl, *c, status)
+					var err error
+					if text, err = p.carryOut(pl, *c, status); err != nil {
+						return err
+					}
 				}
 				if p.ctx.Err() != nil {
 					return p.ctx.Err()
@@ -82,34 +86,44 @@ func (p *pass) saveDirty(pl *pull) error {
 	if !pl.memDirty || !pl.memKnown {
 		return nil
 	}
-	err := p.saveMemory(p.ctx, pl.PRKey, pl.mem)
+	err := core.SaveKV(p.ctx, p.Store, memoryKey(pl.PRKey), pl.mem)
 	pl.memDirty = err != nil
 	return err
 }
 
-func (p *pass) carryOut(pl *pull, req open, status func(*group) *core.Status) string {
+// carryOut returns the answer, or an error when the next pass has to try again.
+func (p *pass) carryOut(pl *pull, req open, status func(*group) *core.Status) (string, error) {
 	g := pl.group
 	switch req.Verb {
 	case VerbLeave:
 		if pl.tagged {
-			return "The title of this pull request carries " + code(pl.tag.String()) + ", and the title wins. Remove the tag to leave."
+			return "The title of this pull request carries " + code(pl.tag.String()) + ", and the title wins. Remove the tag to leave.", nil
 		}
-		return "This pull request is in no environment now."
+		if g == nil { // otherwise somebody has joined it by click since
+			return "This pull request is in no environment now.", nil
+		}
 	case VerbRedeploy:
 		if g == nil || g.env == nil {
-			return "This pull request is in no environment, so there is nothing to redeploy. `/bento up` creates one."
+			return "This pull request is in no environment, so there is nothing to redeploy. `/bento up` creates one.", nil
 		}
 		actor, _ := p.identity(req.By)
-		components, err := p.components(g.env.ID, pl)
+		var components []string
+		err := g.err // the environment lacks the newest commit then
+		if err == nil {
+			components, err = p.components(g.env.ID, pl)
+		}
 		if err == nil {
 			err = p.Control.Redeploy(p.ctx, g.env.ID, components, actor)
 		}
-		if err != nil {
-			return "The redeploy was refused. " + explain(err)
+		switch {
+		case err != nil && transient(err):
+			return "", fmt.Errorf("redeploy %s for %s: %w", g.name, pl.PRKey, err)
+		case err != nil:
+			return "The redeploy was refused. " + explain(err), nil
 		}
-		return "Redeploying " + strings.Join(codes(components), ", ") + " in " + code(g.name) + "."
+		return "Redeploying " + strings.Join(codes(components), ", ") + " in " + code(g.name) + ".", nil
 	}
-	// up, join and status answer with the environment.
+	// The others answer with the environment.
 	var b strings.Builder
 	if pl.tagged && req.Verb.membership() {
 		fmt.Fprintf(&b, "The title of this pull request carries %s, and the title wins over a comment.\n\n", code(pl.tag.String()))
@@ -128,10 +142,10 @@ func (p *pass) carryOut(pl *pull, req open, status func(*group) *core.Status) st
 	default:
 		b.WriteString("This pull request is in no environment. `/bento up` creates one for this branch.")
 	}
-	return b.String()
+	return b.String(), nil
 }
 
-// components are those the newest revision takes from this pull request.
+// components are those of the pull request's repository in the newest revision.
 func (p *pass) components(id core.EnvID, pl *pull) ([]string, error) {
 	e, err := p.Store.Environment(p.ctx, id)
 	if err != nil {
@@ -143,18 +157,16 @@ func (p *pass) components(id core.EnvID, pl *pull) ([]string, error) {
 	}
 	var out []string
 	for name := range rev.Components {
-		if rev.Descriptors[name].Repository == pl.Repo {
+		if d := rev.Descriptors[name]; d.Repository == pl.Repo && !(d.Kind == core.KindJob && d.Stage == core.StageOnDemand) {
 			out = append(out, name)
 		}
 	}
 	slices.Sort(out)
 	if len(out) == 0 {
-		return nil, core.Errorf(core.ReasonNotFound, "the environment has no component of %s", pl.Repo)
+		return nil, core.Errorf(core.ReasonNotFound, "the environment has no component of %s that can be redeployed; an on-demand job is run instead", pl.Repo)
 	}
 	return out, nil
 }
-
-// ---- the report ----------------------------------------------------------------------
 
 // report builds the status and the one comment of a pull request. ok is false
 // when there is nothing to say, or not enough is known to say it.
@@ -162,21 +174,18 @@ func (p *pass) report(pl *pull, st *core.Status) (r core.PRReport, ok bool) {
 	g := pl.group
 	var b strings.Builder
 	switch {
-	case pl.moved != "":
-		r.State, r.Summary = core.StatusSucceeded, "Merged and part of the baseline of "+g.name
-		fmt.Fprintf(&b, "This pull request is merged. %s now runs `main` at %s, which contains it.", code(g.name), code(pl.moved.Short()))
 	case g == nil && pl.problem != nil:
 		r.State, r.Summary = core.StatusFailed, "No environment: "+message(pl.problem)
 		fmt.Fprintf(&b, "**No environment.** %s", explain(pl.problem))
 		if pl.tagged {
 			fmt.Fprintf(&b, "\n\nThe title asks for %s.", code(pl.tag.String()))
-			if name := core.NameFromBranch(pl.tag.Name, false); pl.tag.Name != "" && core.ValidateEnvName(name) == nil {
-				fmt.Fprintf(&b, " %s would work.", code("[env:"+name+"]"))
+			if pl.tag.Name != "" {
+				fmt.Fprintf(&b, " %s would work.", code("[env:"+core.NameFromBranch(pl.tag.Name, false)+"]"))
 			}
 		}
 	case g == nil:
 		if pl.State != core.PROpen || !reported(pl) {
-			return r, false // bento never wrote here, so it stays silent
+			return r, false // a closed one keeps its last report, and where bento never wrote it stays silent
 		}
 		r.State, r.Summary = core.StatusSucceeded, "No environment"
 		b.WriteString("This pull request is in no environment.")
@@ -213,6 +222,36 @@ func (p *pass) report(pl *pull, st *core.Status) (r core.PRReport, ok bool) {
 	return r, true
 }
 
+// finalReport is the last word on a merged pull request that its environment
+// does not need any more.
+func finalReport(pl *pull, env string) *core.PRReport {
+	return &core.PRReport{
+		State: core.StatusSucceeded, Summary: oneLine("Merged and part of the baseline of " + env),
+		Comment: reportText(fmt.Sprintf("This pull request is merged. %s now runs `main` at %s, which contains it.", code(env), code(pl.moved.Short()))),
+	}
+}
+
+// postFinal writes the final reports. They are in the records, because later
+// passes do not read these pull requests any more.
+func (p *pass) postFinal() error {
+	records, err := p.Store.PRRecords(p.ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		if r.Final == nil || !p.read[r.Repo] {
+			continue
+		}
+		if err := p.Provider.Report(p.ctx, r.PRKey, *r.Final); err != nil {
+			p.fail(err)
+			continue
+		}
+		err := p.Store.UpdatePRRecord(p.ctx, r.PRKey, func(r *core.PRRecord) { r.Final = nil })
+		p.fail(err)
+	}
+	return nil
+}
+
 // reported tells whether bento wrote a report on the pull request. A store
 // that was lost or restored may be younger than a report, so the comments
 // count as well whenever the pass has read them.
@@ -239,7 +278,7 @@ func (p *pass) results(id core.EnvID) (string, error) {
 		switch {
 		case j.FinishedAt == nil:
 			what = "is **running**"
-		case j.State == "timeout":
+		case j.State == core.JobTimeout:
 			what = "**timed out**"
 		case j.ExitCode != nil && *j.ExitCode != 0:
 			what += fmt.Sprintf(" with exit code %d", *j.ExitCode)
@@ -270,14 +309,12 @@ func (p *pass) post(pl *pull, r core.PRReport) error {
 	if hash == pl.rec.LastReport {
 		return nil
 	}
-	if err := p.Provider.Report(p.ctx, pl.PRKey, pl.Head, r); err != nil {
+	if err := p.Provider.Report(p.ctx, pl.PRKey, r); err != nil {
 		return err
 	}
 	pl.change(func(rec *core.PRRecord) { rec.LastReport = hash })
 	return p.saveRecord(p.ctx, pl)
 }
-
-// ---- suggested joins --------------------------------------------------------------------
 
 // suggestSlack covers a pull request that was opened together with the one that
 // created the environment, before the intake had seen either.

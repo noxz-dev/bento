@@ -18,8 +18,7 @@ import (
 )
 
 const (
-	defaultAdminPort = 15672
-	policyName       = "bento-limits"
+	policyName = "bento-limits"
 
 	maxConnections = 200
 	maxQueues      = 1000
@@ -37,7 +36,7 @@ type driver struct {
 type object map[string]any
 
 func Open(s engine.Server) (core.Driver, error) {
-	port := defaultAdminPort
+	port := core.RabbitManagement
 	if s.Dep.Server != nil && s.Dep.Server.AdminPort != 0 {
 		port = s.Dep.Server.AdminPort
 	}
@@ -52,7 +51,7 @@ func Open(s engine.Server) (core.Driver, error) {
 	}
 	return &driver{Server: s, base: scheme + "://" + addr + "/api/", client: &http.Client{
 		Timeout:   30 * time.Second,
-		Transport: &http.Transport{DialContext: s.Dial, TLSClientConfig: tlsConfig, MaxIdleConns: 1, IdleConnTimeout: 30 * time.Second},
+		Transport: &http.Transport{DialContext: s.Target.Dial, TLSClientConfig: tlsConfig, MaxIdleConns: 1, IdleConnTimeout: 30 * time.Second},
 	}}, nil
 }
 

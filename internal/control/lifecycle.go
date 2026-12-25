@@ -23,11 +23,8 @@ func (s *Service) on(ctx context.Context, env string, c change) (core.ChangeResu
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
-	if c.cause.Actor == "" {
-		c.cause.Actor = c.actor.String()
-	}
-	_, res, err := s.change(ctx, e.ID, c)
-	return res, err
+	c.cause.Actor = c.actor.String()
+	return s.change(ctx, e.ID, c)
 }
 
 // always is for edits that need no look at the environment.
@@ -50,7 +47,7 @@ func (s *Service) End(ctx context.Context, id core.EnvID, goal core.Goal, due fu
 		_, err := s.destroy(ctx, core.SystemIdentity, string(id), core.ConfirmRequest{Confirm: true}, due)
 		return err
 	}
-	_, _, err := s.change(ctx, id, change{
+	_, err := s.change(ctx, id, change{
 		actor: core.SystemIdentity, cause: core.Cause{Actor: core.SystemIdentity.String(), Intent: "stop"}, say: "Stopped because nobody used it", noPlan: true, due: due,
 		prepare: always(func(e *core.Environment) { e.Goal, e.Asleep = goal, true }),
 	})
@@ -114,7 +111,7 @@ func (s *Service) Extend(ctx context.Context, actor core.Identity, env string, b
 				end = *e.ExpiresAt
 			}
 			end = end.Add(by.D())
-			if limit := s.Config().Quota(actor.Kind).MaxLifetime.D(); end.Sub(now) > limit && actor.Kind != core.IdentitySystem {
+			if limit := s.Config().Quota(actor.Kind).MaxLifetime.D(); end.Sub(now) > limit {
 				return nil, core.Errorf(core.ReasonQuotaExceeded, "the environment would live until %s; at most %s from now is possible", end.UTC().Format("2006-01-02 15:04 MST"), short(limit))
 			}
 			return func(e *core.Environment) { e.ExpiresAt, e.WarnedAt = &end, nil }, nil
@@ -122,9 +119,7 @@ func (s *Service) Extend(ctx context.Context, actor core.Identity, env string, b
 	})
 }
 
-// ---- redeploy -----------------------------------------------------------------
-
-func (s *Service) Redeploy(ctx context.Context, actor core.Identity, env string, req core.RedeployRequest) (core.ChangeResult, error) {
+func (s *Service) Redeploy(ctx context.Context, actor core.Identity, env string, req core.RedeployRequest) (res core.ChangeResult, err error) {
 	var components []string
 	say := "Redeployed everything"
 	if req.Component != "" {
@@ -138,14 +133,19 @@ func (s *Service) Redeploy(ctx context.Context, actor core.Identity, env string,
 	}
 	if !req.DryRun && req.SkipJobWait {
 		// Said before the change, so that the run it starts knows.
-		e, err := s.find(ctx, actor, env)
-		if err != nil {
+		var e core.Environment
+		if e, err = s.find(ctx, actor, env); err != nil {
 			return core.ChangeResult{}, err
 		}
-		if err := need(e, actor); err != nil {
+		if err = need(e, actor); err != nil {
 			return core.ChangeResult{}, err
 		}
-		s.Manager.SkipJobWait(e.ID)
+		s.Manager.SkipJobWait(e.ID, true)
+		defer func() {
+			if err != nil {
+				s.Manager.SkipJobWait(e.ID, false)
+			}
+		}()
 	}
 	if !req.RefreshBaseline {
 		return s.on(ctx, env, c)
@@ -161,26 +161,25 @@ func (s *Service) Redeploy(ctx context.Context, actor core.Identity, env string,
 		move, err := s.refreshed(ctx, e, rev)
 		return func(e *core.Environment) { move(e); again(e) }, err
 	}
-	res, err := s.on(ctx, env, c)
-	skipped, ok := asSkipped(err)
+	res, err = s.on(ctx, env, c)
+	skip, ok := errors.AsType[skipped](err)
 	if !ok {
 		return res, err
 	}
 	if !req.DryRun {
-		if err := s.markBehind(ctx, skipped.env); err != nil {
+		if err := s.markBehind(ctx, skip); err != nil {
 			return core.ChangeResult{}, err
 		}
 	}
 	c.prepare, c.guard, c.say, c.recompose = plain, nil, say, false
 	if res, err = s.on(ctx, env, c); err == nil {
-		res.Plan.Problems = append(res.Plan.Problems, plan.Problems(skipped.why)...)
+		res.Plan.Problems = append(res.Plan.Problems, plan.Problems(skip.why)...)
 	}
 	return res, err
 }
 
 // redeploy asks for new containers without a new revision. A job runs again.
-func redeploy(rev core.Revision, components []string) (edit, error) {
-	names := slices.Clone(components)
+func redeploy(rev core.Revision, names []string) (edit, error) {
 	for _, name := range names {
 		d, ok := rev.Descriptors[name]
 		switch {
@@ -202,8 +201,6 @@ func redeploy(rev core.Revision, components []string) (edit, error) {
 	}, nil
 }
 
-// ---- refresh ------------------------------------------------------------------
-
 // skipped is the answer of guard to a refresh that must not happen.
 type skipped struct {
 	env core.EnvID
@@ -211,11 +208,6 @@ type skipped struct {
 }
 
 func (s skipped) Error() string { return s.why.Error() }
-
-func asSkipped(err error) (skipped, bool) {
-	s, ok := err.(skipped)
-	return s, ok
-}
 
 // Refresh moves the baseline to the verified one and takes over what the central
 // catalog says now. When the migrator's branch
@@ -227,19 +219,19 @@ func (s *Service) Refresh(ctx context.Context, actor core.Identity, env string, 
 	c := change{
 		actor: actor, cause: core.Cause{Intent: "refresh"}, say: "Moved to a newer baseline", dryRun: dryRun, guard: s.passesSchema, recompose: true,
 		prepare: func(ctx context.Context, e core.Environment, rev core.Revision) (edit, error) {
-			if system && e.Name != core.MainEnvName && (!e.Layers.Policy.AutoUpdate || s.Manager.JobRunning(e.ID)) {
-				return func(*core.Environment) {}, nil
+			if system && (!e.Layers.Policy.AutoUpdate || s.Manager.JobRunning(e.ID)) {
+				return nil, nil
 			}
 			return s.refreshed(ctx, e, rev)
 		},
 	}
 	res, err := s.on(ctx, env, c)
-	skip, ok := asSkipped(err)
+	skip, ok := errors.AsType[skipped](err)
 	if !ok {
 		return res, err
 	}
 	if !dryRun {
-		if err := s.markBehind(ctx, skip.env); err != nil {
+		if err := s.markBehind(ctx, skip); err != nil {
 			return core.ChangeResult{}, err
 		}
 	}
@@ -270,13 +262,13 @@ func (s *Service) passesSchema(ctx context.Context, next core.Environment, rev c
 	return err
 }
 
-func (s *Service) markBehind(ctx context.Context, id core.EnvID) error {
-	_, err := s.Store.UpdateEnvironment(ctx, id, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+func (s *Service) markBehind(ctx context.Context, by skipped) error {
+	_, err := s.Store.UpdateEnvironment(ctx, by.env, func(e *core.Environment) (*core.Revision, []core.Event, error) {
 		if slices.Contains(e.Behind, refreshSkipped) {
 			return nil, nil, core.ErrNoChange
 		}
 		e.Behind = append(e.Behind, refreshSkipped)
-		return nil, []core.Event{{Type: "action", Actor: core.SystemIdentity.String(), State: e.State, Message: "The baseline could not move: the migrator's branch lacks migrations of main"}}, nil
+		return nil, []core.Event{{Type: "action", Actor: core.SystemIdentity.String(), State: e.State, Reason: by.why.Reason, Message: "Skipped a refresh: " + by.why.Message}}, nil
 	})
 	return err
 }
@@ -331,16 +323,14 @@ func (s *Service) refreshed(ctx context.Context, e core.Environment, rev core.Re
 	}, nil
 }
 
-// ---- rollback -----------------------------------------------------------------
-
 // Rollback makes a new revision with the content of an older one.
 func (s *Service) Rollback(ctx context.Context, actor core.Identity, env string, number int, req core.ConfirmRequest) (core.ChangeResult, error) {
 	var old core.Revision
 	return s.on(ctx, env, change{
-		actor: actor, dryRun: req.DryRun,
+		actor: actor, dryRun: req.DryRun, recompose: true,
 		cause: core.Cause{Intent: "rollback"}, say: fmt.Sprintf("Rolled back to revision %d", number),
 		asks: fmt.Sprintf("a rollback to revision %d", number), confirmed: req.Confirm,
-		prepare: func(ctx context.Context, e core.Environment, now core.Revision) (edit, error) {
+		prepare: func(ctx context.Context, e core.Environment, _ core.Revision) (edit, error) {
 			var err error
 			if old, err = s.Store.Revision(ctx, e.ID, number); core.IsReason(err, core.ReasonNotFound) {
 				return nil, core.Errorf(core.ReasonNotFound, "%s has no revision %d", e.Name, number)
@@ -349,13 +339,6 @@ func (s *Service) Rollback(ctx context.Context, actor core.Identity, env string,
 			}
 			if number == e.Revision {
 				return nil, invalid("%s is at revision %d already", e.Name, number)
-			}
-			if !req.Confirm && !req.DryRun {
-				for _, name := range slices.Sorted(maps.Keys(now.Dependencies)) {
-					if mode, has := old.Dependencies[name]; has && mode != now.Dependencies[name] {
-						return nil, core.Errorf(core.ReasonConfirmNeeded, "revision %d has %s in mode %s; changing the mode deletes its data in this environment%s", number, name, mode, hits(e, actor))
-					}
-				}
 			}
 			l := s.layersOf(e, old, actor)
 			return func(e *core.Environment) { e.Layers = l }, nil
@@ -384,9 +367,6 @@ func (s *Service) layersOf(e core.Environment, old core.Revision, by core.Identi
 		_, needed := old.Dependencies[name]
 		return !server || needed
 	})
-	if l.Dependencies == nil {
-		l.Dependencies = map[string]core.Mode{}
-	}
 	for name, m := range old.Dependencies {
 		if m == core.ModeDedicated {
 			l.Dependencies[name] = m

@@ -106,8 +106,9 @@ type CreateRequest struct {
 	Policy       *PolicyPatch    `json:"policy,omitempty"`
 	Lifetime     Duration        `json:"lifetime,omitempty"`
 	// Data is the name of saved data that a new environment starts with.
-	Data   string `json:"data,omitempty"`
-	DryRun bool   `json:"dry_run,omitempty"`
+	Data    string `json:"data,omitempty"`
+	Confirm bool   `json:"confirm,omitempty"` // needed when a mode of an existing environment changes
+	DryRun  bool   `json:"dry_run,omitempty"`
 	// Join adds to an existing environment instead of requiring equal content (bento up <name>).
 	Join bool `json:"join,omitempty"`
 }
@@ -174,8 +175,6 @@ type AuditFilter struct {
 	Limit  int    `json:"limit,omitempty"`
 }
 
-// ---- plans ------------------------------------------------------------------
-
 type PlanAction struct {
 	Step        Step   `json:"step"`
 	Component   string `json:"component,omitempty"`
@@ -203,8 +202,6 @@ type ChangeResult struct {
 	// Others are the people besides the caller whose work is in the environment.
 	Others []Identity `json:"others,omitempty"`
 }
-
-// ---- views ------------------------------------------------------------------
 
 type Summary struct {
 	ID       EnvID             `json:"id"`
@@ -270,6 +267,7 @@ type PullRequestPlace struct {
 type ComponentStatus struct {
 	State    string           `json:"state"` // pending, waiting_image, starting, healthy, unhealthy, restarting, exited, succeeded, failed, stopped
 	Kind     Kind             `json:"kind"`
+	Stage    Stage            `json:"stage,omitempty"` // of a job
 	Commit   Commit           `json:"commit"`
 	Ref      string           `json:"ref,omitempty"`
 	Source   string           `json:"source"`
@@ -296,6 +294,7 @@ type Login struct {
 // failed-environment example of the design.
 type Status struct {
 	Summary
+	Goal          Goal                       `json:"goal"` // differs from the state until the change is done
 	Step          Step                       `json:"step,omitempty"`
 	Reason        Reason                     `json:"reason,omitempty"`
 	Message       string                     `json:"message,omitempty"`
@@ -322,6 +321,8 @@ type CatalogView struct {
 	Dependencies map[string]Dependency `json:"dependencies"`
 	Limits       map[string]Limit      `json:"limits"` // effective, per component
 	BaseDomain   string                `json:"base_domain"`
+	// Incomplete says why components described in .bento folders are missing.
+	Incomplete string `json:"incomplete,omitempty"`
 }
 
 type Limit struct {

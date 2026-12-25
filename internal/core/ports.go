@@ -9,8 +9,6 @@ import (
 	"time"
 )
 
-// ---- Git host ---------------------------------------------------------------
-
 type PullRequest struct {
 	PRKey
 	Title        string
@@ -69,15 +67,15 @@ type Provider interface {
 	ParseWebhook(r *http.Request) (RepoName, error)
 	ResolveRef(ctx context.Context, repo RepoName, branch string) (Commit, error) // ReasonRefNotFound
 	DefaultBranch(ctx context.Context, repo RepoName) (string, error)
-	// ReadFiles returns the files under dir (recursive) or the single file path. A
-	// missing path is an empty map, not an error.
+	// ReadFiles returns the files under dir (recursive) or the single file path, by
+	// path from the root of the repository. A missing path is an empty map, not an error.
 	ReadFiles(ctx context.Context, repo RepoName, at Commit, path string) (map[string][]byte, error)
 	// ListHashes lists files under dir with content hashes, without downloading them.
 	ListHashes(ctx context.Context, repo RepoName, at Commit, dir string) ([]FileHash, error)
 	Compare(ctx context.Context, repo RepoName, base, head Commit) (Comparison, error)
 	ListComments(ctx context.Context, key PRKey) ([]PRComment, error)
 	Reply(ctx context.Context, key PRKey, threadID, text string) error // threadID "" starts a thread
-	Report(ctx context.Context, key PRKey, commit Commit, r PRReport) error
+	Report(ctx context.Context, key PRKey, r PRReport) error
 	// Attach stores a file with a pull request and returns the address that a
 	// comment shows it by. The token may lack the right to do this.
 	Attach(ctx context.Context, key PRKey, name string, content []byte) (url string, err error)
@@ -85,15 +83,11 @@ type Provider interface {
 
 var ErrTokenRejected = errors.New("token rejected")
 
-// ---- registry ---------------------------------------------------------------
-
 // Registry answers which images exist. found is false only when the registry
 // positively says the tag does not exist.
 type Registry interface {
 	Resolve(ctx context.Context, image, tag string) (d Digest, found bool, err error)
 }
-
-// ---- drivers ----------------------------------------------------------------
 
 // Tenant is one environment's share of one server.
 type Tenant struct {
@@ -151,11 +145,8 @@ type DriverFactory interface {
 	Open(ctx context.Context, dep Dependency, target ServerTarget) (Driver, error)
 }
 
-// ---- blobs ------------------------------------------------------------------
-
 type BlobInfo struct {
 	Key     string
-	Size    int64
 	ModTime time.Time
 }
 
@@ -167,8 +158,6 @@ type BlobStore interface {
 	List(ctx context.Context, prefix string) ([]BlobInfo, error)
 	Delete(ctx context.Context, key string) error
 }
-
-// ---- secrets ----------------------------------------------------------------
 
 type SecretInfo struct {
 	Name      string    `json:"name"`
@@ -204,25 +193,27 @@ type SecretSource interface {
 	DeleteNamed(ctx context.Context, name string) error
 }
 
-// ---- authentication ---------------------------------------------------------
-
 // Authenticator decides who a browser or API request comes from.
 type Authenticator interface {
 	// Authenticate returns ok=false when the request carries no valid session.
 	Authenticate(r *http.Request) (id Identity, ok bool, err error)
 	// Challenge sends a browser to sign in and back to returnTo afterwards.
 	Challenge(w http.ResponseWriter, r *http.Request, returnTo string)
-	// Routes serves callbacks and sign-out below /auth/ on the control hostname.
+	// Routes serves callbacks and sign-out below /auth/ on the control hostname,
+	// and the hand-over of a session below /.bento/ on environment hostnames.
 	Routes() http.Handler
 }
 
 // Notifier delivers alerts and messages to people.
 type Notifier interface {
-	Notify(ctx context.Context, n Notification) error
+	Notify(ctx context.Context, n Notification) error // ErrNoChannel
 }
 
+// ErrNoChannel means that no configured channel reaches the receivers, so nothing was sent.
+var ErrNoChannel = errors.New("no channel reaches the receivers of the message")
+
 type Notification struct {
-	Audience string // "operators" or an environment name
+	Audience string // an environment name, or "" for the operators
 	To       []string
 	Subject  string
 	Body     string

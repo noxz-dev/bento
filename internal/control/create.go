@@ -21,8 +21,7 @@ func (s *Service) Create(ctx context.Context, actor core.Identity, req core.Crea
 	if err := s.changing(actor, req.DryRun); err != nil {
 		return core.ChangeResult{}, err
 	}
-	system := actor.Kind == core.IdentitySystem
-	if req.Name != "" && !(system && req.Name == core.MainEnvName) {
+	if req.Name != "" {
 		if err := core.ValidateEnvName(req.Name); err != nil {
 			return core.ChangeResult{}, err
 		}
@@ -33,9 +32,6 @@ func (s *Service) Create(ctx context.Context, actor core.Identity, req core.Crea
 	}
 	if req.Name == "" && w.empty() && len(req.PullRequests) == 0 {
 		return core.ChangeResult{}, invalid("name the environment, or a pull request, branch or commit to run in it")
-	}
-	if req.Name == core.MainEnvName && (!w.empty() || len(req.PullRequests) > 0) {
-		return core.ChangeResult{}, invalid("the environment %s runs main only", core.MainEnvName)
 	}
 	data, err := s.usable(ctx, req.Data)
 	if err != nil {
@@ -65,7 +61,7 @@ func (s *Service) Create(ctx context.Context, actor core.Identity, req core.Crea
 				allowed: func(ctx context.Context) error { _, err := s.usable(ctx, req.Data); return err },
 				keep:    func(ctx context.Context, id core.EnvID) error { return s.keep(ctx, id, "", pulls) },
 				expires: func(now time.Time) (*time.Time, error) {
-					if system || len(pulls) > 0 && w.empty() && req.Lifetime == 0 {
+					if len(pulls) > 0 && w.empty() && req.Lifetime == 0 {
 						return nil, nil // pull requests keep it alive by themselves
 					}
 					d, err := lifetime(s.Config().Quota(actor.Kind), req.Lifetime.D())
@@ -81,14 +77,14 @@ func (s *Service) Create(ctx context.Context, actor core.Identity, req core.Crea
 			return core.ChangeResult{}, err
 		}
 		if !req.DryRun {
-			if err := s.undismiss(ctx, res.ID, w); err != nil {
+			if err := s.undismiss(ctx, res.ID, res.Revision, w); err != nil {
 				return res, err
 			}
 			s.poke(req.PullRequests...)
 		}
 		return res, nil
 	}
-	return core.ChangeResult{}, core.Errorf(core.ReasonConflict, "the environment changes too often; repeat the request")
+	return core.ChangeResult{}, errBusy
 }
 
 // place chooses the name and finds the environment that holds it.
@@ -116,16 +112,14 @@ func (s *Service) place(ctx context.Context, req core.CreateRequest, w wishes, p
 	case name != "":
 	case len(branches) == 1 && len(commits) == 0:
 		name = core.NameFromBranch(branches[0], false)
-	case len(branches) > 0:
-		name = core.NameFromBranchSet(slices.Concat(branches, commits))
 	default:
-		name = core.NameFromBranchSet(commits)
+		name = core.NameFromBranchSet(slices.Concat(branches, commits))
 	}
 	e, err := s.holder(ctx, name)
 	if err != nil || e == nil {
 		return name, nil, err
 	}
-	if req.Name == "" && !tagged && len(branches) == 1 && !hasBranch(*e, branches[0]) {
+	if req.Name == "" && !tagged && len(branches) == 1 && !e.HasBranch(branches[0]) {
 		// The same last segment, but another branch.
 		name = core.NameFromBranch(branches[0], true)
 		if e, err = s.holder(ctx, name); err != nil {
@@ -139,27 +133,13 @@ func (s *Service) place(ctx context.Context, req core.CreateRequest, w wishes, p
 // runs does not hold it any more.
 func (s *Service) holder(ctx context.Context, name string) (*core.Environment, error) {
 	e, err := s.Store.EnvironmentByName(ctx, name)
-	if core.IsReason(err, core.ReasonNotFound) || (err == nil && !alive(e)) {
+	if core.IsReason(err, core.ReasonNotFound) || (err == nil && !e.Alive()) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	return &e, nil
-}
-
-func hasBranch(e core.Environment, branch string) bool {
-	for _, m := range e.Layers.Members {
-		if m.Branch == branch {
-			return true
-		}
-	}
-	for _, o := range e.Layers.Overrides {
-		if o.Ref == branch {
-			return true
-		}
-	}
-	return false
 }
 
 // wanted is the content a request describes, for an environment that is empty so far.
@@ -193,7 +173,7 @@ func (s *Service) join(ctx context.Context, actor core.Identity, e core.Environm
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
-	u := update{actor: actor, wishes: w, dependencies: req.Dependencies, policy: req.Policy, start: true, dryRun: req.DryRun}
+	u := update{actor: actor, wishes: w, dependencies: req.Dependencies, policy: req.Policy, confirm: req.Confirm, start: true, dryRun: req.DryRun}
 	var with []string
 	if len(pulls) > 0 {
 		with = append(with, called(pulls))
@@ -223,7 +203,7 @@ func (s *Service) join(ctx context.Context, actor core.Identity, e core.Environm
 			if strict && !sameWish(e.Layers, next.Layers) {
 				return nil, core.Errorf(core.ReasonConflict, "an environment named %s exists with other content; change it with update, or choose another name", e.Name)
 			}
-			if len(next.Layers.Overrides) == 0 || e.Name == core.MainEnvName || (e.ExpiresAt != nil && e.ExpiresAt.After(time.Now())) {
+			if len(next.Layers.Overrides) == 0 || (e.ExpiresAt != nil && e.ExpiresAt.After(time.Now())) {
 				return change, nil
 			}
 			// A branch without a pull request needs a lifetime, or the environment
@@ -264,8 +244,6 @@ func sameWish(a, b core.Layers) bool {
 	in := func(l core.Layers) []string { return slices.Sorted(maps.Keys(l.Members)) }
 	return slices.Equal(in(a), in(b)) && maps.Equal(strip(a.Overrides), strip(b.Overrides)) && maps.Equal(a.Dependencies, b.Dependencies) && a.Policy == b.Policy
 }
-
-// ---- a new environment -------------------------------------------------------
 
 // newborn describes an environment that does not exist yet.
 type newborn struct {
@@ -329,7 +307,7 @@ func (s *Service) create(ctx context.Context, n newborn) (core.ChangeResult, err
 	}
 	e.Behind = s.behind(ctx, e, rev)
 
-	release, err := hold(ctx, s.naming)
+	release, err := core.Hold(ctx, s.naming)
 	if err != nil {
 		return core.ChangeResult{}, err
 	}

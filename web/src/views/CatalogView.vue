@@ -3,10 +3,10 @@ import { computed, ref } from 'vue'
 import { api, type CatalogView, type Descriptor } from '../api.ts'
 import { bytes } from '../format.ts'
 import { useResource } from '../ui.ts'
-import AppIcon from '../components/AppIcon.vue'
 import AppPanel from '../components/AppPanel.vue'
 import EmptyState from '../components/EmptyState.vue'
 import LoadState from '../components/LoadState.vue'
+import SearchBox from '../components/SearchBox.vue'
 
 const catalog = useResource(api.catalog)
 const search = ref('')
@@ -25,7 +25,7 @@ const rows = computed(() => {
   const q = search.value.trim().toLowerCase()
   return Object.entries(catalog.data.value?.components ?? {})
     .filter(([n, d]) => [n, d.repository, kind(d), ...needs(d)].join(' ').toLowerCase().includes(q))
-    .sort(([a, x], [b, y]) => (x.repository ?? '').localeCompare(y.repository ?? '') || a.localeCompare(b))
+    .sort(([a, x], [b, y]) => x.repository.localeCompare(y.repository) || a.localeCompare(b))
 })
 const access = (d: Descriptor) => [
   ...(d.expose?.public_paths?.length ? [`Public without sign-in: ${d.expose.public_paths.join(', ')}`] : []),
@@ -41,13 +41,10 @@ const users = (c: CatalogView, dep: string) => Object.entries(c.components).filt
   <div class="page">
     <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1"><h1 class="page-title">Catalog</h1><p class="hint">What an environment is made of, and what a branch can replace.</p><a class="link ml-auto text-xs" :href="api.schemaUrl" target="_blank" rel="noopener">JSON schema of descriptors</a></div>
     <LoadState :of="catalog" what="the catalog" v-slot="{ data }">
+      <p v-if="data.incomplete" class="notice notice-warn" role="status"><AppIcon name="alert" /><span>Components described in .bento folders are missing, because main cannot be read: {{ data.incomplete }}.</span></p>
       <AppPanel title="Components" :hint="search ? `${rows.length} of ${Object.keys(data.components).length}` : String(Object.keys(data.components).length || '')">
         <template v-if="Object.keys(data.components).length" #actions>
-          <div class="search-box w-64 max-sm:w-52">
-            <AppIcon name="search" small />
-            <input v-model="search" type="search" aria-label="Search components" autocomplete="off" spellcheck="false" placeholder="Search components">
-            <button v-if="search" type="button" class="icon-button size-6" aria-label="Clear" title="Clear" @click="search = ''"><AppIcon name="close" small /></button>
-          </div>
+          <SearchBox v-model="search" class="w-64 max-sm:w-52" label="Search components" placeholder="Search components" />
         </template>
         <EmptyState v-if="!Object.keys(data.components).length" title="The catalog is empty">Run <code class="code">bento init</code> to draft it from a Compose file and an nginx config.</EmptyState>
         <EmptyState v-else-if="!rows.length" :title="`Nothing matches “${search}”`">Search looks at names, repositories, kinds and dependencies.<template #action><button type="button" class="outline-button" @click="search = ''">Clear search</button></template></EmptyState>
@@ -76,8 +73,8 @@ const users = (c: CatalogView, dep: string) => Object.entries(c.components).filt
           <tbody>
             <tr v-for="[name, d] in Object.entries(data.dependencies).sort()" :key="name">
               <td class="whole font-medium">{{ name }}</td>
-              <td data-label="Engine">{{ engines[d.engine] ?? d.engine }}<p class="hint wrap-anywhere">{{ d.image }}</p></td>
-              <td data-label="Modes">{{ d.modes.length ? d.modes.join(' or ') : 'shared' }}</td>
+              <td data-label="Engine">{{ engines[d.engine] }}<p class="hint wrap-anywhere">{{ d.image }}</p></td>
+              <td data-label="Modes">{{ d.modes.join(' or ') }}</td>
               <td data-label="Server" class="wrap-anywhere">{{ d.server ? d.server.host : 'Managed by Bento' }}</td>
               <td data-label="Used by" class="whole max-w-96">{{ users(data, name).join(', ') || 'Nothing' }}</td>
             </tr>

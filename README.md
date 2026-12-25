@@ -150,7 +150,7 @@ A component describes itself in the `.bento` folder of its repository. `bento in
 | `make sim SEEDS=1-300` | The control service in a simulated world with faults, one scenario per seed | Go |
 | `make test-e2e` | The real binaries against the lab, with two runners | Docker |
 | `make check` | `go vet`, the race detector and the scan for known vulnerabilities | Go, internet |
-| `make test-docker` | The above, and every driver on its real engine | Docker |
+| `make test-docker` | `make test-e2e`, and every driver on its real engine | Docker |
 
 The Docker tests give everything they create a prefix of its own and remove only that.
 `azure-pipelines.yml` runs all of this for every change, and thousands of new seeds every night.

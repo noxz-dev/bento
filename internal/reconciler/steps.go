@@ -14,8 +14,6 @@ import (
 	"bento/internal/reconciler/plan"
 )
 
-// ---- running ----------------------------------------------------------------
-
 // resolve ends the run while images are missing, and before containers change
 // while an on-demand job runs.
 func (r *run) resolve(ctx context.Context, _ plan.Item) error {
@@ -47,7 +45,7 @@ func (r *run) waitForImages() error {
 		w.imageWait.since = time.Time{}
 		e := core.Errorf(core.ReasonImageTimeout, "no image after %s: %s", cfg.ImageTimeout.D(), missing)
 		for name, d := range r.rev.Descriptors {
-			if d.Image+":"+string(r.rev.Components[name].Commit) == r.plan.Waiting[0] {
+			if core.ImageRef(d.Image, r.rev.Components[name].Commit) == r.plan.Waiting[0] {
 				e.Component = name
 			}
 		}
@@ -146,7 +144,8 @@ func (r *run) rotate(ctx context.Context) error {
 	return nil
 }
 
-// sharedTenants is what the environment has on shared servers now.
+// sharedTenants is what the environment has on shared servers now. A server that
+// the catalog does not share any more is left out, because it does not run.
 func (r *run) sharedTenants() []plan.Tenant {
 	var out []plan.Tenant
 	known := plan.Tenants(r.rev, r.m.Central(), r.e.Applied.Provisioned)
@@ -156,8 +155,8 @@ func (r *run) sharedTenants() []plan.Tenant {
 			continue
 		}
 		dep, ok := r.m.Central().Dependencies[base]
-		if !ok {
-			continue // removed from the catalog, so its server is not known any more
+		if !ok || !plan.Shares(dep) {
+			continue
 		}
 		t := plan.Tenant{Name: base, Dependency: dep, Mode: core.ModeShared}
 		for _, k := range known {
@@ -230,7 +229,6 @@ func (r *run) resetData(ctx context.Context, _ plan.Item) error {
 			provisioned[name] = fp
 		}
 	}
-	needed := map[string]bool{}
 	for _, t := range r.plan.Tenants {
 		if t.Mode == core.ModeDedicated {
 			if plan.ModeOf(r.e.Applied.Provisioned[t.Name]) == core.ModeShared {
@@ -250,7 +248,6 @@ func (r *run) resetData(ctx context.Context, _ plan.Item) error {
 			provisioned[t.Name] = "reset|"
 			continue
 		}
-		needed[t.Name] = true
 		fill := core.Driver.Reset
 		if saved.Holds(t.Name, t.Mode) {
 			fill = copyFrom(saved.ID)
@@ -262,7 +259,7 @@ func (r *run) resetData(ctx context.Context, _ plan.Item) error {
 		delete(provisioned, t.Name+plan.Abandoned)
 	}
 	for _, t := range r.sharedTenants() {
-		if _, dedicated := provisioned[t.Name]; !needed[t.Name] && !dedicated { // left from an older revision
+		if _, used := provisioned[t.Name]; !used { // left from an older revision
 			if err := r.onShared(ctx, t, removeTenant); err != nil {
 				return err
 			}
@@ -488,11 +485,7 @@ func (r *run) hook(ctx context.Context, event string) error {
 	cat := r.m.Central()
 	n := HookNotice{Event: event, Name: r.e.Name, ID: r.e.ID, Hostnames: plan.Hostnames(r.rev, r.e.Name, r.m.Config().BaseDomain)}
 	for _, name := range plan.Hooks(r.rev, cat) {
-		d := cat.Components[name]
-		if d.Component == "" {
-			d.Component = name
-		}
-		if err := r.m.Hook.Call(ctx, d, n); err != nil {
+		if err := r.m.Hook.Call(ctx, cat.Components[name], n); err != nil {
 			reason := core.ReasonSharedHookFailed
 			// A teardown gives up on a service after some attempts, a start waits for its return.
 			if event == HookCreated && r.m.serviceDown(name) {
@@ -641,12 +634,7 @@ func (r *run) expose(ctx context.Context, _ plan.Item) error {
 	exposes := plan.Exposes(r.rev)
 	for _, name := range slices.Sorted(maps.Keys(exposes)) {
 		if err := r.m.Prober.Probe(ctx, r.e, name, exposes[name]); err != nil {
-			if e, ok := errors.AsType[*core.Error](err); ok && e.Reason != core.ReasonInternal {
-				return err
-			}
-			e := core.Wrap(core.ReasonRouteFailed, err, "%s does not answer at %s", name, core.Hostname(exposes[name].Name, r.e.Name, r.m.Config().BaseDomain))
-			e.Component = name
-			return e
+			return err
 		}
 	}
 	return nil
@@ -654,13 +642,16 @@ func (r *run) expose(ctx context.Context, _ plan.Item) error {
 
 // cleanup removes tenants on shared servers that a dedicated server replaced.
 func (r *run) cleanup(ctx context.Context, _ plan.Item) error {
-	for _, t := range r.sharedTenants() {
-		key := t.Name + plan.Abandoned
-		if _, ok := r.e.Applied.Provisioned[key]; !ok {
+	shared := r.sharedTenants()
+	for _, key := range slices.Sorted(maps.Keys(r.e.Applied.Provisioned)) {
+		name, abandoned := strings.CutSuffix(key, plan.Abandoned)
+		if !abandoned {
 			continue
 		}
-		if err := r.onShared(ctx, t, removeTenant); err != nil {
-			return err
+		if i := slices.IndexFunc(shared, func(t plan.Tenant) bool { return t.Name == name }); i >= 0 {
+			if err := r.onShared(ctx, shared[i], removeTenant); err != nil {
+				return err
+			}
 		}
 		if err := r.record(ctx, func(e *core.Environment) []core.Event { delete(e.Applied.Provisioned, key); return nil }); err != nil {
 			return err
@@ -706,8 +697,6 @@ func (r *run) report(ctx context.Context, _ plan.Item) error {
 	})
 }
 
-// ---- stopping ---------------------------------------------------------------
-
 // onHost calls the runner of the environment's host. A lost host is left out:
 // what still runs there is stopped or removed when the host returns.
 func (r *run) onHost(ctx context.Context, do func(core.Runner, context.Context, string) error) error {
@@ -743,8 +732,6 @@ func (r *run) stop(ctx context.Context, _ plan.Item) error {
 	return err
 }
 
-// ---- teardown ---------------------------------------------------------------
-
 func (r *run) unhook(ctx context.Context, _ plan.Item) error {
 	if err := r.hook(ctx, HookDestroyed); err != nil {
 		if p := r.e.Problem; p == nil || p.Reason != core.ReasonSharedHookFailed || p.Attempts < maxAttempts {
@@ -766,9 +753,8 @@ func (r *run) remove(ctx context.Context, _ plan.Item) error {
 
 func (r *run) drop(ctx context.Context, _ plan.Item) error {
 	for _, t := range r.plan.Tenants {
-		_, abandoned := r.e.Applied.Provisioned[t.Name+plan.Abandoned]
-		if t.Mode == core.ModeDedicated && !abandoned && plan.ModeOf(r.e.Applied.Provisioned[t.Name]) != core.ModeShared {
-			continue // it went with the volume
+		if t.Mode == core.ModeDedicated || !plan.Shares(t.Dependency) {
+			continue // it went with the volume, or with the shared server
 		}
 		if err := r.onShared(ctx, t, removeTenant); err != nil {
 			return err

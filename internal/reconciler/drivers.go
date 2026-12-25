@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"bento/internal/catalog"
 	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/reconciler/plan"
@@ -14,7 +15,7 @@ import (
 )
 
 // Drivers opens servers with the addresses and administrators of an
-// installation. It implements DriverOpener.
+// installation. Opening does not connect.
 type Drivers struct {
 	Factory core.DriverFactory
 	Config  func() *config.Config
@@ -25,7 +26,7 @@ type Drivers struct {
 func (d *Drivers) Outputs(ctx context.Context, dep core.Dependency, mode core.Mode, t core.Tenant) (map[string]core.Value, error) {
 	target := core.ServerTarget{Addr: func(port int) string { return net.JoinHostPort(dep.Name, strconv.Itoa(port)) }}
 	if mode == core.ModeDedicated {
-		dep.Server = nil
+		dep = catalog.Dedicated(dep)
 	} else if dep.Server != nil {
 		target.TLS = dep.Server.TLS
 	}
@@ -59,20 +60,18 @@ func (d *Drivers) Shared(ctx context.Context, dep core.Dependency) (core.Driver,
 		return nil, err
 	}
 	shared := d.Config().Shared
-	target.Addr = func(port int) string {
-		return net.JoinHostPort(shared.BindAddress(), strconv.Itoa(shared.Published(dep.Name, port)))
-	}
+	target.Addr = func(port int) string { return shared.ServerAddress(dep.Name, port) }
 	target.AdminUser, target.AdminPass = render.AdminUser, password
 	return d.Factory.Open(ctx, dep, target)
 }
 
+// Dedicated reaches the server inside an environment through its host's runner.
 func (d *Drivers) Dedicated(ctx context.Context, env core.EnvID, dep core.Dependency, r core.Runner) (core.Driver, error) {
 	password, err := plan.Credentials{Secrets: d.Secrets}.Admin(ctx, env, dep.Name)
 	if err != nil {
 		return nil, err
 	}
-	dep.Server = nil
-	return d.Factory.Open(ctx, dep, core.ServerTarget{
+	return d.Factory.Open(ctx, catalog.Dedicated(dep), core.ServerTarget{
 		Addr: func(port int) string { return net.JoinHostPort(dep.Name, strconv.Itoa(port)) },
 		Dial: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			service, port, err := net.SplitHostPort(addr)

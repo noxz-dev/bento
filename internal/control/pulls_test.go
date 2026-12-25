@@ -2,6 +2,7 @@ package control_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -200,6 +201,21 @@ func TestTakingAPullRequestOut(t *testing.T) {
 	})
 }
 
+// Between the move and the next poll, the old environment still has the member.
+func TestTakingOneOutOfWhereItWasLeavesItWhereItIs(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("api", "a", nil)
+		key := p.pr("api", 1, anna, "a", "Pay by card")
+		one, two := p.up(anna, pulls(key)), p.up(ben, core.CreateRequest{Name: "two"})
+		ok[core.ChangeResult](t)(p.ops.JoinPullRequest(t.Context(), anna, "two", key, false))
+		ok[core.ChangeResult](t)(p.ops.LeavePullRequest(t.Context(), anna, string(one), key, false))
+		p.poll()
+		if p.holds(one, key) || !p.holds(two, key) || p.listed(anna, key).Dismissed {
+			t.Errorf("record %+v", ok[core.PRRecord](t)(p.Store.PRRecord(t.Context(), key)))
+		}
+	})
+}
+
 func TestTakingOneOutSettlesAConflict(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		p.Push("api", "a", nil)
@@ -239,4 +255,98 @@ func TestDestroyedPullRequestsCanBeChosenAgain(t *testing.T) {
 			t.Errorf("%+v", res)
 		}
 	})
+}
+
+// A command that was written before the click counts as before it, also when
+// no pass had read it by then.
+func TestAClickWinsOverACommandFromBefore(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("web", "b", nil)
+		key := p.pr("web", 1, ben, "b", "Card")
+		id := p.create(anna, core.CreateRequest{Name: "shop"}).ID
+		p.poll()
+		author := core.GitUser{ID: "DOM\\" + ben.Name, Email: ben.ID, Name: ben.Name}
+		p.Git.Comment(key, author, "/bento leave")
+		time.Sleep(2 * time.Second)
+		ok[core.ChangeResult](t)(p.ops.JoinPullRequest(t.Context(), anna, "shop", key, false))
+		if p.poll(); !p.holds(id, key) {
+			t.Fatal("a comment from before the click took it out")
+		}
+		if r := p.Git.Replies[key]; len(r) != 1 || !strings.Contains(r[0], "`shop`") {
+			t.Errorf("the replies are %q", r)
+		}
+		time.Sleep(2 * time.Second)
+		p.Git.Comment(key, author, "/bento leave")
+		if p.poll(); p.holds(id, key) {
+			t.Error("a command from after the click does not count")
+		}
+	})
+}
+
+func TestRedeployByCommentLeavesOutOnDemandJobs(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Push("jobs", "a", nil)
+		key := p.pr("jobs", 1, anna, "a", "[env:shop]")
+		p.poll()
+		id := p.named("shop").ID
+		p.ready(id)
+		p.Git.Comment(key, core.GitUser{ID: "DOM\\" + anna.Name, Email: anna.ID, Name: anna.Name}, "/bento redeploy")
+		p.poll()
+		if e := p.Env(id); e.Redeploy["seed"] != 1 || e.Redeploy["e2e"] != 0 {
+			t.Errorf("redeploys %v, and the replies are %q", e.Redeploy, p.Git.Replies[key])
+		}
+	})
+}
+
+// The lifetime that was set through the API ended while the pull request kept
+// the environment alive.
+func TestTheLastPullRequestLeavesAGracePeriod(t *testing.T) {
+	for name, leave := range map[string]func(p *platform, key core.PRKey){
+		"loses its tag": func(p *platform, key core.PRKey) { p.pr("api", 1, anna, "a", "Shop") },
+		"is abandoned": func(p *platform, key core.PRKey) {
+			p.Git.OpenPR(core.PullRequest{PRKey: key, Title: "[env:shop]", SourceBranch: "a", State: core.PRAbandoned})
+		},
+		"is merged": func(p *platform, key core.PRKey) {
+			p.Git.OpenPR(core.PullRequest{PRKey: key, Title: "[env:shop]", SourceBranch: "a", State: core.PRCompleted, MergeCommit: p.Push("api", "main", nil)})
+		},
+		"is taken out": func(p *platform, key core.PRKey) {
+			ok[core.ChangeResult](p.t)(p.ops.LeavePullRequest(p.t.Context(), anna, "shop", key, false))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bubble(t, func(t *testing.T, p *platform) {
+				id := p.up(anna, core.CreateRequest{Name: "shop", Lifetime: core.Duration(time.Hour)})
+				p.Push("api", "a", nil)
+				key := p.pr("api", 1, anna, "a", "[env:shop]")
+				p.poll()
+				time.Sleep(2 * time.Hour)
+				h := p.hygiene()
+				goal := func() core.Goal {
+					if err := h.Lifetimes(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					return p.Env(id).Goal
+				}
+				if goal() == core.GoalDestroyed {
+					t.Fatal("destroyed with an open pull request")
+				}
+				leave(p, key)
+				p.poll()
+				if p.holds(id, key) {
+					t.Fatal("the pull request is still in it")
+				}
+				if goal() == core.GoalDestroyed {
+					t.Fatal("destroyed at once")
+				}
+				time.Sleep(29 * time.Minute)
+				if goal() == core.GoalDestroyed {
+					t.Error("destroyed within the grace period")
+				}
+				time.Sleep(2 * time.Minute)
+				if goal() != core.GoalDestroyed {
+					t.Error("it outlives the grace period")
+				}
+			})
+		})
+	}
 }

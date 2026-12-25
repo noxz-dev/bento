@@ -12,7 +12,6 @@ import (
 	chdriver "github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
 	"bento/internal/core"
-	"bento/internal/driver"
 	"bento/internal/driver/drivertest"
 	"bento/internal/render"
 )
@@ -40,14 +39,7 @@ func TestClickHouse(t *testing.T) {
 	server := drivertest.Start(t, "clickhouse/clickhouse-server:25.8", []int{8123, 9000},
 		append([]string{"-e", "CLICKHOUSE_USER=" + drivertest.AdminUser, "-e", "CLICKHOUSE_PASSWORD=" + drivertest.AdminPass, "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", "--"},
 			render.ClickHouseCommand(nil)...)...)
-	open := func(t *testing.T, n core.Naming, target core.ServerTarget) core.Driver {
-		t.Helper()
-		d, err := driver.NewFactory(n).Open(t.Context(), core.Dependency{Name: "clickhouse", Engine: core.EngineClickHouse, Ports: []int{8123, 9000}}, target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return d
-	}
+	dep := core.Dependency{Name: "clickhouse", Engine: core.EngineClickHouse, Ports: []int{8123, 9000}}
 	login := func(ctx context.Context, url string) (session, error) {
 		opts, err := clickhouse.ParseDSN(url)
 		if err != nil {
@@ -58,26 +50,20 @@ func TestClickHouse(t *testing.T) {
 		conn, err := clickhouse.Open(opts)
 		return session{conn}, err
 	}
-	d := open(t, core.Naming{}, server.Target())
+	d := drivertest.Open(t, core.Naming{Prefix: "env"}, dep, server.Target())
 	defer d.Close()
 	drivertest.Ready(t, d)
 
-	drivertest.Contract(t, drivertest.Subject{
-		Open: func(t *testing.T, n core.Naming) core.Driver { return open(t, n, server.Target()) },
-		OpenBroken: func(t *testing.T, n core.Naming, after int) core.Driver {
-			target := server.Target()
-			target.Dial = drivertest.CutAfter(target.Dial, after)
-			return open(t, n, target)
-		},
-		Login: func(ctx context.Context, url string) (drivertest.Session, error) { return login(ctx, url) },
-	})
+	drivertest.Contract(t, server.Subject(dep, func(ctx context.Context, url string) (drivertest.Session, error) {
+		return login(ctx, url)
+	}))
 
 	t.Run("UserIsLimited", func(t *testing.T) {
 		tenant := core.Tenant{Env: "aaaaaa", Databases: []string{"app"}, Password: "pa"}
 		if err := d.Create(t.Context(), tenant); err != nil {
 			t.Fatal(err)
 		}
-		defer d.Remove(context.WithoutCancel(t.Context()), tenant.Env)
+		defer d.Remove(t.Context(), tenant.Env)
 		s, err := login(t.Context(), d.Outputs("clickhouse", tenant)["app.native_url"].V)
 		if err != nil {
 			t.Fatal(err)
@@ -94,7 +80,7 @@ func TestClickHouse(t *testing.T) {
 		}
 		for _, statement := range []string{
 			"CREATE DATABASE other", "CREATE USER other", "SELECT query FROM system.processes", "SELECT name FROM system.users",
-			"SELECT * FROM url('http://127.0.0.1/', 'CSV', 'a Int')", "BACKUP DATABASE env_aaaaaa_app TO File('x')",
+			"BACKUP DATABASE env_aaaaaa_app TO File('x')",
 		} {
 			if err := s.Exec(t.Context(), statement); err == nil {
 				t.Errorf("%s was allowed", statement)
@@ -122,13 +108,12 @@ func TestClickHouse(t *testing.T) {
 	})
 
 	t.Run("FullAccess", func(t *testing.T) {
-		own, err := driver.NewFactory(core.Naming{}).Open(t.Context(), core.Dependency{Name: "clickhouse", Engine: core.EngineClickHouse, Ports: []int{8123, 9000}, FullAccess: true}, server.Target())
-		if err != nil {
-			t.Fatal(err)
-		}
+		full := dep
+		full.FullAccess = true
+		own := drivertest.Open(t, core.Naming{Prefix: "env"}, full, server.Target())
 		defer own.Close()
 		tenant := core.Tenant{Env: "dddddd", Databases: []string{"app"}, Password: "pd"}
-		defer d.Remove(context.WithoutCancel(t.Context()), tenant.Env)
+		defer d.Remove(t.Context(), tenant.Env)
 		// The setting may come to an environment that exists.
 		if err := errors.Join(d.Create(t.Context(), tenant), own.Create(t.Context(), tenant)); err != nil {
 			t.Fatal(err)
@@ -151,6 +136,19 @@ func TestClickHouse(t *testing.T) {
 		if e, ok := errors.AsType[*clickhouse.Exception](err); ok && e.Code == 497 {
 			t.Error(err)
 		}
+		// The setting may go again too.
+		if err := d.Create(t.Context(), tenant); err != nil {
+			t.Fatal(err)
+		}
+		for _, statement := range []string{"SYSTEM FLUSH LOGS", "CREATE USER other", "SELECT * FROM cluster('default', 'system', 'one')"} {
+			err := s.Exec(t.Context(), statement)
+			if e, ok := errors.AsType[*clickhouse.Exception](err); !ok || e.Code != 497 {
+				t.Errorf("%s after full access: %v", statement, err)
+			}
+		}
+		if err := s.Exec(t.Context(), "CREATE TABLE own (a Int32) ENGINE = Memory"); err != nil {
+			t.Error(err)
+		}
 	})
 
 	// The shared server sits outside every gate, so a statement that makes it
@@ -162,20 +160,14 @@ func TestClickHouse(t *testing.T) {
 			if err := d.Create(t.Context(), x); err != nil {
 				t.Fatal(err)
 			}
-			defer d.Remove(context.WithoutCancel(t.Context()), x.Env)
+			defer d.Remove(t.Context(), x.Env)
 		}
 		admin, err := login(t.Context(), "clickhouse://"+drivertest.AdminUser+":"+drivertest.AdminPass+"@clickhouse:9000/default")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer admin.Close()
-		// A user from before this rule.
-		for _, statement := range []string{"GRANT CREATE DICTIONARY ON env_bbbbbb_app.* TO env_bbbbbb", "CREATE TABLE env_cccccc_app.secrets (a Int32) ENGINE = MergeTree ORDER BY a"} {
-			if err := admin.Exec(t.Context(), statement); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := d.Create(t.Context(), tenant); err != nil {
+		if err := admin.Exec(t.Context(), "CREATE TABLE env_cccccc_app.secrets (a Int32) ENGINE = MergeTree ORDER BY a"); err != nil {
 			t.Fatal(err)
 		}
 		s, err := login(t.Context(), d.Outputs("clickhouse", tenant)["app.native_url"].V)

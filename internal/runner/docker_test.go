@@ -6,10 +6,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -22,12 +22,12 @@ import (
 	"testing"
 	"time"
 
+	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/gate"
 	"bento/internal/pool"
 	"bento/internal/protocol"
 	"bento/internal/runner"
-	"bento/internal/secret"
 )
 
 func TestMain(m *testing.M) {
@@ -45,8 +45,6 @@ func TestMain(m *testing.M) {
 	}
 	os.Exit(code)
 }
-
-func newRedactor(values []string) runner.Redactor { return secret.NewRedactor(values) }
 
 // archive is the control side: it keeps the log lines each host sent.
 type archive struct {
@@ -116,14 +114,6 @@ func (a *archive) text(instance string) []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return texts(a.lines[instance])
-}
-
-// printed is what a program said about its failure.
-func printed(err error) string {
-	if e, ok := errors.AsType[*core.Error](err); ok {
-		return e.Output
-	}
-	return ""
 }
 
 func texts(lines []core.LogLine) []string {
@@ -198,7 +188,7 @@ func newHost(t *testing.T, change ...func(*runner.Options)) *host {
 	h := &host{t: t, prefix: "bdt" + strings.ToLower(rand.Text()[:6]), archive: newArchive()}
 	h.opts = runner.Options{
 		DataDir: t.TempDir(), HostID: "h1", Version: "test-" + h.prefix, Prefix: h.prefix,
-		NewRedactor: newRedactor, GateBinary: binary, SkipChecks: true,
+		GateBinary: binary, SkipChecks: true,
 	}
 	for _, c := range change {
 		c(&h.opts)
@@ -290,6 +280,7 @@ type m = map[string]any
 // project writes a project the way the renderer does.
 type project struct {
 	core.Project
+	envName  string
 	values   core.Values
 	services m
 	volumes  m
@@ -298,8 +289,8 @@ type project struct {
 
 func (h *host) project(name string, env core.EnvID) *project {
 	return &project{
-		Project: core.Project{Name: h.prefix + "-" + name + "-" + string(env), Env: env, EnvName: name, Revision: 1},
-		values:  core.Values{}, services: m{}, volumes: m{},
+		Project: core.Project{Name: h.prefix + "-" + name + "-" + string(env), Env: env, Revision: 1},
+		envName: name, values: core.Values{}, services: m{}, volumes: m{},
 		networks: m{"inside": m{"internal": true, "driver_opts": m{"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}}, "outside": m{}},
 	}
 }
@@ -307,13 +298,11 @@ func (h *host) project(name string, env core.EnvID) *project {
 func (p *project) add(prefix, name string, fields m, env map[string]core.Value) *core.ProjectEntry {
 	s := m{
 		"image": "alpine:3", "init": true, "networks": []string{"inside"}, "stop_grace_period": "3s",
-		"labels":   m{"bento.prefix": prefix, "bento.env": string(p.Env), "bento.name": p.EnvName, "bento.component": name, "bento.commit": "c0ffee"},
+		"labels":   m{"bento.prefix": prefix, "bento.env": string(p.Env), "bento.name": p.envName, "bento.component": name, "bento.commit": "c0ffee"},
 		"cap_drop": []string{"ALL"}, "security_opt": []string{"no-new-privileges:true"}, "read_only": true, "tmpfs": []string{"/tmp:mode=1777"},
 		"logging": m{"driver": "json-file", "options": m{"max-size": "10m", "max-file": "3"}},
 	}
-	for k, v := range fields {
-		s[k] = v
-	}
+	maps.Copy(s, fields)
 	vars := m{}
 	for k := range env {
 		vars[k] = "${" + core.ComposeVar(name, k) + "}"
@@ -322,7 +311,7 @@ func (p *project) add(prefix, name string, fields m, env map[string]core.Value) 
 	p.services[name] = s
 	p.values[name] = env
 	p.Services = slices.DeleteFunc(p.Services, func(e core.ProjectEntry) bool { return e.Service == name })
-	p.Services = append(p.Services, core.ProjectEntry{Service: name, Kind: core.KindService, Commit: "c0ffee"})
+	p.Services = append(p.Services, core.ProjectEntry{Service: name})
 	return &p.Services[len(p.Services)-1]
 }
 
@@ -458,15 +447,8 @@ func TestSandbox(t *testing.T) {
 	}
 
 	for _, p := range []*project{a, b} {
-		c, err := h.runner().OpenStream(t.Context(), p.Env, "web", 3000)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fmt.Fprint(c, "GET / HTTP/1.0\r\n\r\n")
-		raw, _ := io.ReadAll(c)
-		c.Close()
-		if want := "hello from " + p.EnvName; !strings.HasSuffix(string(raw), want) {
-			t.Errorf("the stream to %s answered %q", p.EnvName, raw)
+		if got := h.get(p.Env, "web", 3000); got != "hello from "+p.envName {
+			t.Errorf("the stream to %s answered %q", p.envName, got)
 		}
 	}
 	for name, open := range map[core.Reason]func() (net.Conn, error){
@@ -556,9 +538,9 @@ func TestApplyChangesOnlyWhatDiffers(t *testing.T) {
 	if got := h.archive.text(back); !slices.Equal(got, want) {
 		t.Errorf("the archived log of the replaced container has %d lines, want %d", len(got), len(want))
 	}
-	page, err := h.runner().Logs(t.Context(), core.LogQuery{Env: p.Env, Component: "back", Revision: 1, Tail: 5000})
+	page, err := h.runner().Logs(t.Context(), core.LogQuery{Env: p.Env, Component: "back", Instance: back, Tail: 5000})
 	if err != nil || page.Instance.ID != back || !page.Truncated || !slices.Equal(texts(page.Lines), want[1000:]) {
-		t.Errorf("log of revision 1: instance %s, %d lines, %v", page.Instance.ID, len(page.Lines), err)
+		t.Errorf("log of the replaced container: instance %s, %d lines, %v", page.Instance.ID, len(page.Lines), err)
 	}
 
 	p.Revision = 1
@@ -572,7 +554,7 @@ func TestApplyChangesOnlyWhatDiffers(t *testing.T) {
 	front.Precheck = []string{"sh", "-c", "echo bad config >&2; exit 1"}
 	was := id("front")
 	_, err = h.runner().Apply(t.Context(), p.request())
-	if !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(printed(err), "bad config") {
+	if !core.IsReason(err, core.ReasonApplyFailed) || !strings.Contains(core.OutputOf(err), "bad config") {
 		t.Errorf("failing check: %v", err)
 	}
 	if id("front") != was || mustDocker(t, "inspect", "--format", "{{.State.Running}}", p.container("front")) != "true" {
@@ -817,7 +799,7 @@ func TestHostChecks(t *testing.T) {
 	if _, err := docker("version"); err != nil || testing.Short() {
 		t.Skip("needs docker")
 	}
-	for _, c := range runner.Check(t.Context(), runner.CLI{}, runner.CheckOptions{}) {
+	for _, c := range runner.Check(t.Context(), runner.CLI{}, runner.CheckOptions{NetworkPool: config.DefaultNetworkPool}) {
 		t.Logf("%s ok=%v required=%v: %s", c.Name, c.OK, c.Required, c.Message)
 		if !c.OK && c.Fix == "" {
 			t.Errorf("%s fails without a fix", c.Name)

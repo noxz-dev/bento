@@ -2,8 +2,6 @@ package intake
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"slices"
 	"time"
 
@@ -62,26 +60,7 @@ func (m memory) last(after string) (recorded, bool) {
 	return recorded{}, false
 }
 
-func memoryKey(k core.PRKey) string { return "intake-pr:" + k.String() }
-
-func (in *Intake) loadMemory(ctx context.Context, k core.PRKey) (m memory, known bool, err error) {
-	raw, ok, err := in.Store.KV(ctx, memoryKey(k))
-	if err != nil || !ok || len(raw) == 0 {
-		return memory{}, false, err
-	}
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return memory{}, false, fmt.Errorf("read %s: %w", memoryKey(k), err)
-	}
-	return m, true, nil
-}
-
-func (in *Intake) saveMemory(ctx context.Context, k core.PRKey, m memory) error {
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	return in.Store.SetKV(ctx, memoryKey(k), raw)
-}
+func memoryKey(k core.PRKey) string { return core.KVPullRequest + k.String() }
 
 // change edits the pull request's record. The control service writes the same
 // record, so the edits are applied again to a fresh copy when they are saved.
@@ -96,7 +75,7 @@ func (in *Intake) saveRecord(ctx context.Context, pl *pull) error {
 	}
 	edits := pl.edits
 	pl.edits = nil
-	_, err := in.Store.UpdatePRRecord(ctx, pl.PRKey, func(rec *core.PRRecord) {
+	err := in.Store.UpdatePRRecord(ctx, pl.PRKey, func(rec *core.PRRecord) {
 		for _, fn := range edits {
 			fn(rec)
 		}

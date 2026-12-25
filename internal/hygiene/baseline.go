@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"bento/internal/core"
-	"bento/internal/reconciler"
 )
 
 const (
@@ -40,7 +39,7 @@ const (
 
 // LastBaselineCheck is the state of the check, for alerts and the dashboard.
 func (h *Hygiene) LastBaselineCheck(ctx context.Context) (BaselineCheck, error) {
-	c, _, err := load[BaselineCheck](ctx, h.Store, baselineKey)
+	c, _, err := core.LoadKV[BaselineCheck](ctx, h.Store, baselineKey)
 	return c, err
 }
 
@@ -71,12 +70,11 @@ func stronger(a, b pending) pending {
 
 // editCheck changes the record. Requests and the running check both do.
 func (h *Hygiene) editCheck(ctx context.Context, edit func(*BaselineCheck)) error {
-	select {
-	case h.checks <- struct{}{}:
-		defer func() { <-h.checks }()
-	case <-ctx.Done():
-		return ctx.Err()
+	release, err := core.Hold(ctx, h.checks)
+	if err != nil {
+		return err
 	}
+	defer release()
 	c, err := h.LastBaselineCheck(ctx)
 	if err != nil {
 		return err
@@ -85,21 +83,27 @@ func (h *Hygiene) editCheck(ctx context.Context, edit func(*BaselineCheck)) erro
 	if edit(&c); c == before {
 		return nil
 	}
-	return save(ctx, h.Store, baselineKey, c)
+	return core.SaveKV(ctx, h.Store, baselineKey, c)
 }
 
 func (h *Hygiene) watchBaseline(ctx context.Context) {
+	from := time.Now() // a night that comes during another check is done right after it
 	h.report("baseline check", h.runPending(ctx))
 	for {
-		night := time.NewTimer(time.Until(nextNight(h.Config().Baseline.At, time.Now())))
+		due := nextNight(h.Config().Baseline.At, from)
+		night := time.NewTimer(time.Until(due))
 		select {
 		case <-ctx.Done():
 			night.Stop()
 			return
 		case <-h.wake:
 			night.Stop()
+			if now := time.Now(); now.Before(due) {
+				from = now
+			}
 			h.report("baseline check", h.runPending(ctx))
 		case <-night.C:
+			from = time.Now()
 			h.report("nightly work", h.Nightly(ctx))
 		}
 	}
@@ -123,7 +127,7 @@ func nextNight(at string, now time.Time) time.Time {
 // Nightly checks the newest main images and, when they pass, moves the running
 // environments to them.
 func (h *Hygiene) Nightly(ctx context.Context) error {
-	if v := h.Config().Baseline.Verify; v != nil && !*v {
+	if !*h.Config().Baseline.Verify {
 		return h.RefreshAll(ctx)
 	}
 	if err := h.pend(ctx, pendingNight); err != nil {
@@ -155,12 +159,6 @@ func (h *Hygiene) runPending(ctx context.Context) error {
 // environment. When they become ready, and the test job passes, they are the
 // new verified baseline. Otherwise the previous one stays.
 func (h *Hygiene) VerifyBaseline(ctx context.Context) error {
-	select {
-	case h.verifying <- struct{}{}:
-		defer func() { <-h.verifying }()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 	id, err := h.verify(ctx)
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -256,7 +254,7 @@ func (h *Hygiene) createMain(ctx context.Context, b core.Baseline, cause core.Ca
 func mainLayers(b core.Baseline) core.Layers {
 	return core.Layers{
 		Members: map[string]core.Member{}, Overrides: map[string]core.Override{}, Dependencies: map[string]core.Mode{},
-		Policy: core.Policy{OnSchemaConflict: "reset", SeedSet: "none"}, Baseline: b,
+		Policy: core.Policy{OnSchemaConflict: "reset", SeedSet: core.NoSeed}, Baseline: b,
 	}
 }
 
@@ -294,7 +292,7 @@ func (h *Hygiene) testMain(ctx context.Context, e core.Environment, component st
 	if err != nil {
 		return fmt.Errorf("start the test job: %w", err)
 	}
-	for deadline := time.Now().Add(baselineTimeout); run.State == reconciler.JobRunning; {
+	for deadline := time.Now().Add(baselineTimeout); run.State == core.JobRunning; {
 		if time.Now().After(deadline) {
 			return core.Errorf(core.ReasonJobTimeout, "the test job %s still runs after %s", component, baselineTimeout)
 		}
@@ -305,7 +303,7 @@ func (h *Hygiene) testMain(ctx context.Context, e core.Environment, component st
 			return err
 		}
 	}
-	if run.State != reconciler.JobSucceeded {
+	if run.State != core.JobSucceeded {
 		e := core.Errorf(core.ReasonJobExitNonzero, "the test job %s %s", component, run.State)
 		e.Component = component
 		return e

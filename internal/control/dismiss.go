@@ -1,6 +1,7 @@
 package control
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"time"
@@ -35,26 +36,40 @@ func (s *Service) claim(ctx context.Context, e core.Environment) (map[core.PRKey
 		return nil, err
 	}
 	for _, r := range records {
-		if _, member := keys[r.PRKey]; member || r.StoreJoin != e.ID || r.Dismissed {
+		_, member := keys[r.PRKey]
+		if r.Dismissed || !member && r.StoreJoin != e.ID {
 			continue
 		}
-		if r.Env != "" && r.Env != e.ID {
-			other, err := s.Store.Environment(ctx, r.Env)
-			if err != nil && !core.IsReason(err, core.ReasonNotFound) {
-				return nil, err
-			}
-			if err == nil && alive(other) {
-				continue // its tag has put it somewhere else since
-			}
+		moved, err := s.elsewhere(ctx, r, e.ID)
+		if err != nil {
+			return nil, err
 		}
-		keys[r.PRKey] = core.Member{PRKey: r.PRKey} // it never got in, for example over a conflict
+		if moved {
+			delete(keys, r.PRKey)
+		} else if !member {
+			keys[r.PRKey] = core.Member{PRKey: r.PRKey} // it never got in, for example over a conflict
+		}
 	}
 	for key := range keys {
-		if _, err := s.Store.UpdatePRRecord(ctx, key, func(r *core.PRRecord) { r.Env = e.ID }); err != nil {
+		if err := s.Store.UpdatePRRecord(ctx, key, func(r *core.PRRecord) { r.Env = e.ID }); err != nil {
 			return nil, err
 		}
 	}
 	return keys, nil
+}
+
+// elsewhere reports whether a tag or somebody has put a pull request into another
+// environment since. Until the next poll, the old one may still have the member.
+func (s *Service) elsewhere(ctx context.Context, r core.PRRecord, old core.EnvID) (bool, error) {
+	at := cmp.Or(r.Env, r.StoreJoin)
+	if at == "" || at == old {
+		return false, nil
+	}
+	e, err := s.Store.Environment(ctx, at)
+	if core.IsReason(err, core.ReasonNotFound) {
+		return false, nil
+	}
+	return err == nil && e.Alive(), err
 }
 
 // dismiss is step 3. The tag that counted is the one the environment was built
@@ -66,11 +81,8 @@ func (s *Service) dismiss(ctx context.Context, e core.Environment, keys map[core
 		if m.Title == "" {
 			continue
 		}
-		tag := ""
-		if t, ok := intake.ParseTag(m.Title); ok {
-			tag = t.String()
-		}
-		_, err := s.Store.UpdatePRRecord(ctx, key, func(r *core.PRRecord) {
+		tag := intake.TagKey(m.Title)
+		err := s.Store.UpdatePRRecord(ctx, key, func(r *core.PRRecord) {
 			if r.Env != e.ID {
 				return // it belongs somewhere else by now
 			}
@@ -94,13 +106,13 @@ func (s *Service) dismissed(ctx context.Context, key core.PRKey) (bool, error) {
 	if core.IsReason(err, core.ReasonNotFound) {
 		return true, nil
 	}
-	return err == nil && !alive(e), err
+	return err == nil && !e.Alive(), err
 }
 
 // newcomers refuses pull requests that were dismissed since the intake looked.
-func (s *Service) newcomers(ctx context.Context, joined map[string]core.Member, members []core.Member) error {
-	for _, m := range members {
-		if _, in := joined[m.PRKey.String()]; in || m.State != core.PROpen {
+func (s *Service) newcomers(ctx context.Context, joined, members map[string]core.Member) error {
+	for key, m := range members {
+		if _, in := joined[key]; in || m.State != core.PROpen {
 			continue
 		}
 		out, err := s.dismissed(ctx, m.PRKey)
@@ -116,7 +128,7 @@ func (s *Service) newcomers(ctx context.Context, joined map[string]core.Member, 
 
 // undismiss: bento up is a new action for the open pull requests of its
 // branches, so their tags and comments count again.
-func (s *Service) undismiss(ctx context.Context, id core.EnvID, w wishes) error {
+func (s *Service) undismiss(ctx context.Context, id core.EnvID, number int, w wishes) error {
 	branches := map[core.RepoName]map[string]bool{}
 	add := func(repo core.RepoName, branch string) {
 		if branches[repo] == nil {
@@ -134,7 +146,7 @@ func (s *Service) undismiss(ctx context.Context, id core.EnvID, w wishes) error 
 		}
 		if rev.Number == 0 {
 			var err error
-			if rev, err = s.Store.Revision(ctx, id, 1); err != nil {
+			if rev, err = s.Store.Revision(ctx, id, number); err != nil {
 				return err
 			}
 		}
@@ -169,7 +181,7 @@ func (s *Service) undismiss(ctx context.Context, id core.EnvID, w wishes) error 
 		if i < 0 || !branches[r.Repo][prs[i].SourceBranch] {
 			continue
 		}
-		if _, err := s.Store.UpdatePRRecord(ctx, r.PRKey, func(r *core.PRRecord) { r.Dismissed, r.Env = false, "" }); err != nil {
+		if err := s.Store.UpdatePRRecord(ctx, r.PRKey, func(r *core.PRRecord) { r.Dismissed, r.Env = false, "" }); err != nil {
 			return err
 		}
 	}
@@ -193,7 +205,7 @@ func (s *Service) destroy(ctx context.Context, actor core.Identity, env string, 
 	if err := need(e, actor); err != nil {
 		return core.ChangeResult{}, err
 	}
-	again := !alive(e)
+	again := !e.Alive()
 	res := core.ChangeResult{Name: e.Name, ID: e.ID, Revision: e.Revision, Changed: !again, DryRun: req.DryRun, Others: others(e, actor)}
 	next := clone(e)
 	next.Goal, next.State = core.GoalDestroyed, core.StateDestroying
@@ -210,7 +222,7 @@ func (s *Service) destroy(ctx context.Context, actor core.Identity, env string, 
 	if !req.Confirm && !again {
 		return core.ChangeResult{}, core.Errorf(core.ReasonConfirmNeeded, "destroying %s deletes its containers and all of its data%s", e.Name, hits(e, actor))
 	}
-	release, err := hold(ctx, s.naming)
+	release, err := core.Hold(ctx, s.naming)
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
@@ -218,7 +230,7 @@ func (s *Service) destroy(ctx context.Context, actor core.Identity, env string, 
 	if e, err = s.Store.Environment(ctx, e.ID); err != nil {
 		return core.ChangeResult{}, err
 	}
-	if alive(e) && !due(e) {
+	if e.Alive() && !due(e) {
 		return core.ChangeResult{Name: e.Name, ID: e.ID, Revision: e.Revision}, nil
 	}
 	keys, err := s.claim(ctx, e)
@@ -226,7 +238,7 @@ func (s *Service) destroy(ctx context.Context, actor core.Identity, env string, 
 		return core.ChangeResult{}, err
 	}
 	e, err = s.Store.UpdateEnvironment(ctx, e.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
-		if !alive(*e) || !due(*e) {
+		if !e.Alive() || !due(*e) {
 			return nil, nil, core.ErrNoChange
 		}
 		if err := need(*e, actor); err != nil {
@@ -242,7 +254,7 @@ func (s *Service) destroy(ctx context.Context, actor core.Identity, env string, 
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
-	if alive(e) {
+	if e.Alive() {
 		res.Changed = false
 		return res, nil
 	}

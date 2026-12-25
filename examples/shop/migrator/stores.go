@@ -14,8 +14,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-// ---- PostgreSQL ---------------------------------------------------------------
-
 type postgres struct{ conn *pgx.Conn }
 
 func (p *postgres) connect(ctx context.Context, url string) (err error) {
@@ -59,8 +57,6 @@ func (p *postgres) apply(ctx context.Context, name, hash string, content []byte)
 	}
 	return tx.Commit(ctx)
 }
-
-// ---- MongoDB ------------------------------------------------------------------
 
 type mongodb struct {
 	client *mongo.Client
@@ -132,8 +128,6 @@ func (m *mongodb) apply(ctx context.Context, name, hash string, content []byte) 
 	_, err := m.db.Collection("schema_migrations").InsertOne(ctx, bson.M{"_id": name, "hash": hash, "applied_at": time.Now().UTC()})
 	return err
 }
-
-// ---- ClickHouse ---------------------------------------------------------------
 
 type clickHouse struct{ conn driver.Conn }
 

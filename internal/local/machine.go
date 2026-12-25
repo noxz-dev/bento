@@ -29,15 +29,13 @@ import (
 type machine struct {
 	home home
 	app  *cli.App
-	// progress receives the output of docker build.
-	progress io.Writer
 	// patience bounds the wait for another command; 0 waits until it is done.
 	patience time.Duration
 	said     sync.Map // warnings
 }
 
 func newMachine(app *cli.App) *machine {
-	return &machine{home: home(filepath.Join(app.ConfigDir, "local")), app: app, progress: app.Err}
+	return &machine{home: home(filepath.Join(app.ConfigDir, "local")), app: app}
 }
 
 const (
@@ -151,9 +149,6 @@ func (m *machine) ensure(ctx context.Context, at endpoint) error {
 	path, err := os.Executable()
 	if err != nil {
 		return err
-	}
-	if info, err := os.Stat(m.home.file(logFile)); err == nil && info.Size() > maxLog {
-		_ = os.Rename(m.home.file(logFile), m.home.file(logFile+".1"))
 	}
 	log, err := os.OpenFile(m.home.file(logFile), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {

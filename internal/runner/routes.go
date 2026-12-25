@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math/bits"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -44,12 +45,9 @@ func linuxRoutes(table string) (out []netip.Prefix) {
 		if err1 != nil || err2 != nil || len(dest) != 4 || len(mask) != 4 {
 			continue // the heading
 		}
-		bits := 0
-		for m := binary.LittleEndian.Uint32(mask); m&(1<<31) != 0; m <<= 1 {
-			bits++
-		}
-		if bits > 0 {
-			out = append(out, netip.PrefixFrom(netip.AddrFrom4([4]byte{dest[3], dest[2], dest[1], dest[0]}), bits).Masked())
+		n := bits.LeadingZeros32(^binary.LittleEndian.Uint32(mask))
+		if n > 1 { // a VPN splits the default route into 0/1 and 128/1
+			out = append(out, netip.PrefixFrom(netip.AddrFrom4([4]byte{dest[3], dest[2], dest[1], dest[0]}), n).Masked())
 		}
 	}
 	return out
@@ -76,7 +74,7 @@ func darwinRoutes(table string) (out []netip.Prefix) {
 			}
 		}
 		a, err := netip.ParseAddr(dest + strings.Repeat(".0", 4-n))
-		if err != nil || bits == 0 {
+		if err != nil || bits <= 1 {
 			continue
 		}
 		if p, err := a.Prefix(bits); err == nil {

@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
-	"fmt"
 	"html"
 	"io"
 	"net"
@@ -45,16 +44,13 @@ type route struct {
 
 func (c *call) access(cfg *config.Config, link string) access {
 	a := access{Link: link}
-	host, port, err := net.SplitHostPort(cfg.Listen)
-	if err != nil {
-		host, port = "", cfg.Listen
-	}
+	host, port, _ := net.SplitHostPort(cfg.Listen)
 	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
 		host = "127.0.0.1"
 	}
 	public := urls.Control(cfg)
 	for _, name := range []string{urls.ControlHostname(cfg), "*." + cfg.BaseDomain} {
-		a.Routes = append(a.Routes, route{Address: net.JoinHostPort(name, portOf(public)), Dial: net.JoinHostPort(host, port)})
+		a.Routes = append(a.Routes, route{Address: net.JoinHostPort(name, urls.Port(public)), Dial: net.JoinHostPort(host, port)})
 	}
 	if raw, err := os.ReadFile(cfg.Certificate.Cert); err == nil && !cfg.InsecureTLS {
 		a.Certificate = string(raw)
@@ -72,24 +68,16 @@ func (c *call) access(cfg *config.Config, link string) access {
 		if err != nil {
 			continue
 		}
-		r := route{Address: net.JoinHostPort(u.Hostname(), portOf(d.Shared.SignIn)), Direct: true}
+		r := route{Address: net.JoinHostPort(u.Hostname(), urls.Port(d.Shared.SignIn)), Direct: true}
 		r.Dial = r.Address
 		if _, err := c.Lookup(c.ctx, u.Hostname()); err != nil {
-			r.Dial = net.JoinHostPort("127.0.0.1", portOf(d.Shared.SignIn))
+			r.Dial = net.JoinHostPort("127.0.0.1", urls.Port(d.Shared.SignIn))
 		}
 		if !slices.Contains(a.Routes, r) {
 			a.Routes = append(a.Routes, r)
 		}
 	}
 	return a
-}
-
-func portOf(address string) string {
-	u, err := url.Parse(address)
-	if err != nil {
-		return ""
-	}
-	return cmp.Or(u.Port(), map[string]string{"http": "80", "https": "443"}[u.Scheme])
 }
 
 // remoteLink runs on the server, in whatever shell the login has. sudo gets the
@@ -202,7 +190,7 @@ func (c *call) tunnel(ctx context.Context, host, local string, forwards []string
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return nil, advise("Read what ssh printed above.", core.Errorf(core.ReasonInternal, "the tunnel to %s did not open: %v", host, err))
+			return nil, advise("Read what ssh printed above.", core.Wrap(core.ReasonInternal, err, "the tunnel to %s did not open", host))
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
@@ -335,7 +323,7 @@ func startCommand(ctx context.Context, stderr io.Writer, name string, args ...st
 		return nil
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("%s: %w", name, err)
+		return nil, err
 	}
 	return cmd.Wait, nil
 }

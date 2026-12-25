@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -56,6 +56,7 @@ type RunnerConfig struct {
 	SandboxRuntime string          `yaml:"sandbox_runtime,omitempty"`
 	Insecure       bool            `yaml:"insecure_http,omitempty"`
 	// NetworkPool is where this host takes project networks from, one /26 each.
+	// Empty means config.DefaultNetworkPool.
 	NetworkPool string `yaml:"network_pool,omitempty"`
 }
 
@@ -73,7 +74,6 @@ func LoadRunnerConfig(path string) (RunnerConfig, error) {
 	if c.Server == "" || c.TokenFile == "" || c.DataDir == "" || c.Registry.URL == "" {
 		return c, fmt.Errorf("config %s: server, token_file, data_dir and registry.url are required", path)
 	}
-	c.NetworkPool = cmp.Or(c.NetworkPool, runner.DefaultNetworkPool)
 	return c, nil
 }
 
@@ -86,6 +86,24 @@ func (a *App) writeRunnerConfig(path string, c RunnerConfig) error {
 		return err
 	}
 	return os.WriteFile(path, raw, 0o644)
+}
+
+// writable fails when a file cannot be written later. The token of a join can be
+// spent only once, so the config has to work first.
+func writable(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	_, missing := os.Stat(path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	err = f.Close()
+	if missing != nil {
+		err = errors.Join(err, os.Remove(path))
+	}
+	return err
 }
 
 func hostID() core.HostID {
@@ -117,8 +135,8 @@ func (c *call) runnerJoin() error {
 	if err != nil {
 		return err
 	}
-	if p, err := netip.ParsePrefix(*networkPool); *networkPool != "" && (err != nil || !p.Addr().Is4() || p.Bits() > 26) {
-		return c.wrong("--network-pool %q is not an IPv4 range such as %s", *networkPool, runner.DefaultNetworkPool)
+	if _, err := runner.ParsePool(cmp.Or(*networkPool, config.DefaultNetworkPool)); err != nil {
+		return c.wrong("%s", err)
 	}
 	server, err := serverURL(args[0])
 	if err != nil {
@@ -139,11 +157,14 @@ func (c *call) runnerJoin() error {
 			return c.wrong("%s: %s", name, err)
 		}
 	}
-	token, err := c.readSecret("Token from bento token create runner:")
+	if err := writable(c.local(*configPath)); err != nil {
+		return advise("Run it with sudo, or name another file with --config.", core.Wrap(core.ReasonInvalidRequest, err, "the config of the runner cannot be written"))
+	}
+	token, err := c.ReadSecret(c.ctx, "Token from bento token create runner:")
 	if err != nil {
 		return err
 	}
-	got, err := runner.Join(c.ctx, runner.JoinOptions{ControlURL: server, Token: token, HostID: core.HostID(*host), Platform: *platform, OwnLogin: *registryToken != "",
+	got, err := runner.Join(c.ctx, runner.JoinOptions{ControlURL: server, Token: strings.TrimSpace(token), HostID: core.HostID(*host), Platform: *platform, OwnLogin: *registryToken != "",
 		TokenFile: filepath.Join(onDisk, "token"), Insecure: *insecure, HTTPClient: &http.Client{Timeout: time.Minute, Transport: urls.Transport}})
 	if e, ok := errors.AsType[*core.Error](err); ok && e.Reason == core.ReasonUnauthorized {
 		return advise("Create a new one with bento token create runner.", e)
@@ -152,7 +173,7 @@ func (c *call) runnerJoin() error {
 		return err
 	}
 	rc := RunnerConfig{Server: server, Host: got.Host, TokenFile: filepath.Join(*dataDir, "token"), DataDir: *dataDir, Insecure: *insecure,
-		Platform: got.Platform, Prefix: cmp.Or(*prefix, got.Prefix), NetworkPool: cmp.Or(*networkPool, got.NetworkPool, runner.DefaultNetworkPool),
+		Platform: got.Platform, Prefix: cmp.Or(*prefix, got.Prefix), NetworkPool: cmp.Or(*networkPool, got.NetworkPool),
 		SandboxRuntime: got.SandboxRuntime, AlertFile: *alertFile,
 		Registry: config.Registry{URL: got.Registry.URL, User: cmp.Or(*registryUser, got.Registry.User), TokenFile: *registryToken, Insecure: got.Registry.Insecure || *registryInsecure}}
 	if *registry != "" {

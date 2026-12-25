@@ -30,7 +30,7 @@ func value(t *testing.T, cfg *config.Config, set string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(databaseOf(cfg))
+	st, err := store.Open(cfg.Database())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,10 +94,7 @@ func TestRotateKeyAfterACrash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fresh, err := secret.NewKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	fresh := secret.NewKey()
 	if err := secret.WriteKeys(cfg.KeyFile, fresh, old[0]); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +109,7 @@ func TestRotateKeyChangesNothingWhenItFails(t *testing.T) {
 	f, cfg := withKey(t)
 	value(t, cfg, "a long licence")
 	before := read(t, cfg.KeyFile)
-	st, err := store.Open(databaseOf(cfg))
+	st, err := store.Open(cfg.Database())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,7 +1,6 @@
 package logs_test
 
 import (
-	"context"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -95,7 +94,7 @@ func TestInstancesAreRecorded(t *testing.T) {
 	// A forgotten environment must not make the runner repeat its logs.
 	add(t, a, core.LogInstance{ID: "x1", Env: "zzzzzz", Component: "api"}, lines(0, 1))
 	add(t, a, core.LogInstance{ID: "x2", Component: "postgres"}, lines(0, 1))
-	all, err := a.Blobs.List(context.Background(), logs.Root)
+	all, err := a.Blobs.List(t.Context(), logs.Root)
 	if err != nil || len(all) != 2 {
 		t.Errorf("stored %v, %v; want one chunk of the environment and one of the platform", all, err)
 	}

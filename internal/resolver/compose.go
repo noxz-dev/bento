@@ -82,6 +82,9 @@ func (c *composer) baseline() error {
 				return err
 			}
 			for name, d := range ds {
+				if c.central.Foreign(name, repo) {
+					continue
+				}
 				c.repoOf[name] = repo
 				if c.layers.Baseline.Commits[name] == at {
 					c.set(name, core.Pin{Commit: at, Ref: c.layers.Baseline.Ref, Source: sourceBaseline}, d)
@@ -187,9 +190,7 @@ func (c *composer) claim(name string, repo core.RepoName) error {
 	owner := c.repoOf[name]
 	if d, listed := c.central.Components[name]; listed {
 		if owner = d.Repository; owner == "" {
-			err := core.Errorf(core.ReasonCatalogInvalid, "repository %s describes %s, which the central catalog lists without a repository; use another name, or set its repository there", repo, name)
-			err.Component = name
-			return err
+			return componentError(core.ReasonCatalogInvalid, name, "repository %s describes %s, which the central catalog lists without a repository; use another name, or set its repository there", repo, name)
 		}
 	} else if owner != repo {
 		// The baseline may be older than the component, or than its move to this repository.
@@ -203,9 +204,7 @@ func (c *composer) claim(name string, repo core.RepoName) error {
 	if owner == "" || owner == repo {
 		return nil
 	}
-	err := core.Errorf(core.ReasonCatalogInvalid, "repository %s describes %s, which belongs to repository %s; use another name", repo, name, owner)
-	err.Component = name
-	return err
+	return componentError(core.ReasonCatalogInvalid, name, "repository %s describes %s, which belongs to repository %s; use another name", repo, name, owner)
 }
 
 func (c *composer) look() error {
@@ -257,9 +256,7 @@ func (c *composer) find(name string, at core.Commit) (core.Descriptor, error) {
 			return d, c.claim(name, repo)
 		}
 	}
-	err := core.Errorf(core.ReasonInvalidRequest, "no repository describes component %s at commit %s", name, at.Short())
-	err.Component = name
-	return core.Descriptor{}, err
+	return core.Descriptor{}, componentError(core.ReasonInvalidRequest, name, "no repository describes component %s at commit %s", name, at.Short())
 }
 
 // shared reports whether a component runs outside this environment. The central
@@ -273,9 +270,7 @@ func (c *composer) shared(name string, d core.Descriptor) bool {
 }
 
 func sharedError(name string) error {
-	err := core.Errorf(core.ReasonInvalidRequest, "%s is a shared service that every environment uses; set its mode to dedicated to run your own version", name)
-	err.Component = name
-	return err
+	return componentError(core.ReasonInvalidRequest, name, "%s is a shared service that every environment uses; set its mode to dedicated to run your own version", name)
 }
 
 func (c *composer) dropShared() error {
@@ -296,7 +291,7 @@ func (c *composer) dependencies() error {
 		if m := c.layers.Dependencies[name]; m != "" {
 			return m
 		}
-		if d := c.central.Dependencies[name]; len(d.Modes) > 0 && !slices.Contains(d.Modes, core.ModeShared) {
+		if d, ok := c.central.Dependencies[name]; ok && !slices.Contains(d.Modes, core.ModeShared) {
 			return d.Modes[0] // the platform team allows nothing else, so nobody has to ask for it
 		}
 		return core.ModeShared
@@ -306,11 +301,9 @@ func (c *composer) dependencies() error {
 		for _, dep := range sortedKeys(needs.Dependencies) {
 			d, ok := c.central.Dependencies[dep]
 			if !ok {
-				err := core.Errorf(core.ReasonCatalogInvalid, "%s needs %s, which is not in the central catalog", name, dep)
-				err.Component = name
-				return err
+				return componentError(core.ReasonCatalogInvalid, name, "%s needs %s, which is not in the central catalog", name, dep)
 			}
-			if m := mode(dep); len(d.Modes) > 0 && !slices.Contains(d.Modes, m) {
+			if m := mode(dep); !slices.Contains(d.Modes, m) {
 				return core.Errorf(core.ReasonInvalidRequest, "%s does not support the mode %s", dep, m)
 			}
 			c.modes[dep] = mode(dep)

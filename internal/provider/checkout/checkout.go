@@ -73,9 +73,8 @@ func git(ctx context.Context, dir string, env []string, args ...string) (string,
 type State struct {
 	Checkout
 	// Commit is HEAD when nothing has changed since, else the hash of the content.
-	Commit  core.Commit
-	Changed bool
-	blobs   map[string]string // path -> hash
+	Commit core.Commit
+	blobs  map[string]string // path -> hash
 }
 
 // State hashes the content of the working copy as Git would commit it. It
@@ -136,10 +135,10 @@ func (c Checkout) State(ctx context.Context) (State, error) {
 			}
 		}
 	}
-	s.Commit, s.Changed = core.Commit(tree), true
+	s.Commit = core.Commit(tree)
 	if head, err := git(ctx, c.Dir, nil, "rev-parse", "-q", "--verify", "HEAD^{commit}"); err == nil {
 		if same, err := git(ctx, c.Dir, nil, "rev-parse", "HEAD^{tree}"); err == nil && same == tree {
-			s.Commit, s.Changed = core.Commit(head), false
+			s.Commit = core.Commit(head)
 		}
 	}
 	return s, nil

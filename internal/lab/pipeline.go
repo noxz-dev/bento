@@ -10,18 +10,18 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/urls"
 )
 
 // Pipeline says how the builds of one repository behave. The zero value builds
 // at once and reports to Bento. A change also applies to builds that wait.
 type Pipeline struct {
-	Delay  time.Duration `json:"delay"`  // from the push to the image
-	Fail   bool          `json:"fail"`   // ends without an image
-	Silent bool          `json:"silent"` // does not tell Bento
+	Delay  time.Duration // from the push to the image
+	Fail   bool          // ends without an image
+	Silent bool          // does not tell Bento
 }
 
 type pipeline struct {
@@ -39,14 +39,14 @@ const (
 )
 
 type Build struct {
-	Repo    core.RepoName `json:"repository"`
-	Branch  string        `json:"branch"`
-	Commit  core.Commit   `json:"commit"`
-	State   BuildState    `json:"state"`
-	Image   string        `json:"image,omitempty"`
-	Problem string        `json:"problem,omitempty"`
-	Seconds float64       `json:"seconds,omitempty"`
-	Hint    string        `json:"hint,omitempty"` // what Bento answered
+	Repo    core.RepoName
+	Branch  string
+	Commit  core.Commit
+	State   BuildState
+	Image   string
+	Problem string
+	Seconds float64
+	Hint    string // what Bento answered
 }
 
 type build struct {
@@ -121,12 +121,11 @@ func (l *Lab) run(b Build, start time.Time) (string, error) {
 	if err := l.hold(ctx, b.Repo, start); err != nil {
 		return "", err
 	}
-	select {
-	case l.slots <- struct{}{}:
-		defer func() { <-l.slots }()
-	case <-ctx.Done():
-		return "", ctx.Err()
+	release, err := core.Hold(ctx, l.slots)
+	if err != nil {
+		return "", err
 	}
+	defer release()
 	files, err := l.checkout(ctx, b.Repo, b.Commit)
 	if err != nil || files["Dockerfile"] == nil {
 		return "", err
@@ -154,7 +153,7 @@ func (l *Lab) run(b Build, start time.Time) (string, error) {
 		return "", err
 	}
 	name := l.Registry + "/" + registryPath + "/" + string(b.Repo)
-	image := name + ":" + string(b.Commit)
+	image := core.ImageRef(name, b.Commit)
 	if _, err := docker(ctx, "build", "-q", "--provenance=false", "--build-context", "build="+binaries, "--label", label+"="+l.ID, "-t", image, source); err != nil {
 		return "", err
 	}
@@ -252,8 +251,6 @@ func (l *Lab) WaitBuilds(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// ---- Bento ----------------------------------------------------------------------------
-
 // SetPipelineToken gives a repository's pipeline its Bento token. Without one
 // the pipeline does not call Bento, which then finds the image by itself.
 func (l *Lab) SetPipelineToken(repo core.RepoName, token string) {
@@ -293,22 +290,19 @@ func (l *Lab) hint(b Build) string {
 	return "accepted"
 }
 
-// bento posts to Bento's API. The control hostname goes into the Host header, so
-// it needs no DNS.
+// bento posts to Bento's API.
 func (l *Lab) bento(ctx context.Context, token, path string, body, out any) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+l.BentoAddr+path, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urls.Control(l.cfg)+path, bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
-	_, port, _ := strings.Cut(l.BentoAddr, ":")
-	req.Host = l.cfg.ControlHost + ":" + port
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	res, err := http.DefaultClient.Do(req)
+	res, err := (&http.Client{Transport: urls.Transport}).Do(req)
 	if err != nil {
 		return err
 	}

@@ -84,9 +84,15 @@ func TestBareRepositories(t *testing.T) {
 	}
 
 	git("switch", "-q", "-c", "feature/x")
-	third := commit("c.sql", "three")
+	if err := os.Mkdir(filepath.Join(work, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	third := commit("bin/start.sh", "three")
 	git("push", "-q", "origin", "feature/x")
 	head("feature/x", third)
+	if files, err := p.ReadFiles(t.Context(), "api", third, "bin"); err != nil || string(files["bin/start.sh"]) != "three" {
+		t.Errorf("files below bin: %q, %v", files, err)
+	}
 	stop()
 
 	// The commits a restarted host knows are the same.

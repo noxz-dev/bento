@@ -30,18 +30,17 @@ func platform() core.Catalog {
 	}
 }
 
-type resolver struct{ asked core.Layers }
+type resolver struct{}
 
-func (r *resolver) NewestMain(context.Context) (core.Baseline, error) {
+func (resolver) NewestMain(context.Context) (core.Baseline, error) {
 	return core.Baseline{Ref: "main", Commits: map[string]core.Commit{"api": "newest"}}, nil
 }
-func (r *resolver) Compose(_ context.Context, e core.Environment, _ core.Cause) (core.Revision, error) {
-	r.asked = e.Layers
+func (resolver) Compose(_ context.Context, e core.Environment, _ core.Cause) (core.Revision, error) {
 	return core.Revision{Baseline: e.Layers.Baseline,
 		Components:  map[string]core.Pin{"api": {Commit: e.Layers.Baseline.Commits["api"]}},
 		Descriptors: map[string]core.Descriptor{"api": platform().Components["api"]}}, nil
 }
-func (*resolver) Images(context.Context, core.Revision) (map[string]core.Digest, []string, error) {
+func (resolver) Images(context.Context, core.Revision) (map[string]core.Digest, []string, error) {
 	return map[string]core.Digest{"api": digest}, nil, nil
 }
 
@@ -62,7 +61,7 @@ func source(t *testing.T) *bundle.Source {
 	cfg.Limits.Components = map[string]config.LimitEntry{"api": {Memory: 7 << 20, Reserve: 5 << 20, CPUs: 2, PIDs: 9}}
 	cfg.ApplyDefaults("/etc/bento")
 	return &bundle.Source{
-		Store: st, Registry: registry{"reg.example/p/nginx:stable"}, Resolver: &resolver{}, Central: platform, Config: func() *config.Config { return cfg },
+		Store: st, Registry: registry{"reg.example/p/nginx:stable"}, Resolver: resolver{}, Central: platform, Config: func() *config.Config { return cfg },
 		Provider: checkout.New(
 			checkout.Snapshot{Repo: "api", Commit: "newest", Files: map[string][]byte{".bento/api.yaml": []byte("kind: service\nimage: reg.example/p/api\n")}},
 			checkout.Snapshot{Repo: "api", Commit: "verified", Files: map[string][]byte{}},
@@ -75,6 +74,8 @@ func source(t *testing.T) *bundle.Source {
 
 func TestBundle(t *testing.T) {
 	s := source(t)
+	central := platform()
+	s.Central = func() core.Catalog { return central }
 	b, err := s.Bundle(t.Context(), "")
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +93,7 @@ func TestBundle(t *testing.T) {
 		t.Errorf("limits: %+v", l)
 	}
 	auth := b.Catalog.Components["auth"].Shared
-	if !b.TestToken || auth.TestToken != "" || auth.EnvHook != "" || platform().Components["auth"].Shared.EnvHook == "" {
+	if !b.TestToken || auth.TestToken != "" || auth.EnvHook != "" || central.Components["auth"].Shared.EnvHook == "" {
 		t.Errorf("a machine must not call the shared service itself: %+v", auth)
 	}
 	if d := b.Catalog.Dependencies["postgres"]; d.Server != nil || len(d.Modes) != 1 || d.Modes[0] != core.ModeDedicated {

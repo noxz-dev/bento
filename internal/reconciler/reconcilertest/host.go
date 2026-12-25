@@ -1,6 +1,7 @@
 package reconcilertest
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -80,13 +81,13 @@ func (h *Host) SetConnected(up bool) {
 		h.connected = up
 	}
 	h.mu.Unlock()
-	m := h.w.current()
+	m := h.w.Manager()
 	if !changed || m == nil || h.remote {
 		return
 	}
 	if up {
 		m.HostConnected(h.info())
-		m.StateReported(h.report())
+		m.StateReported(h.Report())
 	} else {
 		m.HostDisconnected(h.Info.ID)
 	}
@@ -137,7 +138,7 @@ func (h *Host) Projects(ctx context.Context) ([]core.ProjectState, error) {
 	if err := h.available(ctx); err != nil {
 		return nil, err
 	}
-	return h.report().Projects, nil
+	return h.Report().Projects, nil
 }
 
 func (h *Host) available(ctx context.Context) error {
@@ -149,7 +150,8 @@ func (h *Host) available(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (h *Host) report() core.StateReport {
+// Report is what the runner of the host would report now.
+func (h *Host) Report() core.StateReport {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r := core.StateReport{Host: h.Info.ID, Projects: []core.ProjectState{}}
@@ -169,22 +171,18 @@ func (h *Host) state(p *project, c *container) core.ContainerState {
 	if u, ok := h.uses[p.env]; ok {
 		s.MemoryBytes, s.CPU = u.memory, u.cpu
 	}
-	wait := startup
-	if h.startup > 0 {
-		wait = h.startup
-	}
 	switch {
 	case c.stopped:
 		s.State = "exited"
 	case c.crashing:
 		s.State, s.ExitCode = "restarting", 1
 	case !c.probed:
-	case time.Since(c.started) < wait:
-		s.Health = "starting"
+	case time.Since(c.started) < cmp.Or(h.startup, startup):
+		s.Health = core.HealthStarting
 	case h.w.isBroken(c.service, c.commit) || !h.loggedIn(p, c.values):
-		s.Health = "unhealthy"
+		s.Health = core.Unhealthy
 	default:
-		s.Health = "healthy"
+		s.Health = core.Healthy
 	}
 	return s
 }
@@ -203,6 +201,26 @@ func (h *Host) loggedIn(p *project, values map[string]core.Value) bool {
 	return true
 }
 
+func composeServices(p core.Project) (map[string]map[string]any, error) {
+	var file struct {
+		Services map[string]map[string]any `yaml:"services"`
+	}
+	err := yaml.Unmarshal(p.Compose, &file)
+	return file.Services, err
+}
+
+func commitOf(service map[string]any) core.Commit {
+	labels, _ := service["labels"].(map[string]any)
+	commit, _ := labels["bento.commit"].(string)
+	return core.Commit(commit)
+}
+
+// CommitOf reads the commit of a component where a runner does, in the Compose file.
+func CommitOf(p core.Project, component string) core.Commit {
+	services, _ := composeServices(p)
+	return commitOf(services[component])
+}
+
 func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResult, error) {
 	var res core.ApplyResult
 	done, err := h.w.call(ctx, "apply")
@@ -216,10 +234,8 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 	if h.w.before(&seen) {
 		return res, done()
 	}
-	var file struct {
-		Services map[string]map[string]any `yaml:"services"`
-	}
-	if err := yaml.Unmarshal(req.Project.Compose, &file); err != nil {
+	services, err := composeServices(req.Project)
+	if err != nil {
 		return res, err
 	}
 	h.mu.Lock()
@@ -236,21 +252,21 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 	p.revision = req.Project.Revision
 	wanted := map[string]core.ProjectEntry{}
 	for _, entry := range req.Project.Services {
-		if entry.Kind != core.KindJob {
+		if services[entry.Service]["profiles"] == nil { // a job has one
 			wanted[entry.Service] = entry
 		}
 	}
-	services := req.Services
-	if len(services) == 0 {
-		services = slices.Sorted(maps.Keys(wanted))
+	names := req.Services
+	if len(names) == 0 {
+		names = slices.Sorted(maps.Keys(wanted))
 		for name := range p.containers {
 			if _, ok := wanted[name]; !ok {
 				delete(p.containers, name)
 			}
 		}
 	}
-	for _, name := range services {
-		raw, _ := yaml.Marshal(file.Services[name])
+	for _, name := range names {
+		raw, _ := yaml.Marshal(services[name])
 		hash := string(raw)
 		for _, key := range slices.Sorted(maps.Keys(req.Values[name])) {
 			hash += key + "=" + req.Values[name][key].V + "\n"
@@ -265,7 +281,7 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 		}
 		h.instances++
 		p.containers[name] = &container{
-			service: name, commit: wanted[name].Commit, hash: hash, instance: fmt.Sprintf("%s-%d", h.Info.ID, h.instances),
+			service: name, commit: commitOf(services[name]), hash: hash, instance: fmt.Sprintf("%s-%d", h.Info.ID, h.instances),
 			values: req.Values[name], started: time.Now(), probed: wanted[name].Health != nil,
 		}
 		if password := req.Values[name]["POSTGRES_PASSWORD"].V; password != "" {
@@ -274,7 +290,7 @@ func (h *Host) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResu
 		res.Recreated = append(res.Recreated, name)
 	}
 	h.mu.Unlock()
-	h.w.note("apply", req.Project.Env, res.Recreated...)
+	h.w.note("apply", res.Recreated...)
 	seen.Recreated = append(seen.Recreated, res.Recreated...)
 	h.w.after(seen)
 	return res, done()
@@ -327,7 +343,7 @@ func (h *Host) mutate(ctx context.Context, op, name string, change func()) error
 	h.mu.Lock()
 	change()
 	h.mu.Unlock()
-	h.w.note(op, env)
+	h.w.note(op)
 	h.w.after(seen)
 	return done()
 }
@@ -350,7 +366,7 @@ func (h *Host) RunJob(ctx context.Context, req core.JobRequest) (core.JobResult,
 		h.mu.Lock()
 		p := h.projects[req.Project.Name]
 		h.mu.Unlock()
-		h.w.note("job", req.Project.Env, req.Component)
+		h.w.note("job", req.Component)
 		if skip {
 			j.res = core.JobResult{StartedAt: time.Now(), FinishedAt: time.Now(), Instance: "job-" + req.RunID}
 			close(j.done)
@@ -414,12 +430,7 @@ func (h *Host) runJob(j *job, p *project, req core.JobRequest) {
 		return
 	}
 	j.res.FinishedAt = time.Now()
-	var commit core.Commit
-	for _, e := range req.Project.Services {
-		if e.Service == req.Component {
-			commit = e.Commit
-		}
-	}
+	commit := CommitOf(req.Project, req.Component)
 	h.mu.Lock()
 	reachable := !h.lost && p != nil && p.containers[core.GateService] != nil && h.loggedIn(p, req.Values[req.Component])
 	h.mu.Unlock()
@@ -458,15 +469,20 @@ func (h *Host) leaveMark(p *project, req core.JobRequest, commit core.Commit) {
 		h.mu.Lock()
 		server := h.w.serverOf(p.env, strings.ToLower(dep), p)
 		h.mu.Unlock()
-		key, ok := h.w.database(p.env, server, strings.TrimPrefix(u.Path, "/"))
-		if !ok {
+		stores := h.w.stores(p.env, server)
+		i := slices.IndexFunc(stores, func(st fake.Store) bool { return st.Resource == strings.TrimPrefix(u.Path, "/") })
+		if i < 0 {
 			continue
 		}
+		database := incarnation(stores[i])
 		h.w.mu.Lock()
-		if h.w.marks[key] == nil {
-			h.w.marks[key] = map[string]string{}
+		if h.w.marks[server] == nil {
+			h.w.marks[server] = map[string]map[string]string{}
 		}
-		maps.Copy(h.w.marks[key], left)
+		if h.w.marks[server][database] == nil {
+			h.w.marks[server][database] = map[string]string{}
+		}
+		maps.Copy(h.w.marks[server][database], left)
 		h.w.mu.Unlock()
 	}
 }
@@ -478,16 +494,9 @@ const (
 	MarkBootstrapped = "bootstrapped"
 )
 
-// database names one incarnation of a database. A database that was dropped
-// and created again is another one, and so has no marks.
-func (w *World) database(env core.EnvID, server, resource string) (string, bool) {
-	for _, st := range w.stores(env, server) {
-		if st.Resource == resource {
-			return fmt.Sprintf("%s|%s|%d", server, resource, st.Incarnation), true
-		}
-	}
-	return "", false
-}
+// incarnation names a database. One that was dropped and created again is
+// another one, and so has no marks.
+func incarnation(st fake.Store) string { return fmt.Sprintf("%s|%d", st.Resource, st.Incarnation) }
 
 // stores are the databases of an environment on a server. On its own server
 // they may have the names of the environment that the data was saved from.
@@ -511,7 +520,7 @@ func (w *World) Marks(env core.EnvID) map[string]string {
 	for _, server := range w.Servers.Servers() {
 		for _, st := range w.stores(env, server) {
 			w.mu.Lock()
-			maps.Copy(out, w.marks[fmt.Sprintf("%s|%s|%d", server, st.Resource, st.Incarnation)])
+			maps.Copy(out, w.marks[server][incarnation(st)])
 			w.mu.Unlock()
 		}
 	}
@@ -532,11 +541,7 @@ func (w *World) forgetServer(server string) {
 	w.Servers.Delete(server)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for key := range w.marks {
-		if strings.HasPrefix(key, server+"|") {
-			delete(w.marks, key)
-		}
-	}
+	delete(w.marks, server)
 }
 
 func (w *World) serverOf(env core.EnvID, dep string, p *project) string {
@@ -636,7 +641,7 @@ func (h *Host) beat() {
 			return
 		case <-t.C:
 		}
-		m := h.w.current()
+		m := h.w.Manager()
 		if h.available(context.Background()) != nil || m == nil {
 			last = ""
 			continue
@@ -644,7 +649,7 @@ func (h *Host) beat() {
 		if beats++; beats%10 == 0 {
 			m.HostHeartbeat(h.info())
 		}
-		r := h.report()
+		r := h.Report()
 		if now := fmt.Sprint(r); now != last {
 			last = now
 			m.StateReported(r)

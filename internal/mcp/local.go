@@ -2,7 +2,7 @@ package mcp
 
 import (
 	"context"
-	"io"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -44,10 +44,12 @@ func ServeLocal(ctx context.Context, ops core.Operations, start LocalStarter, ad
 	srv := sdk.NewServer(&sdk.Implementation{Name: "bento-local", Title: "Bento on this machine", Version: version},
 		&sdk.ServerOptions{Instructions: localInstructions, Capabilities: &sdk.ServerCapabilities{}})
 	s.addTools(srv)
-	srv.RemoveTools("extend_environment", "start_environment", "list_pull_requests", "list_saved_data", "save_data")
+	srv.RemoveTools("extend_environment", "list_pull_requests", "list_saved_data", "save_data")
+	// This takes the place of the server's tool of that name.
 	add(srv, &sdk.Tool{Name: "start_environment", Annotations: hints("Start an environment", false, false, true),
 		Description: "Builds a checkout as its files are now and starts it with everything it needs, then waits up to a minute for the result. Call it again after changing files: only what changed is built and replaced, and the data stays."},
 		func(ctx context.Context, actor core.Identity, in LocalStart) (any, error) {
+			began := time.Now()
 			res, warnings, working, err := start(ctx, in)
 			if err != nil {
 				return nil, err
@@ -55,20 +57,8 @@ func ServeLocal(ctx context.Context, ops core.Operations, start LocalStarter, ad
 			if working {
 				return localView{changeView: changeView{Changed: true, Note: "The images are still being built. Call start_environment again with the same input to wait for them."}}, nil
 			}
-			status, err := s.wait(ctx, actor, res.Name, nil)
-			if err != nil {
-				return nil, err
-			}
-			v := localView{changeView{Changed: res.Changed, Status: &status}, warnings}
-			if !status.Settled {
-				v.Note = "Still working. Call get_environment with wait_seconds to follow it."
-			}
-			return v, nil
+			v, err := s.changed(ctx, actor, res, nil, maxWait-time.Since(began))
+			return localView{v, warnings}, err
 		}, s)
 	return srv.Run(ctx, t)
-}
-
-// Standard is standard input and output as a transport.
-func Standard(in io.Reader, out io.Writer) sdk.Transport {
-	return &sdk.IOTransport{Reader: io.NopCloser(in), Writer: output{out}}
 }

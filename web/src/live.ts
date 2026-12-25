@@ -1,22 +1,19 @@
 import { ref } from 'vue'
 import { api, ApiError, send, type BentoEvent, type Problem, type Status, type Summary } from './api.ts'
 
-export interface SseMessage { id: string; data: string }
-
-/** Parses a server-sent event stream that arrives in arbitrary chunks. */
+/** Reads the data of a server-sent event stream that arrives in arbitrary chunks. */
 export class SseParser {
   #rest = ''
-  #id = ''
   #data: string[] = []
 
-  push(chunk: string): SseMessage[] {
-    const out: SseMessage[] = []
+  push(chunk: string): string[] {
+    const out: string[] = []
     const lines = (this.#rest + chunk).split('\n')
     this.#rest = lines.pop()!
     for (const raw of lines) {
       const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
       if (line === '') {
-        if (this.#data.length) out.push({ id: this.#id, data: this.#data.join('\n') })
+        if (this.#data.length) out.push(this.#data.join('\n'))
         this.#data = []
         continue
       }
@@ -24,7 +21,6 @@ export class SseParser {
       const field = colon < 0 ? line : line.slice(0, colon)
       const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '')
       if (field === 'data') this.#data.push(value)
-      if (field === 'id') this.#id = value
     }
     return out
   }
@@ -120,15 +116,14 @@ export async function follow(signal: AbortSignal): Promise<void> {
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
-        for (const m of parser.push(value)) {
-          const ev = JSON.parse(m.data) as BentoEvent
-          if (typeof ev.seq !== 'number' || ev.seq <= last) continue
+        for (const data of parser.push(value)) {
+          const ev = JSON.parse(data) as BentoEvent
+          if (ev.seq <= last) continue
           last = ev.seq
           listeners.forEach((l) => l.event(ev))
         }
       }
     } catch (e) {
-      if (signal.aborted) return
       if (e instanceof ApiError && e.status === 401) return
     } finally {
       attempt.abort()

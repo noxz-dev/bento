@@ -17,6 +17,30 @@ type (
 	Digest   string // sha256:...
 )
 
+var fullCommitRE = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+// Full reports whether c is a whole hash. Images are tagged with it, so nothing
+// shorter can run.
+func (c Commit) Full() bool { return fullCommitRE.MatchString(string(c)) }
+
+// ImageRef names the image that a pipeline pushed for a commit.
+func ImageRef(image string, c Commit) string { return image + ":" + string(c) }
+
+// SplitImage takes an image reference apart. A reference without a tag means latest.
+func SplitImage(ref string) (repository, tag string, digest Digest) {
+	ref, d, _ := strings.Cut(ref, "@")
+	if i := strings.LastIndexByte(ref, ':'); i > strings.LastIndexByte(ref, '/') {
+		return ref[:i], ref[i+1:], Digest(d)
+	}
+	return ref, "latest", Digest(d)
+}
+
+// ImageRepository is an image reference without its tag and digest.
+func ImageRepository(ref string) string {
+	repository, _, _ := SplitImage(ref)
+	return repository
+}
+
 func (c Commit) Short() string {
 	if len(c) > 7 {
 		return string(c[:7])
@@ -26,15 +50,22 @@ func (c Commit) Short() string {
 
 const (
 	MaxNameLen       = 30
-	MainEnvName      = "main" // bento's own baseline environment; reserved
-	GateService      = "gate" // reserved component name
+	MainEnvName      = "main"       // bento's own baseline environment; reserved
+	GateService      = "gate"       // reserved component name
+	GateImage        = "bento-gate" // repository of the gate image; the tag is bento's version
 	PlatformProject  = "platform"
 	DefaultEnvPrefix = "env"
+
+	// ReportDir is where a job leaves files that outlive it.
+	ReportDir = "/bento/report"
+	// EnvHeader tells a shared service the name of the environment it is asked about.
+	EnvHeader = "X-Bento-Environment"
 )
 
 var (
 	envNameRE       = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 	componentNameRE = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,40}$`)
+	hostNameRE      = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?$`)
 	exposeNameRE    = regexp.MustCompile(`^[a-z][a-z0-9]{0,20}$`)
 	nonNameRE       = regexp.MustCompile(`[^a-z0-9]+`)
 )
@@ -56,6 +87,14 @@ func ValidateDataName(name string) error {
 	return nil
 }
 
+// ValidateHostName checks the name of a runner host.
+func ValidateHostName(name string) error {
+	if !hostNameRE.MatchString(name) {
+		return Errorf(ReasonInvalidRequest, "host name %q must be 1-63 lowercase letters, digits, dots and hyphens, and may not start or end with a dot or hyphen", name)
+	}
+	return nil
+}
+
 func ValidComponentName(name string) bool {
 	return componentNameRE.MatchString(name) && name != GateService
 }
@@ -72,7 +111,6 @@ func shortHash(s string) string {
 // NameFromBranch derives an environment name from the last branch segment.
 // suffixed forces the hash suffix, used when the plain name is taken by a different branch.
 func NameFromBranch(branch string, suffixed bool) string {
-	branch = strings.TrimPrefix(branch, "refs/heads/")
 	seg := branch[strings.LastIndex(branch, "/")+1:]
 	name := strings.Trim(nonNameRE.ReplaceAllString(strings.ToLower(seg), "-"), "-")
 	if name == "" || name == MainEnvName {
@@ -121,18 +159,13 @@ func NewEnvID(r io.Reader) (EnvID, error) {
 // Naming builds every external resource name of one installation.
 type Naming struct{ Prefix string }
 
-func (n Naming) p() string {
-	if n.Prefix == "" {
-		return DefaultEnvPrefix
-	}
-	return n.Prefix
+func (n Naming) Project(name string, id EnvID) string {
+	return n.Prefix + "-" + name + "-" + string(id)
 }
-
-func (n Naming) Project(name string, id EnvID) string { return n.p() + "-" + name + "-" + string(id) }
-func (n Naming) Database(id EnvID, db string) string  { return n.p() + "_" + string(id) + "_" + db }
-func (n Naming) User(id EnvID) string                 { return n.p() + "_" + string(id) }
-func (n Naming) Vhost(id EnvID) string                { return n.p() + "-" + string(id) }
-func (n Naming) Platform() string                     { return n.p() + "-" + PlatformProject }
+func (n Naming) Database(id EnvID, db string) string { return n.Prefix + "_" + string(id) + "_" + db }
+func (n Naming) User(id EnvID) string                { return n.Prefix + "_" + string(id) }
+func (n Naming) Vhost(id EnvID) string               { return n.Prefix + "-" + string(id) }
+func (n Naming) Platform() string                    { return n.Prefix + "-" + PlatformProject }
 
 // DataVolume is the volume of a dedicated server, as its Compose file names it.
 func DataVolume(dependency string) string { return dependency + "-data" }
@@ -143,9 +176,9 @@ func LogPrefix(name string, id EnvID) string { return name + "-" + string(id) }
 // ParseID extracts the ID from a project, database, user or vhost name of this
 // installation. ok is false for anything else, which the sweep must not touch.
 func (n Naming) ParseID(resource string) (id EnvID, ok bool) {
-	re := regexp.MustCompile(`^` + regexp.QuoteMeta(n.p()) + `(?:_([a-z][a-z0-9]{5})(?:_[a-z0-9_]+)?|-(?:[a-z0-9-]+-)?([a-z][a-z0-9]{5}))$`)
+	re := regexp.MustCompile(`^` + regexp.QuoteMeta(n.Prefix) + `(?:_([a-z][a-z0-9]{5})(?:_[a-z0-9_]+)?|-(?:[a-z0-9-]+-)?([a-z][a-z0-9]{5}))$`)
 	m := re.FindStringSubmatch(resource)
-	if m == nil || resource == n.Platform() {
+	if m == nil {
 		return "", false
 	}
 	return EnvID(m[1] + m[2]), true

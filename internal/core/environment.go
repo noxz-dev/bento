@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-// ---- identities -------------------------------------------------------------
-
 type IdentityKind string
 
 const (
@@ -36,14 +34,16 @@ func (i Identity) Same(o Identity) bool { return i.Kind == o.Kind && i.ID == o.I
 
 var SystemIdentity = Identity{Kind: IdentitySystem, ID: "bento", Admin: true}
 
+// MCPAgentPrefix and a person's ID make the ID of the agent that acts for that
+// person over MCP. Its rights follow the ID, so nobody else may have it.
+const MCPAgentPrefix = "mcp-"
+
 type Role string
 
 const (
 	RoleEditor Role = "editor" // may do everything with the environment
 	RoleReader Role = "reader"
 )
-
-// ---- lifecycle --------------------------------------------------------------
 
 type State string
 
@@ -95,8 +95,6 @@ const (
 	StepTeardown  Step = "teardown"
 )
 
-// ---- intent layers ----------------------------------------------------------
-
 type JoinedBy string
 
 const (
@@ -145,8 +143,11 @@ type Policy struct {
 	AutoUpdate       bool     `json:"auto_update"`
 	IdleStopAfter    Duration `json:"idle_stop_after"`
 	OnSchemaConflict string   `json:"on_schema_conflict"` // "ask" or "reset"
-	SeedSet          string   `json:"seed"`               // default "none"
+	SeedSet          string   `json:"seed"`               // default NoSeed
 }
+
+// NoSeed is the name of the empty seed set.
+const NoSeed = "none"
 
 // Layers is everything an environment's revisions are composed from. It is the
 // only part intents write. Composition is a pure function of Layers, the
@@ -159,7 +160,7 @@ type Layers struct {
 	Baseline     Baseline            `json:"baseline"`
 }
 
-func (k PRKey) String() string { return string(k.Repo) + "#" + itoa(k.Number) }
+func (k PRKey) String() string { return string(k.Repo) + "#" + strconv.Itoa(k.Number) }
 
 // ParsePRKey reads what String writes, such as api#412.
 func ParsePRKey(s string) (PRKey, error) {
@@ -178,8 +179,6 @@ type Baseline struct {
 	PinnedAt time.Time         `json:"pinned_at"`
 	Commits  map[string]Commit `json:"commits"` // key component
 }
-
-// ---- revisions --------------------------------------------------------------
 
 type Cause struct {
 	Actor  string `json:"actor"`
@@ -208,8 +207,6 @@ type Revision struct {
 	Policy       Policy                `json:"policy"`
 	RollbackOf   int                   `json:"rollback_of,omitempty"`
 }
-
-// ---- environment ------------------------------------------------------------
 
 // Problem is why an environment is not where its newest revision wants it.
 type Problem struct {
@@ -247,11 +244,11 @@ type FileHash struct {
 }
 
 // Environment is the aggregate root. Only the control service writes it,
-// always through Store.UpdateEnvironment, which is a compare-and-swap.
+// always through Store.UpdateEnvironment, one update after the other.
 type Environment struct {
 	ID       EnvID    `json:"id"`
 	Name     string   `json:"name"`
-	Version  int64    `json:"version"` // optimistic lock, bumped by the store
+	Version  int64    `json:"version"` // counts the updates; set by the store
 	Creator  Identity `json:"creator"` // for a tag, the author of the first pull request
 	Goal     Goal     `json:"goal"`
 	State    State    `json:"state"`
@@ -281,7 +278,7 @@ type Environment struct {
 	Asleep      bool       `json:"asleep,omitempty"`
 	DestroyedAt *time.Time `json:"destroyed_at,omitempty"`
 	LastUsed    time.Time  `json:"last_used"`
-	// RedeployNonce changes when a caller asks for containers to be recreated on the same revision.
+	// Redeploy changes when a caller asks for containers to be recreated on the same revision.
 	Redeploy map[string]int `json:"redeploy,omitempty"` // component, or "*" for all
 	// ResetWanted is a data epoch to reach: a reset runs while Applied.DataEpoch < ResetWanted.
 	ResetWanted int `json:"reset_wanted,omitempty"`
@@ -290,6 +287,10 @@ type Environment struct {
 	// Saving is the saved data that the databases are being copied to.
 	Saving EnvID `json:"saving,omitempty"`
 }
+
+// Alive is false from the moment a teardown is decided, which gives the name free
+// at once.
+func (e *Environment) Alive() bool { return e.Goal != GoalDestroyed && e.State != StateDestroyed }
 
 // RoleOf is what somebody may do. People share all environments. An agent changes
 // only what it created. The environment that Bento keeps for itself is for admins.
@@ -311,7 +312,7 @@ func (e *Environment) RoleOf(id Identity) Role {
 func (e *Environment) People() []Identity {
 	var out []Identity
 	add := func(id Identity) {
-		id.ID, id.Admin = strings.ToLower(id.ID), false
+		id.Admin = false
 		if id.Kind == IdentityUser && id.ID != "" && !slices.ContainsFunc(out, id.Same) {
 			out = append(out, id)
 		}
@@ -336,17 +337,21 @@ func (e *Environment) Involves(id Identity) bool {
 	return e.Creator.Same(id) || slices.ContainsFunc(e.People(), id.Same)
 }
 
-func itoa(n int) string {
-	if n < 0 {
-		return "-" + itoa(-n)
+// HasBranch reports whether a pull request or an override brings in a branch of
+// this name.
+func (e *Environment) HasBranch(branch string) bool {
+	for _, m := range e.Layers.Members {
+		if m.Branch == branch {
+			return true
+		}
 	}
-	if n < 10 {
-		return string(rune('0' + n))
+	for _, o := range e.Layers.Overrides {
+		if o.Ref == branch {
+			return true
+		}
 	}
-	return itoa(n/10) + string(rune('0'+n%10))
+	return false
 }
-
-// ---- records ----------------------------------------------------------------
 
 // Event is one record behind the timeline, the event stream and the audit view.
 type Event struct {
@@ -354,7 +359,7 @@ type Event struct {
 	At       time.Time `json:"at"`
 	Env      EnvID     `json:"env,omitempty"`
 	EnvName  string    `json:"env_name,omitempty"`
-	Type     string    `json:"type"` // "state", "revision", "job", "action", "move", "sweep", "admin"
+	Type     string    `json:"type"` // "state", "revision", "job", "action", "move", "admin", "sweep", "baseline"
 	Actor    string    `json:"actor"`
 	State    State     `json:"state,omitempty"`
 	Step     Step      `json:"step,omitempty"`
@@ -362,6 +367,14 @@ type Event struct {
 	Revision int       `json:"revision,omitempty"`
 	Message  string    `json:"message"`
 }
+
+// States of a JobRun.
+const (
+	JobRunning   = "running"
+	JobSucceeded = "succeeded"
+	JobFailed    = "failed"
+	JobTimeout   = "timeout"
+)
 
 type JobRun struct {
 	ID         string     `json:"id"`
@@ -372,7 +385,7 @@ type JobRun struct {
 	Commit     Commit     `json:"commit"`
 	Digest     Digest     `json:"digest"`
 	Actor      string     `json:"actor"`
-	State      string     `json:"state"` // "running", "succeeded", "failed", "timeout"
+	State      string     `json:"state"`
 	ExitCode   *int       `json:"exit_code,omitempty"`
 	StartedAt  time.Time  `json:"started_at"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`

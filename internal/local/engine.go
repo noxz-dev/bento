@@ -3,7 +3,6 @@ package local
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
 	"errors"
 	"log/slog"
 	"maps"
@@ -17,13 +16,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"bento/internal/auth"
 	"bento/internal/cli"
 	"bento/internal/config"
 	"bento/internal/core"
-	"bento/internal/local/bundle"
+	"bento/internal/provider/checkout"
 	"bento/internal/render"
 	"bento/internal/runner"
-	"bento/internal/secret"
 	"bento/internal/serve"
 )
 
@@ -48,6 +47,8 @@ type engine struct {
 	// trouble is why the runner does not run right now. It starts again by itself.
 	trouble atomic.Pointer[core.Error]
 	retired sync.Once
+	// closing says that the engine ends for good, so its store cannot be asked.
+	closing atomic.Bool
 }
 
 // view is a spec with what is worked out from it.
@@ -98,18 +99,12 @@ func (p provider) Compare(ctx context.Context, repo core.RepoName, base, head co
 // unremembering is a store that keeps nothing it is told about commits and images.
 // On a server those never change. Here one content may be built twice, and what
 // it takes over from main changes with a refresh.
-type unremembering struct{ core.Store }
+type unremembering struct{ checkout.NoCache }
 
 func (unremembering) Image(context.Context, string, core.Commit) (core.Digest, bool, error) {
 	return "", false, nil
 }
 func (unremembering) SaveImage(context.Context, string, core.Commit, core.Digest) error { return nil }
-func (unremembering) GitCache(context.Context, core.RepoName, core.Commit, string) ([]byte, bool, error) {
-	return nil, false, nil
-}
-func (unremembering) SaveGitCache(context.Context, core.RepoName, core.Commit, string, []byte) error {
-	return nil
-}
 
 // Images is the registry of a local environment: the images that the command
 // built from the checkouts, by their ID, and the ones the bundle names.
@@ -200,8 +195,8 @@ func start(ctx context.Context, e *engine, spec Spec, own core.SecretSource, s s
 	cfg := e.config(s, port)
 	e.system, err = serve.Assemble(serve.Parts{
 		Config: func() *config.Config { return cfg }, Central: func() core.Catalog { return e.view.Load().central },
-		Store: unremembering{st}, Blobs: e.home.blobs(e.name), Secrets: secrets{generated, own}, Provider: provider{e: e}, Registry: Images{e},
-		Rand: rand.Reader, Version: cli.Version, Log: e.log.With("environment", e.name),
+		Store: unremembering{checkout.NoCache{Store: st}}, Blobs: e.home.blobs(e.name), Secrets: secrets{generated, own}, Provider: provider{e: e}, Registry: Images{e},
+		Log:    e.log.With("environment", e.name),
 		Render: e.render, GateService: render.StandIn, Edge: open{e.person},
 	})
 	if err != nil {
@@ -209,16 +204,13 @@ func start(ctx context.Context, e *engine, spec Spec, own core.SecretSource, s s
 	}
 	ctx, e.stop = context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	part := func(name string, run func(context.Context) error) {
-		wg.Go(func() {
-			if err := run(ctx); err != nil && ctx.Err() == nil {
-				e.log.Error("a part of the environment ended", "environment", e.name, "part", name, "error", err)
-				err = core.Wrap(core.ReasonInternal, err, "the %s of %s has ended; bento local up starts it again", name, e.name)
-				e.failed.CompareAndSwap(nil, &err)
-			}
-		})
-	}
-	part("control service", e.system.RunEnvironments)
+	wg.Go(func() {
+		if err := e.system.RunEnvironments(ctx); err != nil && ctx.Err() == nil {
+			e.log.Error("the control service of an environment ended", "environment", e.name, "error", err)
+			err = core.Wrap(core.ReasonInternal, err, "the control service of %s has ended; bento local up starts it again", e.name)
+			e.failed.Store(&err)
+		}
+	})
 	wg.Go(func() {
 		e.keepRunning(ctx, func() error {
 			if err := e.rightDocker(ctx, spec); err != nil {
@@ -226,8 +218,7 @@ func start(ctx context.Context, e *engine, spec Spec, own core.SecretSource, s s
 			}
 			return runner.Run(ctx, runner.Options{
 				DataDir: filepath.Join(e.home.env(e.name), "runner"), HostID: spec.Host, Version: cli.Version, Prefix: s.Prefix, NetworkPool: s.NetworkPool,
-				NewRedactor: func(values []string) runner.Redactor { return secret.NewRedactor(values) },
-				Docker:      e.docker, Dial: e.dial(ctx, &wg, spec.Host), SkipChecks: true,
+				Docker: e.docker, Dial: e.dial(ctx, &wg, spec.Host), SkipChecks: true,
 			})
 		})
 	})
@@ -411,14 +402,11 @@ func (e *engine) change(ctx context.Context, s Spec) (core.ChangeResult, error) 
 // parts were started with.
 func (e *engine) fits(s Spec) bool {
 	now := e.view.Load().Bundle
-	return now.CreatedAt.Equal(s.Bundle.CreatedAt) && sameSettings(now, s.Bundle) && e.failed.Load() == nil && e.trouble.Load() == nil
+	return now.CreatedAt.Equal(s.Bundle.CreatedAt) && e.failed.Load() == nil && e.trouble.Load() == nil
 }
-
-func sameSettings(a, b bundle.Bundle) bool { return a.Registry == b.Registry && a.Nginx == b.Nginx }
 
 // serves says whether the environment answers under a host name.
 func (e *engine) serves(host string) bool {
-	label, ok := strings.CutSuffix(host, ".localhost")
-	_, env, dashed := strings.Cut(label, "-")
-	return ok && dashed && env == e.name
+	_, env, ok := auth.Sites{Base: "localhost"}.Environment(host)
+	return ok && env == e.name
 }

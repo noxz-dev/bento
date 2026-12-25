@@ -172,7 +172,7 @@ func (d *dirStore) List(ctx context.Context, prefix string) ([]core.BlobInfo, er
 		if err != nil {
 			return err
 		}
-		out = append(out, core.BlobInfo{Key: p, Size: info.Size(), ModTime: info.ModTime()})
+		out = append(out, core.BlobInfo{Key: p, ModTime: info.ModTime()})
 		return nil
 	})
 	if err != nil {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"fmt"
 	"net/url"
 	"path/filepath"
 	"sync"
@@ -55,17 +56,21 @@ func TestMigrate(t *testing.T) {
 	}
 }
 
-func TestUpgradeFromTheFirstSchemaKeepsTheImages(t *testing.T) {
+// upgraded opens a database that was made with an older schema and filled then.
+func upgraded(t *testing.T, schema int, inserts ...string) *Store {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "bento.db")
 	db, err := sql.Open("sqlite", dsn(path, url.Values{"_txlock": {"immediate"}, "_pragma": {busyPragma}}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := migrate(t.Context(), db, migrations()[:1]); err != nil {
+	if err := migrate(t.Context(), db, migrations()[:schema]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO images VALUES ('r/api', 'c1', 'sha256:1'), ('r/api', 'c2', 'sha256:2')`); err != nil {
-		t.Fatal(err)
+	for _, q := range inserts {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -74,7 +79,12 @@ func TestUpgradeFromTheFirstSchemaKeepsTheImages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func TestUpgradeFromTheFirstSchemaKeepsTheImages(t *testing.T) {
+	s := upgraded(t, 1, `INSERT INTO images VALUES ('r/api', 'c1', 'sha256:1'), ('r/api', 'c2', 'sha256:2')`)
 	if err := s.PruneHistory(t.Context(), time.Now().Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -86,31 +96,15 @@ func TestUpgradeFromTheFirstSchemaKeepsTheImages(t *testing.T) {
 }
 
 func TestUpgradeKeepsWhoCreatedAnEnvironment(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "bento.db")
-	db, err := sql.Open("sqlite", dsn(path, url.Values{"_txlock": {"immediate"}, "_pragma": {busyPragma}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := migrate(t.Context(), db, migrations()[:3]); err != nil {
-		t.Fatal(err)
-	}
+	var inserts []string
 	for id, people := range map[string]string{
 		"a": `"owners":[{"kind":"user","id":"anna@test"},{"kind":"user","id":"ben@test"}]`,
 		"b": `"owners":[{"kind":"user","id":"ben@test"}],"carrier":{"kind":"agent","id":"bot","responsible":"anna@test"}`,
 	} {
 		doc := `{"id":"` + id + `","name":"` + id + `","version":1,` + people + `,"goal":"running"}`
-		if _, err := db.Exec(`INSERT INTO environments VALUES (?, ?, 1, 1, 0, NULL, ?)`, id, id, doc); err != nil {
-			t.Fatal(err)
-		}
+		inserts = append(inserts, fmt.Sprintf(`INSERT INTO environments VALUES ('%s', '%s', 1, 1, 0, NULL, '%s')`, id, id, doc))
 	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := upgraded(t, 3, inserts...)
 	for id, want := range map[core.EnvID]core.Identity{
 		"a": {Kind: core.IdentityUser, ID: "anna@test"},
 		"b": {Kind: core.IdentityAgent, ID: "bot", Responsible: "anna@test"},

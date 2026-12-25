@@ -1,12 +1,15 @@
 package runner_test
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +25,7 @@ import (
 
 	"bento/internal/config"
 	"bento/internal/core"
+	"bento/internal/observe"
 	"bento/internal/pool"
 	"bento/internal/protocol"
 	"bento/internal/runner"
@@ -38,6 +42,9 @@ func (f *fakeDocker) Run(ctx context.Context, c runner.Command) error {
 	line := strings.Join(c.Args, " ")
 	if strings.HasPrefix(line, "events ") {
 		<-ctx.Done()
+		return ctx.Err()
+	}
+	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	f.mu.Lock()
@@ -57,7 +64,7 @@ func (f *fakeDocker) Run(ctx context.Context, c runner.Command) error {
 	if c.Stdout != nil {
 		io.WriteString(c.Stdout, out)
 	}
-	return err
+	return cmp.Or(ctx.Err(), err)
 }
 
 func (f *fakeDocker) called(prefix string) []runner.Command {
@@ -82,7 +89,7 @@ func fails(stderr string) func(runner.Command) (string, error) {
 
 func fakeOptions(t *testing.T, d *fakeDocker) runner.Options {
 	return runner.Options{
-		DataDir: t.TempDir(), HostID: "h1", Version: "1.0.0", Docker: d, SkipChecks: true, NewRedactor: newRedactor, HostRoutes: noRoutes,
+		DataDir: t.TempDir(), HostID: "h1", Version: "1.0.0", Docker: d, SkipChecks: true, HostRoutes: noRoutes,
 		Dial: func(context.Context, string) (net.Conn, error) { return nil, errors.New("no route to control") },
 	}
 }
@@ -92,13 +99,12 @@ func noRoutes(context.Context) ([]netip.Prefix, error) { return nil, nil }
 // connect runs a runner on a fake docker and returns control's view of it.
 func connect(t *testing.T, opts runner.Options) core.Runner {
 	t.Helper()
-	return connectTo(t, newArchive(), opts)
+	return connectTo(t.Context(), t, newArchive(), opts)
 }
 
-func connectTo(t *testing.T, a *archive, opts runner.Options) core.Runner {
+func connectTo(ctx context.Context, t *testing.T, a *archive, opts runner.Options) core.Runner {
 	t.Helper()
 	p := pool.New(nil, a, protocol.DevVersion, nil)
-	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	opts.Dial = func(_ context.Context, kind string) (net.Conn, error) {
 		x, y := net.Pipe()
@@ -110,7 +116,7 @@ func connectTo(t *testing.T, a *archive, opts runner.Options) core.Runner {
 			t.Errorf("run: %v", err)
 		}
 	})
-	t.Cleanup(func() { cancel(); wg.Wait() })
+	t.Cleanup(wg.Wait)
 	a.eventually(t, "the runner to connect", func() bool { return len(a.hosts) > 0 })
 	r, _ := p.Runner("h1")
 	return r
@@ -133,8 +139,11 @@ func TestAlertWhenControlIsSilent(t *testing.T) {
 		var alerts []string
 		start := time.Now()
 		opts := fakeOptions(t, &fakeDocker{})
-		opts.AlertWebhook = "http://chat.example.com/hook"
-		opts.HTTPClient = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		var logged bytes.Buffer
+		before := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelError})))
+		defer slog.SetDefault(before)
+		opts.Alerts = &observe.Webhook{URL: "http://chat.example.com/hook/secret", Client: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 			var body struct{ Text string }
 			json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
@@ -144,7 +153,7 @@ func TestAlertWhenControlIsSilent(t *testing.T) {
 				return nil, errors.New("the webhook is down too")
 			}
 			return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
-		})}
+		})}}
 		p := pool.New(nil, newArchive(), "1.0.0", nil)
 		ctx, cancel := context.WithCancel(t.Context())
 		var wg sync.WaitGroup
@@ -165,6 +174,9 @@ func TestAlertWhenControlIsSilent(t *testing.T) {
 		}
 		if !strings.Contains(alerts[1], "h1") || !strings.Contains(alerts[1], "no route to control") || !strings.Contains(alerts[2], "again") {
 			t.Errorf("alerts: %q", alerts)
+		}
+		if !strings.Contains(logged.String(), "the webhook is down too") || strings.Contains(logged.String(), "hook/secret") {
+			t.Errorf("the log has no failure, or the address of the webhook: %s", &logged)
 		}
 	})
 }
@@ -199,8 +211,10 @@ func TestPullUsesALoginOfItsOwn(t *testing.T) {
 		},
 	}}
 	opts := fakeOptions(t, d)
-	opts.Registry = config.Registry{URL: "registry.internal/platform", User: "robot"}
-	opts.RegistryToken = func() (string, error) { return "pull-token", nil }
+	opts.Registry = config.Registry{URL: "registry.internal/platform", User: "robot", TokenFile: filepath.Join(t.TempDir(), "token")}
+	if err := os.WriteFile(opts.Registry.TokenFile, []byte("pull-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	r := connect(t, opts)
 
 	req := core.ApplyRequest{
@@ -268,6 +282,48 @@ func TestImagesWithoutARegistryLogin(t *testing.T) {
 	}
 }
 
+func TestGateImageThatSomeoneRemoved(t *testing.T) {
+	present := false
+	gone := &runner.ExitError{Code: 1, Stderr: "Error: No such image"}
+	d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
+		"image inspect": func(runner.Command) (string, error) {
+			if !present {
+				return "", gone
+			}
+			return "sha256:gate", nil
+		},
+		"tag": func(runner.Command) (string, error) {
+			if !present {
+				return "", gone
+			}
+			return "", nil
+		},
+		"import": func(c runner.Command) (string, error) {
+			present = true
+			_, err := io.Copy(io.Discard, c.Stdin)
+			return "", err
+		},
+	}}
+	opts := fakeOptions(t, d)
+	opts.GateBinary = filepath.Join(t.TempDir(), "bento")
+	if err := os.WriteFile(opts.GateBinary, []byte("a program"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := connect(t, opts)
+	for revision := range 2 {
+		present = false
+		if _, err := r.Apply(t.Context(), core.ApplyRequest{
+			Project: core.Project{Name: "env-a-k3f9q2", Revision: revision, Compose: compose("bento-gate:1.0.0")},
+			Values:  core.Values{"api": {"TOKEN": {V: "value-of-token", Sensitive: true}}},
+		}); err != nil {
+			t.Errorf("revision %d: %v", revision, err)
+		}
+	}
+	if built := d.called("import"); len(built) != 2 {
+		t.Errorf("the image was built %d times", len(built))
+	}
+}
+
 func TestApplyRefuses(t *testing.T) {
 	d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
 		"compose --project-name env-up-k3f9q2": fails(" Container env-up-k3f9q2-api-1  Creating\nError response from daemon: bad token value-of-token"),
@@ -289,11 +345,11 @@ func TestApplyRefuses(t *testing.T) {
 		{"what compose refuses", "env-up-k3f9q2", string(compose("a")), nil, ok, core.ReasonApplyFailed, "bad token [redacted]"},
 	} {
 		_, err := r.Apply(t.Context(), core.ApplyRequest{Project: core.Project{Name: tc.project, Compose: []byte(tc.compose)}, Services: tc.services, Values: tc.values})
-		if !core.IsReason(err, tc.reason) || !strings.Contains(err.Error()+printed(err), tc.says) {
+		if !core.IsReason(err, tc.reason) || !strings.Contains(err.Error()+core.OutputOf(err), tc.says) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
-		if strings.Contains(printed(err), "Creating") {
-			t.Errorf("%s: progress lines are in the error: %q", tc.name, printed(err))
+		if strings.Contains(core.OutputOf(err), "Creating") {
+			t.Errorf("%s: progress lines are in the error: %q", tc.name, core.OutputOf(err))
 		}
 		if err != nil && strings.Contains(err.Error(), "bad token") {
 			t.Errorf("%s: what a program printed is in Bento's own words: %v", tc.name, err)
@@ -331,6 +387,76 @@ func TestApplyWithoutDockerIsAnOutage(t *testing.T) {
 	}
 }
 
+// A runner that stops in the middle of an update leaves the containers that worked running.
+func TestApplyCutShortStartsThePreviousContainers(t *testing.T) {
+	for _, during := range []string{"stop", "up"} {
+		t.Run(during, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			cut := func(at string) func(runner.Command) (string, error) {
+				return func(c runner.Command) (string, error) {
+					if at == during && slices.Contains(c.Args, at) {
+						stop()
+					}
+					return "", nil
+				}
+			}
+			d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
+				"ps --all":          says("f00"),
+				"container inspect": says(`[{"Id":"f00","State":{"Status":"running","Running":true,"StartedAt":"2026-01-02T03:04:05Z"},"Config":{"Labels":{"bento.prefix":"env","bento.host":"h1","com.docker.compose.project":"env-a-k3f9q2","com.docker.compose.service":"api","com.docker.compose.config-hash":"old"}}}]`),
+				"stop":              cut("stop"),
+				"compose":           cut("up"),
+			}}
+			t.Cleanup(func() { // connectTo's cleanup comes first and waits for the end of the runner
+				if back := d.called("restart f00"); len(back) != 1 {
+					t.Errorf("the previous container was started %d times", len(back))
+				}
+			})
+			_, err := connectTo(ctx, t, newArchive(), fakeOptions(t, d)).Apply(t.Context(), core.ApplyRequest{
+				Project: core.Project{Name: "env-a-k3f9q2", Compose: compose("a")},
+				Values:  core.Values{"api": {"TOKEN": {V: "value-of-token", Sensitive: true}}},
+			})
+			if err == nil {
+				t.Fatal("the apply should have failed")
+			}
+		})
+	}
+}
+
+func TestMemoryOfStoppedContainers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		state := `"Status":"running","Running":true`
+		var mu sync.Mutex
+		d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
+			"ps --all": says("f00"),
+			"container inspect": func(runner.Command) (string, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return `[{"Id":"f00","State":{` + state + `},"Config":{"Labels":{"bento.prefix":"env","bento.host":"h1","com.docker.compose.project":"env-a-k3f9q2","com.docker.compose.service":"api"}}}]`, nil
+			},
+			"stats": says("f00\t2GiB / 8GiB\t50.00%"),
+		}}
+		r := connect(t, fakeOptions(t, d))
+		use := func() core.ContainerState {
+			time.Sleep(time.Minute)
+			list, err := r.Projects(t.Context())
+			if err != nil || len(list) != 1 || len(list[0].Containers) != 1 {
+				t.Fatalf("%+v, %v", list, err)
+			}
+			return list[0].Containers[0]
+		}
+		if c := use(); c.MemoryBytes != 2<<30 || c.CPU != 0.5 {
+			t.Errorf("while it runs: %+v", c)
+		}
+		mu.Lock()
+		state = `"Status":"exited"`
+		mu.Unlock()
+		if c := use(); c.MemoryBytes != 0 || c.CPU != 0 {
+			t.Errorf("after it was stopped: %+v", c)
+		}
+	})
+}
+
 func TestRemoveLeavesForeignContainers(t *testing.T) {
 	d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
 		"ps --all --quiet --no-trunc --filter label=com.docker.compose.project=env-mine-k3f9q2": says("f00"),
@@ -363,13 +489,20 @@ func TestImagePruning(t *testing.T) {
 				return "f00", nil
 			},
 			"container inspect": says(`[{"Id":"f00","Image":"sha256:running"}]`),
-			"image ls --quiet --no-trunc --filter dangling=true --filter label=bento.sha256": says("sha256:oldgate"),
+			"image ls --all --no-trunc --filter label=bento.sha256": says(strings.Join([]string{
+				"<none>:<none>\tsha256:oldgate",
+				"bento-gate:0.9.0\tsha256:before",
+				"bento-gate:1.0.0\tsha256:own",
+				"bento-gate:1.1.0\tsha256:own", // as the project of a newer control service names it
+				"elsewhere:1\tsha256:own",
+			}, "\n")),
 		}}
 		opts := fakeOptions(t, d)
 		opts.Registry.URL = strings.TrimSuffix(reg, "/")
 		dir := filepath.Join(opts.DataDir, "projects", "env-a-k3f9q2")
 		os.MkdirAll(dir, 0o700)
 		os.WriteFile(filepath.Join(dir, "compose.yaml"), compose(reg+"api@sha256:d2"), 0o600)
+		os.WriteFile(filepath.Join(dir, "job.yaml"), compose("bento-gate:1.1.0"), 0o600)
 
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
@@ -381,34 +514,32 @@ func TestImagePruning(t *testing.T) {
 		for _, c := range d.called("image rm") {
 			removed = append(removed, c.Args[2:]...)
 		}
-		if !slices.Equal(removed, []string{"sha256:oldgate", reg + "api@sha256:d3"}) {
+		if !slices.Equal(removed, []string{"sha256:oldgate", "bento-gate:0.9.0", reg + "api@sha256:d3"}) {
 			t.Errorf("removed %v", removed)
 		}
 	})
 }
 
 func TestStartIsRefused(t *testing.T) {
-	good := func(d *fakeDocker) runner.Options { return fakeOptions(t, d) }
 	old := &fakeDocker{answers: map[string]func(runner.Command) (string, error){"version": says("27.5.1")}}
 	for name, tc := range map[string]struct {
 		opts runner.Options
 		says string
 	}{
-		"an old docker": {func() runner.Options { o := good(old); o.SkipChecks = false; return o }(), "Docker 28"},
+		"an old docker": {func() runner.Options { o := fakeOptions(t, old); o.SkipChecks = false; return o }(), "Docker 28"},
 		"no docker": {func() runner.Options {
-			o := good(&fakeDocker{answers: map[string]func(runner.Command) (string, error){"version": fails("Cannot connect to the Docker daemon")}})
+			o := fakeOptions(t, &fakeDocker{answers: map[string]func(runner.Command) (string, error){"version": fails("Cannot connect to the Docker daemon")}})
 			o.SkipChecks = false
 			return o
 		}(), "Cannot connect"},
-		"no redactor":  {func() runner.Options { o := good(old); o.NewRedactor = nil; return o }(), "NewRedactor"},
-		"a clear text": {func() runner.Options { o := good(old); o.Dial = nil; o.ControlURL = "http://bento"; return o }(), "https"},
+		"a clear text": {func() runner.Options { o := fakeOptions(t, old); o.Dial = nil; o.ControlURL = "http://bento"; return o }(), "https"},
 	} {
 		if err := runner.Run(t.Context(), tc.opts); err == nil || !strings.Contains(err.Error(), tc.says) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 
-	opts := good(&fakeDocker{})
+	opts := fakeOptions(t, &fakeDocker{})
 	connect(t, opts)
 	if err := runner.Run(t.Context(), opts); err == nil || !strings.Contains(err.Error(), "another runner") {
 		t.Errorf("a second runner on one directory: %v", err)
@@ -466,6 +597,17 @@ func TestChecks(t *testing.T) {
 	if c := got["userns-remap"]; c.OK || c.Required || c.Fix == "" {
 		t.Errorf("no remapping is a warning: %+v", c)
 	}
+
+	d.answers["network create"] = says("n1")
+	d.answers["network rm"] = fails("the daemon is busy")
+	d.answers["info --format {{json .Secur"] = fails("the daemon is busy")
+	got = result()
+	if c := got["isolated-networks"]; c.OK || !strings.Contains(c.Message, "bento-check-") || strings.Contains(c.Fix, "Install") {
+		t.Errorf("a test network that stays: %+v", c)
+	}
+	if c := got["userns-remap"]; c.OK || c.DaemonConfig != nil || !strings.Contains(c.Message, "the daemon is busy") {
+		t.Errorf("no answer about remapping: %+v", c)
+	}
 }
 
 func TestJoin(t *testing.T) {
@@ -481,7 +623,7 @@ func TestJoin(t *testing.T) {
 	}))
 	defer srv.Close()
 	file := filepath.Join(t.TempDir(), "sub", "token")
-	o := runner.JoinOptions{ControlURL: "http://bento.example.test", Token: "once", HostID: "h1", TokenFile: file}
+	o := runner.JoinOptions{ControlURL: "http://bento.example.test", Token: "once", HostID: "h1", TokenFile: file, HTTPClient: srv.Client()}
 	if _, err := runner.Join(t.Context(), o); err == nil {
 		t.Error("the token would have travelled in clear text")
 	}

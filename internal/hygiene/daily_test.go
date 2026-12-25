@@ -14,9 +14,7 @@ import (
 func TestMeasureData(t *testing.T) {
 	bubble(t, func(t *testing.T, f *fixture) {
 		id := f.ready("shop")
-		dedicated := f.ready("own", func(e *core.Environment) {
-			e.Layers.Dependencies = map[string]core.Mode{"postgres": core.ModeDedicated}
-		})
+		dedicated := f.ready("own", dedicated)
 		f.write(id, "postgres", 1000)
 		f.write(dedicated, string(dedicated)+"/postgres@h1", 500)
 		size := func(id core.EnvID, dep string) int64 {
@@ -36,8 +34,8 @@ func TestMeasureData(t *testing.T) {
 		if err := f.h.MeasureData(t.Context()); err == nil {
 			t.Error("the outage is not reported")
 		}
-		if got := size(id, "postgres"); got != 1001 {
-			t.Errorf("size %d after an outage", got)
+		if a, b := size(id, "postgres"), size(dedicated, "postgres"); a != 1001 || b != 501 {
+			t.Errorf("sizes %d and %d after an outage", a, b)
 		}
 	})
 }

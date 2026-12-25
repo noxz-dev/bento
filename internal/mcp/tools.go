@@ -23,8 +23,7 @@ const (
 )
 
 func hints(title string, readOnly, destructive, idempotent bool) *sdk.ToolAnnotations {
-	closed := false
-	return &sdk.ToolAnnotations{Title: title, ReadOnlyHint: readOnly, DestructiveHint: &destructive, IdempotentHint: idempotent, OpenWorldHint: &closed}
+	return &sdk.ToolAnnotations{Title: title, ReadOnlyHint: readOnly, DestructiveHint: &destructive, IdempotentHint: idempotent, OpenWorldHint: new(false)}
 }
 
 func (s *server) addTools(srv *sdk.Server) {
@@ -55,8 +54,6 @@ func (s *server) addTools(srv *sdk.Server) {
 	add(srv, &sdk.Tool{Name: "destroy_environment", Annotations: hints("Destroy an environment", false, true, true),
 		Description: "Removes the environment with its containers, databases and URLs. Without confirm it returns the plan and changes nothing."}, s.destroy, s)
 }
-
-// ---- catalog and list -------------------------------------------------------
 
 type noInput struct{}
 
@@ -89,7 +86,11 @@ func (s *server) listComponents(ctx context.Context, actor core.Identity, _ noIn
 	for name, d := range c.Dependencies {
 		modes[name] = d.Modes
 	}
-	return map[string]any{"components": components, "dependencies": modes}, nil
+	out := map[string]any{"components": components, "dependencies": modes}
+	if c.Incomplete != "" {
+		out["note"] = "Components described in .bento folders are missing, because main cannot be read right now."
+	}
+	return out, nil
 }
 
 type environmentView struct {
@@ -154,8 +155,6 @@ func (s *server) listPullRequests(ctx context.Context, actor core.Identity, _ no
 	return answer, nil
 }
 
-// ---- status -----------------------------------------------------------------
-
 type componentState struct {
 	State    string `json:"state"`
 	Commit   string `json:"commit,omitempty"`
@@ -195,9 +194,8 @@ func viewOf(st core.Status, done bool) statusView {
 	return v
 }
 
-// wait returns the status after at most a minute.
-func (s *server) wait(ctx context.Context, actor core.Identity, name string, commits map[core.RepoName]core.Commit) (statusView, error) {
-	res, err := s.ops.Wait(ctx, actor, name, core.WaitRequest{Commits: commits, Timeout: core.Duration(maxWait)})
+func (s *server) wait(ctx context.Context, actor core.Identity, name string, commits map[core.RepoName]core.Commit, limit time.Duration) (statusView, error) {
+	res, err := s.ops.Wait(ctx, actor, name, core.WaitRequest{Commits: commits, Timeout: core.Duration(limit)})
 	if err != nil {
 		return statusView{}, err
 	}
@@ -221,10 +219,10 @@ func planOnly(res core.ChangeResult, note string) changeView {
 	return changeView{Plan: &plan, Note: note}
 }
 
-func (s *server) changed(ctx context.Context, actor core.Identity, res core.ChangeResult, commits map[core.RepoName]core.Commit) (any, error) {
-	status, err := s.wait(ctx, actor, res.Name, commits)
+func (s *server) changed(ctx context.Context, actor core.Identity, res core.ChangeResult, commits map[core.RepoName]core.Commit, limit time.Duration) (changeView, error) {
+	status, err := s.wait(ctx, actor, res.Name, commits, limit)
 	if err != nil {
-		return nil, err
+		return changeView{}, err
 	}
 	v := changeView{Changed: res.Changed, Status: &status}
 	if !status.Settled {
@@ -235,10 +233,10 @@ func (s *server) changed(ctx context.Context, actor core.Identity, res core.Chan
 
 type startInput struct {
 	Name         string                        `json:"name,omitempty" jsonschema:"environment name; derived from the branch when left out"`
-	Branches     map[string]string             `json:"branches,omitempty" jsonschema:"repository name to branch; applies to every component of the repository"`
+	Branches     map[core.RepoName]string      `json:"branches,omitempty" jsonschema:"repository name to branch; applies to every component of the repository"`
 	PullRequests []string                      `json:"pull_requests,omitempty" jsonschema:"open pull requests to run, each as repository#number, at most one of each repository; the environment follows them and ends with the last one"`
 	Components   map[string]componentInput     `json:"components,omitempty" jsonschema:"overrides for single components, by component name"`
-	Dependencies map[string]string             `json:"dependencies,omitempty" jsonschema:"dependency name to shared or dedicated"`
+	Dependencies map[string]core.Mode          `json:"dependencies,omitempty" jsonschema:"dependency name to shared or dedicated"`
 	Commits      map[core.RepoName]core.Commit `json:"commits,omitempty" jsonschema:"repository name to the commit you pushed; waits for these commits"`
 	SavedData    string                        `json:"saved_data,omitempty" jsonschema:"name of saved data that a new environment starts with, see list_saved_data; for an existing one use reset_data"`
 	Confirm      bool                          `json:"confirm,omitempty" jsonschema:"accept the loss of data when a dependency mode changes"`
@@ -258,10 +256,6 @@ func (s *server) startEnvironment(ctx context.Context, actor core.Identity, in s
 		}
 		set[name] = core.Override{Ref: c.Branch, Commit: core.Commit(c.Commit), Pinned: c.Commit != ""}
 	}
-	repos := map[core.RepoName]string{}
-	for repo, branch := range in.Branches {
-		repos[core.RepoName(repo)] = branch
-	}
 	var pulls []core.PRKey
 	for _, text := range in.PullRequests {
 		key, err := core.ParsePRKey(text)
@@ -269,10 +263,6 @@ func (s *server) startEnvironment(ctx context.Context, actor core.Identity, in s
 			return nil, err
 		}
 		pulls = append(pulls, key)
-	}
-	modes := map[string]core.Mode{}
-	for name, m := range in.Dependencies {
-		modes[name] = core.Mode(m)
 	}
 
 	var current *core.Status
@@ -286,14 +276,14 @@ func (s *server) startEnvironment(ctx context.Context, actor core.Identity, in s
 		}
 	}
 	if current == nil {
-		res, err := s.ops.Create(ctx, actor, core.CreateRequest{Name: in.Name, Overrides: set, Repositories: repos, PullRequests: pulls, Dependencies: modes, Data: in.SavedData, DryRun: in.PlanOnly})
+		res, err := s.ops.Create(ctx, actor, core.CreateRequest{Name: in.Name, Overrides: set, Repositories: in.Branches, PullRequests: pulls, Dependencies: in.Dependencies, Data: in.SavedData, Confirm: in.Confirm, DryRun: in.PlanOnly})
 		if err != nil {
 			return nil, err
 		}
 		if in.PlanOnly {
 			return planOnly(res, "Nothing was created."), nil
 		}
-		return s.changed(ctx, actor, res, in.Commits)
+		return s.changed(ctx, actor, res, in.Commits, maxWait)
 	}
 
 	if in.SavedData != "" && in.SavedData != current.Data {
@@ -301,23 +291,19 @@ func (s *server) startEnvironment(ctx context.Context, actor core.Identity, in s
 	}
 	res := core.ChangeResult{Name: in.Name}
 	if len(pulls) > 0 {
-		// Create with join takes everything at once, but it never asks before a mode changes.
-		if len(modes) > 0 {
-			return nil, core.Errorf(core.ReasonInvalidRequest, "change dependencies in a call of their own, without pull_requests")
-		}
 		var err error
-		res, err = s.ops.Create(ctx, actor, core.CreateRequest{Name: in.Name, Join: true, Overrides: set, Repositories: repos, PullRequests: pulls, DryRun: in.PlanOnly})
+		res, err = s.ops.Create(ctx, actor, core.CreateRequest{Name: in.Name, Join: true, Overrides: set, Repositories: in.Branches, PullRequests: pulls, Dependencies: in.Dependencies, Confirm: in.Confirm, DryRun: in.PlanOnly})
 		if err != nil {
 			return nil, err
 		}
-	} else if len(set)+len(repos)+len(modes) > 0 {
+	} else if len(set)+len(in.Branches)+len(in.Dependencies) > 0 {
 		var err error
-		res, err = s.ops.Update(ctx, actor, in.Name, core.UpdateRequest{Set: set, Repositories: repos, Dependencies: modes, Confirm: in.Confirm, DryRun: in.PlanOnly})
+		res, err = s.ops.Update(ctx, actor, in.Name, core.UpdateRequest{Set: set, Repositories: in.Branches, Dependencies: in.Dependencies, Confirm: in.Confirm, DryRun: in.PlanOnly})
 		if err != nil {
 			return nil, err
 		}
 	}
-	stopped := current.State == core.StateStopped
+	stopped := current.State == core.StateStopped || current.Goal == core.GoalStopped
 	if in.PlanOnly {
 		note := "Nothing was changed."
 		if stopped {
@@ -330,9 +316,9 @@ func (s *server) startEnvironment(ctx context.Context, actor core.Identity, in s
 		if err != nil {
 			return nil, err
 		}
-		res.Name, res.Changed = in.Name, res.Changed || started.Changed
+		res.Changed = res.Changed || started.Changed
 	}
-	return s.changed(ctx, actor, res, in.Commits)
+	return s.changed(ctx, actor, res, in.Commits, maxWait)
 }
 
 type getInput struct {
@@ -359,8 +345,6 @@ func (s *server) getEnvironment(ctx context.Context, actor core.Identity, in get
 	}
 	return viewOf(res.Status, res.Done), nil
 }
-
-// ---- logs and jobs ----------------------------------------------------------
 
 type logsInput struct {
 	Name      string    `json:"name" jsonschema:"environment name"`
@@ -394,14 +378,14 @@ func (s *server) readLogs(ctx context.Context, actor core.Identity, in logsInput
 func formatLines(lines []core.LogLine) (text string, cut bool) {
 	var kept []string
 	size := 0
-	for i := len(lines) - 1; i >= 0; i-- {
-		l := lines[i]
-		line := l.At.UTC().Format("2006-01-02T15:04:05.000Z") + " " + l.Text
+	for _, l := range slices.Backward(lines) {
+		line := l.At.UTC().Format("2006-01-02T15:04:05.000Z ")
 		if l.Stream == "stderr" {
-			line = l.At.UTC().Format("2006-01-02T15:04:05.000Z") + " [stderr] " + l.Text
+			line += "[stderr] "
 		}
+		line += l.Text
 		if len(line) > 4096 {
-			line = line[:4096] + "... (cut)"
+			line = strings.ToValidUTF8(line[:4096], "") + "... (cut)"
 		}
 		if size += len(line) + 1; size > maxOutput {
 			cut = true
@@ -435,26 +419,26 @@ func (s *server) runJob(ctx context.Context, actor core.Identity, in jobInput) (
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.NewTimer(maxWait)
-	defer deadline.Stop()
+	watch, stop := context.WithTimeout(ctx, maxWait)
+	defer stop()
 	poll := time.NewTicker(jobPoll)
 	defer poll.Stop()
-	for waiting := true; waiting && run.State == "running"; {
+	for waiting := true; waiting && run.State == core.JobRunning; {
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-deadline.C:
+		case <-watch.Done():
 			waiting = false
 		case <-poll.C:
-			if run, err = s.ops.JobRun(ctx, actor, in.Name, run.ID); err != nil {
-				return nil, err
+			// Without the run_id of this answer the agent would start a second run.
+			next, err := s.ops.JobRun(ctx, actor, in.Name, run.ID)
+			if waiting = err == nil; waiting {
+				run = next
 			}
 		}
 	}
 
 	head := fmt.Sprintf("Job %s, run_id %s: %s.", run.Component, run.ID, run.State)
-	if run.State == "running" {
-		return map[string]any{"run_id": run.ID, "state": run.State, "note": "Still running. Call run_job again with this run_id."}, nil
+	if run.State == core.JobRunning {
+		return map[string]any{"run_id": run.ID, "state": run.State, "note": "It was still running when last asked. Call run_job again with this run_id."}, nil
 	}
 	if run.ExitCode != nil {
 		head += fmt.Sprintf(" Exit code %d.", *run.ExitCode)
@@ -466,11 +450,12 @@ func (s *server) runJob(ctx context.Context, actor core.Identity, in jobInput) (
 		if _, report, err := s.ops.JobReport(ctx, actor, in.Name, run.ID); err == nil {
 			text := string(report)
 			if len(text) > maxOutput {
-				text = text[:maxOutput]
+				text = strings.ToValidUTF8(text[:maxOutput], "")
 				head += " The report is cut."
 			}
 			return programOutput{head + " Its report follows.", run.Component, text}, nil
 		}
+		head += " Its report cannot be read right now."
 	}
 	page, err := s.ops.Logs(ctx, actor, in.Name, core.LogsRequest{Component: run.Component, Instance: run.LogRef, Tail: defaultTail})
 	if err != nil {
@@ -479,8 +464,6 @@ func (s *server) runJob(ctx context.Context, actor core.Identity, in jobInput) (
 	text, _ := formatLines(page.Lines)
 	return programOutput{head + " The end of its log follows.", run.Component, text}, nil
 }
-
-// ---- changes ----------------------------------------------------------------
 
 type redeployInput struct {
 	Name            string `json:"name" jsonschema:"environment name"`
@@ -493,8 +476,7 @@ func (s *server) redeploy(ctx context.Context, actor core.Identity, in redeployI
 	if err != nil {
 		return nil, err
 	}
-	res.Name = in.Name
-	return s.changed(ctx, actor, res, nil)
+	return s.changed(ctx, actor, res, nil, maxWait)
 }
 
 type extendInput struct {
@@ -504,7 +486,7 @@ type extendInput struct {
 
 func (s *server) extend(ctx context.Context, actor core.Identity, in extendInput) (any, error) {
 	if in.Hours <= 0 || in.Hours > 24*365 {
-		return nil, core.Errorf(core.ReasonInvalidRequest, "hours must be a positive number")
+		return nil, core.Errorf(core.ReasonInvalidRequest, "hours must be above 0 and at most %d", 24*365)
 	}
 	if _, err := s.ops.Extend(ctx, actor, in.Name, core.Duration(in.Hours*float64(time.Hour)), false); err != nil {
 		return nil, err
@@ -538,8 +520,7 @@ func (s *server) resetData(ctx context.Context, actor core.Identity, in resetInp
 	if !in.Confirm {
 		return planOnly(res, askConfirm), nil
 	}
-	res.Name = in.Name
-	return s.changed(ctx, actor, res, nil)
+	return s.changed(ctx, actor, res, nil, maxWait)
 }
 
 func (s *server) destroy(ctx context.Context, actor core.Identity, in confirmInput) (any, error) {
@@ -552,8 +533,6 @@ func (s *server) destroy(ctx context.Context, actor core.Identity, in confirmInp
 	}
 	return changeView{Changed: res.Changed, Note: "The environment is being removed."}, nil
 }
-
-// ---- saved data ---------------------------------------------------------------
 
 type savedDataView struct {
 	Name         string          `json:"name"`
@@ -588,6 +567,5 @@ func (s *server) saveData(ctx context.Context, actor core.Identity, in saveInput
 	if err != nil {
 		return nil, err
 	}
-	res.Name = in.Environment
-	return s.changed(ctx, actor, res, nil)
+	return s.changed(ctx, actor, res, nil, maxWait)
 }

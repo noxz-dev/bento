@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, type PreviewCommentResult } from '../api.ts'
-import { sentence } from '../format.ts'
+import { queryText, sentence } from '../format.ts'
 import { commentTarget } from '../pulls.ts'
 import { canCapture, capture, fromFile } from '../screenshot.ts'
 import { asApiError, useResource, useTask } from '../ui.ts'
@@ -14,7 +14,7 @@ import LoadState from '../components/LoadState.vue'
 // The bar in a preview opens this page in a window of its own. The query comes
 // from a page that branch code controls, so it is only shown, never trusted.
 const route = useRoute()
-const one = (k: string) => (typeof route.query[k] === 'string' ? (route.query[k] as string) : '')
+const one = (k: string) => queryText(route.query[k])
 const place = computed(() => ({ env: one('env'), expose: one('expose'), path: one('path') || '/', element: one('element'), width: Number(one('w')) || 0, height: Number(one('h')) || 0 }))
 
 const view = useResource(async () => {

@@ -31,8 +31,7 @@ type pass struct {
 	complete bool                   // every repository was read
 	envs     []*core.Environment    // live, oldest first
 	byID     map[core.EnvID]*core.Environment
-	pulls    []*pull // open ones and merged members, oldest first
-	known    map[core.PRKey]*pull
+	pulls    []*pull             // open ones and merged members, oldest first
 	unknown  map[core.PRKey]bool // stored members whose state could not be read
 	groups   map[string]*group   // by environment name
 }
@@ -47,7 +46,6 @@ type pull struct {
 	memDirty bool
 	comments []core.PRComment // only when read in this pass
 	justRead bool
-	fresh    []request // commands seen for the first time, also in mem.Open
 	tag      Tag
 	tagged   bool
 
@@ -58,13 +56,6 @@ type pull struct {
 	group   *group
 	problem error // why it belongs nowhere although it asks for an environment
 	moved   core.Commit
-}
-
-// request is a command that has to be answered.
-type request struct {
-	Command
-	comment core.PRComment
-	refusal string
 }
 
 // group is an environment as this pass wants it.
@@ -78,16 +69,15 @@ type group struct {
 }
 
 func (in *Intake) pass(ctx context.Context, sc scope) error {
-	select {
-	case in.passing <- struct{}{}:
-		defer func() { <-in.passing }()
-	case <-ctx.Done():
-		return ctx.Err()
+	release, err := core.Hold(ctx, in.passing)
+	if err != nil {
+		return err
 	}
+	defer release()
 	p := &pass{
 		Intake: in, ctx: ctx, now: time.Now(),
 		read: map[core.RepoName]bool{}, byID: map[core.EnvID]*core.Environment{},
-		known: map[core.PRKey]*pull{}, unknown: map[core.PRKey]bool{}, groups: map[string]*group{},
+		unknown: map[core.PRKey]bool{}, groups: map[string]*group{},
 	}
 	if err := p.gather(sc); err != nil {
 		return err // the store failed; nothing can be decided
@@ -113,12 +103,6 @@ func (p *pass) fail(err error) {
 	}
 }
 
-func alive(e core.Environment) bool {
-	return e.Goal != core.GoalDestroyed && e.State != core.StateDestroying && e.State != core.StateDestroyed
-}
-
-// ---- gather ---------------------------------------------------------------------
-
 func (p *pass) gather(sc scope) error {
 	envs, err := p.Store.Environments(p.ctx, false)
 	if err != nil {
@@ -130,7 +114,7 @@ func (p *pass) gather(sc scope) error {
 	}
 	for i := range envs {
 		e := &envs[i]
-		if !alive(*e) || e.Name == core.MainEnvName {
+		if !e.Alive() || e.Name == core.MainEnvName {
 			continue
 		}
 		p.envs = append(p.envs, e)
@@ -170,7 +154,7 @@ func (p *pass) gather(sc scope) error {
 	}
 	_ = g.Wait()
 	p.complete = len(p.read) == len(repos)
-	p.record(failing, sc.repos == nil && p.complete)
+	p.record(failing, repos, sc.repos == nil && p.complete)
 	p.show(found)
 
 	seen := map[core.PRKey]bool{}
@@ -205,7 +189,6 @@ func (p *pass) gather(sc scope) error {
 			return err
 		}
 		p.pulls = append(p.pulls, pl)
-		p.known[pr.PRKey] = pl
 	}
 	g = errgroup.Group{}
 	g.SetLimit(readers)
@@ -246,7 +229,7 @@ func (p *pass) noteClosed(open map[core.PRKey]bool, repos map[core.RepoName]bool
 		if !open[r.PRKey] {
 			at = p.now
 		}
-		if _, err := p.Store.UpdatePRRecord(p.ctx, r.PRKey, func(r *core.PRRecord) { r.ClosedAt = at }); err != nil {
+		if err := p.Store.UpdatePRRecord(p.ctx, r.PRKey, func(r *core.PRRecord) { r.ClosedAt = at }); err != nil {
 			return err
 		}
 	}
@@ -269,12 +252,10 @@ func (p *pass) show(found []core.PullRequest) {
 }
 
 // record updates what Health reports and logs a change once, not on every poll.
-func (p *pass) record(failing map[core.RepoName]error, full bool) {
+func (p *pass) record(failing map[core.RepoName]error, repos map[core.RepoName]bool, full bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for repo := range p.read {
-		delete(p.health.Failing, repo)
-	}
+	maps.DeleteFunc(p.health.Failing, func(repo core.RepoName, _ string) bool { return p.read[repo] || !repos[repo] })
 	if len(p.read) > 0 {
 		p.health.TokenRejected = false
 	}
@@ -300,8 +281,7 @@ func (p *pass) load(pr core.PullRequest) (*pull, error) {
 	if pl.rec, err = p.Store.PRRecord(p.ctx, pr.PRKey); err != nil {
 		return nil, err
 	}
-	pl.rec.PRKey = pr.PRKey
-	if pl.mem, pl.memKnown, err = p.loadMemory(p.ctx, pr.PRKey); err != nil {
+	if pl.mem, pl.memKnown, err = core.LoadKV[memory](p.ctx, p.Store, memoryKey(pr.PRKey)); err != nil {
 		return nil, err
 	}
 	pl.tag, pl.tagged = ParseTag(pr.Title)
@@ -317,8 +297,6 @@ func (p *pass) identity(u core.GitUser) (core.Identity, bool) {
 	}
 	return core.Identity{Kind: core.IdentityUser, ID: strings.ToLower(u.ID), Name: u.Name}, false
 }
-
-// ---- assign ---------------------------------------------------------------------
 
 func (p *pass) assign() {
 	for _, e := range p.envs {
@@ -440,19 +418,7 @@ func (p *pass) deriveName(pl *pull) string {
 }
 
 func (g *group) hasBranch(branch string) bool {
-	if g.env != nil {
-		for _, m := range g.env.Layers.Members {
-			if m.Branch == branch {
-				return true
-			}
-		}
-		for _, o := range g.env.Layers.Overrides {
-			if o.Ref == branch {
-				return true
-			}
-		}
-	}
-	return slices.ContainsFunc(g.pulls, func(pl *pull) bool { return pl.SourceBranch == branch })
+	return g.env != nil && g.env.HasBranch(branch) || slices.ContainsFunc(g.pulls, func(pl *pull) bool { return pl.SourceBranch == branch })
 }
 
 // follower finds the environment in which an override from bento up already
@@ -493,12 +459,12 @@ func (p *pass) settle(pl *pull) {
 	if id := pl.rec.Env; id != "" && p.byID[id] == nil && !pl.rec.Dismissed {
 		e, err := p.Store.Environment(p.ctx, id)
 		switch {
-		case core.IsReason(err, core.ReasonNotFound), err == nil && !alive(e):
+		case core.IsReason(err, core.ReasonNotFound), err == nil && !e.Alive():
 			// The tag that counted is the one the environment was built from. A tag
 			// changed since then is already the new action that ends the dismissal.
-			tag := tagKey(pl.Title)
+			tag := TagKey(pl.Title)
 			if m, ok := e.Layers.Members[pl.PRKey.String()]; ok {
-				tag = tagKey(m.Title)
+				tag = TagKey(m.Title)
 			}
 			at := max(pl.rec.LastCommentAt, Until(p.now))
 			pl.change(func(r *core.PRRecord) {
@@ -509,14 +475,15 @@ func (p *pass) settle(pl *pull) {
 		}
 	}
 	p.readComments(pl)
-	if pl.rec.Dismissed && tagKey(pl.rec.DismissedTag) != tagKey(pl.Title) {
+	if pl.rec.Dismissed && pl.rec.DismissedTag != TagKey(pl.Title) {
 		pl.change(undismiss)
 	}
 }
 
 func undismiss(r *core.PRRecord) { r.Dismissed, r.Env = false, "" }
 
-func tagKey(title string) string {
+// TagKey is the tag of a title as the records keep it, "" without one.
+func TagKey(title string) string {
 	if t, ok := ParseTag(title); ok {
 		return t.String()
 	}
@@ -536,11 +503,10 @@ func (p *pass) readComments(pl *pull) {
 		if !ok || own(c.Text) {
 			continue
 		}
-		req := request{Command: cmd, comment: c}
+		req := open{Command: cmd, Thread: c.ThreadID, By: c.Author, At: c.CreatedAt}
 		p.accept(pl, &req)
-		pl.fresh = append(pl.fresh, req)
-		pl.mem.Open = append(pl.mem.Open, open{Command: req.Command, Refusal: req.refusal, Thread: c.ThreadID, By: c.Author, At: c.CreatedAt})
-		if req.refusal != "" || !cmd.Verb.membership() {
+		pl.mem.Open = append(pl.mem.Open, req)
+		if req.Refusal != "" || !cmd.Verb.membership() {
 			continue
 		}
 		pl.mem.Commands = append(pl.mem.Commands, recorded{At: stamp(c), Verb: cmd.Verb, Name: req.Name})
@@ -563,43 +529,32 @@ func (p *pass) readComments(pl *pull) {
 
 // accept completes the name of a join and checks who may command: the pull
 // request's author and everybody who can sign in to Bento.
-func (p *pass) accept(pl *pull, req *request) {
-	from := p.current(pl)
-	target := from
-	switch req.Verb {
-	case VerbJoin:
+func (p *pass) accept(pl *pull, req *open) {
+	if req.Verb == VerbJoin {
 		if req.Name == "" {
-			offered := offers(pl.comments, req.comment.ThreadID)
+			offered := offers(pl.comments, req.Thread)
 			if len(offered) != 1 {
-				req.refusal = "Name the environment: `/bento join <name>`."
+				req.Refusal = "Name the environment: `/bento join <name>`."
 				return
 			}
 			req.Name = offered[0]
 		}
 		if err := core.ValidateEnvName(req.Name); err != nil {
-			req.refusal = sentence(message(err))
+			req.Refusal = sentence(message(err))
 			return
 		}
-		target = p.envNamed(req.Name)
 		// An old command read for the first time belongs to a restored store, where
 		// the environment may appear later in this pass or in the next.
-		if target == nil && p.now.Sub(req.comment.CreatedAt) <= oneTimeLimit && !p.wanted(req.Name) {
-			req.refusal = "There is no environment named " + code(req.Name) + ". `/bento up` creates one for this branch."
+		if p.envNamed(req.Name) == nil && p.now.Sub(req.At) <= oneTimeLimit && !p.wanted(req.Name) {
+			req.Refusal = "There is no environment named " + code(req.Name) + ". `/bento up` creates one for this branch."
 			return
 		}
-	case VerbUp:
-		for _, suffixed := range []bool{false, true} {
-			if e := p.envNamed(core.NameFromBranch(pl.SourceBranch, suffixed)); e != nil && target == nil {
-				target = e
-			}
-		}
 	}
-	by := req.comment.Author
-	if strings.EqualFold(by.ID, pl.Author.ID) {
+	if strings.EqualFold(req.By.ID, pl.Author.ID) {
 		return
 	}
-	if _, ok := p.Identity(by); !ok {
-		req.refusal = "Nothing happened. Only the author of this pull request and people who can sign in to Bento can use commands here."
+	if _, ok := p.Identity(req.By); !ok {
+		req.Refusal = "Nothing happened. Only the author of this pull request and people who can sign in to Bento can use commands here."
 	}
 }
 
@@ -619,11 +574,4 @@ func (p *pass) envNamed(name string) *core.Environment {
 		}
 	}
 	return nil
-}
-
-func (p *pass) current(pl *pull) *core.Environment {
-	if e, _ := p.stored(pl.PRKey); e != nil {
-		return e
-	}
-	return p.byID[pl.rec.Env]
 }

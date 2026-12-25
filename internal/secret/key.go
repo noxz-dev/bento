@@ -71,10 +71,10 @@ func readKeys(path string) ([][]byte, error) {
 }
 
 // NewKey draws a key.
-func NewKey() ([]byte, error) {
+func NewKey() []byte {
 	key := make([]byte, keySize)
-	_, err := rand.Read(key)
-	return key, err
+	rand.Read(key)
+	return key
 }
 
 // Fingerprint tells keys apart without giving anything away about them.
@@ -140,14 +140,10 @@ func keyFile(dir string, keys [][]byte) (path string, err error) {
 
 // writeKey fails with fs.ErrExist rather than replace a key.
 func writeKey(path string) error {
-	key, err := NewKey()
-	if err != nil {
-		return err
-	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	return SaveKeys(path, key)
+	return SaveKeys(path, NewKey())
 }
 
 func syncDir(dir string) error {

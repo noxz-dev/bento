@@ -18,25 +18,21 @@ import (
 const (
 	// offered is how many connections wait at each gate. Another one is offered
 	// whenever one is taken, so this is no limit on those in use.
-	offered      = 4
-	offerRetry   = time.Second
-	sharedDialed = 10 * time.Second
+	offered         = 4
+	offerRetry      = time.Second
+	sharedDialLimit = 9 * time.Second // the gate waits for ten
 )
 
 // tunnels offers the gates of this host connections to the shared servers. See
 // gate.Park for the way it goes.
 type tunnels struct {
-	dial func(ctx context.Context, d protocol.DialShared) (net.Conn, error)
-
-	mu    sync.Mutex
+	dial  func(ctx context.Context, d protocol.DialShared) (net.Conn, error)
 	gates map[string]context.CancelFunc // by container and address
 }
 
 // sync follows the containers: it begins with new gates and ends with those that
-// are gone.
+// are gone. refresh calls it one at a time.
 func (t *tunnels) sync(ctx context.Context, wg *sync.WaitGroup, list []container) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	here := map[string]bool{}
 	for _, c := range list {
 		if c.label(labelService) != core.GateService || !c.State.Running {
@@ -79,7 +75,7 @@ func tunnelKey(c container) string {
 
 func (t *tunnels) offer(ctx context.Context, wg *sync.WaitGroup, addr, key string, env core.EnvID) {
 	for ctx.Err() == nil {
-		c, err := (&net.Dialer{Timeout: sharedDialed}).DialContext(ctx, "tcp", addr)
+		c, err := (&net.Dialer{Timeout: gateDialTimeout}).DialContext(ctx, "tcp", addr)
 		var want gate.Dial
 		if err == nil {
 			stop := context.AfterFunc(ctx, func() { c.Close() })
@@ -96,16 +92,13 @@ func (t *tunnels) offer(ctx context.Context, wg *sync.WaitGroup, addr, key strin
 		if ctx.Err() == nil {
 			slog.Debug("the gate takes no connection", "env", env, "error", err)
 		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(offerRetry):
-		}
+		pause(ctx, offerRetry)
 	}
 }
 
 func (t *tunnels) connect(ctx context.Context, c net.Conn, d protocol.DialShared) {
 	defer c.Close()
-	dialing, cancel := context.WithTimeout(ctx, sharedDialed)
+	dialing, cancel := context.WithTimeout(ctx, sharedDialLimit)
 	up, err := t.dial(dialing, d)
 	cancel()
 	if err != nil {

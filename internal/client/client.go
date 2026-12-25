@@ -43,16 +43,9 @@ func New(server string, token func(ctx context.Context) (string, error)) *Client
 	}}
 }
 
-// NewUnix returns a client for a server that listens on a Unix socket and gives
-// every request the same identity (api.Deps.Fixed). It sends no token.
-func NewUnix(socket string) *Client {
-	return NewDial(func(ctx context.Context) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	})
-}
-
-// NewDial is NewUnix for a socket that has to be found, or a server that has to
-// be started, at each connection. A *core.Error from dial is returned as it is.
+// NewDial returns a client for a server that gives every request the same
+// identity (api.Deps.Fixed). It sends no token. dial opens each connection, and
+// a *core.Error from it is returned as it is.
 func NewDial(dial func(ctx context.Context) (net.Conn, error)) *Client {
 	return &Client{base: "http://bento" + api.Base, http: &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return dial(ctx) },
@@ -399,8 +392,6 @@ func (c *Client) SetAccess(ctx context.Context, _ core.Identity, req core.Access
 	return do(ctx, c, "PUT", "/access", req)
 }
 
-// ---- events -----------------------------------------------------------------
-
 const (
 	firstRetry = time.Second
 	lastRetry  = 30 * time.Second
@@ -434,12 +425,10 @@ func (c *Client) Events(ctx context.Context, _ core.Identity, name string, after
 		defer func() { cancel() }()
 		retry := firstRetry
 		for {
-			if stream != nil {
-				if read(ctx, cancel, stream, out, &after) {
-					retry = firstRetry
-				}
-				cancel()
+			if stream != nil && read(ctx, cancel, stream, out, &after) {
+				retry = firstRetry
 			}
+			cancel()
 			select {
 			case <-ctx.Done():
 				return
@@ -448,7 +437,6 @@ func (c *Client) Events(ctx context.Context, _ core.Identity, name string, after
 			retry = min(retry*2, lastRetry)
 			streamCtx, cancel = context.WithCancel(ctx)
 			if stream, err = open(streamCtx); err != nil {
-				stream = nil
 				if s := core.ReasonOf(err).Info().HTTP; s >= 400 && s < 500 {
 					return
 				}

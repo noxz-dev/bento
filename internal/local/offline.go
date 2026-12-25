@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -76,7 +77,7 @@ func (m *machine) fromCatalog(ctx context.Context, file, remote string) (bundle.
 		for _, name := range configs {
 			delete(base.Commits, name)
 		}
-		fmt.Fprintf(m.progress, "Left out: %s. The registry has no image %s; name one that it has as nginx_image in %s\n", list(configs), cfg.Nginx, beside(file))
+		fmt.Fprintf(m.app.Err, "Left out: %s. The registry has no image %s; name one that it has as nginx_image in %s\n", list(configs), cfg.Nginx, beside(file))
 	}
 	src := &bundle.Source{Store: st, Provider: git, Registry: reg, Resolver: fixedMain{res, base}, Central: central, Config: func() *config.Config { return cfg }}
 	return src.Bundle(ctx, "")
@@ -135,7 +136,7 @@ func settingsBeside(file string, cat core.Catalog) (*config.Config, error) {
 // registryLogin reads the login that docker has for the registry, the way
 // docker does.
 func registryLogin(ctx context.Context, url string) (user, password string, err error) {
-	host, _, _ := strings.Cut(url, "/")
+	host := registry.LoginKey(url)
 	dir := os.Getenv("DOCKER_CONFIG")
 	if dir == "" {
 		home, err := os.UserHomeDir()
@@ -149,7 +150,7 @@ func registryLogin(ctx context.Context, url string) (user, password string, err 
 		return "", "", nil
 	}
 	var c struct {
-		Auths       map[string]struct{ Auth string }
+		Auths       map[string]struct{ Auth, IdentityToken string }
 		CredHelpers map[string]string
 		CredsStore  string
 	}
@@ -160,6 +161,9 @@ func registryLogin(ctx context.Context, url string) (user, password string, err 
 		return "", "", fmt.Errorf("read the settings of docker: %w", err)
 	}
 	login, listed := c.Auths[host]
+	if login.IdentityToken != "" {
+		return registry.IdentityToken, login.IdentityToken, nil
+	}
 	if login.Auth != "" {
 		plain, err := base64.StdEncoding.DecodeString(login.Auth)
 		user, password, _ := strings.Cut(string(plain), ":")
@@ -182,8 +186,6 @@ func registryLogin(ctx context.Context, url string) (user, password string, err 
 	err = json.Unmarshal(out, &got)
 	return got.Username, got.Secret, err
 }
-
-// ---- the Git host, through git -------------------------------------------------------
 
 const history = 20 // commits of main in which an image is looked for
 
@@ -286,12 +288,7 @@ func (g *mirrors) ListHashes(ctx context.Context, repo core.RepoName, at core.Co
 // that are only a config for nginx.
 func newestImages(ctx context.Context, git *mirrors, reg core.Registry, loader *catalog.Loader, cat core.Catalog) (base core.Baseline, configs []string, err error) {
 	base = core.Baseline{Ref: "main", PinnedAt: time.Now().UTC(), Commits: map[string]core.Commit{}}
-	repos := []core.RepoName{}
-	for repo := range cat.Repositories() {
-		repos = append(repos, repo)
-	}
-	slices.Sort(repos)
-	for _, repo := range repos {
+	for _, repo := range slices.Sorted(maps.Keys(cat.Repositories())) {
 		commits, err := git.main(ctx, repo)
 		if err != nil {
 			return base, nil, err
@@ -304,6 +301,9 @@ func newestImages(ctx context.Context, git *mirrors, reg core.Registry, loader *
 			return base, nil, err
 		}
 		for name, d := range ds {
+			if cat.Foreign(name, repo) {
+				continue
+			}
 			if d.Image == "" {
 				if d.Nginx != "" {
 					base.Commits[name] = commits[0]

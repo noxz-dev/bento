@@ -72,7 +72,7 @@ func newPerson(name string) person {
 
 var (
 	people = []person{newPerson("Anna"), newPerson("Ben"), newPerson("Cara")}
-	// dora never owns or joins anything, so everything she tries has to be refused.
+	// dora has no pull requests. She only uses the API.
 	dora = newPerson("Dora")
 	root = core.Identity{Kind: core.IdentityUser, ID: "root@example.test", Name: "Root", Admin: true}
 	bot  = core.Identity{Kind: core.IdentityAgent, ID: "bot", Responsible: people[0].id.ID}
@@ -259,23 +259,26 @@ func (s *Sim) end() {
 	s.bg.Wait()
 }
 
-// ---- the control process -------------------------------------------------------
-
 // process is the hook of the world: it builds the parts that run beside the manager.
 func (s *Sim) process(ctx context.Context, m *reconciler.Manager) []func(context.Context) error {
 	w := s.w
 	cfg := func() *config.Config { return w.Config }
 	p := &process{ctx: ctx, manager: m}
-	p.pool = pool.New(w.Store, events{m, &logs.Archive{Store: w.Store, Blobs: w.Blobs}}, protocol.DevVersion, nil)
+	refused := &logs.Refused{}
+	p.pool = pool.New(w.Store, events{m, &logs.Archive{Store: w.Store, Blobs: w.Blobs, Refused: refused}}, protocol.DevVersion, nil)
 	p.pool.Rand = w.Rand
-	m.UsePool(watched{RunnerPool: p.pool, seen: s.seen})
+	m.Pool = watched{RunnerPool: p.pool, seen: s.seen}
 	p.ops = control.New(control.Deps{
 		Store: w.Store, Manager: m, Pool: watched{RunnerPool: p.pool, seen: s.seen}, Resolver: w.Resolver, Provider: w.Provider, Secrets: w.Secrets, Blobs: w.Blobs,
-		Config: cfg, Central: w.Central, Identity: identity, Rand: w.Rand, Refused: &logs.Refused{}, Log: s.log,
+		Config: cfg, Central: w.Central, Identity: identity, Rand: w.Rand, Refused: refused, Log: s.log,
 		OpenPullRequests: func() (map[core.RepoName]intake.Reading, map[core.RepoName]string) {
 			return p.intake.Open(), p.intake.Health().Failing
 		},
-		PokeIntake: func(repo core.RepoName) { p.intake.Poke(repo) },
+		PokeIntake:   func(repo core.RepoName) { p.intake.Poke(repo) },
+		DataBytes:    func(context.Context, core.EnvID) (map[string]int64, error) { return nil, nil },
+		SharedHealth: func() map[string]core.SharedHealth { return nil },
+		LastSnapshot: func() time.Time { return time.Time{} },
+		PokePlatform: func() {},
 	})
 	p.hygiene = hygiene.New(hygiene.Deps{
 		Store: w.Store, Pool: watched{RunnerPool: p.pool, seen: s.seen, sweep: true}, Control: p.ops, Reconciler: m,
@@ -394,8 +397,6 @@ func call[T any](s *Sim, do func(ctx context.Context, ops *control.Service) (T, 
 	return zero, errors.New("the control process died during every attempt")
 }
 
-// ---- hosts and their connections --------------------------------------------------
-
 // link is the runner of one host: the real runner end of the protocol over
 // pipes, in front of the simulated Docker host.
 type link struct {
@@ -428,7 +429,7 @@ func (s *Sim) addHost(id core.HostID, memory int64) *link {
 	}
 	l.agent = &protocol.Agent{
 		Session: string(id) + "-1", Dial: l.dial, Runner: runner{l},
-		Info: func(context.Context) core.HostInfo { return l.load(info) }, State: l.state, Changed: l.ping,
+		Info: func(context.Context) core.HostInfo { return l.load(info) }, State: l.state, Changed: l.ping, OnLink: func(string, error) {},
 	}
 	s.mu.Lock()
 	s.links[id] = l
@@ -515,17 +516,6 @@ func (l *link) wake() {
 	}
 }
 
-// wakeIn makes the runner report when a container had the time to become healthy.
-func (l *link) wakeIn(d time.Duration) {
-	l.s.bg.Go(func() {
-		select {
-		case <-time.After(d):
-			l.wake()
-		case <-l.s.ctx.Done():
-		}
-	})
-}
-
 // sever closes the connections. The runner connects again when it can.
 func (l *link) sever() {
 	l.mu.Lock()
@@ -537,12 +527,17 @@ func (l *link) sever() {
 	}
 }
 
+// givenUpAfter is how long a host is cut off until it may count as lost. The
+// control process waits three minutes from the last heartbeat, which can be a
+// little older than the cut.
+const givenUpAfter = 150 * time.Second
+
 func (l *link) setCut(cut bool) {
 	l.mu.Lock()
 	if cut && !l.cut {
 		l.cutSince = time.Now()
 	}
-	if !cut && l.cut && time.Since(l.cutSince) >= 150*time.Second {
+	if !cut && l.cut && time.Since(l.cutSince) >= givenUpAfter {
 		l.longCut = time.Now()
 	}
 	l.cut = cut
@@ -557,7 +552,7 @@ func (l *link) setCut(cut bool) {
 func (l *link) wasAway(since time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.longCut.After(since) || l.cut && time.Since(l.cutSince) >= 150*time.Second
+	return l.longCut.After(since) || l.cut && time.Since(l.cutSince) >= givenUpAfter
 }
 
 func (l *link) reachable() bool {
@@ -700,7 +695,7 @@ func (g *gitLink) Reply(ctx context.Context, key core.PRKey, thread, text string
 	return done()
 }
 
-func (g *gitLink) Report(ctx context.Context, key core.PRKey, at core.Commit, r core.PRReport) error {
+func (g *gitLink) Report(ctx context.Context, key core.PRKey, r core.PRReport) error {
 	done, err := g.s.w.Effect(ctx, "report")
 	if err != nil {
 		return err
@@ -708,13 +703,11 @@ func (g *gitLink) Report(ctx context.Context, key core.PRKey, at core.Commit, r 
 	if g.s.bad.deafGit {
 		return done()
 	}
-	if err := g.Provider.Report(ctx, key, at, r); err != nil {
+	if err := g.Provider.Report(ctx, key, r); err != nil {
 		return err
 	}
 	return done()
 }
-
-// ---- small fakes --------------------------------------------------------------------
 
 // mailbox keeps what bento sends to people and operators.
 type mailbox struct {

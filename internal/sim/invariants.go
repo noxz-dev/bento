@@ -40,14 +40,16 @@ var Invariants = []Invariant{
 		"A destroyed environment has nothing on the servers, and nothing on any host that could be reached during its teardown. This does not wait for the sweep."},
 	{"No crossing", "Simulation testing / Invariants; Identity, rights and guardrails / Guardrails", "always",
 		"No request to a runner for one environment holds a sensitive value or a database password of another one. The login, the generated values and the administrator of a dedicated server belong to saved data: whoever loaded it has them too."},
-	{"Secrets stay hidden", "Simulation testing / Invariants; Secrets and config delivery / Rules", "always",
-		"No sensitive value is in a Compose file, an answer of the API (but the login that those who may change an environment get on purpose), the log of the control process, an event, a mail, a comment or status on a pull request, or readable in the store file or in an object of the bucket."},
+	{"Secrets stay hidden", "Simulation testing / Invariants; Secrets and config delivery / Rules", "always and end",
+		"No sensitive value is in a Compose file, an answer of the API (but the login that those who may change an environment get on purpose), the log of the control process, an event, a mail, a comment or status on a pull request, or readable in the store file or in an object of the bucket. The store file and the bucket are read at the end, and the whole log once more."},
 	{"No destruction on missing data", "Simulation testing / Invariants; Intake / Polling first, webhooks second", "always",
 		"While the Git host is down or refuses the token, no environment loses a member, changes a member's commit or is destroyed, unless a person asked through the API or its lifetime ended."},
 	{"Order", "Simulation testing / Invariants; Reconciler / Plan steps", "always",
 		"When a service gets a new container, the database of the environment has every migration of that revision's migrator, and bootstrap has succeeded on the present data. A new bootstrap commit alone runs nothing (Updates)."},
 	{"Databases move forward", "Data, messaging and migrations / Migrations; Environment spec / Comparing schemas", "always",
 		"No migrator succeeds on a database that has a migration this migrator does not contain."},
+	{"Data stays", "Simulation testing / Invariants; Host runners and placement / Moving and losing hosts", "always",
+		"Not a check of its own: a dedicated server that arrives without its data has no migration and no bootstrap on it, so Order fails when the services start."},
 	{"Schema fits", "Simulation testing / Invariants", "settled",
 		"The database of a running environment has no migration that the migrator of the revision it runs lacks. That is the newest revision, or the last good one while the environment waits for a data reset or for its migrator branch to catch up."},
 	{"Merged features stay", "Simulation testing / Invariants; Intake / Tag rules", "always and settled",
@@ -82,7 +84,7 @@ var Invariants = []Invariant{
 		"An agent changes only environments it created. Only an admin changes main."},
 	{"Guardrails", "Identity, rights and guardrails / Guardrails", "always",
 		"Destroy and reset data do nothing without the confirm flag."},
-	{"Saved data is there", "Environments and data / Saved data", "settled",
+	{"Saved data is there", "Data, messaging and migrations / Saved data", "settled",
 		"What counts as saved can be read and is complete, and no environment is still saving."},
 	{"Idempotent create", "API and agent interface / Properties that make it usable by agents; Intake / Automatic names", "always",
 		"Repeating a create call returns the same environment and changes nothing."},
@@ -114,8 +116,6 @@ func (s *Sim) newest(e core.Environment) (core.Revision, bool) {
 	rev, err := s.w.Store.Revision(outside(), e.ID, e.Revision)
 	return rev, err == nil
 }
-
-// ---- always ---------------------------------------------------------------------
 
 // safe checks what has to hold at every moment.
 func (s *Sim) safe() {
@@ -181,7 +181,7 @@ func (s *Sim) history(envs []core.Environment) {
 		if e.State == core.StateDestroyed {
 			continue
 		}
-		revs, err := s.w.Store.Revisions(outside(), e.ID, 10000)
+		revs, err := s.w.Store.Revisions(outside(), e.ID)
 		if err != nil {
 			s.t.Fatal(err)
 		}
@@ -462,8 +462,6 @@ func (s *Sim) readable() {
 	}
 }
 
-// ---- settled ----------------------------------------------------------------------
-
 // unsettled checks what has to hold once the faults are over.
 func (s *Sim) unsettled(report reporter) {
 	envs := s.everything()
@@ -707,7 +705,7 @@ func (s *Sim) lifetimes(envs []core.Environment, report reporter) {
 		open := slices.ContainsFunc(slices.Collect(maps.Values(e.Layers.Members)), func(m core.Member) bool { return m.State == core.PROpen })
 		expired := e.ExpiresAt == nil || now.Sub(*e.ExpiresAt) > 5*time.Minute
 		orphaned := e.OrphanedAt != nil && now.Sub(*e.OrphanedAt) > grace
-		if !open && expired && (orphaned || e.ExpiresAt != nil && len(e.Layers.Members) == 0) {
+		if !open && expired && (orphaned || e.OrphanedAt == nil && e.ExpiresAt != nil && len(e.Layers.Members) == 0) {
 			report("Lifetime", "%s has no open pull request and no lifetime left, and is still there", e.Name)
 		}
 	}
@@ -840,8 +838,6 @@ func (s *Sim) savedComplete(envs []core.Environment, report reporter) {
 	}
 }
 
-// ---- the end ----------------------------------------------------------------------
-
 // orphans looks for what belongs to no living environment.
 func (s *Sim) orphans(report reporter) {
 	alive := map[core.EnvID]core.Environment{}
@@ -896,8 +892,13 @@ func (s *Sim) orphans(report reporter) {
 	}
 }
 
-// storeFile looks for sensitive values in the store as it is on disk.
+// storeFile looks for sensitive values in the store as it is on disk. It also
+// reads the whole log again, for values that were logged before the observer
+// knew them.
 func (s *Sim) storeFile() {
+	if id, ok := s.seen.anyLeak(s.logs.String()); ok {
+		s.violate("Secrets stay hidden", "the log of the control process holds a sensitive value of %s", s.nameOf(id))
+	}
 	path := filepath.Join(s.t.TempDir(), "final.db")
 	if err := s.w.Store.Backup(outside(), path); err != nil {
 		s.t.Fatal(err)
@@ -917,10 +918,13 @@ func (s *Sim) storeFile() {
 	for _, b := range kept {
 		r, err := s.w.Blobs.Get(outside(), b.Key)
 		if err != nil {
-			continue
+			s.t.Fatal(err)
 		}
-		data, _ := io.ReadAll(r)
+		data, err := io.ReadAll(r)
 		r.Close()
+		if err != nil {
+			s.t.Fatal(err)
+		}
 		if id, ok := s.seen.anyLeak(string(data)); ok {
 			s.violate("Secrets stay hidden", "the object %s in the bucket holds a sensitive value of %s in plain text", b.Key, s.nameOf(id))
 		}

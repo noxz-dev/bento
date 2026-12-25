@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -127,11 +128,7 @@ func TestTheSystemEndsOnlyWhatIsStillOver(t *testing.T) {
 				p.meddle(func(s core.Store) core.Store { m.Store = s; return m })
 				id := p.up(anna, core.CreateRequest{Name: "shop", Lifetime: core.Duration(24 * time.Hour)})
 				time.Sleep(tt.wait)
-				h := hygiene.New(hygiene.Deps{
-					Store: p.Store, Pool: p.World, Control: p.ops, Reconciler: p.manager, Resolver: p.Resolver, Drivers: p.Drivers(), Blobs: p.Blobs,
-					Notifier: silent{}, Config: func() *config.Config { return p.Config }, Central: p.Central, Rand: p.Rand,
-				})
-				p.ops.UseHygiene(h)
+				h := p.hygiene()
 				m.before = func() { tt.save(p, id) }
 				if err := h.Lifetimes(context.WithValue(t.Context(), watched{}, true)); err != nil {
 					t.Fatal(err)
@@ -147,6 +144,16 @@ func TestTheSystemEndsOnlyWhatIsStillOver(t *testing.T) {
 	}
 }
 
+// hygiene looks after the environments whenever a test asks it to.
+func (p *platform) hygiene() *hygiene.Hygiene {
+	h := hygiene.New(hygiene.Deps{
+		Store: p.Store, Pool: p.World, Control: p.ops, Reconciler: p.manager, Resolver: p.Resolver, Drivers: p.Drivers(), Blobs: p.Blobs,
+		Notifier: silent{}, Config: func() *config.Config { return p.Config }, Central: p.Central, Rand: p.Rand, Log: p.Logger(),
+	})
+	p.ops.UseHygiene(h)
+	return h
+}
+
 type silent struct{}
 
 func (silent) Notify(context.Context, core.Notification) error { return nil }
@@ -159,7 +166,7 @@ func TestADestroyLeavesTheMembersOfOthersAlone(t *testing.T) {
 		p.poll()
 		beta := p.named("beta").ID
 		scratch := p.create(ben, core.CreateRequest{Name: "scratch"}).ID
-		if _, err := p.Store.UpdatePRRecord(t.Context(), key, func(r *core.PRRecord) { r.StoreJoin = scratch }); err != nil {
+		if err := p.Store.UpdatePRRecord(t.Context(), key, func(r *core.PRRecord) { r.StoreJoin = scratch }); err != nil {
 			t.Fatal(err)
 		}
 		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), ben, "scratch", core.ConfirmRequest{Confirm: true}))
@@ -252,11 +259,6 @@ func TestAnMCPAgentBelongsToItsPerson(t *testing.T) {
 		}
 		refused(t, create(ben, "mcp-anna@test", ""), core.ReasonForbidden)
 		refused(t, create(root, "mcp-anna@test", ben.ID), core.ReasonForbidden)
-		// One from before this rule does not lock out its person.
-		old := core.Token{ID: "old", Hash: "x", Purpose: "agent", Identity: core.Identity{Kind: core.IdentityAgent, ID: "mcp-anna@test", Responsible: ben.ID}}
-		if err := p.Store.SaveToken(t.Context(), old); err != nil {
-			t.Fatal(err)
-		}
 		if err := create(anna, "mcp-anna@test", ""); err != nil {
 			t.Error(err)
 		}
@@ -383,6 +385,25 @@ func TestARollbackKeepsTheDataThatItDoesNotNeed(t *testing.T) {
 	})
 }
 
+// A mode that was asked for and never provisioned has replaced nothing yet.
+func TestARollbackOfAModeThatNeverCameNeedsNoConfirmation(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		id := p.up(anna, core.CreateRequest{Name: "shop"})
+		p.Git.Commit("api", "slow", nil) // without an image
+		ok[core.ChangeResult](t)(p.ops.Update(t.Context(), anna, "shop", core.UpdateRequest{
+			Set: map[string]core.Override{"api": {Ref: "slow"}}, Dependencies: map[string]core.Mode{"postgres": core.ModeDedicated}, Confirm: true,
+		}))
+		time.Sleep(time.Minute)
+		p.Log()
+		if res := ok[core.ChangeResult](t)(p.ops.Rollback(t.Context(), anna, "shop", 1, core.ConfirmRequest{})); res.Plan.Destructive {
+			t.Errorf("plan %+v", res.Plan)
+		}
+		if p.ready(id); p.dropped() {
+			t.Error("the data was dropped")
+		}
+	})
+}
+
 func TestARollbackAsksForWhatItsPlanDeletes(t *testing.T) {
 	// asks expects that a rollback to the first revision deletes data, also when
 	// the environment is stopped and does so with the next start.
@@ -447,26 +468,24 @@ func TestTheAgentsOfAPersonShareALimit(t *testing.T) {
 	bot := func(n int, person string) core.Identity {
 		return core.Identity{Kind: core.IdentityAgent, ID: "bot-" + strconv.Itoa(n), Responsible: person}
 	}
-	t.Run("changes", func(t *testing.T) {
-		bubble(t, func(t *testing.T, p *platform) {
-			p.Config.Quotas.People.ChangesPerMinute, p.Config.Quotas.Agents.ChangesPerMinute = 5, 3
-			p.create(anna, core.CreateRequest{Name: "shop"})
-			made := 0
-			for n := range 5 {
-				for range 4 {
-					_, err := p.ops.Redeploy(t.Context(), bot(n, anna.ID), "shop", core.RedeployRequest{})
-					if core.IsReason(err, core.ReasonForbidden) {
-						made++ // it was let through to the question of rights
-					} else {
-						refused(t, err, core.ReasonRateLimited)
-					}
+	bubble(t, func(t *testing.T, p *platform) {
+		p.Config.Quotas.People.ChangesPerMinute, p.Config.Quotas.Agents.ChangesPerMinute = 5, 3
+		p.create(anna, core.CreateRequest{Name: "shop"})
+		made := 0
+		for n := range 5 {
+			for range 4 {
+				_, err := p.ops.Redeploy(t.Context(), bot(n, anna.ID), "shop", core.RedeployRequest{})
+				if core.IsReason(err, core.ReasonForbidden) {
+					made++ // it was let through to the question of rights
+				} else {
+					refused(t, err, core.ReasonRateLimited)
 				}
 			}
-			if made != 5 {
-				t.Errorf("the agents of one person made %d changes in a minute, want the 5 of a person", made)
-			}
-			ok[core.ChangeResult](t)(p.ops.Redeploy(t.Context(), anna, "shop", core.RedeployRequest{}))
-		})
+		}
+		if made != 5 {
+			t.Errorf("the agents of one person made %d changes in a minute, want the 5 of a person", made)
+		}
+		ok[core.ChangeResult](t)(p.ops.Redeploy(t.Context(), anna, "shop", core.RedeployRequest{}))
 	})
 }
 
@@ -491,6 +510,101 @@ func TestDryRunsHaveALimitOfTheirOwn(t *testing.T) {
 		time.Sleep(time.Minute)
 		if err := plan(); err != nil {
 			t.Error(err)
+		}
+	})
+}
+
+// Between the move and the next poll, the old environment still has the member.
+func TestADestroyLeavesAPullRequestThatMovedAway(t *testing.T) {
+	for name, move := range map[string]func(p *platform, key core.PRKey) error{
+		"to one that exists": func(p *platform, key core.PRKey) error {
+			p.create(ben, core.CreateRequest{Name: "two"})
+			return second(p.ops.JoinPullRequest(p.t.Context(), anna, "two", key, false))
+		},
+		"to a new one": func(p *platform, key core.PRKey) error {
+			return second(p.ops.Create(p.t.Context(), anna, core.CreateRequest{Name: "two", PullRequests: []core.PRKey{key}}))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bubble(t, func(t *testing.T, p *platform) {
+				p.Push("api", "a", nil)
+				key := p.pr("api", 1, anna, "a", "Pay by card")
+				one := p.up(anna, core.CreateRequest{Name: "one"})
+				ok[core.ChangeResult](t)(p.ops.JoinPullRequest(t.Context(), anna, "one", key, false))
+				p.poll()
+				if err := move(p, key); err != nil {
+					t.Fatal(err)
+				}
+				p.Hosts["h1"].SetConnected(false) // the teardown cannot finish
+				for _, when := range []string{"destroyed", "destroyed again"} {
+					ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, string(one), core.ConfirmRequest{Confirm: true}))
+					p.poll()
+					r := ok[core.PRRecord](t)(p.Store.PRRecord(t.Context(), key))
+					if e := p.named("two"); r.Dismissed || r.Env != e.ID || e.Layers.Members[key.String()].Number != 1 {
+						t.Errorf("%s: record %+v, members %+v", when, r, e.Layers.Members)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestAnInterruptedChangeOfGrantsIsFinished(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		f := &failing{}
+		p.meddle(func(s core.Store) core.Store { f.Store = s; return f })
+		web := p.Cat.Components["web"]
+		web.Config = map[string]string{"KEY": "{{ secret.payment-key }}"}
+		p.SetComponent("web", web)
+		grant := func(value string, to ...string) error {
+			return p.ops.SetSecret(t.Context(), root, "payment-key", core.SecretRequest{Value: value, Grants: to})
+		}
+		if err := grant("first-value", "api"); err != nil {
+			t.Fatal(err)
+		}
+		id := p.create(anna, core.CreateRequest{Name: "shop"}).ID
+		p.Await(id, 10*time.Minute, core.StateFailed)
+		f.id = id
+		if err := grant("", "api", "web"); err == nil {
+			t.Fatal("the failure is not reported")
+		}
+		f.id = ""
+		if err := grant("", "api", "web"); err != nil {
+			t.Fatal(err)
+		}
+		p.ready(id)
+		before := p.Hosts["h1"].Instances(id)["web"]
+		if err := grant("", "api", "web"); err != nil {
+			t.Fatal(err)
+		}
+		if p.ready(id); p.Hosts["h1"].Instances(id)["web"] != before {
+			t.Error("a repetition without a difference replaced the container")
+		}
+	})
+}
+
+// slowTokens gives two requests the time to read the tokens before one saves.
+type slowTokens struct{ core.Store }
+
+func (s slowTokens) Tokens(ctx context.Context) ([]core.Token, error) {
+	all, err := s.Store.Tokens(ctx)
+	time.Sleep(time.Second)
+	return all, err
+}
+
+func TestOnlyOnePersonGetsANewAgentID(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		p.meddle(func(s core.Store) core.Store { return slowTokens{s} })
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		for i, by := range []core.Identity{anna, ben} {
+			wg.Go(func() {
+				errs[i] = second(p.ops.CreateToken(t.Context(), by, core.TokenRequest{Kind: core.IdentityAgent, ID: "bot"}))
+			})
+		}
+		wg.Wait()
+		if (errs[0] == nil) == (errs[1] == nil) {
+			t.Errorf("anna: %v, ben: %v", errs[0], errs[1])
 		}
 	})
 }

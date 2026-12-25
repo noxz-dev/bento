@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"bento/internal/core"
+	"bento/internal/resolver"
 )
 
 // apply makes one environment follow its group. An environment that cannot be
@@ -19,7 +20,7 @@ func (p *pass) apply(g *group) {
 			p.fail(err)
 			return
 		}
-		if !alive(e) {
+		if !e.Alive() {
 			g.gone = true
 			return
 		}
@@ -53,9 +54,6 @@ func (p *pass) apply(g *group) {
 		if pl.moved == "" {
 			members = append(members, p.member(g, pl))
 		}
-	}
-	if g.env == nil && !slices.ContainsFunc(members, func(m core.Member) bool { return m.State == core.PROpen }) {
-		return
 	}
 	intent := difference(g.env, members)
 	if intent == nil {
@@ -91,7 +89,7 @@ func (g *group) conflict() *core.Error {
 // that contains the merge. Until then the override keeps its last commit.
 func (p *pass) moveMerged(g *group) {
 	for _, pl := range g.pulls {
-		if g.env == nil || pl.State != core.PRCompleted || pl.MergeCommit == "" {
+		if pl.State != core.PRCompleted || pl.MergeCommit == "" {
 			continue
 		}
 		at, ok, err := p.Resolver.MainWith(p.ctx, pl.Repo, pl.MergeCommit)
@@ -106,6 +104,8 @@ func (p *pass) moveMerged(g *group) {
 			continue
 		}
 		pl.moved = at
+		pl.change(func(r *core.PRRecord) { r.Final = finalReport(pl, g.name) })
+		p.fail(p.saveRecord(p.ctx, pl))
 		e, err := p.Store.Environment(p.ctx, g.env.ID)
 		if err != nil {
 			p.fail(err)
@@ -122,7 +122,9 @@ func (p *pass) member(g *group, pl *pull) core.Member {
 	}
 	if g.env != nil && !g.env.Layers.Policy.AutoUpdate {
 		old, joined := g.env.Layers.Members[pl.PRKey.String()]
-		if joined && !slices.ContainsFunc(pl.fresh, func(r request) bool { return r.Verb == VerbRedeploy && r.refusal == "" }) {
+		if joined && !slices.ContainsFunc(pl.mem.Open, func(o open) bool {
+			return o.Verb == VerbRedeploy && o.Refusal == "" && o.Answer == "" && p.now.Sub(o.At) <= oneTimeLimit
+		}) {
 			m.Head = old.Head
 		}
 	}
@@ -140,33 +142,29 @@ func difference(e *core.Environment, members []core.Member) *core.Cause {
 	for _, m := range members {
 		next[m.PRKey.String()] = m
 	}
-	if e != nil && maps.Equal(old, next) {
-		return nil
-	}
-	cause := core.Cause{Actor: core.SystemIdentity.String(), Intent: "members-updated"}
 	for _, m := range members {
 		was, joined := old[m.PRKey.String()]
+		intent := ""
 		switch {
 		case !joined:
-			cause.Intent = "pull-request-joined"
+			intent = "pull-request-joined"
 		case was.State != m.State:
-			cause.Intent = "pull-request-" + string(m.State)
+			intent = "pull-request-" + string(m.State)
 		case was.Head != m.Head:
-			cause.Intent = "override-updated"
+			intent = "override-updated"
 		case was != m:
-			cause.Intent = "pull-request-edited"
+			intent = "pull-request-edited"
 		default:
 			continue
 		}
-		cause.Actor = "pr:" + m.PRKey.String()
-		return &cause
+		return &core.Cause{Actor: resolver.MemberSource(m.PRKey), Intent: intent}
 	}
 	for _, key := range slices.Sorted(maps.Keys(old)) {
 		if _, ok := next[key]; !ok {
-			return &core.Cause{Actor: "pr:" + key, Intent: "pull-request-left"}
+			return &core.Cause{Actor: resolver.MemberSource(old[key].PRKey), Intent: "pull-request-left"}
 		}
 	}
-	return &cause
+	return nil
 }
 
 // transient failures are retried by the next pass and are nothing the pull
@@ -200,10 +198,6 @@ func (p *pass) remember() {
 			}
 			pl.change(func(r *core.PRRecord) { r.Env, r.JoinedBy = id, by })
 		}
-		if last, ok := pl.mem.last(pl.rec.DismissedCmd); pl.rec.Left != (ok && last.Verb == VerbLeave) {
-			left := !pl.rec.Left
-			pl.change(func(r *core.PRRecord) { r.Left = left })
-		}
 		if id != "" && pl.mem.LastEnv != id {
 			pl.mem.LastEnv, pl.memDirty = id, true
 		}
@@ -224,7 +218,7 @@ func (p *pass) followBranches() {
 		if g.env == nil || g.gone || g.err != nil || g.env.Conflict != "" || !g.env.Layers.Policy.AutoUpdate {
 			continue
 		}
-		moved := map[string]core.Commit{}
+		moved := map[string]core.Override{}
 		for component, o := range g.env.Layers.Overrides {
 			if o.Ref == "" || o.Pinned {
 				continue
@@ -243,7 +237,8 @@ func (p *pass) followBranches() {
 				heads[at] = head
 			}
 			if head != "" && head != o.Commit {
-				moved[component] = head
+				o.Commit = head
+				moved[component] = o
 			}
 		}
 		if len(moved) > 0 {

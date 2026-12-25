@@ -10,10 +10,7 @@ import (
 func (c *call) pullList() error {
 	mine := c.flags.Bool("mine", false, "only your own")
 	free := c.flags.Bool("free", false, "only those that are in no environment")
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}

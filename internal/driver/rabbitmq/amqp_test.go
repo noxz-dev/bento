@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -140,7 +141,7 @@ func (c *amqp) read() (kind byte, payload []byte, err error) {
 	return head[0], payload[:len(payload)-1], nil
 }
 
-// expect returns the method that arrived and its arguments.
+// expect reads one frame and returns which of the wanted methods it holds.
 func (c *amqp) expect(want ...method) (method, error) {
 	kind, payload, err := c.read()
 	if err != nil {
@@ -150,10 +151,8 @@ func (c *amqp) expect(want ...method) (method, error) {
 		return method{}, fmt.Errorf("unexpected frame type %d", kind)
 	}
 	got := method{binary.BigEndian.Uint16(payload), binary.BigEndian.Uint16(payload[2:])}
-	for _, w := range want {
-		if got == w {
-			return got, nil
-		}
+	if slices.Contains(want, got) {
+		return got, nil
 	}
 	if got == connClose {
 		return got, fmt.Errorf("broker closed the connection: %q", payload[4:])

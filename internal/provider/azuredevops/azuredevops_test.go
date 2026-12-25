@@ -232,7 +232,7 @@ func TestReportUpdatesItsOneComment(t *testing.T) {
 	key := core.PRKey{Repo: "api", Number: n}
 	report := func(state core.StatusState, text string) {
 		t.Helper()
-		err := p.Report(t.Context(), key, "", core.PRReport{State: state, Summary: text, URL: "https://bento.test/x", Comment: text + "\n\n_signature_"})
+		err := p.Report(t.Context(), key, core.PRReport{State: state, Summary: text, URL: "https://bento.test/x", Comment: text + "\n\n_signature_"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -256,6 +256,27 @@ func TestReportUpdatesItsOneComment(t *testing.T) {
 	pr = must(h.PullRequest("api", n))
 	if len(pr.Comments) != 3 || pr.Comments[2].Text != "failed again\n\n_signature_" {
 		t.Errorf("comments = %+v, want exactly one new comment", pr.Comments)
+	}
+}
+
+func TestReportWhenTheCommentCannotBeChanged(t *testing.T) {
+	h := fakehost.New("secret")
+	h.CreateRepository("api")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			http.NotFound(w, r) // a proxy
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	p := adapter(t, srv.URL+"/DefaultCollection/platform", "secret")
+	key := core.PRKey{Repo: "api", Number: open(t, h, "f", "x")}
+	if err := p.Report(t.Context(), key, core.PRReport{State: core.StatusPending, Comment: "starting\n\n_signature_"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Report(t.Context(), key, core.PRReport{State: core.StatusPending, Comment: "ready\n\n_signature_"}); !core.IsReason(err, core.ReasonGitUnavailable) {
+		t.Errorf("got %v", err)
 	}
 }
 

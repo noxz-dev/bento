@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"bytes"
-	"maps"
 	"net"
 	"slices"
 	"strconv"
@@ -16,14 +15,14 @@ import (
 // MarshalCentral writes a catalog in the form LoadCentral reads.
 func MarshalCentral(cat core.Catalog) ([]byte, error) {
 	components, dependencies := mapping(), mapping()
-	for _, name := range slices.Sorted(maps.Keys(cat.Components)) {
+	for _, name := range sortedKeys(cat.Components) {
 		n, err := descriptorNode(cat.Components[name])
 		if err != nil {
 			return nil, err
 		}
-		put(components, name, dropKeys(n, "component"))
+		put(components, name, dropKey(n, "component"))
 	}
-	for _, name := range slices.Sorted(maps.Keys(cat.Dependencies)) {
+	for _, name := range sortedKeys(cat.Dependencies) {
 		n, err := dependencyNode(cat.Dependencies[name])
 		if err != nil {
 			return nil, err
@@ -43,7 +42,7 @@ func MarshalDescriptor(d core.Descriptor) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return encode(dropKeys(n, "repository"))
+	return encode(dropKey(n, "repository"))
 }
 
 func descriptorNode(d core.Descriptor) (*yaml.Node, error) {
@@ -52,7 +51,7 @@ func descriptorNode(d core.Descriptor) (*yaml.Node, error) {
 	if d.Scope == core.ScopeEnvironment {
 		d.Scope = ""
 	}
-	if d.Rerun == RerunOnImageChange {
+	if d.Rerun == core.RerunOnImageChange {
 		d.Rerun = ""
 	}
 	n := &yaml.Node{}
@@ -82,7 +81,7 @@ func descriptorNode(d core.Descriptor) (*yaml.Node, error) {
 
 func needsNode(needs core.Needs) *yaml.Node {
 	n := mapping()
-	for _, name := range slices.Sorted(maps.Keys(needs.Dependencies)) {
+	for _, name := range sortedKeys(needs.Dependencies) {
 		v := mapping()
 		v.Style = yaml.FlowStyle
 		if dbs := needs.Dependencies[name].Databases; len(dbs) > 0 {
@@ -125,15 +124,15 @@ func dependencyNode(d core.Dependency) (*yaml.Node, error) {
 	if err := n.Encode(d); err != nil {
 		return nil, invalid(d.Name, "%v", err)
 	}
-	dropKeys(n, "name")
-	def := NewDependency(d.Name, d.Engine, d.Image)
+	dropKey(n, "name")
+	def := defaults(d)
 	for key, same := range map[string]bool{
 		"modes": slices.Equal(d.Modes, def.Modes), "ports": slices.Equal(d.Ports, def.Ports), "memory": d.Memory == def.Memory,
 		"data_path": d.DataPath == def.DataPath, "capabilities": slices.Equal(d.Capabilities, def.Capabilities),
 		"writable_root": d.WritableRoot == def.WritableRoot,
 	} {
 		if same {
-			dropKeys(n, key)
+			dropKey(n, key)
 		}
 	}
 	// An empty value is left out by the encoder, but here it differs from the default.
@@ -164,10 +163,10 @@ func put(m *yaml.Node, key string, v *yaml.Node) {
 	m.Content = append(m.Content, stringNode(key, 0), v)
 }
 
-func dropKeys(m *yaml.Node, keys ...string) *yaml.Node {
+func dropKey(m *yaml.Node, key string) *yaml.Node {
 	var kept []*yaml.Node
 	for i := 0; i+1 < len(m.Content); i += 2 {
-		if !slices.Contains(keys, m.Content[i].Value) {
+		if m.Content[i].Value != key {
 			kept = append(kept, m.Content[i], m.Content[i+1])
 		}
 	}

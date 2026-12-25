@@ -141,8 +141,6 @@ func hits(e core.Environment, actor core.Identity) string {
 	return ". It also has work of " + strings.Join(names, ", ")
 }
 
-// ---- limits -----------------------------------------------------------------
-
 // lifetime checks a wanted lifetime. Zero means the default.
 func lifetime(q config.Quota, wanted time.Duration) (time.Duration, error) {
 	if wanted < 0 {
@@ -167,7 +165,7 @@ func short(d time.Duration) string {
 
 // defaults is the policy of a new environment.
 func defaults(cfg *config.Config, creator core.Identity) core.Policy {
-	p := core.Policy{AutoUpdate: true, IdleStopAfter: cfg.Quota(creator.Kind).IdleStop, OnSchemaConflict: "ask", SeedSet: "none"}
+	p := core.Policy{AutoUpdate: true, IdleStopAfter: cfg.Quota(creator.Kind).IdleStop, OnSchemaConflict: "ask", SeedSet: core.NoSeed}
 	if creator.Kind == core.IdentityAgent {
 		p.OnSchemaConflict = "reset"
 	}

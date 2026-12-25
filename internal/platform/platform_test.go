@@ -36,6 +36,7 @@ type fixture struct {
 	host    *reconcilertest.Host
 	p       *platform.Platform
 	probed  map[string]error // by component
+	asked   string           // the health path and the address of the last probe
 	file    string           // the Compose file that runs
 	applies int
 }
@@ -92,9 +93,12 @@ func (f *fixture) connect(t *testing.T, id core.HostID) {
 func (f *fixture) start() *platform.Platform {
 	cfg := func() *config.Config { return f.Config }
 	return platform.New(platform.Deps{
-		Store: f.Store, Pool: f, Resolver: f.Resolver, Loader: f.Loader, Secrets: f.Secrets, Config: cfg, Central: f.Central,
+		Store: f.Store, Pool: f, Resolver: f.Resolver, Loader: f.Loader, Secrets: f.Secrets, Config: cfg, Central: f.Central, Log: f.Logger(),
 		Drivers: &reconciler.Drivers{Factory: f.Servers, Config: cfg, Secrets: f.Secrets},
-		Probe:   func(_ context.Context, d core.Descriptor, _ string) error { return f.probed[d.Component] },
+		Probe: func(_ context.Context, d core.Descriptor, address string) error {
+			f.asked = d.Health.HTTP + " at " + address
+			return f.probed[d.Component]
+		},
 	})
 }
 
@@ -317,6 +321,73 @@ func TestSharedServiceFollowsTheVerifiedBaseline(t *testing.T) {
 	})
 }
 
+// A .bento folder replaces the central entry, also what it says about the health check.
+func TestSharedServiceIsProbedAsItRuns(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		f.withLogin(t)
+		f.setKey(t, "a-long-enough-key")
+		folder := func(port string) map[string]string {
+			return map[string]string{".bento/login.yaml": "kind: service\nimage: reg.test/p/login\nscope: shared\nhealth: { http: /healthz, port: " + port + " }\nshared: { port: " + port + " }\n"}
+		}
+		running := f.Push("login", "main", folder("8090"))
+		f.once(t)
+		if want := "/healthz at http://" + f.Config.Shared.BindAddress() + ":8090"; f.asked != want {
+			t.Errorf("asked for %s, want %s", f.asked, want)
+		}
+		f.p = f.start()
+		f.Git.SetDown(true)
+		_ = f.p.Once(t.Context())
+		if !strings.HasPrefix(f.asked, "/healthz ") {
+			t.Errorf("asked for %s while the Git host is down", f.asked)
+		}
+		f.Git.SetDown(false)
+
+		// Environments and the edge reach it at the port of the central catalog.
+		f.verify(t, "login", f.Push("login", "main", folder("9000")))
+		if err := f.p.Once(t.Context()); err == nil || !strings.Contains(err.Error(), "shared.port") {
+			t.Errorf("error %v", err)
+		}
+		if !f.runsLogin(t, running) {
+			t.Error("a version that nobody can reach replaced the running one")
+		}
+	})
+}
+
+// flaky is a store that cannot write the versions of the shared services.
+type flaky struct {
+	core.Store
+	down bool
+}
+
+func (s *flaky) SetKV(ctx context.Context, key string, value []byte) error {
+	if s.down && key == platform.Key {
+		return errors.New("disk full")
+	}
+	return s.Store.SetKV(ctx, key, value)
+}
+
+func TestVersionsAreStoredAfterAFailedWrite(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		first := f.withLogin(t)
+		f.setKey(t, "a-long-enough-key")
+		st := &flaky{Store: f.Store, down: true}
+		f.Store = st
+		f.p = f.start()
+		if err := f.p.Once(t.Context()); err == nil {
+			t.Error("the failed write is not reported")
+		}
+		st.down = false
+		f.once(t)
+		f.verify(t, "login", f.Git.Commit("login", "main", nil)) // no image
+		if err := f.p.Once(t.Context()); err == nil {
+			t.Error("the missing image is not reported")
+		}
+		if !f.runsLogin(t, first) {
+			t.Error("the running service is gone")
+		}
+	})
+}
+
 func TestServersStartBeforeTheSharedServiceCan(t *testing.T) {
 	bubble(t, func(t *testing.T, f *fixture) {
 		f.withLogin(t)
@@ -401,7 +472,7 @@ func TestProbeOverHTTP(t *testing.T) {
 		Component: "login", Scope: core.ScopeShared, Health: &core.Health{HTTP: "/health"}, Shared: &core.SharedSpec{URL: srv.URL + "/base/"},
 	}}}
 	p := platform.New(platform.Deps{Store: w.Store, Pool: w, Resolver: w.Resolver, Loader: w.Loader, Secrets: w.Secrets,
-		Config: func() *config.Config { return w.Config }, Central: w.Central})
+		Config: func() *config.Config { return w.Config }, Central: w.Central, Log: w.Logger()})
 	_ = p.Once(t.Context())
 	if h := p.Health()["login"]; !h.OK {
 		t.Errorf("health %+v", h)

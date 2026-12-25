@@ -34,6 +34,11 @@ func (c Credentials) Value(ctx context.Context, e core.Environment, name string)
 	return c.Secrets.Generated(ctx, fixedScope(e.ID), "value/"+strconv.Itoa(e.Applied.DataEpoch)+"/"+name)
 }
 
+// Named is a secret that an admin stored.
+func (c Credentials) Named(ctx context.Context, name, component string) (string, error) {
+	return c.Secrets.Named(ctx, name, component)
+}
+
 // LoginName is the user name of the generated administrator.
 const LoginName = "admin"
 

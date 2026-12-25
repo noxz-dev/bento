@@ -82,6 +82,9 @@ func (r *Resolver) checkBaseline(ctx context.Context, rev core.Revision, name st
 		return nil
 	}
 	main, err := r.Loader.Load(ctx, d.Repository, base, base)
+	if core.IsReason(err, core.ReasonRefNotFound) {
+		return nil // the baseline has the migrator from its former repository
+	}
 	if err != nil {
 		return err
 	}
@@ -124,7 +127,7 @@ func refOf(p core.Pin) string {
 func (r *Resolver) migrations(ctx context.Context, repo core.RepoName, at core.Commit, folders []string) ([]core.FileHash, error) {
 	var out []core.FileHash
 	for _, dir := range folders {
-		files, err := cached(ctx, r.Store, repo, at, "hashes:"+dir, func() ([]core.FileHash, error) {
+		files, err := core.Cached(ctx, r.Store, repo, at, "hashes:"+dir, func() ([]core.FileHash, error) {
 			return r.Provider.ListHashes(ctx, repo, at, dir)
 		})
 		if err != nil {
@@ -158,7 +161,7 @@ func subtract(a, b []core.FileHash) []string {
 }
 
 func schemaError(reason core.Reason, component string, missing []string, format string, a ...any) error {
-	err := core.Errorf(reason, format, a...)
-	err.Component, err.Missing = component, missing
+	err := componentError(reason, component, format, a...)
+	err.Missing = missing
 	return err
 }

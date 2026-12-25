@@ -2,6 +2,7 @@ package auth
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -33,7 +34,7 @@ func (s Sites) setCookie(w http.ResponseWriter, name, value string, ttl time.Dur
 }
 
 func (s Sites) clearCookie(w http.ResponseWriter, name string) {
-	http.SetCookie(w, &http.Cookie{Name: s.cookieName(name), Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.Scheme == "https", SameSite: http.SameSiteLaxMode})
+	s.setCookie(w, name, "", -time.Second)
 }
 
 func (s Sites) cookie(r *http.Request, name string) string {
@@ -80,17 +81,11 @@ func StripCredentials(h http.Header) {
 			h.Set("Cookie", strings.Join(kept, "; "))
 		}
 	}
-	if auths := h["Authorization"]; len(auths) > 0 {
-		var kept []string
-		for _, v := range auths {
-			if !strings.Contains(v, TokenPrefix) {
-				kept = append(kept, v)
-			}
-		}
+	auths := slices.DeleteFunc(h["Authorization"], func(v string) bool { return strings.Contains(v, TokenPrefix) })
+	if len(auths) == 0 {
 		h.Del("Authorization")
-		for _, v := range kept {
-			h.Add("Authorization", v)
-		}
+	} else {
+		h["Authorization"] = auths
 	}
 }
 
@@ -108,17 +103,14 @@ func StripSetCookies(h http.Header) {
 		if err == nil && isBentoCookie(c.Name) || err != nil && strings.Contains(line, "bento_") {
 			continue
 		}
-		if err != nil || c.Domain != "" {
-			var kept []string
-			for i, part := range strings.Split(line, ";") {
-				name, _, _ := strings.Cut(strings.TrimSpace(part), "=")
-				if i == 0 || !strings.EqualFold(name, "domain") {
-					kept = append(kept, part)
-				}
+		var kept []string
+		for i, part := range strings.Split(line, ";") {
+			name, _, _ := strings.Cut(part, "=")
+			if i == 0 || !strings.EqualFold(strings.TrimSpace(name), "domain") {
+				kept = append(kept, part)
 			}
-			line = strings.Join(kept, ";")
 		}
-		h.Add("Set-Cookie", line)
+		h.Add("Set-Cookie", strings.Join(kept, ";"))
 	}
 }
 

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { nextTick, ref } from 'vue'
+import { ref } from 'vue'
 import { api, type CatalogView, type SecretInfo } from '../api.ts'
 import { secretName } from '../upkeep.ts'
-import { closeDialog, notify, useTask } from '../ui.ts'
+import { closeDialog, focusMistake, notify, useTask } from '../ui.ts'
 import AppDialog from './AppDialog.vue'
 import ErrorNotice from './ErrorNotice.vue'
 
@@ -22,10 +22,9 @@ async function save() {
     name: secretName.test(name.value) ? '' : 'Start with a letter or underscore. Then letters, digits, underscores, hyphens and dots, such as STRIPE_KEY.',
     value: only === 'access' || value.value.length >= 8 ? '' : 'Enter a value of at least 8 characters. Shorter ones cannot be hidden in logs.',
   }
-  if (wrong.value.name || wrong.value.value) return void nextTick(() => document.querySelector<HTMLElement>('dialog [aria-invalid=true]')?.focus())
+  if (wrong.value.name || wrong.value.value) return focusMistake()
   await task.run(() => api.setSecret(name.value, value.value, grants.value))
   if (task.error.value) return
-  value.value = ''
   closeDialog()
   notify(`Saved ${name.value}.`)
   after?.()

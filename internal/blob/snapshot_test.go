@@ -165,12 +165,10 @@ func TestConcurrentRestoresAgree(t *testing.T) {
 			won++
 		}
 	}
-	if won > 1 {
-		t.Errorf("%d restores claim to have written the database", won)
+	if won != 1 {
+		t.Errorf("%d restores claim to have written the database, want 1", won)
 	}
-	if won == 1 {
-		openStore(t, path)
-	}
+	openStore(t, path)
 }
 
 func TestRestoreRefusesADamagedSnapshot(t *testing.T) {
@@ -382,13 +380,74 @@ func TestSnapshotsFromTheFutureEnd(t *testing.T) {
 		snap := &blob.Snapshotter{Store: stubStore{}, Blobs: b, Dir: dir}
 		now := time.Now().UTC()
 		ahead := now.AddDate(1, 0, 0)
-		for _, at := range []time.Time{ahead, now.Add(time.Minute), now.Add(-time.Hour)} {
-			must(t, b.Put(t.Context(), "state/"+at.Format("20060102T150405.000Z")+".db.gz", strings.NewReader("x"), 1))
+		for _, at := range []time.Time{ahead, now.Add(3 * time.Hour), now.Add(-time.Hour)} {
+			put(t, b, keyAt(at), "x")
 		}
 		must(t, snap.Now(t.Context()))
-		want := []string{"state/" + now.Add(-time.Hour).Format("20060102T150405.000Z") + ".db.gz", "state/" + now.Format("20060102T150405.000Z") + ".db.gz"}
+		time.Sleep(2 * time.Hour)
+		must(t, snap.Now(t.Context()))
+		want := []string{keyAt(now.Add(-time.Hour)), keyAt(now), keyAt(now.Add(2 * time.Hour))}
 		if got := keys(t, b, "state/"); !slices.Equal(got, want) {
 			t.Errorf("snapshots %v, want %v", got, want)
+		}
+	})
+}
+
+func keyAt(at time.Time) string { return "state/" + at.Format("20060102T150405.000Z") + ".db.gz" }
+
+// A server can start with a wrong date and correct it a moment later.
+func TestAWrongClockAtTheStartKeepsTheHistory(t *testing.T) {
+	for name, oldest := range map[string]int{"behind": 60, "ahead": -90} {
+		t.Run(name, func(t *testing.T) {
+			b := memory{}
+			for day := range 20 {
+				put(t, b, keyAt(time.Now().UTC().AddDate(0, 0, oldest+day)), "x")
+			}
+			must(t, (&blob.Snapshotter{Store: stubStore{}, Blobs: b, Dir: t.TempDir()}).Now(t.Context()))
+			if got := keys(t, b, "state/"); len(got) != 21 {
+				t.Errorf("%d snapshots, want the 20 old ones and the new one", len(got))
+			}
+		})
+	}
+}
+
+// slow holds up the first Put until release is closed.
+type slow struct {
+	memory
+	puts             atomic.Int32
+	started, release chan struct{}
+}
+
+func (s *slow) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	if s.puts.Add(1) == 1 {
+		close(s.started)
+		<-s.release
+	}
+	return s.memory.Put(ctx, key, r, size)
+}
+
+func TestSnapshotsDoNotOverlap(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		b := &slow{memory: memory{}, started: make(chan struct{}), release: make(chan struct{})}
+		snap := &blob.Snapshotter{Store: stubStore{}, Blobs: b, Dir: dir}
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- snap.Now(t.Context()) }()
+		<-b.started
+
+		impatient, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if err := snap.Now(impatient); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a snapshot behind a hanging one: %v, want the end of its own time", err)
+		}
+
+		go func() { second <- snap.Now(t.Context()) }()
+		synctest.Wait()
+		close(b.release)
+		must(t, errors.Join(<-first, <-second))
+		got := keys(t, b, "state/")
+		if len(got) != 2 || got[1] != keyAt(snap.Last()) {
+			t.Errorf("snapshots %v, the last one is of %v", got, snap.Last())
 		}
 	})
 }

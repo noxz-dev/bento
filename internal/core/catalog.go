@@ -1,6 +1,9 @@
 package core
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type Kind string
 
@@ -18,6 +21,12 @@ const (
 	StageOnDemand  Stage = "on-demand"
 )
 
+// When a job runs again.
+const (
+	RerunOnImageChange = "on-image-change" // default
+	RerunAlways        = "always"
+)
+
 type Scope string
 
 const (
@@ -33,6 +42,9 @@ const (
 	EngineClickHouse Engine = "clickhouse"
 	EngineRabbitMQ   Engine = "rabbitmq"
 )
+
+// RabbitManagement is the port on which RabbitMQ is managed.
+const RabbitManagement = 15672
 
 // Copies reports whether bento can copy data on a server of the engine.
 func (e Engine) Copies() bool { return e == EnginePostgres }
@@ -82,7 +94,7 @@ type Descriptor struct {
 
 	// Jobs only.
 	Stage      Stage    `yaml:"stage,omitempty" json:"stage,omitempty"`
-	Rerun      string   `yaml:"rerun,omitempty" json:"rerun,omitempty"` // "on-image-change" (default) or "always"
+	Rerun      string   `yaml:"rerun,omitempty" json:"rerun,omitempty"`
 	Timeout    Duration `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 	Migrations []string `yaml:"migrations,omitempty" json:"migrations,omitempty"`
 
@@ -108,8 +120,7 @@ func (b *Build) UnmarshalYAML(unmarshal func(any) error) error {
 	if unmarshal(&b.Dockerfile) == nil {
 		return nil
 	}
-	b.Dockerfile = "" // a mapping
-	type plain Build
+	type plain Build // a mapping
 	return unmarshal((*plain)(b))
 }
 
@@ -186,7 +197,6 @@ type SchemaVar struct {
 	Name      string `json:"name"`
 	Required  bool   `json:"required"`
 	Sensitive bool   `json:"sensitive"`
-	Type      string `json:"type,omitempty"`
 	Default   string `json:"default,omitempty"`
 }
 
@@ -247,4 +257,21 @@ func (c Catalog) Repositories() map[RepoName][]string {
 		}
 	}
 	return out
+}
+
+// Repository finds the catalog's spelling of a repository; Git hosts ignore case.
+func (c Catalog) Repository(name RepoName) (RepoName, bool) {
+	for _, d := range c.Components {
+		if d.Repository != "" && strings.EqualFold(string(d.Repository), string(name)) {
+			return d.Repository, true
+		}
+	}
+	return "", false
+}
+
+// Foreign reports whether the central catalog lists a component, but not for
+// repo. A file about it on the main branch of repo then counts for nothing.
+func (c Catalog) Foreign(name string, repo RepoName) bool {
+	owner, listed := c.Components[name]
+	return listed && owner.Repository != repo
 }

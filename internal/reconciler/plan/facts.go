@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"strings"
@@ -104,10 +105,7 @@ func Stale(provisioned map[string]string) map[string]string {
 
 // Mode of a dependency or shared service in a revision.
 func Mode(rev core.Revision, name string) core.Mode {
-	if m := rev.Dependencies[name]; m != "" {
-		return m
-	}
-	return core.ModeShared
+	return cmp.Or(rev.Dependencies[name], core.ModeShared)
 }
 
 // Tenants lists what the components of a revision need, sorted by name.
@@ -128,9 +126,6 @@ func Tenants(rev core.Revision, cat core.Catalog, provisioned map[string]string)
 		dep, ok := cat.Dependencies[name]
 		if !ok {
 			continue // composing and rendering report it with the component's name
-		}
-		if dep.Name == "" {
-			dep.Name = name
 		}
 		t := Tenant{Name: name, Dependency: dep, Mode: Mode(rev, name), Databases: slices.Sorted(maps.Keys(databases[name]))}
 		had := provisioned[name]
@@ -191,6 +186,12 @@ func ResetKey(env core.EnvID) string { return ResetPrefix + string(env) }
 const DroppedPrefix = "dropped/"
 
 func DroppedKey(saved core.EnvID) string { return DroppedPrefix + string(saved) }
+
+// Shares reports whether environments can have a tenant on a shared server of the
+// dependency. Bento runs none for an entry that allows only dedicated servers.
+func Shares(dep core.Dependency) bool {
+	return dep.Server != nil || len(dep.Modes) == 0 || slices.Contains(dep.Modes, core.ModeShared)
+}
 
 // Exposes maps each exposed component of a revision to its expose entry.
 func Exposes(rev core.Revision) map[string]core.Expose {

@@ -36,7 +36,7 @@ export type IconName = keyof typeof paths
 
 <script setup lang="ts">
 /** 16px in icon buttons and lists, 14px beside small text, where the line is a little stronger. */
-withDefaults(defineProps<{ name: IconName; small?: boolean }>(), { small: false })
+defineProps<{ name: IconName; small?: boolean }>()
 </script>
 
 <template>

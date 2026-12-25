@@ -1,7 +1,7 @@
 import { api, type ChangeResult, type PullKey, type Status, type Summary } from './api.ts'
 import { bytes } from './format.ts'
 import { notify, notifyError, openDialog } from './ui.ts'
-import { blocked, httpUrl, type EnvAction } from './access.ts'
+import { httpUrl, type EnvAction } from './access.ts'
 import ExtendDialog from './components/ExtendDialog.vue'
 import MoveDialog from './components/MoveDialog.vue'
 import PlanDialog from './components/PlanDialog.vue'
@@ -24,7 +24,7 @@ export interface Change {
   after?: () => void
 }
 
-export function propose(change: Change) { openDialog(PlanDialog, { change }) }
+function propose(change: Change) { openDialog(PlanDialog, { change }) }
 
 async function direct(work: Promise<unknown>, done: string, after?: () => void) {
   try {
@@ -80,7 +80,7 @@ export function act(
           : 'Every container is recreated on the current revision. The environment is briefly unavailable. The data stays.',
         verb: component ? `Redeploy ${component}` : 'Redeploy all',
         options: [
-          ...(blocked('refresh', env) ? [] : [{ key: 'refresh_baseline', label: 'Refresh the baseline as well' }]),
+          { key: 'refresh_baseline', label: 'Refresh the baseline as well' },
           { key: 'skip_job_wait', label: 'Go ahead while a job is still running' },
         ],
         preview: (on) => api.redeploy(name, { component, ...on, dry_run: true }),

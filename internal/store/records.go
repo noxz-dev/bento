@@ -4,16 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"time"
 
 	"bento/internal/core"
 )
 
-// ---- pull requests ----------------------------------------------------------
-
 func (s *Store) PRRecord(ctx context.Context, key core.PRKey) (core.PRRecord, error) {
-	r, err := doc[core.PRRecord](ctx, s.reader, "pull request "+key.String(),
+	return prRecord(ctx, s.reader, key)
+}
+
+func prRecord(ctx context.Context, q queryer, key core.PRKey) (core.PRRecord, error) {
+	r, err := doc[core.PRRecord](ctx, q, "pull request "+key.String(),
 		`SELECT doc FROM pr_records WHERE repo = ? AND number = ?`, key.Repo, key.Number)
 	if core.IsReason(err, core.ReasonNotFound) {
 		return core.PRRecord{PRKey: key}, nil
@@ -21,18 +22,11 @@ func (s *Store) PRRecord(ctx context.Context, key core.PRKey) (core.PRRecord, er
 	return r, err
 }
 
-func (s *Store) UpdatePRRecord(ctx context.Context, key core.PRKey, fn func(*core.PRRecord)) (core.PRRecord, error) {
-	rec := core.PRRecord{PRKey: key}
-	err := s.write(ctx, "save pull request", func(w *writeTx) error {
-		var raw []byte
-		switch err := w.QueryRowContext(ctx, `SELECT doc FROM pr_records WHERE repo = ? AND number = ?`, key.Repo, key.Number).Scan(&raw); {
-		case errors.Is(err, sql.ErrNoRows):
-		case err != nil:
+func (s *Store) UpdatePRRecord(ctx context.Context, key core.PRKey, fn func(*core.PRRecord)) error {
+	return s.write(ctx, "save pull request", func(w *writeTx) error {
+		rec, err := prRecord(w.ctx, w, key)
+		if err != nil {
 			return err
-		default:
-			if err := json.Unmarshal(raw, &rec); err != nil {
-				return err
-			}
 		}
 		before := rec
 		fn(&rec)
@@ -47,14 +41,11 @@ func (s *Store) UpdatePRRecord(ctx context.Context, key core.PRKey, fn func(*cor
 		_, err = w.exec(`INSERT INTO pr_records (repo, number, doc) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET doc = excluded.doc`, key.Repo, key.Number, saved)
 		return err
 	})
-	return rec, err
 }
 
 func (s *Store) PRRecords(ctx context.Context) ([]core.PRRecord, error) {
 	return docs[core.PRRecord](ctx, s.reader, "list pull requests", `SELECT doc FROM pr_records ORDER BY repo, number`)
 }
-
-// ---- images -----------------------------------------------------------------
 
 func (s *Store) Image(ctx context.Context, image string, commit core.Commit) (core.Digest, bool, error) {
 	return value[core.Digest](ctx, s.reader, "read image",
@@ -110,23 +101,11 @@ func (s *Store) SaveNewestMain(ctx context.Context, component string, commit cor
 const verifiedBaselineKey = "store/verified-baseline"
 
 func (s *Store) VerifiedBaseline(ctx context.Context) (core.Baseline, bool, error) {
-	var b core.Baseline
-	raw, ok, err := s.KV(ctx, verifiedBaselineKey)
-	if err != nil || !ok {
-		return b, false, err
-	}
-	if err := json.Unmarshal(raw, &b); err != nil {
-		return b, false, wrap("read verified baseline", err)
-	}
-	return b, true, nil
+	return core.LoadKV[core.Baseline](ctx, s, verifiedBaselineKey)
 }
 
 func (s *Store) SaveVerifiedBaseline(ctx context.Context, b core.Baseline) error {
-	raw, err := encode(b)
-	if err != nil {
-		return wrap("save verified baseline", err)
-	}
-	return s.SetKV(ctx, verifiedBaselineKey, []byte(raw))
+	return core.SaveKV(ctx, s, verifiedBaselineKey, b)
 }
 
 func (s *Store) GitCache(ctx context.Context, repo core.RepoName, commit core.Commit, key string) ([]byte, bool, error) {
@@ -141,8 +120,6 @@ func (s *Store) SaveGitCache(ctx context.Context, repo core.RepoName, commit cor
 		repo, commit, key, stamp(time.Now()), blob(v))
 	return err
 }
-
-// ---- hosts ------------------------------------------------------------------
 
 func (s *Store) SaveHost(ctx context.Context, h core.Host) error {
 	raw, err := encode(h)
@@ -161,8 +138,6 @@ func (s *Store) DeleteHost(ctx context.Context, id core.HostID) error {
 	_, err := s.exec(ctx, "delete host", `DELETE FROM hosts WHERE id = ?`, id)
 	return err
 }
-
-// ---- saved data --------------------------------------------------------------
 
 func (s *Store) SaveSavedData(ctx context.Context, d core.SavedData) error {
 	raw, err := encode(d)
@@ -186,8 +161,6 @@ func (s *Store) DeleteSavedData(ctx context.Context, id core.EnvID) error {
 	_, err := s.exec(ctx, "delete saved data", `DELETE FROM saved_data WHERE id = ?`, id)
 	return err
 }
-
-// ---- job runs and logs ------------------------------------------------------
 
 func (s *Store) SaveJobRun(ctx context.Context, j core.JobRun) error {
 	raw, err := encode(j)
@@ -236,8 +209,6 @@ func (s *Store) LogInstances(ctx context.Context, env core.EnvID, component stri
 		`SELECT doc FROM log_instances WHERE env = ? AND (component = ? OR ? = '') ORDER BY started_at DESC, rowid DESC`,
 		env, component, component)
 }
-
-// ---- tokens -----------------------------------------------------------------
 
 func (s *Store) SaveToken(ctx context.Context, t core.Token) error {
 	raw, err := encode(t)
@@ -291,8 +262,6 @@ func (s *Store) DeleteToken(ctx context.Context, id string) error {
 	}
 	return err
 }
-
-// ---- secrets ----------------------------------------------------------------
 
 func (s *Store) PutSecret(ctx context.Context, scope, name string, ciphertext, meta []byte) error {
 	_, err := s.exec(ctx, "save secret",
@@ -369,8 +338,6 @@ func (s *Store) RewriteSecrets(ctx context.Context, fn func(scope, name string, 
 	})
 	return len(all), err
 }
-
-// ---- key values -------------------------------------------------------------
 
 func (s *Store) SetKV(ctx context.Context, key string, v []byte) error {
 	_, err := s.exec(ctx, "save value", `INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT DO UPDATE SET value = excluded.value`, key, blob(v))

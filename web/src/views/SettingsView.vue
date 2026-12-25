@@ -1,10 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { adminOnly } from '../access.ts'
-import { me } from '../session.ts'
+import { noAdmin } from '../session.ts'
 
-const noAdmin = computed(() => adminOnly(me.value.identity))
 const tabs = [
   { to: '/settings', label: 'General' }, { to: '/settings/people', label: 'People', admin: true }, { to: '/settings/tokens', label: 'Tokens' },
   { to: '/settings/secrets', label: 'Secrets', admin: true }, { to: '/settings/network', label: 'Outbound calls' }, { to: '/settings/system', label: 'System', admin: true },
@@ -22,6 +20,6 @@ const refused = computed(() => noAdmin.value && tabs.some((t) => t.admin && t.to
       </nav>
     </div>
     <p v-if="refused" class="hint">{{ noAdmin }}</p>
-    <RouterView v-else v-slot="{ Component }"><component :is="Component" /></RouterView>
+    <RouterView v-else />
   </div>
 </template>

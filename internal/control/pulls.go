@@ -11,8 +11,6 @@ import (
 	"bento/internal/intake"
 )
 
-// ---- the list ----------------------------------------------------------------
-
 // PullRequests shows what the intake read last, so looking at the list costs the
 // Git host nothing. Where each one belongs comes from the store and is current.
 func (s *Service) PullRequests(ctx context.Context, actor core.Identity) (core.PullRequestsView, error) {
@@ -116,7 +114,7 @@ func (s *Service) build(ctx context.Context, pr core.PullRequest, components []s
 // home is the environment a pull request is in now, or nil.
 func home(envs []core.Environment, r core.PRRecord, key core.PRKey) *core.Environment {
 	for i, e := range envs {
-		if _, member := e.Layers.Members[key.String()]; alive(e) && (member || r.Env == e.ID && !r.Dismissed) {
+		if _, member := e.Layers.Members[key.String()]; e.Alive() && (member || r.Env == e.ID && !r.Dismissed) {
 			return &envs[i]
 		}
 	}
@@ -138,16 +136,12 @@ func (s *Service) residence(ctx context.Context, key core.PRKey) (*core.Environm
 // author matches the account on the Git host to a sign-in, as the intake does.
 func (s *Service) author(pr core.PullRequest) core.Identity {
 	author := core.Identity{Kind: core.IdentityUser, ID: strings.ToLower(pr.Author.ID), Name: pr.Author.Name}
-	if s.Identity != nil {
-		if id, ok := s.Identity(pr.Author); ok {
-			author = id
-		}
+	if id, ok := s.Identity(pr.Author); ok {
+		author = id
 	}
 	author.Admin = false
 	return author
 }
-
-// ---- choosing pull requests --------------------------------------------------
 
 // candidate is an open pull request that somebody chose.
 type candidate struct {
@@ -247,7 +241,7 @@ func (s *Service) taking(ctx context.Context, e core.Environment, rev core.Revis
 	}
 	with := e
 	with.Layers.Members = layer // the choice is the new action that ends a dismissal
-	take, err := s.synced(ctx, with, rev, slices.Collect(maps.Values(layer)), layer)
+	take, err := s.synced(ctx, with, rev, layer)
 	if err != nil {
 		return nil, err
 	}
@@ -258,9 +252,11 @@ func (s *Service) taking(ctx context.Context, e core.Environment, rev core.Revis
 // naming held. in is empty while the environment does not exist yet: a record
 // that is in a missing environment counts as dismissed.
 func (s *Service) keep(ctx context.Context, id, in core.EnvID, pulls []candidate) error {
+	now := intake.Until(time.Now())
 	for _, c := range pulls {
-		_, err := s.Store.UpdatePRRecord(ctx, c.PRKey, func(r *core.PRRecord) {
-			r.StoreJoin, r.JoinedBy, r.Dismissed, r.Left = id, core.JoinedBySuggestion, false, false
+		err := s.Store.UpdatePRRecord(ctx, c.PRKey, func(r *core.PRRecord) {
+			r.StoreJoin, r.JoinedBy, r.Dismissed = id, core.JoinedBySuggestion, false
+			r.DismissedCmd = max(r.LastCommentAt, now)
 			r.Env = in
 		})
 		if err != nil {
@@ -275,15 +271,14 @@ func (s *Service) keep(ctx context.Context, id, in core.EnvID, pulls []candidate
 // possible at all.
 func (s *Service) enter(ctx context.Context, id core.EnvID, c change, pulls []candidate) (core.ChangeResult, error) {
 	if len(pulls) == 0 || c.dryRun {
-		_, res, err := s.change(ctx, id, c)
-		return res, err
+		return s.change(ctx, id, c)
 	}
 	try := c
 	try.dryRun, try.noPlan = true, true
-	if _, _, err := s.change(ctx, id, try); err != nil {
+	if _, err := s.change(ctx, id, try); err != nil {
 		return core.ChangeResult{}, err
 	}
-	release, err := hold(ctx, s.naming)
+	release, err := core.Hold(ctx, s.naming)
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
@@ -291,8 +286,7 @@ func (s *Service) enter(ctx context.Context, id core.EnvID, c change, pulls []ca
 	if err := s.keep(ctx, id, id, pulls); err != nil {
 		return core.ChangeResult{}, err
 	}
-	_, res, err := s.change(ctx, id, c)
-	return res, err
+	return s.change(ctx, id, c)
 }
 
 // poke lets the intake report on the pull requests now, and take them out of
@@ -306,9 +300,7 @@ func (s *Service) poke(keys ...core.PRKey) {
 	}
 }
 
-// ---- into and out of an environment ------------------------------------------
-
-// JoinPullRequest adds an open pull request by click or CLI.
+// JoinPullRequest adds an open pull request by click or through the API.
 func (s *Service) JoinPullRequest(ctx context.Context, actor core.Identity, env string, key core.PRKey, dryRun bool) (core.ChangeResult, error) {
 	if err := s.changing(actor, dryRun); err != nil {
 		return core.ChangeResult{}, err
@@ -340,7 +332,8 @@ func (s *Service) JoinPullRequest(ctx context.Context, actor core.Identity, env 
 }
 
 // LeavePullRequest takes a pull request out of its environment by click or CLI.
-// It is dismissed as after a destroy, so its tag does not bring it back.
+// It is dismissed as after a destroy, so its tag does not bring it back. One that
+// went to another environment before stays there.
 func (s *Service) LeavePullRequest(ctx context.Context, actor core.Identity, env string, key core.PRKey, dryRun bool) (core.ChangeResult, error) {
 	if err := s.changing(actor, dryRun); err != nil {
 		return core.ChangeResult{}, err
@@ -368,29 +361,36 @@ func (s *Service) LeavePullRequest(ctx context.Context, actor core.Identity, env
 			}, nil
 		},
 	}
-	if _, res, err := s.change(ctx, e.ID, c); err != nil || dryRun {
+	if res, err := s.change(ctx, e.ID, c); err != nil || dryRun {
 		return res, err
 	}
-	release, err := hold(ctx, s.naming)
+	release, err := core.Hold(ctx, s.naming)
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
 	defer release()
-	// The record comes first: a poll that comes in between must not bring it back.
-	tag := ""
-	if t, ok := intake.ParseTag(title); ok {
-		tag = t.String()
-	}
-	now := intake.Until(time.Now())
-	_, err = s.Store.UpdatePRRecord(ctx, key, func(r *core.PRRecord) {
-		r.Dismissed, r.DismissedTag, r.DismissedCmd = true, tag, max(r.LastCommentAt, now)
-		r.Env, r.StoreJoin, r.JoinedBy = "", "", ""
-	})
+	r, err := s.Store.PRRecord(ctx, key)
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
+	moved, err := s.elsewhere(ctx, r, e.ID)
+	if err != nil {
+		return core.ChangeResult{}, err
+	}
+	if !moved {
+		// The record comes first: a poll that comes in between must not bring it back.
+		tag := intake.TagKey(title)
+		now := intake.Until(time.Now())
+		err = s.Store.UpdatePRRecord(ctx, key, func(r *core.PRRecord) {
+			r.Dismissed, r.DismissedTag, r.DismissedCmd = true, tag, max(r.LastCommentAt, now)
+			r.Env, r.StoreJoin, r.JoinedBy = "", "", ""
+		})
+		if err != nil {
+			return core.ChangeResult{}, err
+		}
+	}
 	c.dryRun = false
-	_, res, err := s.change(ctx, e.ID, c)
+	res, err := s.change(ctx, e.ID, c)
 	if err == nil {
 		s.poke(key)
 	}

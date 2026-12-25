@@ -36,7 +36,7 @@ func (c *call) mcp() error {
 	switch me.Identity.Kind {
 	case core.IdentityAgent:
 	case core.IdentityUser:
-		a := &agentToken{person: client.New(server, token), id: "mcp-" + me.Identity.ID}
+		a := &agentToken{person: client.New(server, token), id: core.MCPAgentPrefix + me.Identity.ID}
 		if _, err := a.get(c.ctx); err != nil {
 			return err
 		}

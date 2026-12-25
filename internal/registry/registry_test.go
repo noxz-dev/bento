@@ -131,6 +131,31 @@ func TestBearer(t *testing.T) {
 	}
 }
 
+func TestIdentityToken(t *testing.T) {
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("grant_type") != "refresh_token" || r.FormValue("refresh_token") != password || r.FormValue("client_id") == "" ||
+			r.FormValue("service") != "reg" || r.FormValue("scope") != "repository:platform/api:pull" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprint(w, `{"access_token":"t"}`)
+	})
+	mux.HandleFunc("/v2/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer t" {
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="reg",scope="repository:platform/api:pull"`, srv.URL))
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		manifests(true)(w, r)
+	})
+	host := strings.TrimPrefix(srv.URL, "http://")
+	c := registry.New(config.Registry{URL: host, User: registry.IdentityToken, Insecure: true}, func() (string, error) { return password, nil })
+	check(t, c, host+"/platform/api")
+}
+
 func TestEverythingButA404IsAnError(t *testing.T) {
 	for _, status := range []int{400, 403, 429, 500, 503} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
@@ -142,6 +167,38 @@ func TestEverythingButA404IsAnError(t *testing.T) {
 		srv.Close()
 		if _, _, err := c.Resolve(t.Context(), image, tag); !core.IsReason(err, core.ReasonRegistryUnavailable) {
 			t.Errorf("closed server: %v", err)
+		}
+	}
+}
+
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Docker Hub answers under another name than the one that images carry.
+func TestDockerHubGetsTheLogin(t *testing.T) {
+	old := http.DefaultTransport
+	http.DefaultTransport = transport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		_, pass, _ := r.BasicAuth()
+		switch {
+		case r.URL.Host == "auth.docker.io" && pass == password:
+			fmt.Fprint(w, `{"token":"t"}`)
+		case r.URL.Host == "auth.docker.io":
+			fmt.Fprint(w, `{"token":"anonymous"}`)
+		case r.Header.Get("Authorization") == "Bearer t":
+			w.Header().Set("Docker-Content-Digest", string(want))
+		default:
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://auth.docker.io/token",service="registry.docker.io"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+		return w.Result(), nil
+	})
+	defer func() { http.DefaultTransport = old }()
+	for _, host := range []string{"docker.io", "index.docker.io", "registry-1.docker.io"} {
+		c := registry.New(config.Registry{URL: host + "/acme", User: "acme"}, func() (string, error) { return password, nil })
+		if d, found, err := c.Resolve(t.Context(), host+"/acme/api", tag); err != nil || !found || d != want {
+			t.Errorf("%s: %s, %t, %v", host, d, found, err)
 		}
 	}
 }

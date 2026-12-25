@@ -5,10 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
-	"regexp"
 	"slices"
 
 	"bento/internal/catalog"
+	"bento/internal/control"
 	"bento/internal/core"
 	"bento/internal/local/bundle"
 	"bento/internal/provider/checkout"
@@ -38,6 +38,8 @@ type Spec struct {
 	Snapshots []checkout.Snapshot `json:"snapshots"`
 	// CA are the certificates of the shared services, as PEM.
 	CA string `json:"ca,omitempty"`
+	// Unchecked are the shared services whose certificates are not in CA yet.
+	Unchecked []string `json:"unchecked,omitempty"`
 }
 
 type Place struct {
@@ -68,9 +70,6 @@ func platform(ctx context.Context, b bundle.Bundle, p core.Provider, built map[s
 	for name, d := range b.Catalog.Components {
 		if d.Scope == core.ScopeShared && !slices.Contains(b.Dedicated, name) {
 			continue
-		}
-		if d.Component == "" {
-			d.Component = name
 		}
 		out[name] = d
 	}
@@ -120,23 +119,27 @@ func (s Spec) layers(platform map[string]core.Descriptor) core.Layers {
 	return l
 }
 
-// ---- selection -----------------------------------------------------------------
-
 // selection is what has to run so that the asked components work: the services
 // they need, the jobs that prepare the databases of all these, and the
 // on-demand jobs that then have everything they need.
-func selection(all map[string]core.Descriptor, asked []string) ([]string, error) {
+// unready are the components that all leaves out because main has no image of them.
+func selection(all map[string]core.Descriptor, unready, asked []string) ([]string, error) {
 	if len(asked) == 0 {
 		return slices.Sorted(maps.Keys(all)), nil
 	}
 	chosen, deps := map[string]bool{}, map[string]bool{}
 	var missing []string
-	var add func(name string)
-	add = func(name string) {
+	var waits error
+	var add func(name, user string)
+	add = func(name, user string) {
 		if chosen[name] {
 			return
 		}
 		d, ok := all[name]
+		if !ok && slices.Contains(unready, name) {
+			waits = core.Errorf(core.ReasonInvalidRequest, "%s needs %s, which has no image of main yet; add the checkout of %s with --with", user, name, name)
+			return
+		}
 		if !ok {
 			if !slices.Contains(missing, name) {
 				missing = append(missing, name)
@@ -148,16 +151,16 @@ func selection(all map[string]core.Descriptor, asked []string) ([]string, error)
 			deps[dep] = true
 		}
 		for _, n := range d.Needs.Services {
-			add(n)
+			add(n, name)
 		}
 		for _, n := range d.Needs.Shared {
 			if _, own := all[n]; own {
-				add(n)
+				add(n, name)
 			}
 		}
 	}
 	for _, name := range asked {
-		add(name)
+		add(name, "")
 	}
 	for before := -1; before != len(chosen); {
 		before = len(chosen)
@@ -167,7 +170,7 @@ func selection(all map[string]core.Descriptor, asked []string) ([]string, error)
 			}
 			for dep := range d.Needs.Dependencies {
 				if deps[dep] {
-					add(name)
+					add(name, "")
 				}
 			}
 		}
@@ -188,14 +191,15 @@ func selection(all map[string]core.Descriptor, asked []string) ([]string, error)
 		slices.Sort(missing)
 		return nil, unknown(missing, all)
 	}
+	if waits != nil {
+		return nil, waits
+	}
 	return slices.Sorted(maps.Keys(chosen)), nil
 }
 
 func unknown(names []string, all map[string]core.Descriptor) error {
 	return core.Errorf(core.ReasonInvalidRequest, "the platform has no component %s; it has: %s", list(names), list(slices.Sorted(maps.Keys(all))))
 }
-
-// ---- comparing -------------------------------------------------------------------
 
 // same says whether a component would run in the same way as before.
 func same(a, b core.Descriptor, filesA, filesB checkout.Snapshot) bool {
@@ -216,18 +220,12 @@ func same(a, b core.Descriptor, filesA, filesB checkout.Snapshot) bool {
 	return true
 }
 
-var secretRE = regexp.MustCompile(`\{\{\s*secret\.([A-Za-z0-9_.-]+)\s*\}\}`)
-
 // neededSecrets returns the named secrets of the components with who needs them.
 func neededSecrets(all map[string]core.Descriptor, components []string) map[string][]string {
 	out := map[string][]string{}
 	for _, name := range components {
-		for _, v := range all[name].Config {
-			for _, m := range secretRE.FindAllStringSubmatch(v, -1) {
-				if !slices.Contains(out[m[1]], name) {
-					out[m[1]] = append(out[m[1]], name)
-				}
-			}
+		for _, secret := range control.NamedSecrets(all[name]) {
+			out[secret] = append(out[secret], name)
 		}
 	}
 	for _, users := range out {

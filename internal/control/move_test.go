@@ -11,9 +11,8 @@ import (
 
 func TestSomebodyMovesAnEnvironment(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
-		result := func(_ core.ChangeResult, err error) error { return err }
 		move := func(by core.Identity, host core.HostID) error {
-			return result(p.ops.Move(t.Context(), by, "shop", core.MoveRequest{Host: host}))
+			return second(p.ops.Move(t.Context(), by, "shop", core.MoveRequest{Host: host}))
 		}
 		shop := p.create(anna, core.CreateRequest{Name: "shop"}).ID
 		p.ready(shop)
@@ -28,7 +27,7 @@ func TestSomebodyMovesAnEnvironment(t *testing.T) {
 		// Agents get no say over the hosts, not even for what is theirs.
 		bot := p.create(agent, core.CreateRequest{Name: "bot"}).ID
 		p.ready(bot)
-		refused(t, result(p.ops.Move(t.Context(), agent, "bot", core.MoveRequest{DryRun: true})), core.ReasonForbidden)
+		refused(t, second(p.ops.Move(t.Context(), agent, "bot", core.MoveRequest{DryRun: true})), core.ReasonForbidden)
 
 		plan := ok[core.ChangeResult](t)(p.ops.Move(t.Context(), ben, "shop", core.MoveRequest{DryRun: true}))
 		if len(plan.Plan.Problems) != 0 || plan.Plan.Destructive || !slices.ContainsFunc(plan.Plan.Actions, func(a core.PlanAction) bool {

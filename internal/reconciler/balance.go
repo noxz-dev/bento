@@ -77,7 +77,7 @@ func (m *Manager) movable(e core.Environment) bool {
 	return e.Name != core.MainEnvName && e.Goal == core.GoalRunning && e.State == core.StateReady && e.Reserved > 0 &&
 		e.Problem == nil && e.QueuedAt == nil && e.MoveTo == "" && e.Saving == "" &&
 		(e.MovedAt == nil || time.Since(*e.MovedAt) >= movesEvery) &&
-		!stuck && !plan.Pinned(e) && !plan.ResetPending(e) && plan.Settled(e, target(e)) && !m.jobsRunning(e.ID)
+		!stuck && !plan.Pinned(e) && !plan.ResetPending(e) && plan.Settled(e, target(e)) && !m.JobRunning(e.ID)
 }
 
 // moving reports whether an environment is on its way, and when the last one arrived.
@@ -124,7 +124,7 @@ func (m *Manager) cool(ctx context.Context) error {
 	if !m.Config().Capacity.Balances() || time.Since(m.started) < hotFor {
 		return nil
 	}
-	release, err := hold(ctx, m.placing)
+	release, err := core.Hold(ctx, m.placing)
 	if err != nil {
 		return err
 	}

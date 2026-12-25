@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { computed, onUnmounted } from 'vue'
+import { onUnmounted } from 'vue'
 import { api, type CapacityView, type HostView, type Summary } from '../api.ts'
-import { adminOnly } from '../access.ts'
 import { age, ago, bytes, exact, person, sizing, time } from '../format.ts'
 import { listen } from '../live.ts'
-import { me } from '../session.ts'
+import { noAdmin } from '../session.ts'
 import { notify, notifyError, now, openDialog, useDebounced, useResource } from '../ui.ts'
 import AppIcon from '../components/AppIcon.vue'
 import AppPanel from '../components/AppPanel.vue'
@@ -22,10 +21,10 @@ const view = useResource<{ capacity: CapacityView; environments: Summary[] }>(as
 const reread = useDebounced(() => void view.refresh(), 500)
 onUnmounted(listen({ event: (ev) => { if (ev.type === 'state' || ev.type === 'admin' || ev.type === 'move') reread() }, resync: reread }))
 
-const noAdmin = computed(() => adminOnly(me.value.identity))
 const running = (envs: Summary[]) => envs.filter((e) => e.reserved_bytes > 0).length
 /** The alert rule of the server uses the same half hour. */
 const oldSnapshot = (t: string | undefined) => now.value - (time(t) ?? 0) > 30 * 60_000
+const lowDisk = (h: HostView) => h.disk_free < h.disk_total * 0.15
 
 function drain(h: HostView) {
   if (h.draining) {
@@ -34,7 +33,9 @@ function drain(h: HostView) {
   }
   openDialog(ConfirmDialog, {
     title: `Drain ${h.id}?`, verb: `Drain ${h.id}`, done: `Draining ${h.id}.`, after: reread,
-    text: h.environments.length
+    text: h.environments.length === 1
+      ? 'Its environment moves to another host and is briefly unavailable. Without room elsewhere it waits in the queue. No new ones are placed here.'
+      : h.environments.length
       ? `Its ${h.environments.length} environments move to other hosts one by one, and each is briefly unavailable. Without room elsewhere they wait in the queue. No new ones are placed here.`
       : 'No environments are placed here until you take it back.',
     work: () => api.drainHost(h.id, true),
@@ -73,9 +74,10 @@ const marks = { warn: 'alert', info: 'info', ok: 'check', none: undefined } as c
               <StateMark v-else-if="h.hot_since" state="degraded" :label="`Busy for ${age(now - (time(h.hot_since) ?? now))}`" />
               <StateMark v-else state="ready" label="Connected" />
               <span class="hint">Heartbeat <span :title="exact(h.last_heartbeat)">{{ ago(h.last_heartbeat, now) }}</span>, bento {{ h.version }}, Docker {{ h.docker_version }}</span>
-              <span class="hint inline-flex items-center gap-1" :class="h.disk_free < h.disk_total * 0.15 && 'font-medium text-warn-ink dark:text-warn-ink'"><AppIcon v-if="h.disk_free < h.disk_total * 0.15" name="alert" small />{{ bytes(h.disk_free) }} of {{ bytes(h.disk_total) }} disk free</span>
+              <span class="hint inline-flex items-center gap-1" :class="lowDisk(h) && 'font-medium text-warn-ink'"><AppIcon v-if="lowDisk(h)" name="alert" small />{{ bytes(h.disk_free) }} of {{ bytes(h.disk_total) }} disk free</span>
               <span v-if="!noAdmin" class="ml-auto flex gap-1.5">
-                <button v-if="(h.draining || !h.connected) && !h.environments.length" type="button" class="outline-button" @click="remove(h)">Remove<span class="sr-only"> {{ h.id }}</span></button>
+                <span v-if="h.draining && h.connected && !h.environments.length" class="hint self-center">Stop its runner to remove it.</span>
+                <button v-if="!h.connected && !h.environments.length" type="button" class="outline-button" @click="remove(h)">Remove<span class="sr-only"> {{ h.id }}</span></button>
                 <button type="button" class="outline-button" @click="drain(h)">{{ h.draining ? 'Take back' : 'Drain' }}<span class="sr-only"> {{ h.id }}</span></button>
               </span>
             </div>

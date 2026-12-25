@@ -3,7 +3,6 @@ package runner
 import (
 	"archive/tar"
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,15 +19,14 @@ import (
 	"sync"
 	"time"
 
+	"bento/internal/atomicfile"
 	"bento/internal/core"
 )
 
 const (
-	reportDir         = "/bento/report"
-	maxReport         = 4 << 20
-	resultKeep        = 24 * time.Hour
-	defaultJobTimeout = 30 * time.Minute
-	dockerRetry       = 2 * time.Second
+	maxReport   = 4 << 20
+	resultKeep  = 24 * time.Hour
+	dockerRetry = 2 * time.Second
 )
 
 var runIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
@@ -200,7 +198,7 @@ func (j *jobs) store(key string, res core.JobResult) error {
 	if err != nil {
 		return err
 	}
-	return writeFile(j.path(key), raw)
+	return atomicfile.Write(j.path(key), raw, 0o600)
 }
 
 // finish answers everyone who waits. An error is not stored anywhere, so
@@ -255,13 +253,12 @@ func (r *runner) launch(ctx context.Context, req core.JobRequest) (id string, er
 	if err := r.freshReport(ctx, name, req.Component, file); err != nil {
 		return "", err
 	}
-	timeout := cmp.Or(req.Timeout.D(), defaultJobTimeout)
 	out, err := r.composeRun(ctx, name, fileName, environ(req.Values),
 		"run", "--detach", "--no-deps", "--no-TTY",
 		"--name", name+"-"+req.Component+"-"+req.RunID,
 		"--label", labelRun+"="+req.RunID, "--label", labelHelper+"=",
 		"--label", labelRevision+"="+strconv.Itoa(req.Project.Revision),
-		"--label", labelTimeout+"="+strconv.Itoa(max(1, int(timeout.Seconds()))),
+		"--label", labelTimeout+"="+strconv.Itoa(max(1, int(req.Timeout.D().Seconds()))),
 		req.Component)
 	if err != nil {
 		failure := r.composeError(name, req.Component, err, "the job "+req.Component+" could not be started")
@@ -337,17 +334,17 @@ func (r *runner) freshReport(ctx context.Context, project, component string, fil
 	if _, err := output(ctx, r.docker, slices.Concat([]string{"volume", "create"}, labels(labelVolume+"="+service.report), []string{volume})...); err != nil {
 		return fail(err)
 	}
-	_, err := output(ctx, r.docker, slices.Concat([]string{"create", "--name", helper, "--pull", "never", "--network", "none", "--volume", volume + ":" + reportDir},
+	_, err := output(ctx, r.docker, slices.Concat([]string{"create", "--name", helper, "--pull", "never", "--network", "none", "--volume", volume + ":" + core.ReportDir},
 		labels(labelHost+"="+string(r.opts.HostID), labelOneoff+"=True", labelHelper+"=true", labelRun+"="), []string{service.image, "none"})...)
 	if err != nil {
 		return fail(err)
 	}
 	var dir bytes.Buffer
 	t := tar.NewWriter(&dir)
-	if err := errors.Join(t.WriteHeader(&tar.Header{Name: path.Base(reportDir) + "/", Mode: 0o1777, ModTime: time.Now(), Typeflag: tar.TypeDir}), t.Close()); err != nil {
+	if err := errors.Join(t.WriteHeader(&tar.Header{Name: path.Base(core.ReportDir) + "/", Mode: 0o1777, ModTime: time.Now(), Typeflag: tar.TypeDir}), t.Close()); err != nil {
 		return fail(err)
 	}
-	err = r.docker.Run(ctx, Command{Args: []string{"cp", "-", helper + ":" + path.Dir(reportDir)}, Stdin: &dir})
+	err = r.docker.Run(ctx, Command{Args: []string{"cp", "-", helper + ":" + path.Dir(core.ReportDir)}, Stdin: &dir})
 	if _, rerr := output(context.WithoutCancel(ctx), r.docker, "rm", "--force", "--volumes", helper); err == nil && rerr != nil {
 		err = rerr
 	}
@@ -370,7 +367,7 @@ func (r *runner) supervise(ctx context.Context, run, id string) (core.JobResult,
 	var c container
 	var deadline time.Time
 	for tracked := false; ; {
-		list, err := inspect(ctx, r.docker, id)
+		list, err := inspect[container](ctx, r.docker, "container", id)
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
@@ -412,6 +409,7 @@ func (r *runner) supervise(ctx context.Context, run, id string) (core.JobResult,
 	var err error
 	if res.ReportName, res.Report, err = r.jobReport(ctx, c); err != nil {
 		slog.Warn("job report not read", "instance", c.short(), "error", err)
+		res.ReportName, res.Report = notKept, []byte("The report was not kept: it could not be read from the job's container.\n")
 	}
 	if ctx.Err() != nil {
 		return res, ctx.Err()
@@ -426,7 +424,7 @@ func (r *runner) supervise(ctx context.Context, run, id string) (core.JobResult,
 	}
 	r.capture.End(c.ID, c.State.FinishedAt)
 	for _, m := range c.Mounts {
-		if m.Destination == reportDir && m.Type == "volume" {
+		if m.Destination == core.ReportDir && m.Type == "volume" {
 			if _, err := output(ctx, r.docker, "volume", "rm", m.Name); err != nil && !missing(err) {
 				slog.Warn("report volume not removed", "volume", m.Name, "error", err)
 			}
@@ -438,11 +436,14 @@ func (r *runner) supervise(ctx context.Context, run, id string) (core.JobResult,
 // reportNameRE is what a job may call its report: the name is shown to people and agents.
 var reportNameRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 
+// notKept is the name of the text that takes the place of a report.
+const notKept = "report-not-kept.txt"
+
 // jobReport reads what the job left in its report directory: one file as it
 // is, several as a tar archive. In place of one that is too large it returns a
 // text that says so.
 func (r *runner) jobReport(ctx context.Context, c container) (name string, content []byte, err error) {
-	if !slices.ContainsFunc(c.Mounts, func(m struct{ Type, Name, Destination string }) bool { return m.Destination == reportDir }) {
+	if !slices.ContainsFunc(c.Mounts, func(m struct{ Type, Name, Destination string }) bool { return m.Destination == core.ReportDir }) {
 		return "", nil, nil
 	}
 	pr, pw := io.Pipe()
@@ -451,12 +452,12 @@ func (r *runner) jobReport(ctx context.Context, c container) (name string, conte
 	copyCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
-		err := r.docker.Run(copyCtx, Command{Args: []string{"cp", c.ID + ":" + reportDir, "-"}, Stdout: pw})
+		err := r.docker.Run(copyCtx, Command{Args: []string{"cp", c.ID + ":" + core.ReportDir, "-"}, Stdout: pw})
 		pw.CloseWithError(err)
 		done <- err
 	}()
 	tooLarge := func() (string, []byte, error) {
-		return "report-not-kept.txt", fmt.Appendf(nil, "The report was not kept: it is larger than %d bytes. Several files count as the tar archive they are sent in.\n", maxReport), nil
+		return notKept, fmt.Appendf(nil, "The report was not kept: it is larger than %d bytes. Several files count as the tar archive they are sent in.\n", maxReport), nil
 	}
 	var first []byte // the only file, unless there are more
 	files := 0

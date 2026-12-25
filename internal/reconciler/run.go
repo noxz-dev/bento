@@ -2,7 +2,7 @@ package reconciler
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 
@@ -94,7 +94,7 @@ func (r *run) execute(ctx context.Context) error {
 		}
 	}
 	if r.plan, err = r.m.planner.Plan(ctx, r.e, r.rev, r.move); err != nil {
-		if o, ok := asObstacle(err); ok {
+		if o, ok := errors.AsType[*plan.Obstacle](err); ok {
 			return &failure{plan.Resolve, o.Step, o.Err}
 		}
 		return err
@@ -110,7 +110,7 @@ func (r *run) execute(ctx context.Context) error {
 		began := time.Now()
 		err := row.do(r, ctx, item)
 		if r.m.Observe != nil && ctx.Err() == nil {
-			r.m.Observe(StepResult{Env: r.e.ID, Key: item.Key, Step: item.Step, Duration: time.Since(began), Err: err})
+			r.m.Observe(StepResult{Key: item.Key, Step: item.Step, Duration: time.Since(began), Err: err})
 		}
 		if err != nil {
 			return wrap(item, err)
@@ -135,8 +135,6 @@ func (r *run) stillAway() error {
 	}
 	return nil
 }
-
-// ---- intent -----------------------------------------------------------------
 
 func (r *run) same(e core.Environment) bool {
 	return e.Goal == r.goal && e.Revision == r.revision && e.ResetWanted == r.reset
@@ -206,8 +204,6 @@ func (r *run) wait(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// ---- writing ----------------------------------------------------------------
-
 // record stores something that became true. It is written whatever the intent
 // is now, because it is about containers and data.
 func (r *run) record(ctx context.Context, fn func(e *core.Environment) []core.Event) error {
@@ -259,20 +255,11 @@ func (r *run) demand() demand { return demand{reserve: r.plan.Reserve, limit: r.
 
 // containers updates the record of what runs.
 func (r *run) containers(ctx context.Context, change func(*plan.Containers)) error {
-	var c plan.Containers
 	key := plan.ContainersKey(r.e.ID)
-	raw, ok, err := r.m.Store.KV(ctx, key)
+	c, _, err := core.LoadKV[plan.Containers](ctx, r.m.Store, key)
 	if err != nil {
 		return err
 	}
-	if ok && len(raw) > 0 {
-		if err := json.Unmarshal(raw, &c); err != nil {
-			return core.Wrap(core.ReasonInternal, err, "read the container record")
-		}
-	}
 	change(&c)
-	if raw, err = json.Marshal(c); err != nil {
-		return err
-	}
-	return r.m.Store.SetKV(ctx, key, raw)
+	return core.SaveKV(ctx, r.m.Store, key, c)
 }

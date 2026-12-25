@@ -43,17 +43,10 @@ type project struct {
 func newProject(cfg *config.Config, env core.EnvID, envName string) *project {
 	return &project{
 		cfg:      cfg,
-		labels:   map[string]string{"bento.prefix": prefix(cfg), "bento.env": string(env), "bento.name": envName},
+		labels:   map[string]string{"bento.prefix": cfg.Prefix, "bento.env": string(env), "bento.name": envName},
 		services: m{}, volumes: m{}, networks: m{}, values: core.Values{}, owner: map[string]string{}, running: map[string]bool{},
 		carrier: map[string]string{},
 	}
-}
-
-func prefix(cfg *config.Config) string {
-	if cfg.Prefix == "" {
-		return core.DefaultEnvPrefix
-	}
-	return cfg.Prefix
 }
 
 func invalid(component, format string, a ...any) *core.Error {
@@ -235,10 +228,10 @@ func (p *project) component(name string, d core.Descriptor, commit core.Commit, 
 		capabilities: d.Capabilities, writable: d.Writable, writableRoot: d.WritableRoot,
 		job: d.Kind == core.KindJob, fields: componentFields(d), values: values,
 	}
-	entry := core.ProjectEntry{Service: name, Kind: d.Kind, Commit: commit, Health: d.Health}
+	entry := core.ProjectEntry{Service: name, Health: d.Health}
 	image := d.Image
 	if d.Nginx != "" {
-		image = withoutTag(p.cfg.Nginx)
+		image = core.ImageRepository(p.cfg.Nginx)
 		p.nginx(&c, &entry, d)
 	}
 	if !strings.HasPrefix(string(digest), "sha256:") {
@@ -252,20 +245,10 @@ func (p *project) component(name string, d core.Descriptor, commit core.Commit, 
 	if c.job {
 		volume := "report_" + name
 		p.volumes[volume] = m{}
-		c.fields["volumes"] = []any{m{"type": "volume", "source": volume, "target": ReportDir}}
+		c.fields["volumes"] = []any{m{"type": "volume", "source": volume, "target": core.ReportDir}}
 	}
 	p.entries = append(p.entries, entry)
 	return p.add(c)
-}
-
-func withoutTag(image string) string {
-	if at := strings.IndexByte(image, '@'); at >= 0 {
-		image = image[:at]
-	}
-	if i := strings.LastIndexByte(image, ':'); i > strings.LastIndexByte(image, '/') {
-		return image[:i]
-	}
-	return image
 }
 
 const (

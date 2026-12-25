@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { Change } from '../actions.ts'
+import { changesNothing } from '../format.ts'
 import { closeDialog, notify, useResource, useTask } from '../ui.ts'
 import AppDialog from './AppDialog.vue'
 import ErrorNotice from './ErrorNotice.vue'
@@ -16,10 +17,7 @@ const plan = useResource(async () => {
 }, { key: () => JSON.stringify(chosen.value) })
 const task = useTask()
 const danger = computed(() => change.danger || !!plan.data.value?.result.plan.destructive)
-const nothing = computed(() => {
-  const r = plan.data.value?.result
-  return !!r && !r.changed && !r.plan.actions.length
-})
+const nothing = computed(() => !!plan.data.value && changesNothing(plan.data.value.result))
 
 async function apply() {
   if (!(await task.run(() => change.apply(chosen.value)))) return
@@ -33,7 +31,7 @@ async function apply() {
   <AppDialog :title="change.title">
     <p v-if="change.intro" class="text-pretty">{{ change.intro }}</p>
     <div v-if="change.options?.length" class="card divided">
-      <ToggleSwitch v-for="o in change.options" :key="o.key" v-model="chosen[o.key]!" class="min-h-11 w-full flex-row-reverse justify-between gap-3 px-3.5 py-2"><span class="text-ui text-zinc-900 dark:text-zinc-100">{{ o.label }}</span></ToggleSwitch>
+      <ToggleSwitch v-for="o in change.options" :key="o.key" v-model="chosen[o.key]!" row>{{ o.label }}</ToggleSwitch>
     </div>
     <LoadState :of="plan" what="the plan" v-slot="{ data }"><PlanView :result="data.result" :lost="data.lost" :danger="danger" /></LoadState>
     <ErrorNotice v-if="task.error.value" :error="task.error.value" />

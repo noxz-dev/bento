@@ -69,7 +69,6 @@ type PullRequest struct {
 }
 
 type commit struct {
-	id      core.Commit
 	parents []core.Commit
 	files   map[string]string // path -> blob ID
 }
@@ -413,7 +412,7 @@ func (h *Host) add(r *repo, parents []core.Commit, files map[string]string) core
 	h.seq++
 	sum := sha1.Sum(fmt.Appendf(nil, "commit %d %s %v", h.seq, r.name, parents))
 	id := core.Commit(hex.EncodeToString(sum[:]))
-	r.commits[id] = &commit{id: id, parents: parents, files: files}
+	r.commits[id] = &commit{parents: parents, files: files}
 	return id
 }
 

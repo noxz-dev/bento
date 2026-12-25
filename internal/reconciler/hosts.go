@@ -49,8 +49,6 @@ func (m *Manager) runner(id core.HostID) (core.Runner, error) {
 	return r, nil
 }
 
-// ---- core.RunnerEvents ------------------------------------------------------
-
 func (m *Manager) HostConnected(i core.HostInfo) {
 	m.hostUpdate(i.ID, true, func(h *host) {
 		h.HostInfo, h.Connected, h.LastHeartbeat, h.seen = i, true, time.Now(), time.Now()
@@ -105,8 +103,6 @@ func sameContainers(a, b core.ProjectState) bool {
 	})
 }
 
-// ---- host records -----------------------------------------------------------
-
 // hostUpdate changes the record in memory and writes it. Heartbeats alone are
 // written now and then.
 func (m *Manager) hostUpdate(id core.HostID, write bool, change func(*host)) {
@@ -136,7 +132,7 @@ func (m *Manager) hostUpdate(id core.HostID, write bool, change func(*host)) {
 
 // saveHost writes the newest record. The lock keeps an older one from landing later.
 func (m *Manager) saveHost(ctx context.Context, id core.HostID) error {
-	release, err := hold(ctx, m.saving)
+	release, err := core.Hold(ctx, m.saving)
 	if err != nil {
 		return err
 	}
@@ -177,7 +173,7 @@ func (m *Manager) SetDraining(ctx context.Context, id core.HostID, drain bool) e
 
 // ForgetHost removes a host. Its environments are treated like those of a lost host.
 func (m *Manager) ForgetHost(ctx context.Context, id core.HostID) error {
-	release, err := hold(ctx, m.saving)
+	release, err := core.Hold(ctx, m.saving)
 	if err != nil {
 		return err
 	}
@@ -242,7 +238,7 @@ func (m *Manager) strays(e core.Environment) []core.HostID {
 	defer m.mu.Unlock()
 	var out []core.HostID
 	for id, h := range m.hosts {
-		if _, seen := h.projects[e.ID]; seen && (id != e.Host || e.State == core.StateDestroyed) {
+		if _, seen := h.projects[e.ID]; seen && id != e.Host {
 			out = append(out, id)
 		}
 	}
@@ -297,15 +293,14 @@ func (m *Manager) removedStray(id core.HostID, env core.EnvID) {
 
 // observed is the newest report about an environment from its host. known is
 // false when the host has not reported since the given time.
-func (m *Manager) observed(e core.Environment, since time.Time) (p core.ProjectState, present, known bool) {
+func (m *Manager) observed(e core.Environment, since time.Time) (p core.ProjectState, known bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	h := m.hosts[e.Host]
 	if h == nil || h.reported.IsZero() || !h.reported.After(since) {
-		return p, false, false
+		return p, false
 	}
-	p, present = h.projects[e.ID]
-	return p, present, true
+	return h.projects[e.ID], true
 }
 
 // saw replaces what the newest report said about one environment by a later

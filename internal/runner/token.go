@@ -1,18 +1,16 @@
 package runner
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"time"
 
+	"bento/internal/atomicfile"
 	"bento/internal/config"
 	"bento/internal/protocol"
 )
@@ -27,10 +25,8 @@ const (
 // of use for a short time only.
 func (r *runner) keepTokenFresh(ctx context.Context) {
 	for wait := time.Minute; ; wait = renewCheck { // first let the runner connect
-		select {
-		case <-ctx.Done():
+		if !pause(ctx, wait) {
 			return
-		case <-time.After(wait):
 		}
 		if err := renewIfDue(ctx, r.opts.HTTPClient, r.opts.ControlURL, r.opts.TokenFile, time.Now()); err != nil && ctx.Err() == nil {
 			slog.Warn("the host token was not renewed", "error", err, "retry_in", renewCheck)
@@ -57,47 +53,34 @@ func renewIfDue(ctx context.Context, client *http.Client, controlURL, file strin
 	}
 	ctx, cancel := context.WithTimeout(ctx, renewLimit)
 	defer cancel()
-	fresh, err := renew(ctx, client, controlURL, token, protocol.RenewRequest{})
-	if err != nil {
+	var fresh protocol.RenewResponse
+	if err := post(ctx, client, controlURL, protocol.RenewPath, token, protocol.RenewRequest{}, &fresh); err != nil {
 		return err
 	}
 	if fresh.Token == "" {
 		return errors.New("control sent no token")
 	}
-	if err := writeFile(file, []byte(fresh.Token+"\n")); err != nil {
+	if err := storeToken(file, fresh.Token); err != nil {
 		return err // the present token goes on working
 	}
 	slog.Info("renewed the host token")
-	if _, err := renew(ctx, client, controlURL, fresh.Token, protocol.RenewRequest{Stored: true}); err != nil {
-		return fmt.Errorf("the new token is stored, but the old one works until the next connection: %w", err)
+	if err := post(ctx, client, controlURL, protocol.RenewPath, fresh.Token, protocol.RenewRequest{Stored: true}, &protocol.RenewResponse{}); err != nil {
+		slog.Warn("the old host token works until the next connection", "error", err)
 	}
 	return nil
 }
 
-func renew(ctx context.Context, client *http.Client, controlURL, token string, in protocol.RenewRequest) (out protocol.RenewResponse, err error) {
-	u, err := url.JoinPath(controlURL, protocol.RenewPath)
+// storeToken makes sure that the token survives a power cut, because control
+// forgets the one before it.
+func storeToken(file, token string) error {
+	if err := atomicfile.Write(file, []byte(token+"\n"), 0o600); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(file))
 	if err != nil {
-		return out, err
+		return err
 	}
-	body, err := json.Marshal(in)
-	if err != nil {
-		return out, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
-	if err != nil {
-		return out, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := client.Do(req)
-	if err != nil {
-		return out, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return out, protocol.ResponseError(resp)
-	}
-	return out, json.NewDecoder(resp.Body).Decode(&out)
+	return errors.Join(dir.Sync(), dir.Close())
 }
 
 // storable finds out whether a token can be written, before one is asked for.

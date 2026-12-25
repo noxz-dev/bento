@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net/url"
 	"path"
@@ -24,14 +25,14 @@ const (
 var (
 	databaseRE = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 	variableRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	secretRE   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]*$`)
+	secretRE   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
 	// Paths that only the control service calls; the gate compares requests with them.
 	controlPathRE = regexp.MustCompile(`^(/[A-Za-z0-9._~-]+)+/?$`)
 	mountPathRE   = regexp.MustCompile(`^(/[A-Za-z0-9._@+-]+)+$`)
 	hostRE        = regexp.MustCompile(`^(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
 )
 
-// ReservedVariables are set by the renderer on every component.
+// ReservedVariables belong to the renderer; a descriptor may not set them.
 var ReservedVariables = []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", NginxConfVar}
 
 // NginxConfVar carries the config of a component that is only an nginx config.
@@ -81,7 +82,7 @@ func (v *validator) names(baseDomain string) {
 	variablePrefix, exposed := map[string]string{}, map[string]string{}
 	claim := func(name string) {
 		p := core.ComposeVar(name, "")
-		if other, taken := variablePrefix[p]; taken && other != name {
+		if other, taken := variablePrefix[p]; taken {
 			v.invalid(name, "the name is too close to %q; they may not differ in - and _ alone", other)
 		}
 		variablePrefix[p] = name
@@ -122,7 +123,7 @@ func (v *validator) names(baseDomain string) {
 func (v *validator) dependency(name string, d core.Dependency) {
 	info, ok := engines[d.Engine]
 	if !ok {
-		v.invalid(name, "engine %q is not supported; use postgres, mongodb, clickhouse or rabbitmq", d.Engine)
+		v.errs = append(v.errs, unknownEngine(name, d.Engine))
 		return
 	}
 	if d.Image == "" && (d.Server == nil || slices.Contains(d.Modes, core.ModeDedicated)) {
@@ -170,7 +171,7 @@ func (v *validator) component(name string, d core.Descriptor) {
 	if fromFolder && d.Scope == core.ScopeShared && central.Scope != core.ScopeShared {
 		v.invalid(name, "scope: shared can only be set in the central catalog")
 	}
-	if fromFolder && isCentral && central.Scope == core.ScopeShared && d.Scope != core.ScopeShared {
+	if fromFolder && central.Scope == core.ScopeShared && d.Scope != core.ScopeShared {
 		v.invalid(name, "the central catalog runs this component as a shared service; keep scope: shared")
 	}
 
@@ -278,9 +279,7 @@ func (v *validator) image(name string, d core.Descriptor) {
 		if !repoPath(d.Nginx) {
 			v.invalid(name, "nginx %q must be a path from the root of the repository", d.Nginx)
 		}
-		if len(d.NginxConf) > maxFile {
-			v.invalid(name, "%s is larger than %d KiB", d.Nginx, maxFile>>10)
-		} else if _, err := ParseNginx(d.NginxConf); errors.Is(err, errNginxDepth) { // nginx judges the rest itself
+		if _, err := ParseNginx(d.NginxConf); errors.Is(err, errNginxDepth) { // nginx judges the rest itself
 			v.invalid(name, "%s: %v", d.Nginx, err)
 		}
 	case d.Image == "":
@@ -297,7 +296,7 @@ func (v *validator) image(name string, d core.Descriptor) {
 }
 
 func repoPath(p string) bool {
-	return p != "" && !path.IsAbs(p) && path.Clean(p) == p && p != "." && p != ".." && !strings.HasPrefix(p, "../")
+	return p != "." && fs.ValidPath(p)
 }
 
 func (v *validator) job(name string, d core.Descriptor) {
@@ -308,8 +307,8 @@ func (v *validator) job(name string, d core.Descriptor) {
 	default:
 		v.invalid(name, "stage %q: use migrate, bootstrap, seed or on-demand", d.Stage)
 	}
-	if d.Rerun != RerunOnImageChange && d.Rerun != RerunAlways {
-		v.invalid(name, "rerun %q: use %s or %s", d.Rerun, RerunOnImageChange, RerunAlways)
+	if d.Rerun != core.RerunOnImageChange && d.Rerun != core.RerunAlways {
+		v.invalid(name, "rerun %q: use %s or %s", d.Rerun, core.RerunOnImageChange, core.RerunAlways)
 	}
 	if d.Timeout <= 0 {
 		v.invalid(name, "timeout must be positive")
@@ -356,7 +355,8 @@ func (v *validator) sharedSpec(name string, d core.Descriptor) {
 	if s.URL == "" && len(d.Needs.Dependencies) > 0 {
 		v.invalid(name, "a shared service has no databases of its own environment; pass it connection details as a secret")
 	}
-	for field, p := range map[string]string{"authorize": s.Authorize, "redeem": s.Redeem, "test_token": s.TestToken, "env_hook": s.EnvHook} {
+	for _, f := range []struct{ name, path string }{{"authorize", s.Authorize}, {"redeem", s.Redeem}, {"test_token", s.TestToken}, {"env_hook", s.EnvHook}} {
+		field, p := f.name, f.path
 		if p != "" && !strings.HasPrefix(p, "/") {
 			v.invalid(name, "shared.%s %q must be a path on the shared service", field, p)
 		} else if p != "" && (field == "redeem" || field == "env_hook") && (!controlPathRE.MatchString(p) || path.Clean(p) != strings.TrimSuffix(p, "/")) {
@@ -373,13 +373,13 @@ func CheckSignIn(service string, cat core.Catalog) error {
 		return core.Errorf(core.ReasonCatalogInvalid, "auth.service %q must be a shared service in the central catalog", service)
 	}
 	missing := func(field, why string) error {
-		return &core.Error{Reason: core.ReasonCatalogInvalid, Component: service, Message: fmt.Sprintf("%s: shared.%s is missing; %s", service, field, why)}
+		return invalid(service, "shared.%s is missing; %s", field, why)
 	}
 	if d.Shared.Authorize == "" {
 		return missing("authorize", "Bento asks it who opens an environment")
 	}
 	if u, err := url.Parse(d.Shared.SignIn); err != nil || u.Host == "" || u.Scheme != "http" && u.Scheme != "https" {
-		return missing("sign_in", "it is the full address where people sign in")
+		return invalid(service, "shared.sign_in %q must be the full http or https address where people sign in", d.Shared.SignIn)
 	}
 	if d.Shared.Redeem == "" {
 		return missing("redeem", "Bento exchanges the one-time ticket of a sign-in there, see the shared authentication service in docs/ARCHITECTURE.md")
@@ -546,14 +546,14 @@ func (v *validator) template(d core.Descriptor, key string) error {
 			return fmt.Errorf("{{ %s }}: no component exposes %q", key, n)
 		}
 	default:
-		return CheckDependencyKey(d, key)
+		return checkDependencyKey(d, key)
 	}
 	return unknown
 }
 
-// CheckDependencyKey reports whether d declared the dependency, and the
+// checkDependencyKey reports whether d declared the dependency, and the
 // database, that a template key such as "postgres.app.url" refers to.
-func CheckDependencyKey(d core.Descriptor, key string) error {
+func checkDependencyKey(d core.Descriptor, key string) error {
 	dep, rest, dotted := strings.Cut(key, ".")
 	need, declared := d.Needs.Dependencies[dep]
 	if !dotted || rest == "" {

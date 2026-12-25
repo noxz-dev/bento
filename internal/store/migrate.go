@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -99,7 +98,10 @@ func SchemaVersion(path string) (int, error) {
 	}
 	defer f.Close()
 	var header [100]byte
-	if _, err := io.ReadFull(f, header[:]); err != nil || string(header[:16]) != "SQLite format 3\x00" {
+	if _, err := io.ReadFull(f, header[:]); err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return 0, err
+	}
+	if string(header[:16]) != "SQLite format 3\x00" {
 		return 0, fmt.Errorf("%s is not a database", path)
 	}
 	version, err := schemaInLog(path + "-wal")
@@ -112,15 +114,14 @@ func SchemaVersion(path string) (int, error) {
 // schemaInLog is the version in the last committed copy of the first page, or -1.
 // The format is https://www.sqlite.org/fileformat2.html#the_write_ahead_log.
 func schemaInLog(path string) (int, error) {
-	f, err := os.Open(path)
+	raw, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return -1, nil
 	}
 	if err != nil {
 		return -1, err
 	}
-	defer f.Close()
-	r := bufio.NewReader(f)
+	r := bytes.NewReader(raw)
 	var head [32]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return -1, nil // empty after a checkpoint

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { api, type Invitation, type UserInfo, type UserRole } from '../api.ts'
 import { exact } from '../format.ts'
-import { closeDialog, useTask } from '../ui.ts'
+import { closeDialog, focusMistake, useTask } from '../ui.ts'
 import AppDialog from './AppDialog.vue'
 import ErrorNotice from './ErrorNotice.vue'
 import SecretText from './SecretText.vue'
@@ -23,7 +23,7 @@ const task = useTask()
 
 async function invite() {
   wrong.value = /^[^\s@]+@[^\s@]+$/.test(email.value) ? '' : 'Enter an e-mail address, such as anna@example.com.'
-  if (wrong.value) return void nextTick(() => document.getElementById('p-email')?.focus())
+  if (wrong.value) return focusMistake()
   made.value = await task.run(() => api.invite({ email: email.value, name: name.value || undefined, role: role.value }))
   if (made.value) after?.()
 }

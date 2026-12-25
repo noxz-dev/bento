@@ -15,10 +15,7 @@ import (
 )
 
 func (c *call) catalog() error {
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -43,6 +40,9 @@ func (c *call) catalog() error {
 		l := cat.Limits[name]
 		rows = append(rows, []string{name, kind, orDash(string(d.Repository)), orDash(strings.Join(slices.Sorted(maps.Keys(d.Needs.Dependencies)), ", ")), size(l.Reserve) + " / " + size(l.Memory)})
 	}
+	if cat.Incomplete != "" {
+		c.warn("components described in .bento folders are missing, because main cannot be read: %s", cat.Incomplete)
+	}
 	c.table([]string{"COMPONENT", "KIND", "REPOSITORY", "NEEDS", "MEMORY (RESERVED / LIMIT)"}, rows)
 	c.say("")
 	rows = nil
@@ -59,10 +59,7 @@ func (c *call) catalog() error {
 }
 
 func (c *call) hostList() error {
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -117,11 +114,7 @@ func (c *call) done(err error, format string, a ...any) error {
 
 func (c *call) hostDrain() error {
 	undo := c.flags.Bool("undo", false, "place environments on it again")
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -134,11 +127,7 @@ func (c *call) hostDrain() error {
 
 func (c *call) hostRemove() error {
 	c.confirmFlag()
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -149,10 +138,7 @@ func (c *call) hostRemove() error {
 }
 
 func (c *call) tokenList() error {
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -223,11 +209,7 @@ func validity(t *time.Time) string {
 }
 
 func (c *call) tokenRemove() error {
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -235,10 +217,7 @@ func (c *call) tokenRemove() error {
 }
 
 func (c *call) secretList() error {
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -264,15 +243,11 @@ func (c *call) secretList() error {
 
 func (c *call) secretSet() error {
 	grants := c.flags.String("grant", "", "`components` that may use it, separated by commas; default: those that may now")
-	args, err := c.parse(1, 1)
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
-	cl, err := c.client()
-	if err != nil {
-		return err
-	}
-	value, err := c.readSecret("Value of " + args[0] + ":")
+	value, err := c.ReadSecret(c.ctx, "Value of "+args[0]+":")
 	if err != nil {
 		return err
 	}
@@ -294,11 +269,7 @@ func (c *call) secretSet() error {
 
 // secretGrant changes who may use a secret without asking for its value.
 func (c *call) secretGrant() error {
-	args, err := c.parse(1, 2)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 2)
 	if err != nil {
 		return err
 	}
@@ -332,26 +303,24 @@ func findSecret(ctx context.Context, cl core.Operations, name string) (*core.Sec
 	return nil, nil
 }
 
-// readSecret never takes a value from the command line, where every process on
+// ReadSecret never takes a value from the command line, where every process on
 // the machine and the shell history could read it.
-func (a *App) readSecret(prompt string) (string, error) {
+func (a *App) ReadSecret(ctx context.Context, prompt string) (string, error) {
 	if !a.Interactive {
-		raw, err := io.ReadAll(io.LimitReader(a.In, 1<<20))
-		return strings.TrimRight(string(raw), "\r\n"), err
+		return interruptible(ctx, func() (string, error) {
+			raw, err := io.ReadAll(io.LimitReader(a.In, 1<<20))
+			return strings.TrimRight(string(raw), "\r\n"), err
+		})
 	}
 	if echo(false) == nil {
 		defer func() { _ = echo(true); fmt.Fprintln(a.Err) }()
 	}
-	return a.ask(prompt)
+	return a.prompt(ctx, prompt)
 }
 
 func (c *call) secretRemove() error {
 	c.confirmFlag()
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -368,10 +337,7 @@ func (c *call) secretRemove() error {
 }
 
 func (c *call) egressList() error {
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}

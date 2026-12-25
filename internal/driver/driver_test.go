@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 
 	"bento/internal/core"
 	"bento/internal/driver"
@@ -33,13 +34,13 @@ func TestOutputs(t *testing.T) {
 			"url":     "postgres://" + login + ":5432/env_abc123_app?sslmode=disable",
 			"app.url": "postgres://" + login + ":5432/env_abc123_app?sslmode=disable",
 		}},
-		{"postgres with TLS", core.Dependency{Engine: core.EnginePostgres}, true, map[string]string{
+		{"postgres with TLS", core.Dependency{Engine: core.EnginePostgres, Ports: []int{5432}}, true, map[string]string{
 			"url": "postgres://" + login + ":5432/env_abc123_app?sslmode=require",
 		}},
-		{"mongodb", core.Dependency{Engine: core.EngineMongoDB}, false, map[string]string{
+		{"mongodb", core.Dependency{Engine: core.EngineMongoDB, Ports: []int{27017}}, false, map[string]string{
 			"url": "mongodb://" + login + ":27017/env_abc123_app?authSource=admin&directConnection=true",
 		}},
-		{"mongodb with TLS", core.Dependency{Engine: core.EngineMongoDB}, true, map[string]string{
+		{"mongodb with TLS", core.Dependency{Engine: core.EngineMongoDB, Ports: []int{27017}}, true, map[string]string{
 			"url": "mongodb://" + login + ":27017/env_abc123_app?authSource=admin&directConnection=true&tls=true",
 		}},
 		{"clickhouse", core.Dependency{Engine: core.EngineClickHouse, Ports: []int{8123, 9000}}, false, map[string]string{
@@ -53,7 +54,7 @@ func TestOutputs(t *testing.T) {
 		{"clickhouse, unusual ports", core.Dependency{Engine: core.EngineClickHouse, Ports: []int{18123, 19000}}, false, map[string]string{
 			"url": "http://" + login + ":18123/env_abc123_app", "app.native_url": "clickhouse://" + login + ":19000/env_abc123_app",
 		}},
-		{"clickhouse with TLS", core.Dependency{Engine: core.EngineClickHouse}, true, map[string]string{
+		{"clickhouse with TLS", core.Dependency{Engine: core.EngineClickHouse, Ports: []int{8443, 9440}}, true, map[string]string{
 			"url": "https://" + login + ":8443/env_abc123_app", "app.native_url": "clickhouse://" + login + ":9440/env_abc123_app?secure=true",
 		}},
 		{"rabbitmq", core.Dependency{Engine: core.EngineRabbitMQ, Ports: []int{5672, 15672}}, false, map[string]string{
@@ -61,7 +62,7 @@ func TestOutputs(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			d, err := driver.NewFactory(core.Naming{}).Open(t.Context(), test.dep, target(test.secure))
+			d, err := driver.NewFactory(core.Naming{Prefix: "env"}).Open(t.Context(), test.dep, target(test.secure))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -77,9 +78,32 @@ func TestOutputs(t *testing.T) {
 }
 
 func TestUnknownEngine(t *testing.T) {
-	_, err := driver.NewFactory(core.Naming{}).Open(t.Context(), core.Dependency{Name: "x", Engine: "mysql"}, target(false))
+	_, err := driver.NewFactory(core.Naming{Prefix: "env"}).Open(t.Context(), core.Dependency{Name: "x", Engine: "mysql"}, target(false))
 	if !core.IsReason(err, core.ReasonCatalogInvalid) {
 		t.Errorf("got %v", err)
+	}
+}
+
+func TestOpenDoesNotDial(t *testing.T) {
+	for _, engine := range []core.Engine{core.EnginePostgres, core.EngineMongoDB, core.EngineClickHouse, core.EngineRabbitMQ} {
+		t.Run(string(engine), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				to := target(false)
+				to.Dial = func(context.Context, string, string) (net.Conn, error) {
+					t.Error("dialled")
+					return nil, io.EOF
+				}
+				d, err := driver.NewFactory(core.Naming{Prefix: "env"}).Open(t.Context(), core.Dependency{Name: "x", Engine: engine, Ports: []int{1, 2}}, to)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d.Outputs("db", tenant)
+				synctest.Wait()
+				if err := d.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+		})
 	}
 }
 
@@ -94,7 +118,7 @@ func TestTLS(t *testing.T) {
 	for _, engine := range []core.Engine{core.EnginePostgres, core.EngineMongoDB, core.EngineClickHouse, core.EngineRabbitMQ} {
 		t.Run(string(engine), func(t *testing.T) {
 			handshake := make(chan error, 1)
-			d, err := driver.NewFactory(core.Naming{}).Open(t.Context(), core.Dependency{Name: "x", Engine: engine}, core.ServerTarget{
+			d, err := driver.NewFactory(core.Naming{Prefix: "env"}).Open(t.Context(), core.Dependency{Name: "x", Engine: engine, Ports: []int{1, 2}}, core.ServerTarget{
 				Addr: func(port int) string { return fmt.Sprintf("example.com:%d", port) }, TLS: true, CA: ca, AdminUser: "a", AdminPass: "b",
 				Dial: func(context.Context, string, string) (net.Conn, error) {
 					near, far := net.Pipe()

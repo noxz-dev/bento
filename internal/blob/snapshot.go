@@ -26,6 +26,9 @@ const (
 	keepAll         = 24 * time.Hour
 	// KeepDaily is how old a snapshot can get.
 	KeepDaily = keepAll + 30*24*time.Hour
+	// expireAfter is how long a process runs before it removes snapshots. Until
+	// then the clock may still be wrong, and every snapshot could look expired.
+	expireAfter = time.Hour
 
 	snapshotPrefix = "state/"
 	snapshotSuffix = ".db.gz"
@@ -40,10 +43,12 @@ const (
 type Snapshotter struct {
 	Store core.Store
 	Blobs core.BlobStore
-	Dir   string // for temporary files; needs room for one copy of the database
+	Dir   string // for temporary files; needs room for a copy of the database and a compressed one
 
-	mu   sync.Mutex
-	last time.Time
+	mu     sync.Mutex
+	last   time.Time
+	first  time.Time     // when Now was called first
+	taking chan struct{} // holds a value while a snapshot is taken
 }
 
 // Run takes a snapshot every five minutes, retries a failed one sooner, and
@@ -99,8 +104,19 @@ func (s *Snapshotter) loadLast(ctx context.Context) {
 }
 
 // Now takes one snapshot and removes the expired ones. Once the upload has
-// succeeded, later problems are only logged.
+// succeeded, later problems are only logged. Calls take turns, so that the
+// newest snapshot is also the last one to arrive.
 func (s *Snapshotter) Now(ctx context.Context) error {
+	s.mu.Lock()
+	if s.taking == nil {
+		s.first, s.taking = time.Now(), make(chan struct{}, 1)
+	}
+	s.mu.Unlock()
+	release, err := core.Hold(ctx, s.taking) // not a mutex: a hanging upload must not hold up the shutdown
+	if err != nil {
+		return fmt.Errorf("wait for the running snapshot: %w", err)
+	}
+	defer release()
 	at := time.Now().UTC().Truncate(time.Millisecond)
 	if err := s.upload(ctx, snapshotKey(at)); err != nil {
 		return err
@@ -108,6 +124,9 @@ func (s *Snapshotter) Now(ctx context.Context) error {
 	s.setLast(at)
 	if err := s.Store.SetKV(ctx, LastSnapshotKey, []byte(at.Format(time.RFC3339Nano))); err != nil {
 		slog.Warn("could not record the snapshot time", "error", err)
+	}
+	if time.Since(s.first) < expireAfter { // on the monotonic clock
+		return nil
 	}
 	if err := s.expire(ctx, at); err != nil {
 		slog.Warn("could not remove expired snapshots", "error", err)
@@ -117,36 +136,33 @@ func (s *Snapshotter) Now(ctx context.Context) error {
 
 func (s *Snapshotter) upload(ctx context.Context, key string) error {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
-		return fmt.Errorf("snapshot: %w", err)
+		return err
 	}
 	dir, err := os.MkdirTemp(s.Dir, "snapshot-")
 	if err != nil {
-		return fmt.Errorf("snapshot: %w", err)
+		return err
 	}
 	defer os.RemoveAll(dir)
 	db := filepath.Join(dir, "copy.db")
 	if err := s.Store.Backup(ctx, db); err != nil {
-		return fmt.Errorf("snapshot: %w", err)
+		return err
 	}
 	f, err := os.Create(db + ".gz")
 	if err != nil {
-		return fmt.Errorf("snapshot: %w", err)
+		return err
 	}
 	defer f.Close()
 	if err := compress(f, db); err != nil {
-		return fmt.Errorf("snapshot: compress: %w", err)
+		return fmt.Errorf("compress: %w", err)
 	}
 	size, err := f.Seek(0, io.SeekCurrent)
 	if err != nil {
-		return fmt.Errorf("snapshot: %w", err)
+		return err
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("snapshot: %w", err)
+		return err
 	}
-	if err := s.Blobs.Put(ctx, key, f, size); err != nil {
-		return fmt.Errorf("snapshot: %w", err)
-	}
-	return nil
+	return s.Blobs.Put(ctx, key, f, size)
 }
 
 func compress(w io.Writer, path string) error {
@@ -201,7 +217,7 @@ func listSnapshots(ctx context.Context, b core.BlobStore) ([]snapshot, error) {
 			out = append(out, snapshot{i.Key, at})
 		}
 	}
-	slices.SortFunc(out, func(a, b snapshot) int { return cmp.Compare(b.at.UnixNano(), a.at.UnixNano()) })
+	slices.SortFunc(out, func(a, b snapshot) int { return b.at.Compare(a.at) })
 	return out, nil
 }
 

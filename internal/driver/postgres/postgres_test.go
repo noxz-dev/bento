@@ -14,7 +14,6 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"bento/internal/core"
-	"bento/internal/driver"
 	"bento/internal/driver/drivertest"
 	"bento/internal/render"
 )
@@ -55,13 +54,15 @@ func (s server) login(ctx context.Context, url string) (session, error) {
 	return session{conn}, err
 }
 
-func (s server) open(t *testing.T, n core.Naming, target core.ServerTarget) core.Driver {
+// enter logs in for the rest of the test.
+func (s server) enter(t *testing.T, url string) session {
 	t.Helper()
-	d, err := driver.NewFactory(n).Open(t.Context(), s.dep, target)
+	c, err := s.login(t.Context(), url)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return d
+	t.Cleanup(func() { c.Close() })
+	return c
 }
 
 func TestPostgres(t *testing.T) {
@@ -71,24 +72,10 @@ func TestPostgres(t *testing.T) {
 		dep: core.Dependency{Name: "postgres", Engine: core.EnginePostgres, Ports: []int{5432}, Extensions: []string{"pgcrypto", "uuid-ossp"}},
 	}
 	naming := core.Naming{Prefix: "env"}
-	d := s.open(t, naming, s.Target())
+	d := drivertest.Open(t, naming, s.dep, s.Target())
 	drivertest.Ready(t, d)
 
-	drivertest.Contract(t, drivertest.Subject{
-		Open: func(t *testing.T, n core.Naming) core.Driver { return s.open(t, n, s.Target()) },
-		OpenBroken: func(t *testing.T, n core.Naming, after int) core.Driver {
-			target := s.Target()
-			target.Dial = drivertest.CutAfter(target.Dial, after)
-			return s.open(t, n, target)
-		},
-		Login: func(ctx context.Context, url string) (drivertest.Session, error) {
-			c, err := s.login(ctx, url)
-			if err != nil {
-				return nil, err
-			}
-			return c, nil
-		},
-	})
+	drivertest.Contract(t, s.Subject(s.dep, func(ctx context.Context, url string) (drivertest.Session, error) { return s.login(ctx, url) }))
 
 	a := core.Tenant{Env: "aaaaaa", Databases: []string{"app"}, Password: "pa"}
 	b := core.Tenant{Env: "bbbbbb", Databases: []string{"app"}, Password: "pb"}
@@ -124,7 +111,7 @@ func TestPostgres(t *testing.T) {
 			var g errgroup.Group
 			for i := range 6 {
 				tenant := core.Tenant{Env: core.EnvID(fmt.Sprintf("first%d", i)), Databases: []string{"app"}, Password: "p"}
-				own := s.open(t, naming, s.Target())
+				own := drivertest.Open(t, naming, s.dep, s.Target())
 				t.Cleanup(func() { own.Remove(context.Background(), tenant.Env) })
 				g.Go(func() error { return own.Create(t.Context(), tenant) })
 			}
@@ -142,12 +129,8 @@ func TestPostgres(t *testing.T) {
 				t.Errorf("connected to %s", database)
 			}
 		}
-		c, err := s.login(t.Context(), url)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
-		for _, statement := range []string{`CREATE DATABASE other`, `CREATE ROLE other`, `CREATE EXTENSION dblink`, `ALTER ROLE env_aaaaaa CONNECTION LIMIT 1000`} {
+		c := s.enter(t, url)
+		for _, statement := range []string{`CREATE DATABASE other`, `CREATE ROLE other`, `ALTER ROLE env_aaaaaa CONNECTION LIMIT 1000`} {
 			if _, err := c.Exec(t.Context(), statement); err == nil {
 				t.Errorf("%s was allowed", statement)
 			}
@@ -160,11 +143,7 @@ func TestPostgres(t *testing.T) {
 
 	t.Run("AdminRunsNoCodeOfATenant", func(t *testing.T) {
 		url, _ := setup(t)
-		c, err := s.login(t.Context(), url)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
+		c := s.enter(t, url)
 		for _, statement := range []string{
 			`CREATE FUNCTION public.own() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN
 				IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN ALTER ROLE env_aaaaaa SUPERUSER; END IF; RETURN true; END $$`,
@@ -185,8 +164,8 @@ func TestPostgres(t *testing.T) {
 		}
 		more := s // an operator adds one while the tenant is there
 		more.dep.Extensions = []string{"pgcrypto", "uuid-ossp", "citext"}
-		withMore := more.open(t, naming, s.Target())
-		err = withMore.Create(t.Context(), a)
+		withMore := drivertest.Open(t, naming, more.dep, s.Target())
+		err := withMore.Create(t.Context(), a)
 		if !core.IsReason(err, core.ReasonDataResetRequired) || !strings.Contains(err.Error(), "citext") || !strings.Contains(err.Error(), "reset") {
 			t.Errorf("an extension in a database that a tenant could change: %v", err)
 		}
@@ -197,10 +176,7 @@ func TestPostgres(t *testing.T) {
 		if err := withMore.Reset(t.Context(), a); err != nil {
 			t.Fatal(err)
 		}
-		if c, err = s.login(t.Context(), url); err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
+		c = s.enter(t, url)
 		var schema string
 		if err := c.QueryRow(t.Context(), `SELECT extnamespace::regnamespace::text FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) 'citext'::name`).Scan(&schema); err != nil || schema != "public" {
 			t.Errorf("citext is in %q, %v", schema, err)
@@ -214,7 +190,7 @@ func TestPostgres(t *testing.T) {
 		for cut := 1; ; cut++ {
 			target := s.Target()
 			target.Dial = drivertest.CutAfter(target.Dial, cut)
-			broken := s.open(t, naming, target)
+			broken := drivertest.Open(t, naming, s.dep, target)
 			ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
 			failed := broken.Create(ctx, more)
 			cancel()
@@ -243,13 +219,9 @@ func TestPostgres(t *testing.T) {
 
 	t.Run("AFewTenantsCannotTakeEveryConnection", func(t *testing.T) {
 		url, _ := setup(t)
-		c, err := s.login(t.Context(), url)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
+		c := s.enter(t, url)
 		var perRole, all, admin int
-		err = c.QueryRow(t.Context(), `SELECT rolconnlimit, current_setting('max_connections')::int, current_setting('superuser_reserved_connections')::int
+		err := c.QueryRow(t.Context(), `SELECT rolconnlimit, current_setting('max_connections')::int, current_setting('superuser_reserved_connections')::int
 			FROM pg_roles WHERE rolname = current_user`).Scan(&perRole, &all, &admin)
 		if err != nil || perRole*15 > all-admin || admin < 10 {
 			t.Errorf("%d for each role of %d, %d for the admin, %v", perRole, all, admin, err)
@@ -273,11 +245,7 @@ func TestPostgres(t *testing.T) {
 
 	t.Run("NoWayOutOfTheServer", func(t *testing.T) {
 		url, _ := setup(t)
-		c, err := s.login(t.Context(), url)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
+		c := s.enter(t, url)
 		for _, statement := range []string{
 			`CREATE EXTENSION dblink`, `CREATE EXTENSION postgres_fdw`, `CREATE EXTENSION file_fdw`,
 			`COPY (SELECT 1) TO PROGRAM 'cat'`, `COPY (SELECT 1) TO '/tmp/x'`, `SELECT pg_read_file('postgresql.conf')`, `SELECT lo_import('/etc/passwd')`,
@@ -292,11 +260,7 @@ func TestPostgres(t *testing.T) {
 
 	t.Run("ExtensionsWork", func(t *testing.T) {
 		url, _ := setup(t)
-		c, err := s.login(t.Context(), url)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
+		c := s.enter(t, url)
 		var id string
 		if err := c.QueryRow(t.Context(), `SELECT uuid_generate_v4()::text || encode(digest('x', 'sha256'), 'hex')`).Scan(&id); err != nil {
 			t.Error(err)
@@ -312,7 +276,7 @@ func TestPostgres(t *testing.T) {
 		other.dep.Extensions = []string{"nonsense"}
 		tenant := core.Tenant{Env: "cccccc", Databases: []string{"app"}, Password: "p"}
 		t.Cleanup(func() { d.Remove(context.Background(), tenant.Env) })
-		if err := other.open(t, naming, s.Target()).Create(t.Context(), tenant); !core.IsReason(err, core.ReasonCatalogInvalid) {
+		if err := drivertest.Open(t, naming, other.dep, s.Target()).Create(t.Context(), tenant); !core.IsReason(err, core.ReasonCatalogInvalid) {
 			t.Errorf("got %v", err)
 		}
 	})
@@ -337,11 +301,7 @@ func TestPostgres(t *testing.T) {
 		if err := d.Remove(t.Context(), a.Env); err != nil {
 			t.Fatal(err)
 		}
-		c, err := s.login(t.Context(), urlB)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
+		c := s.enter(t, urlB)
 		if _, err := c.Exec(t.Context(), `SELECT * FROM t`); err != nil {
 			t.Errorf("the other tenant lost its table: %v", err)
 		}
@@ -353,11 +313,7 @@ func TestPostgres(t *testing.T) {
 		if err := d.Create(t.Context(), both); err != nil {
 			t.Fatal(err)
 		}
-		c, err := s.login(t.Context(), urlB)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
+		c := s.enter(t, urlB)
 		second, err := connect(t, urlB, "env_bbbbbb", b.Password, "env_bbbbbb_audit")
 		if err != nil {
 			t.Fatal(err)
@@ -383,10 +339,7 @@ func TestPostgres(t *testing.T) {
 		if err := d.Remove(ctx, a.Env); err != nil {
 			t.Fatal(err)
 		}
-		if c, err = s.login(t.Context(), urlB); err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
+		c = s.enter(t, urlB)
 		if _, err := c.Exec(t.Context(), `SELECT * FROM t`); err != nil {
 			t.Errorf("the other tenant lost its table: %v", err)
 		}
@@ -407,7 +360,7 @@ func TestPostgres(t *testing.T) {
 		target.AdminUser, target.AdminPass = "limited", "limited"
 		plain := s
 		plain.dep.Extensions = []string{"pgcrypto"} // trusted, so it needs no superuser
-		limited := plain.open(t, core.Naming{Prefix: "lim"}, target)
+		limited := drivertest.Open(t, core.Naming{Prefix: "lim"}, plain.dep, target)
 		for _, step := range []func() error{
 			func() error { return limited.Create(t.Context(), a) },
 			func() error { return limited.Rotate(t.Context(), a) },

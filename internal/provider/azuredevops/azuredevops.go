@@ -3,6 +3,7 @@
 package azuredevops
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -11,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,13 +50,9 @@ func New(cfg config.Git, token func() (string, error)) (*Provider, error) {
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return nil, fmt.Errorf("git.url %q must be the http(s) address of the collection and project", cfg.URL)
 	}
-	v := cfg.APIVersion
-	if v == "" {
-		v = "7.0"
-	}
 	return &Provider{
 		base:       strings.TrimRight(cfg.URL, "/"),
-		apiVersion: v,
+		apiVersion: cmp.Or(cfg.APIVersion, config.DefaultGitAPIVersion),
 		token:      token,
 		secretFile: cfg.WebhookSecretFile,
 		http: &http.Client{
@@ -73,8 +69,6 @@ func (p *Provider) WithTransport(rt http.RoundTripper) *Provider {
 	p.http.Transport = rt
 	return p
 }
-
-// ---- wire types -------------------------------------------------------------
 
 type list[T any] struct {
 	Value []T `json:"value"`
@@ -147,8 +141,6 @@ type newComment struct {
 	Content string `json:"content"`
 	Type    int    `json:"commentType"` // 1: text
 }
-
-// ---- pull requests ----------------------------------------------------------
 
 func (p *Provider) ListPullRequests(ctx context.Context, repo core.RepoName) ([]core.PullRequest, error) {
 	var out []core.PullRequest
@@ -257,22 +249,19 @@ func (p *Provider) checkWebhookSecret(r *http.Request) error {
 	if p.secretFile == "" {
 		return nil
 	}
-	b, err := os.ReadFile(p.secretFile)
+	want, err := config.Secret(p.secretFile, "")
 	if err != nil {
 		return core.Wrap(core.ReasonInternal, err, "read the webhook secret")
 	}
-	want := []byte(strings.TrimSpace(string(b)))
 	_, pass, _ := r.BasicAuth()
 	bearer, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	for _, got := range []string{pass, bearer, r.Header.Get(WebhookSecretHeader)} {
-		if got != "" && subtle.ConstantTimeCompare([]byte(got), want) == 1 {
+		if got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {
 			return nil
 		}
 	}
 	return core.Errorf(core.ReasonUnauthorized, "the webhook does not carry the configured secret")
 }
-
-// ---- refs, files, comparison --------------------------------------------------
 
 func (p *Provider) ResolveRef(ctx context.Context, repo core.RepoName, branch string) (core.Commit, error) {
 	branch = strings.TrimPrefix(branch, headsPrefix)
@@ -397,8 +386,6 @@ func (p *Provider) Compare(ctx context.Context, repo core.RepoName, base, head c
 	return core.Comparison{Behind: d.Behind}, nil
 }
 
-// ---- comments and reports -----------------------------------------------------
-
 func (p *Provider) threads(ctx context.Context, key core.PRKey) ([]thread, error) {
 	var l list[thread]
 	if _, err := p.getJSON(ctx, p.prURL(key, "/threads"), nil, &l); err != nil {
@@ -470,7 +457,7 @@ func signature(text string) string {
 // Report posts a status, and writes the one updatable comment. The comment is
 // recognised by its signature line, not by its author: the token's owner may
 // write comments of their own.
-func (p *Provider) Report(ctx context.Context, key core.PRKey, _ core.Commit, r core.PRReport) error {
+func (p *Provider) Report(ctx context.Context, key core.PRKey, r core.PRReport) error {
 	body := map[string]any{
 		"state":       string(r.State),
 		"description": r.Summary,
@@ -501,7 +488,7 @@ func (p *Provider) Report(ctx context.Context, key core.PRKey, _ core.Commit, r 
 			if _, err := p.do(ctx, http.MethodPatch, u, nil, map[string]string{"content": r.Comment}, nil); err == nil {
 				return nil
 			} else if missingKey(err) == "" && !errors.Is(err, errRefused) {
-				return err
+				return wrapMissing(err, key.Repo, prName(key.Number))
 			}
 			// Someone else pasted the line, or the token changed hands: only an
 			// author can edit a comment. Look for another one, else start a new one.

@@ -48,7 +48,7 @@ type Deps struct {
 	Loops []Loop
 	// Client sends the heartbeat. nil: http.DefaultClient.
 	Client *http.Client
-	Log    *slog.Logger // nil: the default logger
+	Log    *slog.Logger
 }
 
 // Loop is one of the main loops.
@@ -63,7 +63,6 @@ type Observer struct {
 	started  time.Time
 	registry *prometheus.Registry
 	metrics  metrics
-	alerting chan struct{} // capacity 1: one evaluation at a time
 
 	mu       sync.Mutex
 	readable map[core.RepoName]time.Time // when a repository was last known to answer
@@ -73,10 +72,7 @@ func New(d Deps) *Observer {
 	if d.Client == nil {
 		d.Client = http.DefaultClient
 	}
-	if d.Log == nil {
-		d.Log = slog.Default()
-	}
-	o := &Observer{Deps: d, started: time.Now(), registry: prometheus.NewRegistry(), alerting: make(chan struct{}, 1), readable: map[core.RepoName]time.Time{}}
+	o := &Observer{Deps: d, started: time.Now(), registry: prometheus.NewRegistry(), readable: map[core.RepoName]time.Time{}}
 	o.metrics = newMetrics()
 	o.metrics.register(o)
 	return o
@@ -115,8 +111,6 @@ func tick(ctx context.Context, do func()) {
 		}
 	}
 }
-
-// ---- facts ----------------------------------------------------------------------
 
 // Facts is one look at the whole installation. An error beside a part means
 // that nothing is known about it.
@@ -180,7 +174,9 @@ func (o *Observer) probeRegistry(ctx context.Context) error {
 func (o *Observer) repositories(git intake.Health, now time.Time) map[core.RepoName]time.Time {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	for repo := range o.Central().Repositories() {
+	current := o.Central().Repositories()
+	maps.DeleteFunc(o.readable, func(repo core.RepoName, _ time.Time) bool { return current[repo] == nil })
+	for repo := range current {
 		if git.Failing[repo] != "" || git.LastPoll.IsZero() && len(git.Failing) == 0 {
 			continue // failing, or not polled yet
 		}

@@ -42,7 +42,7 @@ The lab starts a Git host with these repositories, a registry, and a pipeline th
 
 1. The browser has no session, so the gateway sends it to the sign-in page. It comes back with a ticket, and `auth` turns that into a cookie for this hostname.
 2. For each request the gateway asks `auth` and passes an internal token on. The API checks the token against the public keys of `auth`.
-3. The API stores the order as pending and publishes it.
+3. The API stores the order as pending and publishes it. When RabbitMQ does not take it, the order is marked as failed.
 4. The worker writes the receipt and the event, then reports the order as done. The API marks it as processed.
 
 `GET /api/orders/{id}` shows PostgreSQL and the way over RabbitMQ, `/receipt` below it shows MongoDB, and `/events` shows ClickHouse.
@@ -51,15 +51,15 @@ The lab starts a Git host with these repositories, a registry, and a pipeline th
 
 | Path | Purpose |
 | --- | --- |
-| `GET /check` | Called for each request. Takes the session cookie of an environment, or a bearer session or test token. Answers 200 with `X-Internal-Token`, `X-Auth-Request-*` headers and `{"email","name","roles"}`, or 401 |
+| `GET /check` | Called for each request. Takes the session cookie of an environment, or a test token as bearer token. Answers 200 with `X-Internal-Token`, `X-Auth-Request-*` headers and `{"email","name","roles"}`, or 401 |
 | `GET /sign-in?return_to=` | The public sign-in. Returns with `ticket=`, valid once, for a minute and for that address, and only to hosts below the base domain or `.localhost` |
 | `POST /redeem` | Takes `{"ticket","return_to"}` when Bento signs a person in to its own dashboard. Answers 200 with `{"email","name","roles"}`, or 401 for everything but an unused ticket for that address |
-| `GET` or `POST /test-token` | `{"username","token","expires_at"}` for the test identity. `GET /check` takes the token only for the environment it was issued for, named in `X-Bento-Environment` |
-| `POST /hooks/environment` | Takes `{"event","name","id","hostnames"}`. `GET /environments` lists what it knows |
+| `GET /test-token` | `{"token","expires_at"}` for the test identity. `GET /check` takes the token only for the environment it was issued for, named in `X-Bento-Environment`, except one issued for `~local`, which is good everywhere |
+| `POST /hooks/environment` | Takes `{"event","name","id","hostnames"}` and logs it |
 | `GET /.well-known/jwks.json` | Public keys of the internal tokens |
 
 Every start makes a new signing key unless `SIGNING_KEY` holds 32 bytes in Base64, so a restart signs everyone out. The API fetches the new key by itself.
 
 ## Change something
 
-Every repository has a `VERSION` file that its log, its `/version` address and the page show. All processes run as user 65532 on a read-only file system without capabilities, as Bento runs them.
+Every repository with an image has a `VERSION` file. The log names the version, the services answer it at `/version`, and the page shows those of the frontend and the API. The shop's own images run as user 65532 and work on the read-only file system without capabilities that Bento gives them.

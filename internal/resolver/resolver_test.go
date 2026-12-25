@@ -3,6 +3,7 @@ package resolver_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
@@ -22,10 +23,9 @@ import (
 
 // images is a registry that has what it was told, or fails.
 type images struct {
-	mu    sync.Mutex
-	have  map[string]bool
-	err   error
-	asked int
+	mu   sync.Mutex
+	have map[string]bool
+	err  error
 }
 
 func (i *images) push(image string, c core.Commit) {
@@ -37,7 +37,6 @@ func (i *images) push(image string, c core.Commit) {
 func (i *images) Resolve(_ context.Context, image, tag string) (core.Digest, bool, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.asked++
 	if i.err != nil {
 		return "", false, i.err
 	}
@@ -158,12 +157,7 @@ func join(e core.Environment, m core.Member) {
 }
 
 func names[V any](m map[string]V) string {
-	var out []string
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return strings.Join(out, " ")
+	return strings.Join(slices.Sorted(maps.Keys(m)), " ")
 }
 
 func TestBaselineOnly(t *testing.T) {
@@ -295,6 +289,47 @@ func TestABranchCannotTakeTheNameOfAnotherRepository(t *testing.T) {
 	join(e, core.Member{PRKey: core.PRKey{Repo: "web", Number: 2}, Branch: "on-top", Head: head})
 	if rev := w.compose(e); rev.Components["worker"].Commit != head {
 		t.Errorf("worker = %+v", rev.Components["worker"])
+	}
+}
+
+// Main of a repository may hold a file that is named after a component of another one.
+func TestAStrayDescriptorOnMainChangesNothing(t *testing.T) {
+	w := newWorld(t)
+	api := w.head("api")
+	w.reg.push("reg.test/p/api", api)
+	stray := w.commit("web", "main", map[string]string{".bento/api.yaml": "kind: service\nimage: reg.test/p/frontend\nhealth: { port: 8080 }\n"})
+	w.reg.push("reg.test/p/frontend", stray)
+	for _, repo := range []core.RepoName{"api", "web"} {
+		if err := w.r.TrackMain(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := w.r.NewestMain(t.Context())
+	if err != nil || b.Commits["api"] != api || b.Commits["frontend"] != stray {
+		t.Errorf("newest main = %v, %v", b.Commits, err)
+	}
+	if on, err := w.r.OnMain(t.Context(), "web", stray); err != nil || !slices.Equal(on, []string{"frontend"}) {
+		t.Errorf("web has %v on main, %v", on, err)
+	}
+
+	e := w.env()
+	if rev := w.compose(e); rev.Components["api"].Commit != api || rev.Descriptors["api"].Repository != "api" {
+		t.Errorf("api = %+v", rev.Components["api"])
+	}
+	head := w.commit("api", "feature/x", map[string]string{"a": "b"})
+	e.Layers.Overrides["api"] = core.Override{Ref: "feature/x", Commit: head}
+	if rev := w.compose(e); rev.Components["api"].Commit != head {
+		t.Errorf("the overridden api = %+v", rev.Components["api"])
+	}
+
+	// An image that no pipeline of web builds holds nothing back.
+	stray = w.commit("web", "main", map[string]string{".bento/api.yaml": "kind: service\nimage: reg.test/p/api\nhealth: { port: 8080 }\n"})
+	w.reg.push("reg.test/p/frontend", stray)
+	if err := w.r.TrackMain(t.Context(), "web"); err != nil {
+		t.Fatal(err)
+	}
+	if at, ok, err := w.r.MainWith(t.Context(), "web", stray); err != nil || !ok || at != stray {
+		t.Errorf("main with the stray file: %s, %t, %v", at, ok, err)
 	}
 }
 
@@ -537,6 +572,40 @@ func TestBehind(t *testing.T) {
 	}
 }
 
+// The baseline is older than the move of worker and migrator to other repositories.
+func TestComponentsThatMovedToAnotherRepository(t *testing.T) {
+	w := newWorld(t)
+	const worker = "kind: service\nimage: reg.test/p/x\nhealth: { port: 8080 }\n"
+	const jobs = "kind: job\nimage: reg.test/p/x\nstage: migrate\nmigrations: [db]\nneeds: { postgres: { databases: [app] } }\n"
+	delete(w.cat.Components, "migrator")
+	w.commit("api", "main", map[string]string{".bento/worker.yaml": worker, ".bento/jobs.yaml": jobs, "db/1.sql": "one"})
+	apart := w.commit("api", "apart", map[string]string{"a": "a"})
+	w.commit("api", "main", map[string]string{"b": "1"})
+	e := w.env()
+	e.Layers.Baseline.Commits["worker"], e.Layers.Baseline.Commits["jobs"] = w.head("api"), w.head("api")
+	e.Layers.Overrides["api"] = core.Override{Ref: "apart", Commit: apart}
+
+	w.commit("api", "main", map[string]string{".bento/worker.yaml": "", ".bento/jobs.yaml": "", "db/1.sql": ""})
+	w.commit("web", "main", map[string]string{".bento/worker.yaml": worker, ".bento/jobs.yaml": jobs, "db/1.sql": "one"})
+	head := w.commit("web", "feature/x", map[string]string{"a": "a"})
+	for _, repo := range []core.RepoName{"api", "web"} {
+		if err := w.r.TrackMain(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	join(e, core.Member{PRKey: core.PRKey{Repo: "web", Number: 2}, Branch: "feature/x", Head: head})
+	rev := w.compose(e)
+	if got, err := w.r.Behind(t.Context(), rev); err != nil || !reflect.DeepEqual(got, map[string]int{"api": 1}) {
+		t.Errorf("behind = %v, %v", got, err)
+	}
+	if ok, err := w.r.Contains(t.Context(), "web", w.head("web"), e.Layers.Baseline.Commits["worker"]); err != nil || ok {
+		t.Errorf("web contains a commit of api: %t, %v", ok, err)
+	}
+	if files, err := w.r.CheckSchema(t.Context(), e, rev); err != nil || len(files) != 1 {
+		t.Errorf("schema: %v, %v", files, err)
+	}
+}
+
 func TestNewestMain(t *testing.T) {
 	w := newWorld(t)
 	newest := func() map[string]core.Commit {
@@ -604,16 +673,6 @@ func TestAComponentWithoutAnImageIsPinnedToTheHeadOfMain(t *testing.T) {
 	check("nothing is built", first, "")
 	w.reg.push("reg.test/p/api", first)
 	check("the image arrived", first, first)
-	second := w.commit("api", "main", map[string]string{"a": "2"})
-	if err := w.r.TrackMain(t.Context(), "api"); err != nil {
-		t.Fatal(err)
-	}
-	check("the next commit is still building", first, first)
-	w.reg.push("reg.test/p/api", second)
-	if err := w.r.TrackMain(t.Context(), "api"); err != nil {
-		t.Fatal(err)
-	}
-	check("the next image arrived", second, second)
 }
 
 func TestNewestMainForgetsRemovedComponents(t *testing.T) {

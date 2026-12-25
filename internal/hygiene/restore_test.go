@@ -2,7 +2,6 @@ package hygiene_test
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,18 +26,7 @@ func (f *fixture) snapshot() (restore func()) {
 	return func() {
 		f.t.Helper()
 		f.Stop()
-		f.Reopen(func(db string) error {
-			for _, suffix := range []string{"", "-wal", "-shm"} {
-				if err := os.Remove(db + suffix); err != nil && !os.IsNotExist(err) {
-					return err
-				}
-			}
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			return os.WriteFile(db, raw, 0o600)
-		})
+		f.Restore(path)
 		if err := hygiene.MarkRestored(reconcilertest.Outside(), f.Store, f.Blobs); err != nil {
 			f.t.Fatal(err)
 		}

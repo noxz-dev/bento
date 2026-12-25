@@ -2,9 +2,7 @@ package runner
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"maps"
 	"net/netip"
@@ -17,7 +15,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"bento/internal/atomicfile"
 	"bento/internal/core"
+	"bento/internal/secret"
 )
 
 var projectRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,100}$`)
@@ -26,7 +26,6 @@ var projectRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,100}$`)
 type record struct {
 	Name     string                       `json:"name"`
 	Env      core.EnvID                   `json:"env"`
-	EnvName  string                       `json:"env_name"`
 	Revision int                          `json:"revision"` // of the last apply
 	Services map[string]core.ProjectEntry `json:"services"`
 	Subnets  map[string]netip.Prefix      `json:"subnets,omitempty"` // by network
@@ -76,12 +75,11 @@ type composeFile struct {
 }
 
 type composeService struct {
-	image  string
-	job    bool
-	labels map[string]string
-	vars   []string // host-side variables it refers to
-	report string   // name of the volume at reportDir
-	// networks are those the service is attached to.
+	image    string
+	job      bool
+	labels   map[string]string
+	vars     []string // host-side variables it refers to
+	report   string   // name of the volume at core.ReportDir
 	networks []string
 }
 
@@ -133,7 +131,7 @@ func parseCompose(raw []byte) (composeFile, error) {
 		}
 		for _, node := range s.Volumes {
 			var v struct{ Type, Source, Target string }
-			if node.Kind == yaml.MappingNode && node.Decode(&v) == nil && v.Type == "volume" && v.Target == reportDir {
+			if node.Kind == yaml.MappingNode && node.Decode(&v) == nil && v.Type == "volume" && v.Target == core.ReportDir {
 				cs.report = v.Source
 			}
 		}
@@ -189,7 +187,7 @@ func (f composeFile) check(prefix string, services []string, values core.Values)
 	return nil
 }
 
-// environ is what the compose process gets, sorted so that runs are comparable.
+// environ is what the compose process gets.
 func environ(values core.Values) []string {
 	var out []string
 	for service, vars := range values {
@@ -197,7 +195,6 @@ func environ(values core.Values) []string {
 			out = append(out, core.ComposeVar(service, name)+"="+v.V)
 		}
 	}
-	slices.Sort(out)
 	return append(out, "COMPOSE_DISABLE_ENV_FILE=1")
 }
 
@@ -206,7 +203,7 @@ type projects struct {
 	dir     string
 	host    core.HostID
 	prefix  string
-	runtime string // sandbox runtime for every container but the gate
+	runtime string // sandbox runtime for the containers built from a repository
 
 	mu      sync.Mutex
 	records map[string]record
@@ -260,12 +257,12 @@ func (p *projects) path(name string, file string) string { return filepath.Join(
 func (p *projects) save(project core.Project, file composeFile, fileName string, values core.Values, only []string, applied bool) (record, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	old, known := p.records[project.Name]
-	if known && project.Revision < old.Revision {
+	old := p.records[project.Name]
+	if project.Revision < old.Revision {
 		return old, core.Errorf(core.ReasonConflict, "revision %d of %s is older than revision %d on this host", project.Revision, project.Name, old.Revision)
 	}
 	r := record{
-		Name: project.Name, Env: project.Env, EnvName: project.EnvName, Revision: project.Revision,
+		Name: project.Name, Env: project.Env, Revision: project.Revision,
 		Services: map[string]core.ProjectEntry{}, Subnets: old.Subnets, Reload: old.Reload, Sensitive: map[string][]string{},
 	}
 	if !applied {
@@ -310,10 +307,10 @@ func (p *projects) save(project core.Project, file composeFile, fileName string,
 	if err := os.MkdirAll(filepath.Join(p.dir, r.Name), 0o700); err != nil {
 		return r, err
 	}
-	if err := writeFile(p.path(r.Name, fileName), file.raw); err != nil {
+	if err := atomicfile.Write(p.path(r.Name, fileName), file.raw, 0o600); err != nil {
 		return r, err
 	}
-	if err := writeFile(p.path(r.Name, hostName(fileName)), p.hostPart(file)); err != nil {
+	if err := atomicfile.Write(p.path(r.Name, hostName(fileName)), p.hostPart(file), 0o600); err != nil {
 		return r, err
 	}
 	return r, p.store(r)
@@ -325,7 +322,7 @@ func (p *projects) store(r record) error {
 	if err != nil {
 		return err
 	}
-	if err := writeFile(p.path(r.Name, "project.json"), raw); err != nil {
+	if err := atomicfile.Write(p.path(r.Name, "project.json"), raw, 0o600); err != nil {
 		return err
 	}
 	p.records[r.Name] = r
@@ -354,7 +351,7 @@ func (p *projects) setSubnets(name string, subnets map[string]netip.Prefix) erro
 	if err != nil {
 		return err
 	}
-	if err := writeFile(p.path(name, networksName), raw); err != nil {
+	if err := atomicfile.Write(p.path(name, networksName), raw, 0o600); err != nil {
 		return err
 	}
 	r.Subnets = subnets
@@ -383,7 +380,7 @@ func (p *projects) hostPart(file composeFile) []byte {
 	for name := range file.services {
 		s := object{"labels": object{labelHost: string(p.host)}}
 		// Without a commit it is the gate or a database server: an official image, which no branch controls.
-		if p.runtime != "" && file.services[name].labels["bento.commit"] != "" {
+		if p.runtime != "" && file.services[name].labels[labelCommit] != "" {
 			s["runtime"] = p.runtime
 		}
 		services[name] = s
@@ -408,7 +405,7 @@ func (p *projects) compose(name, file string, args ...string) []string {
 func (p *projects) remove(name string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := os.RemoveAll(filepath.Join(p.dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := os.RemoveAll(filepath.Join(p.dir, name)); err != nil {
 		return err
 	}
 	delete(p.records, name)
@@ -433,21 +430,16 @@ func (p *projects) images() map[string]bool {
 	return out
 }
 
-// Redactor replaces known secret values in text, in each form they show up in.
-type Redactor interface{ Redact(string) string }
-
 // secrets knows the sensitive values of each project. They stay for the life
 // of the process, because a container may still print a value that was rotated.
 type secrets struct {
-	build func(values []string) Redactor
-
 	mu       sync.Mutex
 	projects map[string]*projectSecrets
 }
 
 type projectSecrets struct {
 	values   map[string]bool
-	redactor Redactor
+	redactor *secret.Redactor
 }
 
 func (s *secrets) add(project string, values ...string) {
@@ -465,7 +457,7 @@ func (s *secrets) add(project string, values ...string) {
 		}
 	}
 	if len(p.values) > before {
-		p.redactor = s.build(slices.Sorted(maps.Keys(p.values)))
+		p.redactor = secret.NewRedactor(slices.Sorted(maps.Keys(p.values)))
 	}
 }
 
@@ -483,7 +475,7 @@ func (s *secrets) addValues(project string, values core.Values) {
 
 func (s *secrets) redact(project, text string) string {
 	s.mu.Lock()
-	var r Redactor
+	var r *secret.Redactor
 	if p := s.projects[project]; p != nil {
 		r = p.redactor
 	}

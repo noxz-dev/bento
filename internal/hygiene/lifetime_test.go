@@ -1,7 +1,6 @@
 package hygiene_test
 
 import (
-	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -16,7 +15,7 @@ func TestIdleStop(t *testing.T) {
 		id := f.ready("shop", idleAfter(4*time.Hour))
 		time.Sleep(4*time.Hour - time.Minute)
 		f.pass()
-		f.edit(id, func(e *core.Environment) { e.LastUsed = time.Now() }) // a request
+		f.Edit(id, func(e *core.Environment) { e.LastUsed = time.Now() }) // a request
 		time.Sleep(4 * time.Hour)
 		f.pass() // the proxy stores the last request up to a minute late
 		time.Sleep(2 * time.Minute)
@@ -64,7 +63,7 @@ func TestExpiry(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			still(t, func(t *testing.T, f *fixture) {
 				id := f.ready("shop", c.owner)
-				f.edit(id, expires(3*day))
+				f.Edit(id, expires(3*day))
 				time.Sleep(3*day - c.notice - time.Minute)
 				f.pass()
 				if got := f.mail(); len(got) != 0 {
@@ -90,10 +89,10 @@ func TestExpiry(t *testing.T) {
 func TestExtensionWarnsAgain(t *testing.T) {
 	still(t, func(t *testing.T, f *fixture) {
 		id := f.ready("shop")
-		f.edit(id, expires(day))
+		f.Edit(id, expires(day))
 		f.pass()
 		f.mail()
-		f.edit(id, expires(day+2*time.Hour))
+		f.Edit(id, expires(day+2*time.Hour))
 		time.Sleep(time.Hour)
 		f.pass()
 		if got := f.mail(); len(got) != 0 {
@@ -112,7 +111,7 @@ func TestGraceAfterTheLastPullRequest(t *testing.T) {
 		t.Run("ends "+string(end), func(t *testing.T) {
 			still(t, func(t *testing.T, f *fixture) {
 				id := f.ready("shop")
-				f.edit(id, func(e *core.Environment) { member(core.PROpen)(e); e.ExpiresAt = nil })
+				f.Edit(id, func(e *core.Environment) { member(core.PROpen)(e); e.ExpiresAt = nil })
 				time.Sleep(100 * day)
 				f.pass()
 				f.setMember(id, end)
@@ -138,10 +137,10 @@ func TestLivesUntilBothReasonsAreOver(t *testing.T) {
 	still(t, func(t *testing.T, f *fixture) {
 		first := f.ready("lifetime-longer")
 		f.setMember(first, core.PROpen)
-		f.edit(first, expires(10*day))
+		f.Edit(first, expires(10*day))
 		second := f.ready("pull-longer")
 		f.setMember(second, core.PROpen)
-		f.edit(second, expires(day))
+		f.Edit(second, expires(day))
 		f.setMember(first, core.PRAbandoned)
 		time.Sleep(3 * day)
 		f.pass()
@@ -208,7 +207,7 @@ func TestForgottenIsNeverDestroyedWithoutNotice(t *testing.T) {
 func TestWarningIsDeliveredLater(t *testing.T) {
 	still(t, func(t *testing.T, f *fixture) {
 		id := f.ready("shop")
-		f.edit(id, expires(day))
+		f.Edit(id, expires(day))
 		f.mailDown = true
 		if err := f.h.Lifetimes(t.Context()); err == nil {
 			t.Error("the failed delivery is not reported")
@@ -231,10 +230,8 @@ func TestRunLooksEveryMinute(t *testing.T) {
 		no := false
 		f.Config.Baseline.Verify = &no
 		id := f.ready("shop")
-		f.edit(id, expires(10*time.Minute))
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error)
-		go func() { done <- f.h.Run(ctx) }()
+		f.Edit(id, expires(10*time.Minute))
+		stop := f.run()
 		f.Await(id, 12*time.Minute, core.StateDestroyed)
 		if age := time.Since(f.h.LastPass()); age > time.Minute {
 			t.Errorf("last pass %s ago", age)
@@ -246,7 +243,6 @@ func TestRunLooksEveryMinute(t *testing.T) {
 		if _, ok, err := f.Store.KV(t.Context(), hygiene.DataSizesKey); !ok || err != nil {
 			t.Errorf("sizes not measured, %v", err)
 		}
-		cancel()
-		<-done
+		stop()
 	})
 }
