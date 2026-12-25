@@ -3,6 +3,7 @@ package api
 import (
 	"mime"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -204,12 +205,19 @@ func (s *server) routes(mux *http.ServeMux) {
 		if err != nil {
 			return err
 		}
-		// A job writes the report, so it must never run as a page of this hostname.
-		h := w.Header()
-		h.Set("Content-Type", "application/octet-stream")
-		h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
-		h.Set("Cache-Control", "no-store")
-		_, _ = w.Write(content)
+		sendUntrusted(w, download, name, content)
+		return nil
+	})
+	s.handleRaw(mux, "GET /environments/{env}/jobs/{id}/report/file", caller, func(w http.ResponseWriter, r *http.Request, actor core.Identity) error {
+		name := r.URL.Query().Get("name")
+		if name == "" {
+			return invalid("name is missing")
+		}
+		content, err := ops.ReportFile(r.Context(), actor, r.PathValue("env"), r.PathValue("id"), name)
+		if err != nil {
+			return err
+		}
+		sendUntrusted(w, pictureType(content), path.Base(name), content)
 		return nil
 	})
 
@@ -419,4 +427,33 @@ func boundLogs(p core.LogPage) core.LogPage {
 		}
 	}
 	return p
+}
+
+const download = "application/octet-stream"
+
+// pictureType is the type of a picture that a browser may show, by its first bytes
+// and not by its name. Everything else is a download, SVG as well, because it can
+// hold scripts.
+func pictureType(content []byte) string {
+	switch t := http.DetectContentType(content); t {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return t
+	}
+	return download
+}
+
+// sendUntrusted answers with a file that a job wrote. It must never run as a page
+// of this hostname.
+func sendUntrusted(w http.ResponseWriter, contentType, name string, content []byte) {
+	disposition := "inline"
+	if contentType == download {
+		disposition = "attachment"
+	}
+	h := w.Header()
+	h.Set("Content-Type", contentType)
+	h.Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": name}))
+	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; sandbox")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "no-store")
+	_, _ = w.Write(content)
 }

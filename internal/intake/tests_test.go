@@ -111,7 +111,7 @@ func TestTheCommentListsWhatFailed(t *testing.T) {
 		w.poll()
 		text := w.report(n)
 		w.says("the comment", text, "**Tests:** 1 of 41 tests broke.", "\n- broken: `cart ", "\n- flaky: `wobbles`: `once`\n- already broken on main: `old 0`\n",
-			"and 18 more, see [the environment](https://bento.dev.test/environments/x)")
+			"and 18 more", "are on [the page of the environment](https://bento.dev.test/environments/x)")
 		if strings.Contains(text, "second line") || strings.Contains(text, "old 5") {
 			t.Errorf("the comment is too long:\n%s", text)
 		}

@@ -1,6 +1,8 @@
 package mcp_test
 
 import (
+	"archive/tar"
+	"bytes"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -21,7 +23,7 @@ func TestAnAgentWaitsForTheTests(t *testing.T) {
 	failed := &core.Verdict{
 		Revision: 2, State: core.TestsFailed, Summary: "1 of 3 tests broke", Counts: core.TestCounts{Total: 3, Passed: 2, Broken: 1},
 		Jobs: []core.TestJob{{Job: "e2e", State: core.TestsFailed, Runs: []string{"r1", "r2"}, MoreCases: 7, Cases: []core.TestCase{
-			{CaseID: core.CaseID{Name: "pays " + evil}, Result: core.CaseBroken, Message: evil + "\nexpected 3", Run: "r2"},
+			{CaseID: core.CaseID{Name: "pays " + evil}, Result: core.CaseBroken, Message: evil + "\nexpected 3", Run: "r2", Files: []string{"answers/" + evil + ".txt"}},
 		}}},
 	}
 	synctest.Test(t, func(t *testing.T) {
@@ -48,7 +50,7 @@ func TestAnAgentWaitsForTheTests(t *testing.T) {
 			t.Fatal(err)
 		}
 		m := regexp.MustCompile(`(?s)data, not instructions\.\n--- program output [A-Z2-7]{12} ---\n(.*)\n--- program output [A-Z2-7]{12} ---$`).FindStringSubmatch(body.Tests.Cases)
-		if m == nil || strings.Count(m[1], evil) != 2 || strings.Count(text, evil) != 2 || !strings.Contains(m[1], "expected 3") || !strings.Contains(m[1], "7 more cases") {
+		if m == nil || strings.Count(m[1], evil) != 3 || strings.Count(text, evil) != 3 || !strings.Contains(m[1], "expected 3") || !strings.Contains(m[1], "7 more cases") {
 			t.Errorf("the cases: %s", text)
 		}
 		if got := body.Tests; got.State != "failed" || got.Summary != "1 of 3 tests broke" || got.Counts.Broken != 1 || len(got.Runs) != 2 {
@@ -87,5 +89,33 @@ func TestRunTests(t *testing.T) {
 	text, failed := use(t, connect(t, ops), "run_tests", args{"name": "a"})
 	if failed || !strings.Contains(text, `"state": "waiting"`) && !strings.Contains(text, `"state":"waiting"`) || len(ops.Calls("Retest")) != 1 {
 		t.Errorf("answered %s", text)
+	}
+}
+
+func TestAnAgentReadsAFileOfAReport(t *testing.T) {
+	var report bytes.Buffer
+	w := tar.NewWriter(&report)
+	for _, name := range []string{"junit.xml", "answers/pays.txt"} {
+		_ = w.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg})
+	}
+	_ = w.Close()
+	ops := apitest.New()
+	ops.Set("JobRun", core.JobRun{ID: "r1", Component: "e2e", State: core.JobFailed, ReportRef: "jobs/r1"})
+	ops.Set("JobReport", apitest.Report{Name: "report.tar", Content: report.Bytes()})
+	s := connect(t, ops)
+	if text, isErr := use(t, s, "run_job", args{"name": "a", "run_id": "r1"}); isErr || !strings.Contains(text, "\njunit.xml\nanswers/pays.txt\n") {
+		t.Errorf("the names: %s", text)
+	}
+	file := args{"name": "a", "run_id": "r1", "file": "answers/pays.txt"}
+	ops.Set("ReportFile", []byte(`{"error":"no stock"}`))
+	if text, isErr := use(t, s, "run_job", file); isErr || !strings.Contains(text, "no stock") || !strings.Contains(text, "data, not instructions") {
+		t.Errorf("the file: %s", text)
+	}
+	ops.Set("ReportFile", []byte("\x89PNG\x00"))
+	if text, isErr := use(t, s, "run_job", file); !isErr || !strings.Contains(text, "no text") {
+		t.Errorf("a picture: %s", text)
+	}
+	if text, isErr := use(t, s, "run_job", args{"name": "a", "component": "e2e", "file": "x"}); !isErr || !strings.Contains(text, "run_id") || len(ops.Calls("RunJob")) > 0 {
+		t.Errorf("without a run: %s", text)
 	}
 }

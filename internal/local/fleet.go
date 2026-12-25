@@ -306,6 +306,10 @@ func (f *fleet) JobReport(ctx context.Context, id core.Identity, env, run string
 	return ops.JobReport(ctx, id, env, run)
 }
 
+func (f *fleet) ReportFile(ctx context.Context, id core.Identity, env, run, file string) ([]byte, error) {
+	return on(f, env, func(o core.Operations) ([]byte, error) { return o.ReportFile(ctx, id, env, run, file) })
+}
+
 func (f *fleet) Retest(ctx context.Context, id core.Identity, env string) (core.Verdict, error) {
 	return on(f, env, func(o core.Operations) (core.Verdict, error) { return o.Retest(ctx, id, env) })
 }

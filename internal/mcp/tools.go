@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
@@ -8,10 +9,12 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"bento/internal/core"
+	"bento/internal/verdict"
 )
 
 const (
@@ -214,6 +217,9 @@ func testsOf(v *core.Verdict) *testsView {
 		}
 		for _, c := range j.Cases {
 			text := fmt.Sprintf("%s: %s (job %s, run_id %s)\n%s\n", strings.ReplaceAll(c.Result, "_", " "), c.CaseID, j.Job, c.Run, c.Message)
+			if len(c.Files) > 0 {
+				text += "files of this run: " + strings.Join(c.Files, ", ") + "\n"
+			}
 			if b.Len()+len(text) > maxOutput {
 				left++
 				continue
@@ -492,11 +498,15 @@ type jobInput struct {
 	Params    map[string]string `json:"params,omitempty" jsonschema:"parameters, passed as BENTO_PARAM_<NAME>"`
 	Commit    core.Commit       `json:"commit,omitempty" jsonschema:"use the job's image of this commit"`
 	RunID     string            `json:"run_id,omitempty" jsonschema:"follow a run that was started before instead of starting one"`
+	File      string            `json:"file,omitempty" jsonschema:"with run_id: read this text file of its report, by the name that get_environment or the report gives"`
 }
 
 func (s *server) runJob(ctx context.Context, actor core.Identity, in jobInput) (any, error) {
 	if (in.Component == "") == (in.RunID == "") {
 		return nil, core.Errorf(core.ReasonInvalidRequest, "name either a component to run or a run_id to follow")
+	}
+	if in.File != "" {
+		return s.reportFile(ctx, actor, in)
 	}
 	var run core.JobRun
 	var err error
@@ -536,13 +546,13 @@ func (s *server) runJob(ctx context.Context, actor core.Identity, in jobInput) (
 		head += fmt.Sprintf(" It took %s.", run.FinishedAt.Sub(run.StartedAt).Round(time.Second))
 	}
 	if run.ReportRef != "" {
-		if _, report, err := s.ops.JobReport(ctx, actor, in.Name, run.ID); err == nil {
-			text := string(report)
-			if len(text) > maxOutput {
-				text = strings.ToValidUTF8(text[:maxOutput], "")
-				head += " The report is cut."
+		if name, report, err := s.ops.JobReport(ctx, actor, in.Name, run.ID); err == nil {
+			if files := verdict.Files(name, report); len(files) > 1 {
+				text, cut := cutOff(strings.Join(files, "\n"))
+				return programOutput{head + " Its report has several files, whose names follow." + cut + " Call run_job with this run_id and one of them as file to read it.", run.Component, text}, nil
 			}
-			return programOutput{head + " Its report follows.", run.Component, text}, nil
+			text, cut := cutOff(string(report))
+			return programOutput{head + cut + " Its report follows.", run.Component, text}, nil
 		}
 		head += " Its report cannot be read right now."
 	}
@@ -552,6 +562,29 @@ func (s *server) runJob(ctx context.Context, actor core.Identity, in jobInput) (
 	}
 	text, _ := formatLines(page.Lines)
 	return programOutput{head + " The end of its log follows.", run.Component, text}, nil
+}
+
+// cutOff keeps what an answer has room for. note says when something is missing.
+func cutOff(text string) (kept, note string) {
+	if len(text) <= maxOutput {
+		return text, ""
+	}
+	return strings.ToValidUTF8(text[:maxOutput], ""), " The report is cut."
+}
+
+func (s *server) reportFile(ctx context.Context, actor core.Identity, in jobInput) (any, error) {
+	if in.RunID == "" {
+		return nil, core.Errorf(core.ReasonInvalidRequest, "a file needs the run_id of the run that left it")
+	}
+	content, err := s.ops.ReportFile(ctx, actor, in.Name, in.RunID, in.File)
+	if err != nil {
+		return nil, err
+	}
+	if !utf8.Valid(content) || bytes.ContainsRune(content, 0) {
+		return nil, core.Errorf(core.ReasonInvalidRequest, "this file is no text; a person can look at it on the page of the environment")
+	}
+	text, cut := cutOff(string(content))
+	return programOutput{"The file of run_id " + in.RunID + " follows." + cut, "the job", text}, nil
 }
 
 type redeployInput struct {

@@ -26,6 +26,9 @@ type Operations interface {
 	JobRun(ctx context.Context, actor Identity, env, id string) (JobRun, error)
 	JobRuns(ctx context.Context, actor Identity, env string) ([]JobRun, error)
 	JobReport(ctx context.Context, actor Identity, env, id string) (name string, content []byte, err error)
+	// ReportFile returns one file of a report that holds several, by its name in the
+	// Verdict. A program of a branch wrote it.
+	ReportFile(ctx context.Context, actor Identity, env, id, file string) ([]byte, error)
 	// Retest forgets the verdict on the newest revision and runs its test jobs
 	// again. It returns at once; the verdict is a part of the status.
 	Retest(ctx context.Context, actor Identity, env string) (Verdict, error)
@@ -228,6 +231,9 @@ type Summary struct {
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 	LastUsed   time.Time  `json:"last_used"`
 	Asleep     bool       `json:"asleep,omitempty"` // stopped because nobody used it; a visit starts it
+	// TestState is the state of the Verdict on the newest revision, in a list only.
+	// A Status has the whole verdict.
+	TestState string `json:"test_state,omitempty"`
 }
 
 // PullRequestsView is what the intake read last. It asks the Git host nothing.

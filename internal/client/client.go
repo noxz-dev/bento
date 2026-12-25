@@ -216,12 +216,21 @@ func (c *Client) JobRuns(ctx context.Context, _ core.Identity, name string) ([]c
 }
 
 func (c *Client) JobReport(ctx context.Context, _ core.Identity, name, id string) (string, []byte, error) {
-	res, err := c.send(ctx, "GET", env(name, "/jobs/"+url.PathEscape(id)+"/report"), nil, nil)
+	return c.download(ctx, env(name, "/jobs/"+url.PathEscape(id)+"/report"), nil)
+}
+
+func (c *Client) ReportFile(ctx context.Context, _ core.Identity, name, id, file string) ([]byte, error) {
+	_, content, err := c.download(ctx, env(name, "/jobs/"+url.PathEscape(id)+"/report/file"), url.Values{"name": {file}})
+	return content, err
+}
+
+func (c *Client) download(ctx context.Context, path string, query url.Values) (name string, content []byte, err error) {
+	res, err := c.send(ctx, "GET", path, query, nil)
 	if err != nil {
 		return "", nil, err
 	}
 	defer res.Body.Close()
-	content, err := io.ReadAll(io.LimitReader(res.Body, maxAnswer))
+	content, err = io.ReadAll(io.LimitReader(res.Body, maxAnswer))
 	if err != nil {
 		return "", nil, core.Wrap(core.ReasonInternal, err, "the job report cannot be read")
 	}

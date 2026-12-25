@@ -120,7 +120,7 @@ func testsText(v *core.Verdict, url string) string {
 	} else {
 		b.WriteString(sentence(v.Summary))
 	}
-	left := 0
+	left, shown := 0, false
 	for _, kind := range shownCases {
 		n := 0
 		for _, j := range v.Jobs {
@@ -132,6 +132,7 @@ func testsText(v *core.Verdict, url string) string {
 					left++
 					continue
 				}
+				shown = true
 				fmt.Fprintf(&b, "\n- %s: %s", kind.text, code(c.CaseID.String()))
 				if len(v.Jobs) > 1 {
 					b.WriteString(" in " + code(j.Job))
@@ -146,7 +147,10 @@ func testsText(v *core.Verdict, url string) string {
 		left += j.MoreCases
 	}
 	if left > 0 {
-		fmt.Fprintf(&b, "\n- and %d more, see [the environment](%s)", left, url)
+		fmt.Fprintf(&b, "\n- and %d more", left)
+	}
+	if shown || left > 0 {
+		fmt.Fprintf(&b, "\n\nLogs, screenshots and other files of these tests are on [the page of the environment](%s).", url)
 	}
 	return b.String()
 }

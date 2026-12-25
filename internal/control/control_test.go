@@ -800,6 +800,14 @@ func TestJobsRunOnDemand(t *testing.T) {
 		if err != nil || name != "junit.xml" || string(content) != "param=cart" {
 			t.Errorf("report %s %q %v", name, content, err)
 		}
+		file, err := p.ops.ReportFile(t.Context(), ben, "shop", run.ID, "junit.xml")
+		if err != nil || string(file) != "param=cart" {
+			t.Errorf("file %q %v", file, err)
+		}
+		_, err = p.ops.ReportFile(t.Context(), ben, "shop", run.ID, "../junit.xml")
+		refused(t, err, core.ReasonNotFound)
+		_, err = p.ops.ReportFile(t.Context(), core.Identity{}, "shop", run.ID, "junit.xml")
+		refused(t, err, core.ReasonUnauthorized)
 		if st := p.describe(anna, "shop"); st.Components["e2e"].State != "succeeded" {
 			t.Errorf("e2e %+v", st.Components["e2e"])
 		}

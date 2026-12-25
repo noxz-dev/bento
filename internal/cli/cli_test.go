@@ -486,6 +486,24 @@ func TestEventsPrintThePastAndThenFollow(t *testing.T) {
 	}
 }
 
+func TestOneFileOfAReport(t *testing.T) {
+	f := setup(t)
+	f.ops.Set("ReportFile", []byte("answer"))
+	if out := f.run(0, "job", "report", "shop", "r1", "--file", "shots/a.txt"); out != "answer" {
+		t.Errorf("%q", out)
+	}
+	if got := f.ops.Calls("ReportFile")[0].Args; !slices.Equal(got, []any{"shop", "r1", "shots/a.txt"}) {
+		t.Errorf("asked for %q", got)
+	}
+	f.app.Terminal = true
+	f.ops.Set("ReportFile", []byte("\x89PNG\x00"))
+	f.run(2, "job", "report", "shop", "r1", "--file", "a.png")
+	f.run(0, "job", "report", "shop", "r1", "--file", "a.png", "--output", "a.png")
+	if got := read(t, filepath.Join(f.app.Dir, "a.png")); got != "\x89PNG\x00" {
+		t.Errorf("%q", got)
+	}
+}
+
 func TestJobReport(t *testing.T) {
 	f := setup(t)
 	f.ops.Set("JobReport", apitest.Report{Name: "junit.xml", Content: []byte("<tests/>")})

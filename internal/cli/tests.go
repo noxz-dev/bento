@@ -66,6 +66,9 @@ func (c *call) printTests(v core.Verdict) {
 				line = ": " + line
 			}
 			c.say("    %s  %s%s (%s, run %s)", strings.ReplaceAll(t.Result, "_", " "), clean(t.CaseID.String()), clean(line), j.Job, t.Run)
+			for _, name := range t.Files {
+				c.say("      file: %s", clean(name))
+			}
 		}
 		if j.MoreCases > 0 {
 			c.say("    and %d more in %s", j.MoreCases, j.Job)

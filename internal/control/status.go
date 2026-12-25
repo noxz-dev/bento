@@ -25,9 +25,16 @@ func (s *Service) List(ctx context.Context, actor core.Identity) ([]core.Summary
 	}
 	out := make([]core.Summary, 0, len(envs))
 	for _, e := range envs {
-		sum, _, err := s.summary(ctx, e, actor)
+		sum, rev, err := s.summary(ctx, e, actor)
 		if err != nil {
 			return nil, err
+		}
+		tests, err := s.verdict(ctx, e, rev)
+		if err != nil {
+			return nil, err
+		}
+		if tests != nil {
+			sum.TestState = tests.State
 		}
 		out = append(out, sum)
 	}

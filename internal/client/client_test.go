@@ -104,6 +104,9 @@ func TestEveryOperationSurvivesTheRoundTrip(t *testing.T) {
 			case "JobReport":
 				want = []any{"näme \"1\".xml", []byte("raw \x00\xff")}
 				ops.Set(m.Name, apitest.Report{Name: want[0].(string), Content: want[1].([]byte)})
+			case "ReportFile":
+				want = []any{[]byte("raw \x00\xff")}
+				ops.Set(m.Name, want[0])
 			default:
 				if m.Type.NumOut() == 2 {
 					v := reflect.New(m.Type.Out(0)).Elem()

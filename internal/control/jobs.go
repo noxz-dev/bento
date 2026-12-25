@@ -119,6 +119,18 @@ func (s *Service) JobReport(ctx context.Context, actor core.Identity, env, id st
 	return path.Base(run.ReportRef), content, nil
 }
 
+func (s *Service) ReportFile(ctx context.Context, actor core.Identity, env, id, file string) ([]byte, error) {
+	name, report, err := s.JobReport(ctx, actor, env, id)
+	if err != nil {
+		return nil, err
+	}
+	content, ok := verdict.File(name, report, file)
+	if !ok {
+		return nil, core.Errorf(core.ReasonNotFound, "the report of job run %s has no file %q", id, file)
+	}
+	return content, nil
+}
+
 func (s *Service) LogInstances(ctx context.Context, actor core.Identity, env, component string) ([]core.LogInstance, error) {
 	if err := caller(actor); err != nil {
 		return nil, err
