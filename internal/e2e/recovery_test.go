@@ -52,7 +52,9 @@ func (s *stack) controlDies(t *testing.T) {
 	}
 	stages := map[string]int{}
 	for _, r := range runs {
-		stages[r.Component+" "+r.State]++
+		if !r.Automatic { // the tests begin when it is ready
+			stages[r.Component+" "+r.State]++
+		}
 	}
 	if want := map[string]int{"migrator succeeded": 1, "bootstrap succeeded": 1, "seed succeeded": 1}; !maps.Equal(stages, want) {
 		t.Errorf("want each job once, got %v", stages)

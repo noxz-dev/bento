@@ -268,7 +268,6 @@ func (s *System) Run(ctx context.Context) error {
 	last := make(chan error, 1)
 	go func() { last <- s.snapshot.Run(snapshots) }()
 
-	s.Control.UseTests(s.Verifier)
 	err := s.run(ctx, map[string]func(context.Context) error{
 		"reconciler": s.Manager.Run, "intake": s.Intake.Run, "hygiene": s.Hygiene.Run, "verifier": s.Verifier.Run,
 		"platform": s.Platform.Run, "alerts": s.Observer.Run, "proxy": s.Proxy.Run,
