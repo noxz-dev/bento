@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -39,6 +40,7 @@ const (
 type testCase struct {
 	result  result
 	message string
+	files   []string // that it names
 }
 
 // Report is what one run of a job says about each case.
@@ -47,6 +49,9 @@ type Report struct {
 	order []core.CaseID
 	cases map[core.CaseID]testCase
 	cut   bool // there were more than maxCases
+	// files are those beside the JUnit reports, and claimed those that a case names.
+	files   []string
+	claimed map[string]bool
 }
 
 func (r *Report) add(id core.CaseID, c testCase) {
@@ -75,30 +80,34 @@ func (r *Report) anyFailed() bool {
 
 var errNotJUnit = errors.New("not a JUnit report")
 
-// read adds the cases of a stored report: one file, or a tar of several.
+// read adds the cases and files of a stored report: one file, or a tar of several.
 func (r *Report) read(name string, raw []byte) {
-	if !strings.HasSuffix(name, ".tar") {
-		r.junit(raw)
+	r.files, r.claimed = Files(name, raw), map[string]bool{}
+	files := indexOf(r.files)
+	junit := func(name string, raw []byte) {
+		if r.junit(files, name, raw) {
+			r.files = slices.DeleteFunc(r.files, func(f string) bool { return f == name })
+		}
+	}
+	if !packed(name) {
+		junit(name, raw)
 		return
 	}
-	budget := int64(len(raw)) // a sparse file could unpack to more than any memory
-	for tr := tar.NewReader(bytes.NewReader(raw)); ; {
-		h, err := tr.Next()
-		if err != nil {
-			return // the end, or as far as it can be read
-		}
-		if h.Typeflag != tar.TypeReg || h.Size > budget || !strings.HasSuffix(strings.ToLower(h.Name), ".xml") {
-			continue
+	budget := int64(len(raw)) // many files that are all sparse
+	eachFile(raw, func(h *tar.Header, in io.Reader) bool {
+		if h.Size > budget || !strings.HasSuffix(strings.ToLower(h.Name), ".xml") {
+			return true
 		}
 		budget -= h.Size
-		if file, err := io.ReadAll(tr); err == nil {
-			r.junit(file)
+		if file, err := io.ReadAll(in); err == nil {
+			junit(h.Name, file)
 		}
-	}
+		return true
+	})
 }
 
 // junit adds the cases of one file, or none when it is not a whole JUnit report.
-func (r *Report) junit(raw []byte) {
+func (r *Report) junit(files index, name string, raw []byte) bool {
 	type found struct {
 		id core.CaseID
 		c  testCase
@@ -106,11 +115,13 @@ func (r *Report) junit(raw []byte) {
 	var all []found
 	err := walk(raw, func(id core.CaseID, c testCase) { all = append(all, found{id, c}) })
 	if err != nil {
-		return
+		return false
 	}
 	for _, f := range all {
+		r.claim(files, name, &f.c)
 		r.add(f.id, f.c)
 	}
+	return true
 }
 
 // walk calls add for every testcase. It keeps its own stack, so that a deeply
@@ -166,6 +177,14 @@ func readCase(d *xml.Decoder) (testCase, error) {
 		case xml.EndElement:
 			return c, nil
 		case xml.StartElement:
+			if t.Name.Local == "system-out" || t.Name.Local == "system-err" {
+				found, err := readAttachments(d)
+				if err != nil {
+					return c, err
+				}
+				c.files = append(c.files, found[:min(len(found), maxCaseFiles-len(c.files))]...)
+				continue
+			}
 			text, err := readText(d)
 			if err != nil {
 				return c, err
@@ -173,7 +192,7 @@ func readCase(d *xml.Decoder) (testCase, error) {
 			switch t.Name.Local {
 			case "failure", "error":
 				if c.result != failed {
-					c = testCase{failed, clip(clean(cmp.Or(strings.TrimSpace(attr(t, "message")), text), true), maxMessage)}
+					c.result, c.message = failed, clip(clean(cmp.Or(strings.TrimSpace(attr(t, "message")), text), true), maxMessage)
 				}
 			case "skipped":
 				if c.result == passed {
@@ -187,10 +206,32 @@ func readCase(d *xml.Decoder) (testCase, error) {
 // readText returns the beginning of the text in an element and reads to its end.
 func readText(d *xml.Decoder) (string, error) {
 	var b strings.Builder
+	err := eachText(d, func(t []byte) {
+		if b.Len() < 8*maxMessage {
+			b.Write(t[:min(len(t), 8*maxMessage)])
+		}
+	})
+	return strings.TrimSpace(b.String()), err
+}
+
+// readAttachments looks through the whole output of a case, because the marks are
+// often at its end.
+func readAttachments(d *xml.Decoder) ([]string, error) {
+	var out []string
+	err := eachText(d, func(t []byte) {
+		if len(out) < maxCaseFiles {
+			out = append(out, attachments(t)...)
+		}
+	})
+	return out, err
+}
+
+// eachText reads to the end of an element and calls do for the text in it.
+func eachText(d *xml.Decoder, do func([]byte)) error {
 	for depth := 1; depth > 0; {
 		token, err := d.Token()
 		if err != nil {
-			return "", err
+			return err
 		}
 		switch t := token.(type) {
 		case xml.StartElement:
@@ -198,12 +239,10 @@ func readText(d *xml.Decoder) (string, error) {
 		case xml.EndElement:
 			depth--
 		case xml.CharData:
-			if b.Len() < 8*maxMessage {
-				b.Write(t[:min(len(t), 8*maxMessage)])
-			}
+			do(t)
 		}
 	}
-	return strings.TrimSpace(b.String()), nil
+	return nil
 }
 
 func attr(t xml.StartElement, name string) string {

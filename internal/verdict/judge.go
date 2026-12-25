@@ -41,13 +41,13 @@ func Read(run core.JobRun, name string, report []byte) Report {
 	found := len(r.order) > 0
 	switch {
 	case run.State == core.JobTimeout:
-		r.add(wholeJob, testCase{failed, "It ran out of time."})
+		r.add(wholeJob, testCase{result: failed, message: "It ran out of time."})
 	case !found && exit == 0:
 		r.add(wholeJob, testCase{result: passed})
 	case !found:
-		r.add(wholeJob, testCase{failed, fmt.Sprintf("It exited with code %d and left no JUnit report.", exit)})
+		r.add(wholeJob, testCase{result: failed, message: fmt.Sprintf("It exited with code %d and left no JUnit report.", exit)})
 	case exit != 0 && !r.anyFailed():
-		r.add(wholeJob, testCase{failed, fmt.Sprintf("It exited with code %d, but no case in its report failed.", exit)})
+		r.add(wholeJob, testCase{result: failed, message: fmt.Sprintf("It exited with code %d, but no case in its report failed.", exit)})
 	}
 	return r
 }
@@ -152,7 +152,7 @@ func across(runs []Report, id core.CaseID) (failure *core.TestCase, ran, passes 
 		if c.result == passed {
 			passes = true
 		} else if failure == nil {
-			failure = &core.TestCase{CaseID: id, WholeJob: id == wholeJob, Message: c.message, Run: r.run}
+			failure = &core.TestCase{CaseID: id, WholeJob: id == wholeJob, Message: c.message, Files: c.files, Run: r.run}
 		}
 	}
 	return failure, ran, passes
@@ -165,7 +165,10 @@ func Judge(job string, main *core.MainJob, runs ...Report) core.TestJob {
 	cut := false
 	for _, r := range runs {
 		out.Runs, cut = append(out.Runs, r.run), cut || r.cut
+		out.Files = append(out.Files, r.unclaimed()...)
 	}
+	out.MoreFiles = max(0, len(out.Files)-maxJobFiles)
+	out.Files = out.Files[:len(out.Files)-out.MoreFiles]
 	n := &out.Counts
 	seen := map[core.CaseID]bool{}
 	byResult := map[string][]core.TestCase{}

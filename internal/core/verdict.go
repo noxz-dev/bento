@@ -73,6 +73,10 @@ type TestJob struct {
 	Cases  []TestCase `json:"cases"` // broken, then flaky, then already broken
 	// MoreCases is how many of these were left out, because the list is bounded.
 	MoreCases int `json:"more_cases,omitempty"`
+	// Files are those in the reports of the runs that no case names, beside the
+	// JUnit files. MoreFiles is how many were left out.
+	Files     []TestFile `json:"files,omitempty"`
+	MoreFiles int        `json:"more_files,omitempty"`
 	// ComparedWithMain: there are results of main for this job.
 	ComparedWithMain bool `json:"compared_with_main"`
 }
@@ -98,6 +102,15 @@ type TestCase struct {
 	WholeJob bool   `json:"whole_job,omitempty"` // stands for the job, not for a case in its report
 	Message  string `json:"message,omitempty"`
 	Run      string `json:"run"` // the JobRun in which it failed
+	// Files are the names of files in the report of that run which the case names,
+	// for example a screenshot.
+	Files []string `json:"files,omitempty"`
+}
+
+// TestFile is a file in the report of a run.
+type TestFile struct {
+	Run  string `json:"run"`
+	Name string `json:"name"`
 }
 
 // MainTests is which cases pass and fail on main, by job.
