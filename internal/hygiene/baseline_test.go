@@ -1,12 +1,15 @@
 package hygiene_test
 
 import (
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/reconciler/reconcilertest"
 )
 
 func (f *fixture) verified() core.Baseline {
@@ -309,6 +312,94 @@ func TestAnImageThatIsNotBuiltYetIsKeptOnceItIs(t *testing.T) {
 		time.Sleep(5 * time.Minute)
 		if !has(image) {
 			t.Errorf("after the image is built: %v", f.Hosts["h1"].Kept())
+		}
+	})
+}
+
+func (f *fixture) mainTests() core.MainTests {
+	f.t.Helper()
+	tests, err := f.Store.MainTests(f.t.Context())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return tests
+}
+
+// Every job with verify leaves its results with the baseline, but only the test
+// job of the config can refuse one.
+func TestBaselineKeepsTheResultsOfItsTests(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		e2e := f.Central().Components["e2e"]
+		e2e.Verify = &core.Verify{When: core.VerifyReady, Covers: []string{"worker"}}
+		f.SetComponent("e2e", e2e)
+		smoke := e2e
+		smoke.Component, smoke.Image = "smoke", "reg.test/p/smoke"
+		f.SetComponent("smoke", smoke)
+		f.Push("jobs", "main", nil)
+		f.track("jobs")
+		f.Config.Baseline.TestJob = "e2e"
+
+		var mu sync.Mutex
+		runs := map[string]int{}
+		fails := map[string]bool{"smoke old": true}
+		f.Tests = func(c reconcilertest.Call) (string, int) {
+			mu.Lock()
+			defer mu.Unlock()
+			job := c.Job.Component
+			runs[job]++
+			if fails[job+" whole"] {
+				return "", 1
+			}
+			report, exit := `<testsuite name="s">`, 0
+			for _, name := range []string{"fine", "old", "shaky"} {
+				report += `<testcase name="` + name + `">`
+				if fails[job+" "+name] || name == "shaky" && job == "smoke" && runs[job] == 1 {
+					report, exit = report+"<failure/>", 1
+				}
+				report += `</testcase>`
+			}
+			return report + `</testsuite>`, exit
+		}
+		id := func(names ...string) []core.CaseID {
+			out := []core.CaseID{}
+			for _, n := range names {
+				out = append(out, core.CaseID{Class: "s", Name: n})
+			}
+			return out
+		}
+		if err := f.h.VerifyBaseline(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if runs["e2e"] != 1 || runs["smoke"] != 2 {
+			t.Errorf("runs %v; e2e passed at once, and smoke needs a second look", runs)
+		}
+		want := core.MainTests{
+			"e2e":   {Passed: id("fine", "old", "shaky"), Failed: id()},
+			"smoke": {Passed: id("fine", "shaky"), Failed: id("old")},
+		}
+		if got := f.mainTests(); !reflect.DeepEqual(got, want) {
+			t.Errorf("results %+v\nwant %+v", got, want)
+		}
+
+		// The one that decides fails: the baseline and its results stay.
+		web := f.Push("web", "main", nil)
+		f.track("web")
+		fails["e2e fine"] = true
+		if err := f.h.VerifyBaseline(t.Context()); err == nil {
+			t.Error("a failing test job passes")
+		}
+		if got := f.mainTests(); f.verified().Commits["web"] == web || !reflect.DeepEqual(got, want) {
+			t.Errorf("results %+v", got)
+		}
+
+		// Another job fails as a whole: the baseline is good all the same.
+		delete(fails, "e2e fine")
+		fails["smoke whole"] = true
+		if err := f.h.VerifyBaseline(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.mainTests()["smoke"]; f.verified().Commits["web"] != web || len(got.Failed) != 1 || len(got.Passed) != 0 {
+			t.Errorf("results %+v", got)
 		}
 	})
 }

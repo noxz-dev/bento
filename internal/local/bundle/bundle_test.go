@@ -112,7 +112,7 @@ func TestBundle(t *testing.T) {
 
 func TestBundleTakesVerifiedVersions(t *testing.T) {
 	s := source(t)
-	if err := s.Store.SaveVerifiedBaseline(t.Context(), core.Baseline{Ref: "main", PinnedAt: time.Now(), Commits: map[string]core.Commit{"api": "verified"}}); err != nil {
+	if err := s.Store.SaveVerifiedBaseline(t.Context(), core.Baseline{Ref: "main", PinnedAt: time.Now(), Commits: map[string]core.Commit{"api": "verified"}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	b, err := s.Bundle(t.Context(), "")

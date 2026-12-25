@@ -1,5 +1,5 @@
 // Package verdict reads the reports of test jobs and judges them next to those
-// of main. It does no input or output.
+// of main. Beside fetching a report from the blob store it does no input or output.
 package verdict
 
 import (

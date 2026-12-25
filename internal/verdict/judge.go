@@ -2,7 +2,11 @@ package verdict
 
 import (
 	"cmp"
+	"context"
+	"errors"
 	"fmt"
+	"io"
+	"path"
 	"slices"
 	"strings"
 
@@ -46,6 +50,27 @@ func Read(run core.JobRun, name string, report []byte) Report {
 		r.add(wholeJob, testCase{failed, fmt.Sprintf("It exited with code %d, but no case in its report failed.", exit)})
 	}
 	return r
+}
+
+// Fetch reads the stored report of a finished run. A report that is gone counts as
+// none.
+func Fetch(ctx context.Context, blobs core.BlobStore, run core.JobRun) (Report, error) {
+	if run.ReportRef == "" {
+		return Read(run, "", nil), nil
+	}
+	in, err := blobs.Get(ctx, run.ReportRef)
+	if errors.Is(err, core.ErrBlobNotFound) {
+		return Read(run, "", nil), nil
+	}
+	if err != nil {
+		return Report{}, fmt.Errorf("read the report of run %s: %w", run.ID, err)
+	}
+	defer in.Close()
+	raw, err := io.ReadAll(in)
+	if err != nil {
+		return Report{}, fmt.Errorf("read the report of run %s: %w", run.ID, err)
+	}
+	return Read(run, path.Base(run.ReportRef), raw), nil
 }
 
 // of is what the run says about a case. A run that has nothing to say against the

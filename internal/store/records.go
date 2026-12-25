@@ -98,14 +98,36 @@ func (s *Store) SaveNewestMain(ctx context.Context, component string, commit cor
 	return err
 }
 
-const verifiedBaselineKey = "store/verified-baseline"
+const (
+	verifiedBaselineKey = "store/verified-baseline"
+	mainTestsKey        = "store/main-tests"
+)
 
 func (s *Store) VerifiedBaseline(ctx context.Context) (core.Baseline, bool, error) {
 	return core.LoadKV[core.Baseline](ctx, s, verifiedBaselineKey)
 }
 
-func (s *Store) SaveVerifiedBaseline(ctx context.Context, b core.Baseline) error {
-	return core.SaveKV(ctx, s, verifiedBaselineKey, b)
+func (s *Store) SaveVerifiedBaseline(ctx context.Context, b core.Baseline, tests core.MainTests) error {
+	base, err := json.Marshal(b)
+	if err != nil {
+		return wrap("save the verified baseline", err)
+	}
+	results, err := json.Marshal(tests)
+	if err != nil {
+		return wrap("save the verified baseline", err)
+	}
+	return s.write(ctx, "save the verified baseline", func(w *writeTx) error {
+		if _, err := w.exec(setKV, verifiedBaselineKey, base); err != nil {
+			return err
+		}
+		_, err := w.exec(setKV, mainTestsKey, results)
+		return err
+	})
+}
+
+func (s *Store) MainTests(ctx context.Context) (core.MainTests, error) {
+	t, _, err := core.LoadKV[core.MainTests](ctx, s, mainTestsKey)
+	return t, err
 }
 
 func (s *Store) GitCache(ctx context.Context, repo core.RepoName, commit core.Commit, key string) ([]byte, bool, error) {
@@ -339,8 +361,10 @@ func (s *Store) RewriteSecrets(ctx context.Context, fn func(scope, name string, 
 	return len(all), err
 }
 
+const setKV = `INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT DO UPDATE SET value = excluded.value`
+
 func (s *Store) SetKV(ctx context.Context, key string, v []byte) error {
-	_, err := s.exec(ctx, "save value", `INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT DO UPDATE SET value = excluded.value`, key, blob(v))
+	_, err := s.exec(ctx, "save value", setKV, key, blob(v))
 	return err
 }
 

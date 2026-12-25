@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"bento/internal/core"
+	"bento/internal/verdict"
 )
 
 const (
@@ -19,6 +21,7 @@ const (
 	baselinePoll    = 5 * time.Second
 	baselineTimeout = 2 * time.Hour // to become ready, and once more for the test job
 	jobRetry        = time.Minute   // the run that made main ready may still hold it
+	testTries       = 3             // runs of a job without an exit code before its results are given up
 )
 
 // BaselineCheck is the state of the check of the newest main images.
@@ -195,12 +198,11 @@ func (h *Hygiene) verify(ctx context.Context) (core.EnvID, error) {
 	if err := h.awaitMain(ctx, e); err != nil {
 		return e.ID, err
 	}
-	if job := h.Config().Baseline.TestJob; job != "" {
-		if err := h.testMain(ctx, e, job); err != nil {
-			return e.ID, err
-		}
+	tests, err := h.testMain(ctx, e)
+	if err != nil {
+		return e.ID, err
 	}
-	return e.ID, h.Store.SaveVerifiedBaseline(ctx, newest)
+	return e.ID, h.Store.SaveVerifiedBaseline(ctx, newest, tests)
 }
 
 // moveMain brings bento's own environment to a baseline and starts it. The
@@ -285,34 +287,104 @@ func (h *Hygiene) awaitMain(ctx context.Context, wanted core.Environment) error 
 	}
 }
 
-func (h *Hygiene) testMain(ctx context.Context, e core.Environment, component string) error {
+// testMain runs the test job of the config, which alone can refuse the baseline,
+// and every job that checks pull requests. It returns which of their cases pass
+// here, for comparison.
+func (h *Hygiene) testMain(ctx context.Context, e core.Environment) (core.MainTests, error) {
+	decides := h.Config().Baseline.TestJob
+	var first core.JobRun
+	if decides != "" {
+		var err error
+		if first, err = h.runJob(ctx, e, decides); err != nil {
+			return nil, err
+		}
+		if first.State != core.JobSucceeded {
+			e := core.Errorf(core.ReasonJobExitNonzero, "the test job %s %s", decides, first.State)
+			e.Component = decides
+			return nil, e
+		}
+	}
+	rev, err := h.Store.Revision(ctx, e.ID, e.Revision)
+	if err != nil {
+		return nil, err
+	}
+	out := core.MainTests{}
+	for _, name := range slices.Sorted(maps.Keys(rev.Descriptors)) {
+		if rev.Descriptors[name].Verify == nil {
+			continue
+		}
+		var had []core.JobRun
+		if name == decides {
+			had = append(had, first)
+		}
+		results, err := h.resultsOf(ctx, e, name, had...)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			h.Log.Warn("a test job gave no results of main; its cases will count as new in every pull request", "job", name, "error", err)
+			continue
+		}
+		out[name] = results
+	}
+	return out, nil
+}
+
+// resultsOf runs a job until it has results, and once more when a case failed.
+func (h *Hygiene) resultsOf(ctx context.Context, e core.Environment, name string, runs ...core.JobRun) (core.MainJob, error) {
+	var reports []verdict.Report
+	for tries := 0; ; {
+		for _, run := range runs {
+			if run.ExitCode == nil && tries >= testTries {
+				return core.MainJob{}, core.Errorf(core.ReasonApplyFailed, "%s could not run: %s", name, run.Problem)
+			}
+			if run.ExitCode == nil {
+				continue
+			}
+			report, err := verdict.Fetch(ctx, h.Blobs, run)
+			if err != nil {
+				return core.MainJob{}, err
+			}
+			reports = append(reports, report)
+		}
+		if len(reports) > 1 || len(reports) == 1 && !verdict.Again(reports[0], nil) {
+			return verdict.Main(reports...), nil
+		}
+		run, err := h.runJob(ctx, e, name)
+		if err != nil {
+			return core.MainJob{}, err
+		}
+		if run.ExitCode == nil {
+			tries++
+		}
+		runs = []core.JobRun{run}
+	}
+}
+
+// runJob runs a job in bento's own environment to its end.
+func (h *Hygiene) runJob(ctx context.Context, e core.Environment, component string) (core.JobRun, error) {
 	run, err := h.Reconciler.RunJob(ctx, e.ID, core.RunJobRequest{Component: component}, actor)
 	for giveUp := time.Now().Add(jobRetry); core.IsReason(err, core.ReasonConflict) && time.Now().Before(giveUp); {
 		if err := sleep(ctx, baselinePoll); err != nil {
-			return err
+			return run, err
 		}
 		run, err = h.Reconciler.RunJob(ctx, e.ID, core.RunJobRequest{Component: component}, actor)
 	}
 	if err != nil {
-		return fmt.Errorf("start the test job: %w", err)
+		return run, fmt.Errorf("start the test job: %w", err)
 	}
 	for deadline := time.Now().Add(baselineTimeout); run.State == core.JobRunning; {
 		if time.Now().After(deadline) {
-			return core.Errorf(core.ReasonJobTimeout, "the test job %s still runs after %s", component, baselineTimeout)
+			return run, core.Errorf(core.ReasonJobTimeout, "the test job %s still runs after %s", component, baselineTimeout)
 		}
 		if err := sleep(ctx, baselinePoll); err != nil {
-			return err
+			return run, err
 		}
 		if run, err = h.Store.JobRun(ctx, run.ID); err != nil {
-			return err
+			return run, err
 		}
 	}
-	if run.State != core.JobSucceeded {
-		e := core.Errorf(core.ReasonJobExitNonzero, "the test job %s %s", component, run.State)
-		e.Component = component
-		return e
-	}
-	return nil
+	return run, nil
 }
 
 func (h *Hygiene) stopMain(ctx context.Context, id core.EnvID) error {

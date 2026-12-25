@@ -324,7 +324,7 @@ func TestMergedPullRequestMovesTheBaseline(t *testing.T) {
 		older["api"] = first(p, "api")
 		worker := p.Push("worker", "main", nil)
 		older["worker"] = worker
-		if err := p.Store.SaveVerifiedBaseline(t.Context(), core.Baseline{Ref: "main", PinnedAt: time.Now(), Commits: older}); err != nil {
+		if err := p.Store.SaveVerifiedBaseline(t.Context(), core.Baseline{Ref: "main", PinnedAt: time.Now(), Commits: older}, nil); err != nil {
 			t.Fatal(err)
 		}
 		if res := ok[core.ChangeResult](t)(p.ops.Refresh(t.Context(), core.SystemIdentity, string(id), false)); !res.Changed {
