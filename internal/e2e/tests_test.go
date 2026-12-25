@@ -1,9 +1,14 @@
 package e2e_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -45,6 +50,8 @@ func (s *stack) verdictOnAPullRequest(t *testing.T) {
 	}
 	if c := v.Jobs[0].Cases[0]; c.Name != broken || c.Result != core.CaseBroken || c.New || !strings.Contains(c.Message, "want the shop's page") {
 		t.Errorf("the broken case is %+v", c)
+	} else {
+		s.answerKept(t, name, c)
 	}
 	s.reported(t, n, "succeeded", "broken: `shop "+broken+"`") // the environment itself is fine
 	if out := s.cli(t, "describe", name); !strings.Contains(out, broken) {
@@ -77,6 +84,34 @@ func (s *stack) verdictOnAPullRequest(t *testing.T) {
 		t.Errorf("tested again: %s", out)
 	}
 	s.destroy(t, name)
+}
+
+// answerKept downloads the page that the failed check got, over the command line
+// and as the dashboard does.
+func (s *stack) answerKept(t *testing.T, name string, c core.TestCase) {
+	t.Helper()
+	if len(c.Files) != 1 {
+		t.Fatalf("the broken case names the files %q", c.Files)
+	}
+	to := filepath.Join(t.TempDir(), "answer.txt")
+	s.cli(t, "job", "report", name, c.Run, "--file", c.Files[0], "--output", to)
+	page, err := os.ReadFile(to)
+	if err != nil || !strings.Contains(string(page), "<title>Nothing here") {
+		t.Errorf("the file %s holds %q, %v", c.Files[0], page, err)
+	}
+
+	res, err := s.web.Get(s.server + "/api/v1/environments/" + name + "/jobs/" + c.Run + "/report/file?name=" + url.QueryEscape(c.Files[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != http.StatusOK || !bytes.Equal(body, page) {
+		t.Errorf("the dashboard got %s, %v: %q", res.Status, err, body)
+	}
+	if kind, how := res.Header.Get("Content-Type"), res.Header.Get("Content-Disposition"); strings.Contains(kind, "html") || !strings.HasPrefix(how, "attachment") {
+		t.Errorf("a page of a branch is sent as %q, %q", kind, how)
+	}
 }
 
 // tested waits for the verdict on a revision.

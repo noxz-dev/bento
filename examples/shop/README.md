@@ -12,7 +12,7 @@ Each folder stands for one repository on the Git host.
 | `gateway` | gateway | Only an nginx config, no image |
 | `migrator` | migrator | Applies `db/postgres`, `db/mongodb` and `db/clickhouse`, and records each file |
 | `jobs` | bootstrap, seed | Two components from one repository and one image. Seed does nothing yet |
-| `e2e` | e2e | Signs in with the test token, orders through the gateway, checks all four stores, writes a JUnit report. Bento runs it after every deployment and compares it with `main` |
+| `e2e` | e2e | Signs in with the test token, orders through the gateway, checks all four stores, writes a JUnit report and keeps the answer that a failed check got. Bento runs it after every deployment and compares it with `main` |
 | `auth` | auth | The shared service: a sign-in page without passwords in place of Entra ID |
 
 Beside them:
