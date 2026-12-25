@@ -140,7 +140,8 @@ components:
     egress: ["*.stripe.com", "a.example.com:8443", { host: smtp.example.com, port: 587, protocol: tcp }]
     writable: [/var/x]
     capabilities: [CHOWN]
-    health: { port: 8080, timeout: 60s }
+    health: { http: /healthz, port: 8080, timeout: 60s }
+    sleep: { after: 10m, ports: [9090] }
   gateway:
     repository: gateway
     nginx: nginx.conf
@@ -286,6 +287,14 @@ func TestValidate(t *testing.T) {
 		{"wildcard for a top-level domain with a dot", base + "egress: ['*.com.']", core.ReasonCatalogInvalid, "*.com."},
 		{"tcp to a wildcard", base + "egress: [{ host: '*.x.y', port: 1, protocol: tcp }]", core.ReasonCatalogInvalid, "exact host"},
 		{"tcp without port", base + "egress: [{ host: 'x.y', protocol: tcp }]", core.ReasonCatalogInvalid, "needs a port"},
+		{"sleep without a check", base + "sleep: { after: 10m }", core.ReasonCatalogInvalid, "health.http"},
+		{"sleep with a check of the port alone", base + "health: { port: 80 }\nsleep: { after: 10m }", core.ReasonCatalogInvalid, "health.http"},
+		{"sleep after a moment", base + "health: { http: /, port: 80 }\nsleep: { after: 9s }", core.ReasonCatalogInvalid, "at least 10s"},
+		{"sleep after no time", base + "health: { http: /, port: 80 }\nsleep: {}", core.ReasonCatalogInvalid, "at least 10s"},
+		{"sleep on a port that is none", base + "health: { http: /, port: 80 }\nsleep: { after: 10m, ports: [0] }", core.ReasonCatalogInvalid, "sleep.ports"},
+		{"sleep on the port of the door", base + "health: { http: /, port: 80 }\nsleep: { after: 10m, ports: [19001] }", core.ReasonCatalogInvalid, "19001"},
+		{"sleep of a job", base + "kind: job\nstage: seed\nsleep: { after: 10m }", core.ReasonCatalogInvalid, "cannot sleep"},
+		{"sleep of an nginx config", "nginx: a.conf\nexpose: { name: x }\nsleep: { after: 10m }", core.ReasonCatalogInvalid, "cannot sleep"},
 		{"shared outside the central catalog", base + "scope: shared\nshared: { port: 80 }", core.ReasonCatalogInvalid, "central catalog"},
 	}
 	for _, tt := range tests {

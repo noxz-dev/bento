@@ -49,11 +49,18 @@ func (c Commit) Short() string {
 }
 
 const (
-	MaxNameLen       = 30
-	MainEnvName      = "main"       // bento's own baseline environment; reserved
-	GateService      = "gate"       // reserved component name
-	GateImage        = "bento-gate" // repository of the gate image; the tag is bento's version
-	PlatformProject  = "platform"
+	MaxNameLen      = 30
+	MainEnvName     = "main"       // bento's own baseline environment; reserved
+	GateService     = "gate"       // reserved component name
+	GateImage       = "bento-gate" // repository of the gate image; the tag is bento's version
+	PlatformProject = "platform"
+
+	// A service that can sleep is two containers. The one that callers reach has
+	// the name of the service; these are added to it for the other and for what
+	// the first one is.
+	sleeperSuffix = "-sleeper"
+	doorSuffix    = "-door"
+
 	DefaultEnvPrefix = "env"
 
 	// ReportDir is where a job leaves files that outlive it.
@@ -94,6 +101,12 @@ func ValidateHostName(name string) error {
 	}
 	return nil
 }
+
+// Sleeper is the name inside the environment of the container that sleeps.
+func Sleeper(service string) string { return service + sleeperSuffix }
+
+// Door is the component whose container holds requests for a service that sleeps.
+func Door(service string) string { return service + doorSuffix }
 
 func ValidComponentName(name string) bool {
 	return componentNameRE.MatchString(name) && name != GateService

@@ -3,6 +3,7 @@ package cli
 import (
 	"maps"
 	"slices"
+	"strings"
 
 	"bento/internal/api/wire"
 	"bento/internal/catalog"
@@ -48,6 +49,11 @@ func (c *call) lint() error {
 		for _, name := range slices.Sorted(maps.Keys(cat.Shared())) {
 			if s := cat.Components[name].Shared; s != nil && s.SignIn != "" && s.Redeem == "" && !c.json {
 				c.warn("the catalog's shared service %s has sign_in but no redeem, so nobody can sign in to Bento through it (auth.kind shared)", name)
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(components)) {
+			if brokers := catalog.Brokers(components[name], cat); components[name].Sleep != nil && len(brokers) > 0 && !c.json {
+				c.warn("%s sleeps and needs %s; messages do not wake it, so they stay in the queue until the next request", name, strings.Join(brokers, ", "))
 			}
 		}
 		merged := map[string]core.Descriptor{}
