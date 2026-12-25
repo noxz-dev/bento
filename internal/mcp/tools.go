@@ -36,11 +36,13 @@ func (s *server) addTools(srv *sdk.Server) {
 	add(srv, &sdk.Tool{Name: "start_environment", Annotations: hints("Start an environment", false, false, true),
 		Description: "Creates an environment from branches or open pull requests, changes an existing one, or starts a stopped one, then waits up to a minute for the result. Push first: Bento reads branches from the Git host. With plan_only it returns the plan and changes nothing. Changing the mode of a dependency replaces its data and needs confirm."}, s.startEnvironment, s)
 	add(srv, &sdk.Tool{Name: "get_environment", Annotations: hints("Get an environment", true, false, true),
-		Description: "Returns state, failing step, reason, next actions, component states, URLs and the test login. With commits it waits, up to a minute, until those commits are deployed or have failed; without them wait_seconds waits for the current change."}, s.getEnvironment, s)
+		Description: "Returns state, failing step, reason, next actions, component states, URLs, the test login and what the tests say about the deployed revision next to main. With commits it waits, up to a minute, until those commits are deployed or have failed; without them wait_seconds waits for the current change. With wait_for_tests it waits for the verdict of the tests as well."}, s.getEnvironment, s)
 	add(srv, &sdk.Tool{Name: "read_logs", Annotations: hints("Read logs", true, false, true),
 		Description: "Returns a limited piece of one component's log, from the current container or an earlier one."}, s.readLogs, s)
 	add(srv, &sdk.Tool{Name: "run_job", Annotations: hints("Run a job", false, false, false),
 		Description: "Runs a job from the catalog, such as the end-to-end tests, and waits up to a minute for its result. If it is still running, call again with the run_id that was returned."}, s.runJob, s)
+	add(srv, &sdk.Tool{Name: "run_tests", Annotations: hints("Run the tests again", false, false, false),
+		Description: "Bento tests every deployed revision by itself, and get_environment shows the verdict. This forgets the verdict on the present revision and runs the same tests again, for example after a failure that had nothing to do with the code. Follow it with get_environment and wait_for_tests."}, s.runTests, s)
 	add(srv, &sdk.Tool{Name: "redeploy", Annotations: hints("Redeploy", false, false, false),
 		Description: "Recreates one component, or all of them, and waits up to a minute. With refresh_baseline the components without a branch move to the newest verified main."}, s.redeploy, s)
 	add(srv, &sdk.Tool{Name: "extend_environment", Annotations: hints("Extend an environment", false, false, false),
@@ -182,12 +184,54 @@ type statusView struct {
 	URLs          map[string]string         `json:"urls,omitempty"`
 	Login         *core.Login               `json:"login,omitempty"`
 	Expires       *time.Time                `json:"expires_at,omitempty"`
+	Tests         *testsView                `json:"tests,omitempty"`
+}
+
+// testsView is a core.Verdict whose text from the branch is marked.
+type testsView struct {
+	Revision         int             `json:"revision"`
+	State            string          `json:"state"`
+	Summary          string          `json:"summary"`
+	ComparedWithMain bool            `json:"compared_with_main"`
+	Counts           core.TestCounts `json:"counts"`
+	Runs             []string        `json:"runs,omitempty"` // for run_job
+	// Cases are those that did not pass, with their messages.
+	Cases string `json:"cases,omitempty"`
+}
+
+func testsOf(v *core.Verdict) *testsView {
+	if v == nil {
+		return nil
+	}
+	out := &testsView{Revision: v.Revision, State: v.State, Summary: v.Summary, ComparedWithMain: v.ComparedWithMain, Counts: v.Counts}
+	var b strings.Builder
+	left := 0
+	for _, j := range v.Jobs {
+		out.Runs = append(out.Runs, j.Runs...)
+		left += j.MoreCases
+		if j.State == core.TestsCouldNotRun {
+			out.Summary = quoted(v.Summary) // the reason can quote what a program printed
+		}
+		for _, c := range j.Cases {
+			text := fmt.Sprintf("%s: %s (job %s, run_id %s)\n%s\n", strings.ReplaceAll(c.Result, "_", " "), c.CaseID, j.Job, c.Run, c.Message)
+			if b.Len()+len(text) > maxOutput {
+				left++
+				continue
+			}
+			b.WriteString(text)
+		}
+	}
+	if left > 0 {
+		fmt.Fprintf(&b, "%d more cases are left out.\n", left)
+	}
+	out.Cases = quoted(b.String())
+	return out
 }
 
 func viewOf(st core.Status, done bool) statusView {
 	v := statusView{Name: st.Name, State: st.State, Settled: done, Revision: st.Revision, Step: st.Step, Reason: st.Reason, Message: message(st.Reason, st.Message), Output: quoted(st.Output),
 		Hint: st.Hint, NextActions: st.NextActions, QueuePosition: st.QueuePosition, WaitingFor: st.WaitingFor, Behind: st.Behind,
-		URLs: st.URLs, Login: st.Login, Expires: st.ExpiresAt, Components: map[string]componentState{}}
+		URLs: st.URLs, Login: st.Login, Expires: st.ExpiresAt, Tests: testsOf(st.Tests), Components: map[string]componentState{}}
 	for name, c := range st.Components {
 		v.Components[name] = componentState{State: c.State, Commit: c.Commit.Short(), Ref: c.Ref, ExitCode: c.ExitCode, Restarts: c.Restarts}
 	}
@@ -325,9 +369,15 @@ type getInput struct {
 	Name        string                        `json:"name" jsonschema:"environment name"`
 	Commits     map[core.RepoName]core.Commit `json:"commits,omitempty" jsonschema:"repository name to the commit you pushed; waits until these are deployed or have failed"`
 	WaitSeconds int                           `json:"wait_seconds,omitempty" jsonschema:"how long to wait for the current change to finish, at most 60"`
+	Tests       bool                          `json:"wait_for_tests,omitempty" jsonschema:"wait, up to a minute, until the tests of the newest revision have a verdict as well"`
 }
 
 func (s *server) getEnvironment(ctx context.Context, actor core.Identity, in getInput) (any, error) {
+	if in.Tests {
+		ctx, stop := context.WithTimeout(ctx, maxWait)
+		defer stop()
+		return s.awaitTests(ctx, actor, in)
+	}
 	if len(in.Commits) == 0 && in.WaitSeconds <= 0 {
 		st, err := s.ops.Describe(ctx, actor, in.Name)
 		if err != nil {
@@ -344,6 +394,45 @@ func (s *server) getEnvironment(ctx context.Context, actor core.Identity, in get
 		return nil, err
 	}
 	return viewOf(res.Status, res.Done), nil
+}
+
+// awaitTests returns what is known when the verdict is there, when the
+// deployment has failed, or when the time is over.
+func (s *server) awaitTests(ctx context.Context, actor core.Identity, in getInput) (any, error) {
+	poll := time.NewTicker(jobPoll)
+	defer poll.Stop()
+	var last *statusView
+	for {
+		res, err := s.ops.Wait(ctx, actor, in.Name, core.WaitRequest{Commits: in.Commits, Timeout: core.Duration(jobPoll)})
+		if err != nil && last != nil && ctx.Err() != nil {
+			return *last, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		view := viewOf(res.Status, res.Done)
+		last = &view
+		if st := res.Status; res.Done && (st.Tests == nil || st.Tests.Final() || st.State != core.StateReady) {
+			return view, nil
+		}
+		select {
+		case <-ctx.Done():
+			return view, nil
+		case <-poll.C:
+		}
+	}
+}
+
+type testsInput struct {
+	Name string `json:"name" jsonschema:"environment name"`
+}
+
+func (s *server) runTests(ctx context.Context, actor core.Identity, in testsInput) (any, error) {
+	v, err := s.ops.Retest(ctx, actor, in.Name)
+	if err != nil {
+		return nil, err
+	}
+	return testsOf(&v), nil
 }
 
 type logsInput struct {

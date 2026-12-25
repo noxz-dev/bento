@@ -177,6 +177,7 @@ func commands() []command {
 		{"job run", "<environment> <job>", "Run a job, such as the end-to-end tests", (*call).jobRun},
 		{"job ls", "<environment>", "List job runs", (*call).jobList},
 		{"job report", "<environment> <run>", "Print the report a job run left behind", (*call).jobReport},
+		{"test", "<environment>", "Run the tests of the deployed revision again and wait for the verdict", (*call).test},
 		{"events", "[environment]", "Print state changes as they happen", (*call).events},
 		{"catalog", "", "List components and dependencies", (*call).catalog},
 

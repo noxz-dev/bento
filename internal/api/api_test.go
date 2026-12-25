@@ -95,6 +95,7 @@ func TestWhoMayCallWhat(t *testing.T) {
 		{"POST", "/environments/a/stop", "", everyone},
 		{"POST", "/environments/a/start", "{}", everyone},
 		{"POST", "/environments/a/wait", "{}", everyone},
+		{"POST", "/environments/a/test", "", everyone},
 		{"GET", "/environments/a/logs?component=api", "", everyone},
 		{"GET", "/audit", "", everyone},
 		{"GET", "/catalog", "", everyone},

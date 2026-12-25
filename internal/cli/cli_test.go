@@ -541,12 +541,13 @@ func TestEveryCommandHasJSONOutput(t *testing.T) {
 		f.ops.Set(m, change)
 	}
 	f.ops.Set("RunJob", core.JobRun{ID: "r1", Component: "e2e", State: "succeeded"})
+	f.ops.Set("Retest", core.Verdict{State: core.TestsPassed})
 	for _, args := range []string{
 		"up", "up a --dry-run", "ls", "logs a api", "logs a api --instances", "rm a --yes", "rm a --dry-run", "describe a", "wait a", "redeploy a api", "redeploy a --no-wait",
 		"pr ls", "pr up api#1", "pr up api#1 web#2 --name a --dry-run", "pr leave a api#1",
 		"data ls", "data save a orders", "data save a orders --dry-run", "data rm orders --yes", "reset-data a --data orders --yes",
 		"refresh a", "revisions a", "rollback a 1", "stop a", "start a", "move a h2 --dry-run", "move a --no-wait", "reset-data a --yes", "extend a 24h",
-		"job run a e2e", "job ls a", "job report a r1", "catalog", "audit",
+		"job run a e2e", "job ls a", "job report a r1", "test a", "test a --no-wait", "catalog", "audit",
 		"host ls", "host drain h", "host rm h --yes", "token ls", "token create agent bot", "token rm t",
 		"secret ls", "secret set S", "secret rm S --yes", "egress ls", "egress allow api x.test:443", "egress revoke api x.test",
 		"sweep confirm --yes", "baseline verify", "doctor", "logout", "version",

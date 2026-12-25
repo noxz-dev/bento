@@ -196,6 +196,9 @@ func (s *server) routes(mux *http.ServeMux) {
 	s.handle(mux, "GET /environments/{env}/jobs/{id}", caller, func(actor core.Identity, r *http.Request) (any, error) {
 		return result(ops.JobRun(r.Context(), actor, r.PathValue("env"), r.PathValue("id")))
 	})
+	s.handle(mux, "POST /environments/{env}/test", caller, func(actor core.Identity, r *http.Request) (any, error) {
+		return result(ops.Retest(r.Context(), actor, r.PathValue("env")))
+	})
 	s.handleRaw(mux, "GET /environments/{env}/jobs/{id}/report", caller, func(w http.ResponseWriter, r *http.Request, actor core.Identity) error {
 		name, content, err := ops.JobReport(r.Context(), actor, r.PathValue("env"), r.PathValue("id"))
 		if err != nil {

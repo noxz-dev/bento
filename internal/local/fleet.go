@@ -306,6 +306,10 @@ func (f *fleet) JobReport(ctx context.Context, id core.Identity, env, run string
 	return ops.JobReport(ctx, id, env, run)
 }
 
+func (f *fleet) Retest(ctx context.Context, id core.Identity, env string) (core.Verdict, error) {
+	return on(f, env, func(o core.Operations) (core.Verdict, error) { return o.Retest(ctx, id, env) })
+}
+
 func (f *fleet) Redeploy(ctx context.Context, id core.Identity, env string, req core.RedeployRequest) (core.ChangeResult, error) {
 	if req.RefreshBaseline {
 		return f.Refresh(ctx, id, env, req.DryRun)

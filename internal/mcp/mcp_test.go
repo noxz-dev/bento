@@ -84,7 +84,7 @@ func TestTools(t *testing.T) {
 		got  []string
 		want string
 	}{
-		{"tools", names, "destroy_environment extend_environment get_environment list_components list_environments list_pull_requests list_saved_data read_logs redeploy reset_data run_job save_data start_environment"},
+		{"tools", names, "destroy_environment extend_environment get_environment list_components list_environments list_pull_requests list_saved_data read_logs redeploy reset_data run_job run_tests save_data start_environment"},
 		{"read-only", readOnly, "get_environment list_components list_environments list_pull_requests list_saved_data read_logs"},
 		{"destructive", destructive, "destroy_environment reset_data"},
 	} {

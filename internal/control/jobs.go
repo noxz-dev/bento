@@ -11,6 +11,7 @@ import (
 
 	"bento/internal/core"
 	"bento/internal/logs"
+	"bento/internal/verdict"
 )
 
 // jobRunsShown bounds a list; older runs are still found by ID.
@@ -35,6 +36,35 @@ func (s *Service) RunJob(ctx context.Context, actor core.Identity, env string, r
 		return core.JobRun{}, err
 	}
 	return s.Manager.RunJob(ctx, e.ID, req, actor.String())
+}
+
+func (s *Service) Retest(ctx context.Context, actor core.Identity, env string) (core.Verdict, error) {
+	if err := s.changing(actor, false); err != nil {
+		return core.Verdict{}, err
+	}
+	e, err := s.find(ctx, actor, env)
+	if err != nil {
+		return core.Verdict{}, err
+	}
+	if err := need(e, actor); err != nil {
+		return core.Verdict{}, err
+	}
+	if s.tests == nil {
+		return core.Verdict{}, invalid("nothing is tested by itself here; run a job instead")
+	}
+	return s.tests.Retest(ctx, e.ID, actor.String())
+}
+
+// verdict is what the tests say about the newest revision, or nil.
+func (s *Service) verdict(ctx context.Context, e core.Environment, rev core.Revision) (*core.Verdict, error) {
+	if s.tests == nil {
+		return nil, nil
+	}
+	stored, err := s.tests.Stored(ctx, e.ID)
+	if err != nil {
+		return nil, err
+	}
+	return verdict.View(e, rev, stored), nil
 }
 
 func (s *Service) JobRuns(ctx context.Context, actor core.Identity, env string) ([]core.JobRun, error) {

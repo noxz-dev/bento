@@ -123,6 +123,9 @@ func (s *Service) status(ctx context.Context, e core.Environment, actor core.Ide
 		return core.Status{}, err
 	}
 	st.Components = s.components(ctx, e, rev, doing, runs)
+	if st.Tests, err = s.verdict(ctx, e, rev); err != nil {
+		return core.Status{}, err
+	}
 	if err := s.logLinks(ctx, &st, e, runs); err != nil {
 		return core.Status{}, err
 	}
@@ -159,7 +162,7 @@ func (s *Service) components(ctx context.Context, e core.Environment, rev core.R
 	}
 	last := map[string]core.JobRun{}
 	for _, r := range runs { // newest first
-		if _, ok := last[r.Component]; !ok {
+		if _, ok := last[r.Component]; !ok && r.State != core.JobCancelled {
 			last[r.Component] = r
 		}
 	}

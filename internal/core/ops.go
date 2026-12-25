@@ -26,6 +26,9 @@ type Operations interface {
 	JobRun(ctx context.Context, actor Identity, env, id string) (JobRun, error)
 	JobRuns(ctx context.Context, actor Identity, env string) ([]JobRun, error)
 	JobReport(ctx context.Context, actor Identity, env, id string) (name string, content []byte, err error)
+	// Retest forgets the verdict on the newest revision and runs its test jobs
+	// again. It returns at once; the verdict is a part of the status.
+	Retest(ctx context.Context, actor Identity, env string) (Verdict, error)
 
 	Redeploy(ctx context.Context, actor Identity, env string, req RedeployRequest) (ChangeResult, error)
 	Refresh(ctx context.Context, actor Identity, env string, dryRun bool) (ChangeResult, error)
@@ -314,6 +317,9 @@ type Status struct {
 	Login         *Login                     `json:"login,omitempty"` // for those who may change it
 	DataBytes     map[string]int64           `json:"data_bytes,omitempty"`
 	Data          string                     `json:"data,omitempty"` // saved data that a reset loads
+	// Tests is what the test jobs say about the newest revision; nil when none
+	// checks this environment.
+	Tests *Verdict `json:"tests,omitempty"`
 }
 
 type CatalogView struct {

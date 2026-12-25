@@ -229,6 +229,10 @@ func (c *Client) JobReport(ctx context.Context, _ core.Identity, name, id string
 	return p["filename"], content, nil
 }
 
+func (c *Client) Retest(ctx context.Context, _ core.Identity, name string) (core.Verdict, error) {
+	return call[core.Verdict](ctx, c, "POST", env(name, "/test"), nil, nil)
+}
+
 func (c *Client) Redeploy(ctx context.Context, _ core.Identity, name string, req core.RedeployRequest) (core.ChangeResult, error) {
 	return c.change(ctx, name, "redeploy", req)
 }

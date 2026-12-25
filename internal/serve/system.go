@@ -36,6 +36,7 @@ import (
 	"bento/internal/reconciler/plan"
 	"bento/internal/render"
 	"bento/internal/resolver"
+	"bento/internal/verifier"
 	"bento/internal/web"
 )
 
@@ -69,6 +70,7 @@ type System struct {
 	Control  *control.Service
 	Intake   *intake.Intake
 	Hygiene  *hygiene.Hygiene
+	Verifier *verifier.Verifier
 	Platform *platform.Platform
 	Observer *observe.Observer
 	Auth     *auth.Service
@@ -131,6 +133,7 @@ func Assemble(p Parts) (*System, error) {
 			// A pass can be slow while the Git host is, without being hung.
 			{Name: "intake", Last: func() time.Time { return s.Intake.LastPass() }, Max: max(30*time.Minute, 5*cfg.Intake.PollEvery.D())},
 			{Name: "hygiene", Last: func() time.Time { return s.Hygiene.LastPass() }, Max: 10 * time.Minute},
+			{Name: "verifier", Last: func() time.Time { return s.Verifier.LastPass() }, Max: 10 * time.Minute},
 			{Name: "platform", Last: func() time.Time { return s.Platform.LastPass() }, Max: 30 * time.Minute},
 		},
 	})
@@ -192,6 +195,7 @@ func Assemble(p Parts) (*System, error) {
 		Blobs: p.Blobs, Notifier: notifier, Config: p.Config, Central: p.Central, Rand: rand.Reader, Log: p.Log,
 	})
 	s.Control.UseHygiene(s.Hygiene)
+	s.Verifier = verifier.New(verifier.Deps{Store: p.Store, Blobs: p.Blobs, Reconciler: s.Manager, Log: p.Log})
 	s.Intake = intake.New(intake.Deps{
 		Provider: p.Provider, Store: p.Store, Resolver: s.Resolver, Control: s.Control.Intake(), Config: cfg,
 		Central: p.Central, Identity: people,
@@ -264,8 +268,9 @@ func (s *System) Run(ctx context.Context) error {
 	last := make(chan error, 1)
 	go func() { last <- s.snapshot.Run(snapshots) }()
 
+	s.Control.UseTests(s.Verifier)
 	err := s.run(ctx, map[string]func(context.Context) error{
-		"reconciler": s.Manager.Run, "intake": s.Intake.Run, "hygiene": s.Hygiene.Run,
+		"reconciler": s.Manager.Run, "intake": s.Intake.Run, "hygiene": s.Hygiene.Run, "verifier": s.Verifier.Run,
 		"platform": s.Platform.Run, "alerts": s.Observer.Run, "proxy": s.Proxy.Run,
 	})
 	stopSnapshots()
