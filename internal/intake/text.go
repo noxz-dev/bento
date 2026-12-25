@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"net/url"
 	"regexp"
 	"slices"
@@ -12,6 +11,8 @@ import (
 	"unicode"
 
 	"bento/internal/core"
+	"bento/internal/resolver"
+	"bento/internal/urls"
 )
 
 // Every comment of bento ends with a signature line. The report has its own,
@@ -20,6 +21,9 @@ const (
 	signature       = "_Posted by Bento_"
 	reportSignature = "_Posted by Bento. This comment is kept up to date._"
 )
+
+// Signed marks a comment as one of bento, so that nobody takes it for a command.
+func Signed(text string) string { return signed(text) }
 
 func signed(text string) string     { return text + "\n\n" + signature }
 func reportText(text string) string { return text + "\n\n" + reportSignature }
@@ -112,28 +116,6 @@ func explain(err error) string {
 	return text + "\n\nNext step: " + core.ReasonOf(err).Info().Hint
 }
 
-// explainFor adds the environments to give up when the author is over the limit.
-func (p *pass) explainFor(pl *pull, g *group) string {
-	text := explain(g.err)
-	if !core.IsReason(g.err, core.ReasonQuotaExceeded) {
-		return text
-	}
-	owner := pl.author
-	if len(g.pulls) > 0 {
-		owner = g.pulls[0].author // the first pull request's author becomes the owner
-	}
-	var owned []string
-	for _, e := range p.envs {
-		if e.CarriedBy().Same(owner) {
-			owned = append(owned, fmt.Sprintf("- [%s](%s)", code(e.Name), p.envURL(e.Name)))
-		}
-	}
-	if len(owned) > 0 {
-		text += "\n\nGive up one of these environments:\n" + strings.Join(owned, "\n")
-	}
-	return text + "\n\nBento creates " + code(g.name) + " by itself once there is room."
-}
-
 // describe renders an environment for people: name, state, URLs, problem and
 // members. It leaves out everything that changes without meaning, and it never
 // contains the login.
@@ -159,18 +141,12 @@ func (p *pass) describe(st *core.Status) string {
 			fmt.Fprintf(&b, "\n\nMigrations: %s.", strings.Join(codes(st.Problem.Missing), ", "))
 		}
 		b.WriteString(printed(st.Output))
-		hint := st.Hint
-		if hint == "" {
-			hint = st.Reason.Info().Hint
-		}
-		fmt.Fprintf(&b, "\n\nNext step: %s", hint)
+		fmt.Fprintf(&b, "\n\nNext step: %s", st.Hint)
 	}
-	members := slices.Clone(st.Members)
-	slices.SortFunc(members, func(a, b core.Member) int { return strings.Compare(a.PRKey.String(), b.PRKey.String()) })
-	if len(members) > 0 {
+	if len(st.Members) > 0 {
 		b.WriteString("\n\n| Pull request | Branch | Commit | Joined by |\n| --- | --- | --- | --- |")
 	}
-	for _, m := range members {
+	for _, m := range st.Members {
 		pr := m.PRKey.String()
 		if m.URL != "" {
 			pr = "[" + pr + "](" + m.URL + ")"
@@ -180,7 +156,7 @@ func (p *pass) describe(st *core.Status) string {
 		}
 		behind := 0
 		for _, c := range st.Components {
-			if c.Source == "pr:"+m.PRKey.String() {
+			if c.Source == resolver.MemberSource(m.PRKey) {
 				behind = max(behind, c.Behind)
 			}
 		}
@@ -194,7 +170,7 @@ func (p *pass) describe(st *core.Status) string {
 }
 
 var joinedBy = map[core.JoinedBy]string{
-	core.JoinedByTag: "tag", core.JoinedByComment: "comment", core.JoinedBySuggestion: "suggested join", core.JoinedByCLI: "CLI",
+	core.JoinedByTag: "tag", core.JoinedByComment: "comment", core.JoinedBySuggestion: "dashboard", core.JoinedByCLI: "CLI",
 }
 
 func (p *pass) suggestion(key core.PRKey, names []string) string {
@@ -202,7 +178,7 @@ func (p *pass) suggestion(key core.PRKey, names []string) string {
 	b.WriteString("You already have an environment. Add this pull request to it?\n")
 	for _, n := range names {
 		q := url.Values{"env": {n}, "repo": {string(key.Repo)}, "number": {fmt.Sprint(key.Number)}}
-		fmt.Fprintf(&b, "\n- %s: [open the dashboard](%s/join?%s) to confirm, or comment `/bento join %s`", code(n), p.controlURL(), q.Encode(), n)
+		fmt.Fprintf(&b, "\n- %s: [open the dashboard](%s/join?%s) to confirm, or comment `/bento join %s`", code(n), urls.Control(p.Config), q.Encode(), n)
 	}
 	if len(names) == 1 {
 		b.WriteString("\n\nIn a reply to this comment, `/bento join` is enough.")
@@ -226,18 +202,6 @@ func offers(comments []core.PRComment, thread string) []string {
 	return out
 }
 
-func (in *Intake) controlURL() string {
-	scheme, std := "https", "443"
-	if in.Config.InsecureTLS {
-		scheme, std = "http", "80"
-	}
-	host := in.Config.ControlHost
-	if _, port, err := net.SplitHostPort(in.Config.Listen); err == nil && port != std && !strings.Contains(host, ":") {
-		host = net.JoinHostPort(host, port)
-	}
-	return scheme + "://" + host
-}
-
 func (in *Intake) envURL(name string) string {
-	return in.controlURL() + "/environments/" + url.PathEscape(name)
+	return urls.Control(in.Config) + "/environments/" + url.PathEscape(name)
 }

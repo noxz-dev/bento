@@ -1,14 +1,17 @@
 package auth_test
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -136,7 +139,7 @@ func whoami(t *testing.T, res *http.Response) core.Identity {
 
 func signInAsAdmin(t *testing.T, cfg *config.Config, b *browser) {
 	t.Helper()
-	link, err := auth.CreateAdminLink(cfg, rand.Reader)
+	link, err := auth.CreateAdminLink(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +156,7 @@ func signInAsAdmin(t *testing.T, cfg *config.Config, b *browser) {
 func TestAdminLinkWorksOnce(t *testing.T) {
 	cfg := testConfig(t)
 	s, _ := newService(t, cfg)
-	link, err := auth.CreateAdminLink(cfg, rand.Reader)
+	link, err := auth.CreateAdminLink(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,24 +310,33 @@ func TestSignInReturnsHomeForForeignAddresses(t *testing.T) {
 	if res := b.get(control + "/auth/env?state=" + strings.Repeat("a", 43) + "&return_to=https://evil.test/"); res.StatusCode != http.StatusBadRequest {
 		t.Errorf("a code was issued for a foreign host: %d", res.StatusCode)
 	}
-	if res := b.get(envA + "/.bento/auth?code=x&state=y&to=//evil.test/"); res.Header.Get("Location") != "" {
-		t.Errorf("redirect to %q", res.Header.Get("Location"))
+	forged, _ := url.Parse(location(t, b.get(location(t, b.get(envA+"/")))))
+	q := forged.Query()
+	q.Set("to", "//evil.test/")
+	forged.RawQuery = q.Encode()
+	if page := text(t, newBrowser(t, site(s)).get(forged.String())); strings.Contains(page, "evil.test") {
+		t.Errorf("the page of an expired sign-in links to a foreign address:\n%s", page)
 	}
+	if got := location(t, b.get(forged.String())); got != "/" {
+		t.Errorf("a code leads to %q", got)
+	}
+}
+
+func addToken(t *testing.T, store *authtest.Store, purpose string, id core.Identity, ttl time.Duration) string {
+	t.Helper()
+	secret, err := auth.NewSecret(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := time.Now().Add(ttl)
+	if err := store.SaveToken(t.Context(), core.Token{ID: secret[6:18], Hash: core.HashToken(secret), Identity: id, Purpose: purpose, ExpiresAt: &end}); err != nil {
+		t.Fatal(err)
+	}
+	return secret
 }
 
 func TestBearerTokens(t *testing.T) {
 	s, store := newService(t, testConfig(t))
-	add := func(purpose string, id core.Identity, expires time.Duration) string {
-		secret, err := auth.NewSecret(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		at := time.Now().Add(expires)
-		if err := store.SaveToken(t.Context(), core.Token{ID: secret[6:14], Hash: auth.HashToken(secret), Identity: id, Purpose: purpose, ExpiresAt: &at}); err != nil {
-			t.Fatal(err)
-		}
-		return secret
-	}
 	agent := core.Identity{Kind: core.IdentityAgent, ID: "review-bot", Admin: true}
 	runner := core.Identity{Kind: core.IdentityRunner, ID: "host-1"}
 	addUser(t, store, "anna@example.test", core.RoleAdmin)
@@ -333,12 +345,12 @@ func TestBearerTokens(t *testing.T) {
 		name, token string
 		ok, admin   bool
 	}{
-		{"login", add("login", user, time.Hour), true, true},
-		{"agent never admin", add("agent", agent, time.Hour), true, false},
-		{"expired", add("agent", agent, -time.Second), false, false},
-		{"runner", add("runner", runner, time.Hour), false, false},
-		{"join", add("join", runner, time.Hour), false, false},
-		{"session", add("session", user, time.Hour), false, false},
+		{"login", addToken(t, store, "login", user, time.Hour), true, true},
+		{"agent never admin", addToken(t, store, "agent", agent, time.Hour), true, false},
+		{"expired", addToken(t, store, "agent", agent, -time.Second), false, false},
+		{"runner", addToken(t, store, "runner", runner, time.Hour), false, false},
+		{"join", addToken(t, store, "join", runner, time.Hour), false, false},
+		{"session", addToken(t, store, "session", user, time.Hour), false, false},
 		{"unknown", "bento_nothing", false, false},
 		{"foreign", "eyJhbGciOi", false, false},
 	} {
@@ -351,10 +363,10 @@ func TestBearerTokens(t *testing.T) {
 			}
 		}
 	}
-	if _, err := s.Tokens.Runner(t.Context(), add("agent", runner, time.Hour)); !core.IsReason(err, core.ReasonUnauthorized) {
+	if _, err := s.Tokens.Runner(t.Context(), addToken(t, store, "agent", runner, time.Hour)); !core.IsReason(err, core.ReasonUnauthorized) {
 		t.Errorf("an agent token was accepted for a runner: %v", err)
 	}
-	if id, err := s.Tokens.Runner(t.Context(), add("runner", core.Identity{Kind: core.IdentityRunner, ID: "h2"}, time.Hour)); err != nil || id.ID != "h2" {
+	if id, err := s.Tokens.Runner(t.Context(), addToken(t, store, "runner", core.Identity{Kind: core.IdentityRunner, ID: "h2"}, time.Hour)); err != nil || id.ID != "h2" {
 		t.Errorf("runner token: %+v %v", id, err)
 	}
 }
@@ -424,9 +436,9 @@ func TestStripCredentials(t *testing.T) {
 	if h.Get("Authorization") != "" {
 		t.Errorf("authorization %q", h.Get("Authorization"))
 	}
-	h = http.Header{"Authorization": {"Bearer eyJhbGciOi"}, "Cookie": {"__Host-bento_session=x"}}
+	h = http.Header{"Authorization": {"Bearer bento_secret", "Bearer eyJhbGciOi"}, "Cookie": {"__Host-bento_session=x"}}
 	auth.StripCredentials(h)
-	if _, ok := h["Cookie"]; ok || h.Get("Authorization") != "Bearer eyJhbGciOi" {
+	if _, ok := h["Cookie"]; ok || !slices.Equal(h["Authorization"], []string{"Bearer eyJhbGciOi"}) {
 		t.Errorf("headers %v", h)
 	}
 }
@@ -437,10 +449,12 @@ func TestStripSetCookies(t *testing.T) {
 		"sid=1; Domain=.envs.example.test; Path=/; HttpOnly",
 		"own=2; Domain=app-a.envs.example.test",
 		"parent=4; domain=example.test; Secure",
+		"space=5; Domain =envs.example.test; Path=/",
+		"tab=6; Domain\t=envs.example.test",
 		"plain=3",
 	}}
 	auth.StripSetCookies(h)
-	want := []string{"sid=1; Path=/; HttpOnly", "own=2", "parent=4; Secure", "plain=3"}
+	want := []string{"sid=1; Path=/; HttpOnly", "own=2", "parent=4; Secure", "space=5; Path=/", "tab=6", "plain=3"}
 	if got := h.Values("Set-Cookie"); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("got %q", got)
 	}
@@ -466,7 +480,7 @@ func TestLocalRunnerIsAdoptedOnce(t *testing.T) {
 	}
 	var tokens []string
 	for range 2 { // installing again replaces the token
-		token, err := auth.CreateLocalRunner(cfg, "server-1", rand.Reader)
+		token, err := auth.CreateLocalRunner(cfg, "server-1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -481,7 +495,26 @@ func TestLocalRunnerIsAdoptedOnce(t *testing.T) {
 	if _, err := s.Tokens.Runner(t.Context(), tokens[0]); err == nil {
 		t.Error("the replaced token still works")
 	}
-	if tok, err := store.TokenByHash(t.Context(), auth.HashToken(tokens[1])); err != nil || !tok.Platform {
+	if tok, err := store.TokenByHash(t.Context(), core.HashToken(tokens[1])); err != nil || !tok.Platform {
 		t.Errorf("the installer's own runner is not the platform host: %+v %v", tok, err)
+	}
+}
+
+// brokenTokens cannot look up what a cookie holds.
+type brokenTokens struct{ *authtest.Store }
+
+func (brokenTokens) TokenByHash(context.Context, string) (core.Token, error) {
+	return core.Token{}, errors.New("disk I/O error")
+}
+
+func TestSignInSaysWhenTheSessionCannotBeRead(t *testing.T) {
+	cfg := testConfig(t)
+	s, store := newService(t, cfg)
+	b := newBrowser(t, s.Routes())
+	signInAsAdmin(t, cfg, b)
+	broken, _ := newService(t, cfg, func(o *auth.Options) { o.Store = brokenTokens{store} })
+	b.handler = broken.Routes()
+	if res := b.get(control + "/auth/login"); res.StatusCode != http.StatusInternalServerError {
+		t.Errorf("status %d, location %q", res.StatusCode, res.Header.Get("Location"))
 	}
 }

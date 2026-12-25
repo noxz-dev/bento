@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"bento/internal/api"
@@ -43,7 +44,6 @@ const (
 // status is what the process says about itself.
 type status struct {
 	Build string `json:"build"`
-	PID   int    `json:"pid"`
 	Port  int    `json:"port"`
 	Usual int    `json:"usual_port"` // the one that addresses had the first time
 }
@@ -64,8 +64,11 @@ func buildID() string {
 // daemon is the background process. It ends when the last environment is gone.
 func daemon(ctx context.Context, h home, docker runner.Docker) error {
 	release, err := h.lock(ctx, lockFile, false)
-	if err != nil {
+	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return nil // another one runs already, which is what was wanted
+	}
+	if err != nil {
+		return err
 	}
 	defer release()
 	log := slog.New(slog.NewTextHandler(newLogFile(os.Stderr, h.file(logFile), maxLog), nil))
@@ -117,7 +120,7 @@ func daemon(ctx context.Context, h home, docker runner.Docker) error {
 	mux := http.NewServeMux()
 	mux.Handle(api.Base+"/", api.New(api.Deps{Ops: f, Fixed: &f.person, Log: log}))
 	mux.HandleFunc("GET /local/status", func(w http.ResponseWriter, r *http.Request) {
-		wire.WriteJSON(w, http.StatusOK, status{Build: build, PID: os.Getpid(), Port: port, Usual: usual})
+		wire.WriteJSON(w, http.StatusOK, status{Build: build, Port: port, Usual: usual})
 	})
 	mux.HandleFunc("GET /local/docker", func(w http.ResponseWriter, r *http.Request) {
 		at, err := endpointOf(r.Context(), docker)
@@ -166,6 +169,7 @@ func daemon(ctx context.Context, h home, docker runner.Docker) error {
 			case <-opened:
 				next.ServeHTTP(w, r)
 			case <-r.Context().Done():
+				wire.WriteError(w, core.Errorf(core.ReasonInternal, "Bento stops on this machine"))
 			}
 		})
 	}
@@ -184,6 +188,8 @@ func daemon(ctx context.Context, h home, docker runner.Docker) error {
 	// Some programs try the IPv6 address of localhost only.
 	if six, err := net.Listen("tcp6", net.JoinHostPort("::1", strconv.Itoa(port))); err == nil {
 		serveOn(sites, six)
+	} else if errors.Is(err, syscall.EADDRINUSE) {
+		log.Warn("another program has the port on ::1; programs that try IPv6 first reach that one", "port", port)
 	}
 	log.Info("local environments are served", "port", port, "socket", socket, "pid", os.Getpid())
 
@@ -203,7 +209,6 @@ func daemon(ctx context.Context, h home, docker runner.Docker) error {
 	os.Remove(h.file(addrFile))
 	closing, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	go func() { <-closing.Done(); endRequests() }()
 	if control.Shutdown(closing) != nil {
 		control.Close()
 	}
@@ -258,8 +263,7 @@ func (h home) listen(s settings) (l net.Listener, usual int, err error) {
 		usual, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
 	}
 	for _, port := range []int{cmp.Or(usual, defaultPort), defaultPort, 0} {
-		l, err := on(port)
-		if err != nil {
+		if l, err = on(port); err != nil {
 			continue
 		}
 		got := l.Addr().(*net.TCPAddr).Port
@@ -268,7 +272,7 @@ func (h home) listen(s settings) (l net.Listener, usual int, err error) {
 		}
 		return l, got, write(h.file(portFile), []byte(strconv.Itoa(got)))
 	}
-	return nil, 0, errors.New("no port on 127.0.0.1 is free")
+	return nil, 0, fmt.Errorf("listen on 127.0.0.1: %w", err)
 }
 
 // socket returns the path for the socket, in a directory only this person can
@@ -284,9 +288,6 @@ func (h home) socket() (string, error) {
 			return "", err
 		}
 		path = filepath.Join(dir, socketName)
-	}
-	if err := os.MkdirAll(string(h), 0o700); err != nil {
-		return "", err
 	}
 	if err := os.Chmod(string(h), 0o700); err != nil {
 		return "", err

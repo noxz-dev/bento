@@ -1,11 +1,9 @@
 package reconciler
 
 import (
-	"cmp"
 	"context"
 	"net"
 	"slices"
-	"strconv"
 	"time"
 
 	"bento/internal/core"
@@ -50,10 +48,9 @@ func (m *Manager) DialShared(ctx context.Context, host core.HostID, d protocol.D
 	if !uses {
 		return nil, refused
 	}
-	shared := m.Config().Shared
 	ctx, cancel := context.WithTimeout(ctx, sharedDialTimeout)
 	defer cancel()
-	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(shared.BindAddress(), strconv.Itoa(shared.Published(d.Name, d.Port))))
+	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", m.Config().Shared.ServerAddress(d.Name, d.Port))
 	if err != nil {
 		return nil, core.Wrap(core.ReasonSharedServerDown, err, "%s does not answer", d.Name)
 	}
@@ -71,7 +68,7 @@ func usesShared(rev core.Revision, cat core.Catalog, name string, port int) bool
 		if _, needs := c.Needs.Dependencies[name]; needs && isServer && dep.Server == nil && slices.Contains(dep.Ports, port) {
 			return true
 		}
-		if slices.Contains(c.Needs.Shared, name) && service != nil && service.URL == "" && port == cmp.Or(service.Port, 80) {
+		if slices.Contains(c.Needs.Shared, name) && service != nil && service.URL == "" && port == service.Port {
 			return true
 		}
 	}

@@ -1,8 +1,10 @@
 package reconcilertest
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
+	"os"
 	"time"
 
 	"bento/internal/config"
@@ -18,8 +20,8 @@ type Options struct {
 	Seed     [32]byte // of Rand; zero is the seed of New
 	Config   func(*config.Config)
 	Log      *slog.Logger // of the control process; nil: warnings go to the test log
-	// EveryWrite lets CrashAt also count new environments, pull request records,
-	// claimed commands and job runs.
+	// EveryWrite lets CrashAt also count new environments, pull request records
+	// and job runs.
 	EveryWrite bool
 }
 
@@ -41,13 +43,12 @@ type Hooks struct {
 
 // Call is one thing the control process does to the outside.
 type Call struct {
-	Op     string      // apply, job, stop, remove, create, reset, rotate, drop, "hook created", "hook destroyed"
-	Env    core.EnvID  // "" when a project name is all that is known
-	Host   core.HostID // of a call to a runner
-	Server string      // of a call to a driver
-	Name   string      // project of stop and remove
-	Apply  *core.ApplyRequest
-	Job    *core.JobRequest
+	Op    string      // apply, job, stop, remove, create, reset, rotate, drop, "hook created", "hook destroyed"
+	Env   core.EnvID  // "" when a project name is all that is known
+	Host  core.HostID // of a call to a runner
+	Name  string      // project of a call to a runner
+	Apply *core.ApplyRequest
+	Job   *core.JobRequest
 
 	// Set for After.
 	Err       error
@@ -76,41 +77,26 @@ func (w *World) Effect(ctx context.Context, op string) (done func() error, err e
 	return w.call(ctx, op)
 }
 
-// Up reports whether a control process runs.
-func (w *World) Up() bool { return w.current() != nil && !w.ended() }
-
-func (w *World) ended() bool {
-	w.mu.Lock()
-	stopped := w.stopped
-	w.mu.Unlock()
-	if stopped == nil {
-		return true
-	}
-	select {
-	case <-stopped:
-		return true
-	default:
-		return false
-	}
-}
-
-// Ended is closed when the control process that runs now has ended, by Stop
-// or by a crash. It is nil when none was started.
-func (w *World) Ended() <-chan struct{} {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.stopped
-}
-
-// Reopen closes the store, lets change rewrite its file, and opens it again:
-// a restore from a snapshot, or a total loss. The control process must not run.
-func (w *World) Reopen(change func(path string) error) {
+// Restore replaces the store by the copy at a path, or by nothing when it is "",
+// as after a disk loss. The control process must not run.
+func (w *World) Restore(snapshot string) {
 	w.T.Helper()
 	if err := w.file.Store.Close(); err != nil {
 		w.T.Fatal(err)
 	}
-	if err := change(w.file.path); err != nil {
-		w.T.Fatal(err)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(w.file.path + suffix); err != nil && !os.IsNotExist(err) {
+			w.T.Fatal(err)
+		}
+	}
+	if snapshot != "" {
+		raw, err := os.ReadFile(snapshot)
+		if err == nil {
+			err = os.WriteFile(w.file.path, raw, 0o600)
+		}
+		if err != nil {
+			w.T.Fatal(err)
+		}
 	}
 	st, err := store.Open(w.file.path)
 	if err != nil {
@@ -156,12 +142,8 @@ func (s *crashing) CreateEnvironment(ctx context.Context, e core.Environment, fi
 	return s.counted(ctx, "store create", func() error { return s.Store.CreateEnvironment(ctx, e, first, ev) })
 }
 
-func (s *crashing) UpdatePRRecord(ctx context.Context, key core.PRKey, fn func(*core.PRRecord)) (r core.PRRecord, err error) {
-	err = s.counted(ctx, "store record", func() error {
-		r, err = s.Store.UpdatePRRecord(ctx, key, fn)
-		return err
-	})
-	return r, err
+func (s *crashing) UpdatePRRecord(ctx context.Context, key core.PRKey, fn func(*core.PRRecord)) error {
+	return s.counted(ctx, "store record", func() error { return s.Store.UpdatePRRecord(ctx, key, fn) })
 }
 
 func (s *crashing) SaveJobRun(ctx context.Context, j core.JobRun) error {
@@ -183,18 +165,15 @@ func (w *World) AddRemoteHost(id core.HostID, memory int64) *Host {
 	return h
 }
 
-// Report is what the runner of the host would report now.
-func (h *Host) Report() core.StateReport { return h.report() }
-
 // Lose ends the host for good: its containers are gone and it answers nothing.
 func (h *Host) Lose() {
 	h.mu.Lock()
 	for _, p := range h.projects {
-		h.w.forgetServer(string(p.env) + "/postgres")
+		h.w.forgetServers(p)
 	}
 	h.projects, h.connected, h.lost = map[string]*project{}, false, true
 	h.mu.Unlock()
-	if m := h.w.current(); m != nil && !h.remote {
+	if m := h.w.Manager(); m != nil && !h.remote {
 		m.HostDisconnected(h.Info.ID)
 	}
 }
@@ -222,27 +201,11 @@ func (h *Host) Crash(env core.EnvID, service string, crashing bool) {
 	}
 }
 
-// Recover ends every crash loop on the host.
-func (h *Host) Recover() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, p := range h.projects {
-		for _, c := range p.containers {
-			if c.crashing {
-				c.crashing, c.started = false, time.Now()
-			}
-		}
-	}
-}
-
 // Startup is how long a new container needs until it is healthy.
 func (h *Host) Startup() time.Duration {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.startup > 0 {
-		return h.startup
-	}
-	return startup
+	return cmp.Or(h.startup, startup)
 }
 
 // StartTakes sets how long a new container needs until it is healthy.
@@ -254,11 +217,10 @@ func (h *Host) StartTakes(d time.Duration) {
 
 // Container is what really runs, whatever the runner reports.
 type Container struct {
-	Service  string
-	Commit   core.Commit
-	Instance string
-	Values   map[string]core.Value
-	Stopped  bool
+	Service string
+	Commit  core.Commit
+	Values  map[string]core.Value
+	Stopped bool
 	// LoggedIn: every database login the container was started with still works.
 	LoggedIn bool
 }
@@ -282,7 +244,7 @@ func (h *Host) Truth() []Project {
 		for _, service := range sortedKeys(p.containers) {
 			c := p.containers[service]
 			t.Containers = append(t.Containers, Container{
-				Service: c.service, Commit: c.commit, Instance: c.instance, Values: c.values, Stopped: c.stopped,
+				Service: c.service, Commit: c.commit, Values: c.values, Stopped: c.stopped,
 				LoggedIn: h.loggedIn(p, c.values),
 			})
 		}
@@ -306,6 +268,3 @@ func (h *Host) Plant(name string, env core.EnvID, values map[string]core.Value) 
 func (w *World) Drivers() *reconciler.Drivers {
 	return &reconciler.Drivers{Factory: counted{w}, Config: func() *config.Config { return w.Config }, Secrets: w.Secrets}
 }
-
-// Manager is the one that runs now.
-func (w *World) Manager() *reconciler.Manager { return w.current() }

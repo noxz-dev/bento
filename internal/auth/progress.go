@@ -63,9 +63,6 @@ const (
 func (p Progress) Pieces() []piece {
 	const x, y, w, h = roomX, roomY, roomW, roomH
 	n := len(p.Cells)
-	if n == 0 {
-		return nil
-	}
 	if n == 1 {
 		return round([]piece{{State: p.Cells[0], X: x, Y: y, W: w, H: h}})
 	}

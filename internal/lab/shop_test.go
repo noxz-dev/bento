@@ -2,6 +2,7 @@ package lab_test
 
 import (
 	"encoding/xml"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,9 +44,7 @@ func descriptors(t *testing.T, cat core.Catalog) map[string]core.Descriptor {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for name, d := range folder {
-			out[name] = d
-		}
+		maps.Copy(out, folder)
 		for _, name := range names {
 			if _, ok := out[name]; !ok {
 				out[name] = cat.Components[name]
@@ -95,8 +94,8 @@ func sampleRevision(t *testing.T, cat core.Catalog) render.Input {
 	}
 	cfg.ApplyDefaults(t.TempDir())
 	in := render.Input{
-		Config: cfg, Env: core.Environment{ID: "k3f9q2", Name: "gift-wrap"}, Catalog: cat, GateImage: render.GateImage + ":test",
-		Revision:      core.Revision{Number: 1, Components: map[string]core.Pin{}, Descriptors: descriptors(t, cat)},
+		Config: cfg, Env: core.Environment{ID: "k3f9q2", Name: "gift-wrap"}, Catalog: cat, GateImage: core.GateImage + ":test",
+		Revision:      core.Revision{Number: 1, Components: map[string]core.Pin{}, Descriptors: descriptors(t, cat), Policy: core.Policy{SeedSet: core.NoSeed}},
 		Digests:       map[string]core.Digest{},
 		DriverOutputs: map[string]map[string]core.Value{},
 	}

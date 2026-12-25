@@ -67,7 +67,7 @@ func TestTestIdentityToken(t *testing.T) {
 			t.Errorf("%s: %+v %v", answer, login, err)
 		}
 	}
-	for _, answer = range []string{"", "{}", "<!doctype html>"} {
+	for _, answer = range []string{"", "{}", "<!doctype html>", `{"token":"tok.en","expires_at":1893456000}`, `"tok.en"`} {
 		if _, err := p.TestLogin(t.Context(), d, "shop"); err == nil {
 			t.Errorf("%q was taken for a token", answer)
 		}

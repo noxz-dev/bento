@@ -37,8 +37,6 @@ type failure struct {
 func (f *failure) Error() string { return string(f.step) + ": " + f.err.Error() }
 func (f *failure) Unwrap() error { return f.err }
 
-func asObstacle(err error) (*plan.Obstacle, bool) { return errors.AsType[*plan.Obstacle](err) }
-
 // wrap adds the row to an error, except to those that are not failures.
 func wrap(item plan.Item, err error) error {
 	if _, ok := errors.AsType[*waiting](err); ok || errors.Is(err, errSuperseded) {

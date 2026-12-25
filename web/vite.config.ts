@@ -9,7 +9,6 @@ const api = process.env.BENTO_URL ?? 'http://localhost:8080'
 function mockApi(): Plugin {
   return {
     name: 'bento-mock-api',
-    apply: 'serve',
     async configureServer(server) {
       const { mockMiddleware } = await import('./mock/server.ts')
       server.middlewares.use(mockMiddleware())

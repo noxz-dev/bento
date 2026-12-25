@@ -25,6 +25,7 @@ const (
 	OpRemove Op = "remove"
 	OpRotate Op = "rotate"
 	OpList   Op = "list"
+	OpCopy   Op = "copy"
 )
 
 var (
@@ -102,6 +103,72 @@ type Server struct {
 	stores   map[string]*store // databases and vhosts
 	created  map[string]int    // never shrinks, so a recreated store can be told apart
 	faults   map[Op][]int
+	admin    string
+}
+
+// Initialize gives the server its administrator, as an engine does with an empty
+// volume. A server that has one keeps it. Without any, every admin may log in.
+func (s *Server) Initialize(password string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.admin == "" {
+		s.admin = password
+	}
+}
+
+// Image is everything a server keeps in its volume.
+type Image struct {
+	Admin    string
+	Accounts map[string]AccountImage
+	Stores   map[string]StoreImage
+	Created  map[string]int
+}
+
+type AccountImage struct {
+	Env      core.EnvID
+	Password string
+}
+
+type StoreImage struct {
+	Env         core.EnvID
+	Incarnation int
+	Data        map[string]string
+}
+
+// Image copies the volume of a server that does not run.
+func (s *Server) Image() Image {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := Image{Admin: s.admin, Accounts: map[string]AccountImage{}, Stores: map[string]StoreImage{}, Created: maps.Clone(s.created)}
+	for name, a := range s.accounts {
+		out.Accounts[name] = AccountImage{a.env, a.password}
+	}
+	for name, st := range s.stores {
+		out.Stores[name] = StoreImage{st.env, st.incarnation, maps.Clone(st.data)}
+	}
+	return out
+}
+
+// Load puts a server with this volume under a name, in place of what was there.
+func (f *Factory) Load(name string, i Image) {
+	f.Delete(name)
+	s := f.Server(name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.admin, s.created = i.Admin, maps.Clone(i.Created)
+	for name, a := range i.Accounts {
+		s.accounts[name] = &account{env: a.Env, password: a.Password, sessions: map[*Session]struct{}{}}
+	}
+	for name, st := range i.Stores {
+		s.stores[name] = &store{env: st.Env, incarnation: st.Incarnation, data: maps.Clone(st.Data)}
+	}
+}
+
+// Has reports whether there is a server of that name, without creating it.
+func (f *Factory) Has(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.servers[name] != nil
 }
 
 type account struct {
@@ -197,12 +264,6 @@ func (s *Server) Tenant(env core.EnvID) (Tenant, bool) {
 		}
 	}
 	return Tenant{}, false
-}
-
-// Valid reports whether the password opens the environment's login right now.
-func (s *Server) Valid(env core.EnvID, password string) bool {
-	t, ok := s.Tenant(env)
-	return ok && t.User != "" && t.Password == password
 }
 
 // Login opens a session the way a service does, from a URL among Driver.Outputs.
@@ -392,6 +453,39 @@ func (d *driver) Rotate(ctx context.Context, t core.Tenant) error {
 	return d.run(ctx, OpRotate, func() []func() {
 		return append([]func(){func() { d.dropAccount(t.Env) }}, d.createSteps(t, names)...)
 	})
+}
+
+// Copy refuses the engines whose real driver has none.
+func (d *driver) Copy(ctx context.Context, from core.EnvID, to core.Tenant) error {
+	if d.Dep.Engine != core.EnginePostgres {
+		return core.ErrNoCopy
+	}
+	names, err := d.resources(to)
+	if err != nil {
+		return err
+	}
+	missing := false
+	err = d.run(ctx, OpCopy, func() []func() {
+		s := d.state
+		source, ok := s.accounts[d.User(from)]
+		if missing = !ok; missing {
+			return nil
+		}
+		steps := append(d.removeSteps(to.Env), source.logout)
+		steps = append(steps, d.createSteps(to, names)...)
+		for i, name := range names {
+			steps = append(steps, func() {
+				if st, ok := s.stores[d.Database(from, to.Databases[i])]; ok {
+					s.stores[name].data = maps.Clone(st.data)
+				}
+			})
+		}
+		return steps
+	})
+	if err == nil && missing {
+		return core.Errorf(core.ReasonNotFound, "%s: there is no data of %s to copy", d.Dep.Name, from)
+	}
+	return err
 }
 
 func (d *driver) List(ctx context.Context) ([]core.Tenancy, error) {

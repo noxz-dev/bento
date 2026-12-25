@@ -1,6 +1,7 @@
 package azuredevops_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/http"
@@ -231,7 +232,7 @@ func TestReportUpdatesItsOneComment(t *testing.T) {
 	key := core.PRKey{Repo: "api", Number: n}
 	report := func(state core.StatusState, text string) {
 		t.Helper()
-		err := p.Report(t.Context(), key, "", core.PRReport{State: state, Summary: text, URL: "https://bento.test/x", Comment: text + "\n\n_signature_"})
+		err := p.Report(t.Context(), key, core.PRReport{State: state, Summary: text, URL: "https://bento.test/x", Comment: text + "\n\n_signature_"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -255,6 +256,27 @@ func TestReportUpdatesItsOneComment(t *testing.T) {
 	pr = must(h.PullRequest("api", n))
 	if len(pr.Comments) != 3 || pr.Comments[2].Text != "failed again\n\n_signature_" {
 		t.Errorf("comments = %+v, want exactly one new comment", pr.Comments)
+	}
+}
+
+func TestReportWhenTheCommentCannotBeChanged(t *testing.T) {
+	h := fakehost.New("secret")
+	h.CreateRepository("api")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			http.NotFound(w, r) // a proxy
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	p := adapter(t, srv.URL+"/DefaultCollection/platform", "secret")
+	key := core.PRKey{Repo: "api", Number: open(t, h, "f", "x")}
+	if err := p.Report(t.Context(), key, core.PRReport{State: core.StatusPending, Comment: "starting\n\n_signature_"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Report(t.Context(), key, core.PRReport{State: core.StatusPending, Comment: "ready\n\n_signature_"}); !core.IsReason(err, core.ReasonGitUnavailable) {
+		t.Errorf("got %v", err)
 	}
 }
 
@@ -345,11 +367,28 @@ func TestWebhookSecret(t *testing.T) {
 		"wrong":  {func(r *http.Request) { r.SetBasicAuth("bento", "nope") }, false},
 		"basic":  {func(r *http.Request) { r.SetBasicAuth("bento", "hush") }, true},
 		"header": {func(r *http.Request) { r.Header.Set(azuredevops.WebhookSecretHeader, "hush") }, true},
+		"bearer": {func(r *http.Request) { r.Header.Set("Authorization", "Bearer hush") }, false},
 	} {
 		r := httptest.NewRequest("POST", "/", strings.NewReader(`{"resource":{"repository":{"name":"api"}}}`))
 		c.set(r)
 		if _, err := p.ParseWebhook(r); (err == nil) != c.ok {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestAttachments(t *testing.T) {
+	h, p := setup(t)
+	key := core.PRKey{Repo: "api", Number: open(t, h, "f", "x")}
+	content := []byte("\x89PNG\r\n\x1a\n{}")
+	if url := must(p.Attach(t.Context(), key, "a.png", content)); !strings.HasSuffix(url, "/attachments/a.png") || !strings.HasPrefix(url, "https://") {
+		t.Errorf("url %q", url)
+	}
+	if got := h.Attachment("api", key.Number, "a.png"); !bytes.Equal(got, content) {
+		t.Errorf("stored %q", got)
+	}
+	h.RefuseFiles(true)
+	if _, err := p.Attach(t.Context(), key, "b.png", content); err == nil {
+		t.Error("a refused file counts as attached")
 	}
 }

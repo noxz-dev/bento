@@ -70,6 +70,8 @@ func Contract(t *testing.T, s Subject) {
 		{"ListOwnPrefixOnly", c.list},
 		{"CheckReportsDownServer", c.down},
 		{"InterruptedCallsConverge", c.interrupted},
+		{"CopyIsIndependent", c.copies},
+		{"InterruptedCopyConverges", c.interruptedCopy},
 	} {
 		t.Run(test.name, test.run)
 	}
@@ -478,6 +480,76 @@ func (c *suite) interrupted(t *testing.T) {
 			}
 		})
 	}
+}
+
+func copier(t *testing.T, d core.Driver, tenant core.Tenant) core.Copier {
+	t.Helper()
+	cp, ok := d.(core.Copier)
+	if !ok {
+		t.Skip("this engine does not copy")
+	}
+	// The fake has the method for every engine.
+	if err := cp.Copy(t.Context(), "nobody", tenant); errors.Is(err, core.ErrNoCopy) {
+		t.Skip("this engine does not copy")
+	} else if !core.IsReason(err, core.ReasonNotFound) {
+		t.Fatalf("copied from nobody: %v", err)
+	}
+	return cp
+}
+
+// copies checks that both sides can go on, and go away, without the other.
+func (c *suite) copies(t *testing.T) {
+	d, from, to := c.open(t), c.tenant("app", "audit"), c.tenant("app", "audit", "extra")
+	cp := copier(t, d, to)
+	c.create(t, d, from)
+	c.create(t, d, to)
+	first := func(tenant core.Tenant) string { return d.Outputs(Host, tenant)["app.url"].V }
+	c.put(t, first(from), "k", "v")
+	c.put(t, first(to), "old", "gone")
+	c.login(t, first(from)) // a service that was not stopped must not block it
+	must(t, cp.Copy(t.Context(), from.Env, to))
+	c.wantValue(t, first(to), "k", "v")
+	c.wantEmpty(t, first(to), "old")
+	c.wantEmpty(t, d.Outputs(Host, to)["extra.url"].V, "k")
+
+	c.put(t, first(to), "new", "copy") // it owns what it got
+	c.wantEmpty(t, first(from), "new")
+	c.put(t, first(from), "more", "source") // and the source kept what it had
+	c.wantEmpty(t, first(to), "more")
+
+	must(t, d.Remove(t.Context(), from.Env))
+	c.wantAbsent(t, d, from.Env)
+	c.wantValue(t, first(to), "k", "v")
+	must(t, d.Remove(t.Context(), to.Env))
+	c.wantAbsent(t, d, to.Env)
+}
+
+func (c *suite) interruptedCopy(t *testing.T) {
+	d, from := c.open(t), c.tenant("app", "audit")
+	copier(t, d, from)
+	c.create(t, d, from)
+	url := func(tenant core.Tenant) string { return d.Outputs(Host, tenant)["app.url"].V }
+	c.put(t, url(from), "k", "v")
+	for cut := range maxCuts {
+		to := c.tenant("app", "audit")
+		broken := c.OpenBroken(t, naming, cut)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		err := broken.(core.Copier).Copy(ctx, from.Env, to)
+		cancel()
+		broken.Close()
+		must(t, d.(core.Copier).Copy(t.Context(), from.Env, to))
+		c.wantValue(t, url(to), "k", "v")
+		c.put(t, url(from), fmt.Sprint("after", cut), "v")
+		must(t, d.Remove(t.Context(), to.Env))
+		c.wantAbsent(t, d, to.Env)
+		if t.Failed() {
+			t.Fatalf("cut after %d steps", cut)
+		}
+		if err == nil {
+			return
+		}
+	}
+	t.Fatal("the copy never got through")
 }
 
 // eventuallyFails waits, because a server may close connections a moment after it answered.

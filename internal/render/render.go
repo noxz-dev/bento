@@ -24,10 +24,6 @@ import (
 )
 
 const (
-	// GateImage is the repository of the gate image; the tag is bento's version.
-	GateImage = "bento-gate"
-	// ReportDir is where a job leaves files that outlive it.
-	ReportDir = "/bento/report"
 	// AdminUser is the administrator of every database server bento starts itself.
 	AdminUser = "bento"
 
@@ -37,7 +33,8 @@ const (
 
 	dependencyPIDs    = 4096 // ClickHouse alone starts several hundred threads
 	dependencyTimeout = core.Duration(2 * time.Minute)
-	rabbitManagement  = 15672
+	// dependencyGrace is how long a database may write what it still holds.
+	dependencyGrace = time.Minute
 )
 
 type Input struct {
@@ -66,7 +63,6 @@ type Output struct {
 	Reserve, Limit int64
 	Notes          []string          // what a plan has to point out
 	ValueHash      map[string]string // service -> hash of its values
-	Gate           gate.Config
 }
 
 // Render builds the project of one environment.
@@ -108,10 +104,10 @@ func Render(in Input) (Output, error) {
 	}
 	out := Output{
 		Project: core.Project{
-			Name: project, Env: in.Env.ID, EnvName: in.Env.Name, Revision: in.Revision.Number,
+			Name: project, Env: in.Env.ID, Revision: in.Revision.Number,
 			Compose: file, Services: r.p.entries,
 		},
-		Values: r.p.values, Notes: r.notes, ValueHash: map[string]string{}, Gate: r.gateConfig,
+		Values: r.p.values, Notes: r.notes, ValueHash: map[string]string{},
 	}
 	for service, values := range r.p.values {
 		out.ValueHash[service] = valueHash(values)
@@ -130,7 +126,6 @@ type renderer struct {
 	dependencies map[string]core.Mode       // that they need
 	shared       []string                   // shared services reached through the gate, sorted
 	p            *project
-	gateConfig   gate.Config
 	gateHash     string
 	notes        []string
 }
@@ -168,7 +163,7 @@ func (r *renderer) selectParts() error {
 		needs := r.components[name].Needs
 		for dep := range needs.Dependencies {
 			mode := cmp.Or(modes[dep], core.ModeShared)
-			if !slices.Contains(r.in.Catalog.Dependencies[dep].Modes, mode) && len(r.in.Catalog.Dependencies[dep].Modes) > 0 {
+			if !slices.Contains(r.in.Catalog.Dependencies[dep].Modes, mode) {
 				return invalid(dep, "the catalog does not allow mode %s; it lists %v", mode, r.in.Catalog.Dependencies[dep].Modes)
 			}
 			r.dependencies[dep] = mode
@@ -184,8 +179,6 @@ func (r *renderer) selectParts() error {
 }
 
 func (r *renderer) dependencyNames() []string { return slices.Sorted(maps.Keys(r.dependencies)) }
-
-// ---- gate -------------------------------------------------------------------
 
 func (r *renderer) gate() error {
 	g := gate.Config{Env: r.in.Env.Name, Ingress: []gate.Target{}, Forwards: []gate.Forward{}, Shared: []gate.Shared{}, Egress: []gate.Allow{}}
@@ -203,14 +196,14 @@ func (r *renderer) gate() error {
 	for _, name := range r.dependencyNames() {
 		dep := r.in.Catalog.Dependencies[name]
 		if r.dependencies[name] == core.ModeDedicated {
-			for _, port := range serverPorts(dep) {
+			for _, port := range serverPorts(catalog.Dedicated(dep)) {
 				g.Ingress = append(g.Ingress, gate.Target{Service: name, Port: port})
 			}
 			continue
 		}
 		aliases = append(aliases, name)
 		for _, port := range dep.Ports {
-			host, hostPort := r.cfg.Shared.Address, publishedPort(r.cfg, name, port)
+			host, hostPort := r.cfg.Shared.Address, r.cfg.Shared.Published(name, port)
 			if dep.Server != nil {
 				host, hostPort = dep.Server.Host, port
 			}
@@ -232,7 +225,7 @@ func (r *renderer) gate() error {
 		listens[port] = sharedServices // they may share a port, a TCP forward may not join them
 		upstream := s.URL
 		if upstream == "" {
-			upstream = "http://" + net.JoinHostPort(r.cfg.Shared.Address, strconv.Itoa(publishedPort(r.cfg, name, port)))
+			upstream = "http://" + net.JoinHostPort(r.cfg.Shared.Address, strconv.Itoa(r.cfg.Shared.Published(name, port)))
 		}
 		aliases = append(aliases, name)
 		g.Shared = append(g.Shared, gate.Shared{Name: name, Port: port, Upstream: upstream, Tunnel: tunnel && s.URL == "", Refuse: controlOnly(s)})
@@ -270,7 +263,6 @@ func (r *renderer) gate() error {
 		}
 		value.Sensitive, value.Pieces = true, []string{g.TunnelKey}
 	}
-	r.gateConfig = g
 	raw, err := json.Marshal(g)
 	if err != nil {
 		return core.Wrap(core.ReasonInternal, err, "cannot write the gate config")
@@ -283,7 +275,7 @@ func (r *renderer) gate() error {
 	}
 	r.gateHash = valueHash(map[string]core.Value{gate.ConfigEnv: {V: string(raw)}})
 	fields := m{
-		"ports": []string{"127.0.0.1::" + strconv.Itoa(gate.IngressPort)},
+		"ports": published(gate.IngressPort),
 		"networks": m{
 			insideNetwork:  m{"aliases": aliases},
 			outsideNetwork: m{},
@@ -295,7 +287,7 @@ func (r *renderer) gate() error {
 	if r.cfg.Shared.Address == config.HostAlias {
 		fields["extra_hosts"] = []string{config.HostAlias + ":host-gateway"}
 	}
-	r.p.entries = append(r.p.entries, core.ProjectEntry{Service: core.GateService, Kind: core.KindService})
+	r.p.entries = append(r.p.entries, core.ProjectEntry{Service: core.GateService})
 	return r.p.add(container{
 		name: core.GateService, image: r.in.GateImage, trusted: true,
 		limit: r.cfg.Limit(core.GateService), pids: r.cfg.PIDs(core.GateService), fields: fields,
@@ -405,13 +397,6 @@ func controlOnly(s *core.SharedSpec) []string {
 
 func sharedPort(s *core.SharedSpec) int { return cmp.Or(s.Port, 80) }
 
-// publishedPort is the host port of a managed shared server or service.
-func publishedPort(cfg *config.Config, name string, port int) int {
-	return cfg.Shared.Published(name, port)
-}
-
-// ---- dedicated servers ------------------------------------------------------
-
 func (r *renderer) dedicated() error {
 	for _, name := range r.dependencyNames() {
 		if r.dependencies[name] != core.ModeDedicated {
@@ -421,22 +406,23 @@ func (r *renderer) dedicated() error {
 		if password == "" {
 			return core.Errorf(core.ReasonInternal, "%s: the dedicated server has no admin password", name)
 		}
+		dep := catalog.Dedicated(r.in.Catalog.Dependencies[name])
 		var open []string
 		if r.in.Local != nil {
-			open = published(serverPorts(r.in.Catalog.Dependencies[name])...)
+			open = published(serverPorts(dep)...)
 		}
-		if err := r.p.server(r.in.Catalog.Dependencies[name], password, m{insideNetwork: m{}}, open); err != nil {
+		if err := r.p.server(dep, password, m{insideNetwork: m{}}, open); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// serverPorts are the ports bento itself needs beside the ones services use.
+// serverPorts are the ports that services use and the ones only bento needs.
 func serverPorts(dep core.Dependency) []int {
 	ports := slices.Clone(dep.Ports)
-	if dep.Engine == core.EngineRabbitMQ && !slices.Contains(ports, rabbitManagement) {
-		ports = append(ports, rabbitManagement)
+	if dep.Engine == core.EngineRabbitMQ && !slices.Contains(ports, core.RabbitManagement) {
+		ports = append(ports, core.RabbitManagement)
 	}
 	return ports
 }
@@ -472,11 +458,12 @@ func (p *project) server(dep core.Dependency, password string, networks any, pub
 	if len(published) > 0 {
 		fields["ports"] = published
 	}
-	volume := dep.Name + "-data"
+	fields["stop_grace_period"] = dependencyGrace.String()
+	volume := core.DataVolume(dep.Name)
 	p.volumes[volume] = m{}
 	fields["volumes"] = []any{m{"type": "volume", "source": volume, "target": dep.DataPath}}
 	p.entries = append(p.entries, core.ProjectEntry{
-		Service: dep.Name, Kind: core.KindService, Health: &core.Health{Port: dep.Ports[0], Timeout: dependencyTimeout},
+		Service: dep.Name, Health: &core.Health{Port: dep.Ports[0], Timeout: dependencyTimeout},
 	})
 	pids := p.cfg.Limits.Components[dep.Name].PIDs
 	return p.add(container{
@@ -521,8 +508,6 @@ func serverMemory(cfg *config.Config, dep core.Dependency) (int64, error) {
 	}
 	return int64(b), nil
 }
-
-// ---- components -------------------------------------------------------------
 
 func (r *renderer) addComponents() error {
 	for _, kind := range []core.Kind{core.KindService, core.KindJob} {
@@ -573,7 +558,7 @@ func (r *renderer) describe(name string, d core.Descriptor) {
 
 // values computes the environment of one component.
 func (r *renderer) values(name string, d core.Descriptor) (map[string]core.Value, error) {
-	out, err := fill(name, d, func(key string) (core.Value, error) { return r.lookup(name, d, key) }, r.note)
+	out, err := fill(name, d, func(key string) (core.Value, error) { return r.lookup(name, key) }, r.note)
 	if err != nil || r.in.Local != nil {
 		return out, err
 	}
@@ -605,9 +590,6 @@ func fill(name string, d core.Descriptor, lookup func(string) (core.Value, error
 		v, err := catalog.ExpandTemplate(d.Config[key], lookup)
 		if err != nil {
 			e := core.Wrap(core.ReasonOf(err), err, "%s: config.%s", name, key)
-			if core.ReasonOf(err) == core.ReasonInternal {
-				e.Reason = core.ReasonCatalogInvalid
-			}
 			e.Component = name
 			return nil, e
 		}
@@ -637,13 +619,13 @@ func fill(name string, d core.Descriptor, lookup func(string) (core.Value, error
 	return out, nil
 }
 
-func (r *renderer) lookup(name string, d core.Descriptor, key string) (core.Value, error) {
+func (r *renderer) lookup(name, key string) (core.Value, error) {
 	plain := func(s string) (core.Value, error) { return core.Value{V: s}, nil }
 	unknown := invalid(name, "unknown key {{ %s }}", key)
 	root, rest, _ := strings.Cut(key, ".")
 	switch root {
 	case "seed":
-		return plain(cmp.Or(r.in.Revision.Policy.SeedSet, "none"))
+		return plain(r.in.Revision.Policy.SeedSet)
 	case "env":
 		switch rest {
 		case "name":
@@ -662,12 +644,10 @@ func (r *renderer) lookup(name string, d core.Descriptor, key string) (core.Valu
 		}
 		return core.Value{V: r.in.AdminLogin.Password, Sensitive: true}, nil
 	case "secret":
-		return secretValue(r.in.Secrets, rest, name)
+		v, err := r.in.Secrets(rest, name)
+		return core.Value{V: v, Sensitive: true}, err
 	case "generated":
-		n, key, ok := catalog.Generated(rest)
-		if !ok || r.in.Generated == nil {
-			return core.Value{}, unknown
-		}
+		n, key, _ := catalog.Generated(rest)
 		v, err := r.in.Generated(n)
 		if key {
 			sum := sha256.Sum256([]byte("bento generated key\x00" + v))
@@ -684,23 +664,12 @@ func (r *renderer) lookup(name string, d core.Descriptor, key string) (core.Valu
 	case "expose":
 		return plain(urls.Environment(r.cfg, strings.TrimSuffix(rest, ".url"), r.in.Env.Name))
 	default:
-		if err := catalog.CheckDependencyKey(d, key); err != nil {
-			return core.Value{}, invalid(name, "%v", err)
-		}
 		if v, ok := r.in.DriverOutputs[root][rest]; ok {
 			return v, nil
 		}
 		unknown = invalid(name, "unknown key {{ %s }}; %s offers %s", key, root, strings.Join(slices.Sorted(maps.Keys(r.in.DriverOutputs[root])), ", "))
 	}
 	return core.Value{}, unknown
-}
-
-func secretValue(source func(name, component string) (string, error), name, component string) (core.Value, error) {
-	if source == nil {
-		return core.Value{}, core.Errorf(core.ReasonSecretMissing, "secret %s is not available", name)
-	}
-	v, err := source(name, component)
-	return core.Value{V: v, Sensitive: true}, err
 }
 
 func httpURL(host string, port int) string {

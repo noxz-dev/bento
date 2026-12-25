@@ -1,16 +1,14 @@
 <script setup lang="ts">
-import { computed } from 'vue'
 import { api } from '../api.ts'
-import { adminOnly } from '../access.ts'
 import { ago, exact } from '../format.ts'
-import { me } from '../session.ts'
+import { noAdmin } from '../session.ts'
 import { now, openDialog, useResource } from '../ui.ts'
 import AppPanel from '../components/AppPanel.vue'
 import EgressDialog from '../components/EgressDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
+import ErrorNotice from '../components/ErrorNotice.vue'
 import LoadState from '../components/LoadState.vue'
 
-const noAdmin = computed(() => adminOnly(me.value.identity))
 const catalog = useResource(api.catalog)
 const refused = useResource(api.refusedCalls, { every: () => 30_000 })
 </script>
@@ -18,6 +16,7 @@ const refused = useResource(api.refusedCalls, { every: () => 30_000 })
 <template>
   <AppPanel title="Refused outbound calls" hint="Hosts that environments tried to reach and that no descriptor allows.">
     <template #actions><span v-if="noAdmin" class="hint">An admin can allow a host.</span><button v-else type="button" class="outline-button" @click="openDialog(EgressDialog, { catalog: catalog.data.value, after: refused.refresh })">Change access</button></template>
+    <div v-if="!noAdmin && catalog.error.value" class="p-3"><ErrorNotice :error="catalog.error.value" :retry="catalog.refresh" /></div>
     <LoadState :of="refused" what="refused calls" v-slot="{ data }">
       <EmptyState v-if="!data.length" title="No call was refused">When a component calls a host it did not declare, it is listed here.</EmptyState>
       <table v-else class="table folds">

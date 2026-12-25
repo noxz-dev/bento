@@ -1,4 +1,4 @@
-// Package observe tells operators and owners how the control process is doing:
+// Package observe tells operators and people how the control process is doing:
 // health endpoints, metrics, built-in alerts and their delivery.
 package observe
 
@@ -40,13 +40,15 @@ type Deps struct {
 	Sweep    func(ctx context.Context) (core.SweepReport, error)
 	Notifier core.Notifier
 	Config   func() *config.Config
-	Central  func() core.Catalog
+	// CertificateEnds is the end of the certificate in use. nil, or a zero time: there is none.
+	CertificateEnds func() time.Time
+	Central         func() core.Catalog
 
 	// Loops have to make progress for the process to count as alive.
 	Loops []Loop
 	// Client sends the heartbeat. nil: http.DefaultClient.
 	Client *http.Client
-	Log    *slog.Logger // nil: the default logger
+	Log    *slog.Logger
 }
 
 // Loop is one of the main loops.
@@ -61,7 +63,6 @@ type Observer struct {
 	started  time.Time
 	registry *prometheus.Registry
 	metrics  metrics
-	alerting chan struct{} // capacity 1: one evaluation at a time
 
 	mu       sync.Mutex
 	readable map[core.RepoName]time.Time // when a repository was last known to answer
@@ -71,10 +72,7 @@ func New(d Deps) *Observer {
 	if d.Client == nil {
 		d.Client = http.DefaultClient
 	}
-	if d.Log == nil {
-		d.Log = slog.Default()
-	}
-	o := &Observer{Deps: d, started: time.Now(), registry: prometheus.NewRegistry(), alerting: make(chan struct{}, 1), readable: map[core.RepoName]time.Time{}}
+	o := &Observer{Deps: d, started: time.Now(), registry: prometheus.NewRegistry(), readable: map[core.RepoName]time.Time{}}
 	o.metrics = newMetrics()
 	o.metrics.register(o)
 	return o
@@ -114,8 +112,6 @@ func tick(ctx context.Context, do func()) {
 	}
 }
 
-// ---- facts ----------------------------------------------------------------------
-
 // Facts is one look at the whole installation. An error beside a part means
 // that nothing is known about it.
 type Facts struct {
@@ -130,6 +126,7 @@ type Facts struct {
 	Snapshot        time.Time // zero for never
 	Git             intake.Health
 	TokenExpires    time.Time // zero when not configured
+	CertificateEnds time.Time // zero without a certificate
 	RegistryErr     error     // why the registry does not answer
 	Baseline        hygiene.BaselineCheck
 	BaselineErr     error
@@ -146,6 +143,9 @@ func (o *Observer) facts(ctx context.Context) Facts {
 	f.Sweep, f.SweepErr = o.Sweep(ctx)
 	if at, err := time.ParseInLocation(time.DateOnly, o.Config().Git.TokenExpires, time.Local); err == nil {
 		f.TokenExpires = at
+	}
+	if o.CertificateEnds != nil {
+		f.CertificateEnds = o.CertificateEnds()
 	}
 	return f
 }
@@ -174,7 +174,9 @@ func (o *Observer) probeRegistry(ctx context.Context) error {
 func (o *Observer) repositories(git intake.Health, now time.Time) map[core.RepoName]time.Time {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	for repo := range o.Central().Repositories() {
+	current := o.Central().Repositories()
+	maps.DeleteFunc(o.readable, func(repo core.RepoName, _ time.Time) bool { return current[repo] == nil })
+	for repo := range current {
 		if git.Failing[repo] != "" || git.LastPoll.IsZero() && len(git.Failing) == 0 {
 			continue // failing, or not polled yet
 		}

@@ -25,7 +25,7 @@ Usage: bento local <command> [flags]
 
   up [component...]         Build this checkout and start it with everything it needs
   ls                        List the local environments
-  describe                  Show state, components, addresses and the test login
+  describe, status          Show state, components, addresses and the test login
   logs <component>          Print a component's log
   wait                      Wait until the environment is ready or has failed
   redeploy [component]      Recreate one component or all
@@ -87,7 +87,11 @@ var arguments = map[string]int{"logs": 1, "job run": 1, "job report": 1, "redepl
 
 // ordinary runs a command of the server's command line on a local environment.
 func (m *machine) ordinary(ctx context.Context, name string, args []string) error {
-	named, rest := takeName(args)
+	named, rest, err := takeName(args)
+	if err != nil {
+		fmt.Fprintf(m.app.Err, "bento local: %s\n", err)
+		return cli.ErrUsage
+	}
 	if !slices.Contains(rest, "--help") && !slices.Contains(rest, "-h") {
 		// People who are used to the server name the environment first.
 		if words := positional(rest); named == "" && len(words) > arguments[name] {
@@ -111,20 +115,23 @@ func (m *machine) ordinary(ctx context.Context, name string, args []string) erro
 }
 
 // takeName removes --name from a command line.
-func takeName(args []string) (name string, rest []string) {
+func takeName(args []string) (name string, rest []string, err error) {
 	for i := 0; i < len(args); i++ {
 		flag, value, joined := strings.Cut(args[i], "=")
-		switch {
-		case flag != "--name" && flag != "-name":
+		if flag != "--name" && flag != "-name" {
 			rest = append(rest, args[i])
-		case joined:
-			name = value
-		case i+1 < len(args):
-			i++
-			name = args[i]
+			continue
 		}
+		if !joined && i+1 < len(args) {
+			i++
+			value = args[i]
+		}
+		if value == "" {
+			return "", nil, errors.New("flag needs an argument: --name")
+		}
+		name = value
 	}
-	return name, rest
+	return name, rest, nil
 }
 
 // positional leaves out the flags, with the value of those that take one.
@@ -200,40 +207,26 @@ func (m *machine) flags(use string) flags {
 
 func (f flags) help(w io.Writer) {
 	fmt.Fprintf(w, "Usage: bento local %s [flags]\n\n", f.use)
-	f.VisitAll(func(x *flag.Flag) {
-		value, usage := flag.UnquoteUsage(x)
-		fmt.Fprintf(w, "  %-24s %s\n", strings.TrimSpace("--"+x.Name+" "+value), usage)
-	})
+	cli.PrintFlags(w, f.FlagSet)
 }
 
 func (f flags) read(args []string, least, most int) ([]string, error) {
-	var out []string
-	for rest := args; ; {
-		if err := f.Parse(rest); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				f.help(f.app.Out)
-				return nil, cli.Exit(0)
-			}
-			return nil, f.wrong("%s", err)
-		}
-		if rest = f.Args(); len(rest) == 0 {
-			break
-		}
-		out, rest = append(out, rest[0]), rest[1:]
-	}
-	if len(out) < least {
-		return nil, f.wrong("an argument is missing")
-	}
-	if len(out) > most {
-		return nil, f.wrong("unexpected argument %q", out[most])
-	}
-	return out, nil
+	return cli.ReadArguments(f.FlagSet, args, least, most, func() { f.help(f.app.Out) }, f.wrong)
 }
 
 func (f flags) wrong(format string, a ...any) error {
 	fmt.Fprintf(f.app.Err, "bento local: %s\n\n", fmt.Sprintf(format, a...))
 	f.help(f.app.Err)
 	return cli.ErrUsage
+}
+
+// done says what a command did when it has no other result.
+func (f flags) done(format string, a ...any) {
+	if *f.json {
+		f.app.PrintJSON(map[string]bool{"ok": true})
+		return
+	}
+	f.app.Say(format, a...)
 }
 
 type words []string // a flag that may be repeated
@@ -317,19 +310,8 @@ func (m *machine) rmCommand(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if !*yes {
-		question := "Remove " + name + " with its containers and all its data?"
-		if !m.app.Interactive || *f.json {
-			return core.Errorf(core.ReasonConfirmNeeded, "%s Add --yes to do it without a question", question)
-		}
-		answer, err := m.app.Ask(question + " [y/N]")
-		if err != nil {
-			return err
-		}
-		if a := strings.ToLower(answer); a != "y" && a != "yes" {
-			fmt.Fprintln(m.app.Err, "Nothing was changed.")
-			return cli.Exit(1)
-		}
+	if err := m.app.Confirm(ctx, "Remove "+name+" with its containers and all its data?", *yes, *f.json); err != nil {
+		return err
 	}
 	res, err := m.operations().Destroy(ctx, core.Identity{}, name, core.ConfirmRequest{Confirm: true})
 	if err != nil {
@@ -390,30 +372,29 @@ func (m *machine) secretCommand(ctx context.Context, what string, args []string)
 	defer own.Close()
 	switch what {
 	case "set":
-		value, err := m.app.ReadSecret("Value of " + words[0] + ":")
+		value, err := m.app.ReadSecret(ctx, "Value of "+words[0]+":")
 		if err != nil {
 			return err
 		}
 		if err := own.set(ctx, words[0], value, words[1:]); err != nil {
 			return err
 		}
-		if !*f.json {
-			m.app.Say("%s is set on this machine for %s. A running environment takes it over with the next bento local up.", words[0], list(words[1:]))
-		}
+		f.done("%s is set on this machine for %s. A running environment takes it over with the next bento local up.", words[0], list(words[1:]))
 	case "allow":
 		if err := own.allow(ctx, words[0], words[1:]); err != nil {
 			return err
 		}
-		if !*f.json {
-			m.app.Say("%s now get %s with the next bento local up.", list(words[1:]), words[0])
-		}
+		f.done("%s now get %s with the next bento local up.", list(words[1:]), words[0])
 	case "rm":
+		if _, known, err := own.grants(ctx, words[0]); err != nil {
+			return err
+		} else if !known {
+			return core.Errorf(core.ReasonInvalidRequest, "no secret %s is set on this machine; bento local secret ls lists them", words[0])
+		}
 		if err := own.src.DeleteNamed(ctx, words[0]); err != nil {
 			return err
 		}
-		if !*f.json {
-			m.app.Say("%s is deleted.", words[0])
-		}
+		f.done("%s is deleted.", words[0])
 	default:
 		all, err := own.src.ListNamed(ctx)
 		if err != nil {

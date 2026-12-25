@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { api, type HostVersion, type SystemView } from '../api.ts'
+import { api, ApiError, type HostVersion, type SystemView } from '../api.ts'
 import { ago, exact, until } from '../format.ts'
 import { shortVersion, updateText } from '../upkeep.ts'
 import { notify, now, openDialog, useResource, useTask } from '../ui.ts'
@@ -15,19 +15,32 @@ import StateMark from '../components/StateMark.vue'
 const system = useResource(api.system, { every: () => 10_000 })
 const ready = computed(() => system.data.value?.hosts.filter((h) => h.can_update) ?? [])
 const levels = { error: { icon: 'alert', look: 'notice-bad' }, warning: { icon: 'alert', look: 'notice-warn' }, info: { icon: 'info', look: '' } } as const
-const states: Record<HostVersion['state'], { mark: 'ready' | 'degraded' | 'pending'; label: string }> = {
+const states: Record<HostVersion['state'], { mark: 'ready' | 'degraded'; label: string }> = {
   current: { mark: 'ready', label: 'Same as the control service' },
   same_version: { mark: 'ready', label: 'Same version, other platform' },
   outdated: { mark: 'degraded', label: 'Another build' },
-  unknown: { mark: 'pending', label: 'Too old to say' },
 }
 
 const update = (hosts: HostVersion[], to: string) => openDialog(ConfirmDialog, {
   title: hosts.length === 1 ? `Update ${hosts[0]!.id}?` : `Update ${hosts.length} runners?`, verb: 'Update', text: updateText(hosts, to),
-  done: hosts.length === 1 ? `${hosts[0]!.id} starts bento ${shortVersion(to)}.` : `${hosts.length} runners start bento ${shortVersion(to)}.`, after: system.refresh,
-  // One after the other, so that a program that does not work stops at the first host.
-  work: async () => { for (const h of hosts) await api.updateHost(h.id) },
+  done: hosts.length === 1 ? `${hosts[0]!.id} runs bento ${shortVersion(to)}.` : `${hosts.length} runners run bento ${shortVersion(to)}.`, after: system.refresh,
+  work: async (closed: AbortSignal) => { for (const h of hosts) await updateRunner(h, closed) },
 })
+/** Waits until the runner is back, so that a program that does not work stops at the first host. */
+async function updateRunner(old: HostVersion, closed: AbortSignal) {
+  await api.updateHost(old.id)
+  for (const end = Date.now() + 120_000; Date.now() < end;) {
+    await new Promise((r) => setTimeout(r, 1000))
+    closed.throwIfAborted()
+    await system.refresh()
+    const h = system.data.value?.hosts.find((h) => h.id === old.id)
+    if (!h?.connected) continue
+    if (h.state === 'current') return
+    // Before it starts again, the problem is that of an earlier update.
+    if (h.problem && h.started_at !== old.started_at) throw new ApiError(0, 'conflict', `${h.id} went back to bento ${shortVersion(h.version)}: ${h.problem}`)
+  }
+  throw new ApiError(0, 'conflict', `${old.id} is not back after two minutes`, 'Look at journalctl -u bento-runner there.')
+}
 const snap = useTask()
 async function snapshot() {
   await snap.run(api.snapshot)
@@ -44,9 +57,12 @@ async function verifyBaseline() {
   if (!verify.error.value) notify('Checking the newest main images. The result appears in the audit log.')
 }
 const sweep = () => openDialog(ConfirmDialog, {
-  title: 'Remove the orphans that were held back?', verb: 'Remove orphans', danger: true, done: 'The orphan sweep continues.',
+  title: 'Remove the orphans that were held back?', verb: 'Remove orphans', danger: true,
   text: 'The sweep stops itself when it would remove more than three environments at once. Read the newest sweep entry in the audit log first: it names what would go.',
-  work: api.confirmSweep,
+  work: async () => {
+    const r = await api.confirmSweep()
+    notify(`Removed ${r.removed.length} of ${r.orphans.length} orphans.${r.halted ? ' The sweep is halted for the rest. Read its newest entry in the audit log, and confirm it again in an hour.' : ''}`)
+  },
 })
 </script>
 
@@ -105,23 +121,23 @@ const sweep = () => openDialog(ConfirmDialog, {
 
     <AppPanel title="Backups and expiry">
       <div class="divided">
-        <div class="row">
+        <div class="setting-row">
           <p class="min-w-0 flex-1 basis-64 text-ui">Last snapshot <span :title="s.last_snapshot && exact(s.last_snapshot)">{{ s.last_snapshot ? ago(s.last_snapshot, now) : 'never' }}</span><span class="hint block wrap-anywhere">Bento’s own database, in {{ s.snapshot_to }}. Environments are not in it.<template v-if="s.snapshot_to.startsWith('/')"> That is on the server itself, so copy it elsewhere, or name a bucket in the config file.</template></span></p>
           <button type="button" class="outline-button" :disabled="snap.busy.value" @click="snapshot">Snapshot now</button>
         </div>
-        <div class="row"><p class="text-ui">Keep a copy of the key elsewhere<span class="hint block wrap-anywhere">Without <code class="code">{{ s.key_file }}</code> the secrets in a snapshot cannot be read. <code class="code">sudo bento secret rotate-key</code> on the server replaces it.</span></p></div>
-        <div v-for="e in ends(s)" :key="e.what" class="row"><span class="text-ui">{{ e.what }}</span><span class="quiet pr-1.5 text-ui" :title="exact(e.at)">Ends {{ until(e.at, now) }}</span></div>
+        <div class="setting-row"><p class="text-ui">Keep a copy of the key elsewhere<span class="hint block wrap-anywhere">Without <code class="code">{{ s.key_file }}</code> the secrets in a snapshot cannot be read. <code class="code">sudo bento secret rotate-key</code> on the server replaces it.</span></p></div>
+        <div v-for="e in ends(s)" :key="e.what" class="setting-row"><span class="text-ui">{{ e.what }}</span><span class="quiet pr-1.5 text-ui" :title="exact(e.at)">Ends {{ until(e.at, now) }}</span></div>
       </div>
       <div v-if="snap.error.value" class="p-3 pt-0"><ErrorNotice :error="snap.error.value" /></div>
     </AppPanel>
 
     <AppPanel title="Checks">
       <div class="divided">
-        <div class="row">
+        <div class="setting-row">
           <p class="min-w-0 flex-1 basis-64 text-ui">Check the baseline<span class="hint block">Runs the newest main images together. When they pass, new environments start from them. This also happens every night.</span></p>
           <button type="button" class="outline-button" :disabled="verify.busy.value" @click="verifyBaseline">Check now</button>
         </div>
-        <div class="row">
+        <div class="setting-row">
           <p class="min-w-0 flex-1 basis-64 text-ui">Orphan sweep<span class="hint block">Continues a sweep that stopped itself. <RouterLink class="link" to="/audit?type=sweep">Read the sweep entries</RouterLink></span></p>
           <button type="button" class="outline-button" @click="sweep">Confirm sweep</button>
         </div>
@@ -130,9 +146,3 @@ const sweep = () => openDialog(ConfirmDialog, {
     </AppPanel>
   </LoadState>
 </template>
-
-<style scoped>
-@reference '../style.css';
-/* A setting: its name, and the control at the end of the line. */
-.row { @apply flex min-h-12 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 py-2 pr-2 pl-3.5; }
-</style>

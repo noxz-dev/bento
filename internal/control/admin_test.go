@@ -2,6 +2,7 @@ package control_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,7 +14,7 @@ func TestGrantsChangeWithoutTheValue(t *testing.T) {
 		for _, name := range []string{"web", "api"} {
 			d := p.Cat.Components[name]
 			d.Config = map[string]string{"KEY": "{{ secret.payment-key }}"}
-			p.Cat.Components[name] = d
+			p.SetComponent(name, d)
 		}
 		set := func(value string, grants ...string) error {
 			return p.ops.SetSecret(t.Context(), root, "payment-key", core.SecretRequest{Value: value, Grants: grants})
@@ -62,7 +63,7 @@ func TestRefreshTakesThePresentCatalog(t *testing.T) {
 		}
 		web := p.Cat.Components["web"]
 		web.Config = map[string]string{"NEW": "yes"}
-		p.Cat.Components["web"] = web
+		p.SetComponent("web", web)
 		if st := p.describe(anna, "shop"); !slices.Equal(st.OldCatalog, []string{"web"}) {
 			t.Errorf("old descriptions: %v", st.OldCatalog)
 		}
@@ -78,6 +79,62 @@ func TestRefreshTakesThePresentCatalog(t *testing.T) {
 		}
 		if st := p.describe(anna, "shop"); len(st.OldCatalog) > 0 {
 			t.Errorf("still old: %v", st.OldCatalog)
+		}
+	})
+}
+
+func TestTheNightlyRefreshLeavesAloneWhatDoesNotWantUpdates(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		no := false
+		id := p.up(anna, core.CreateRequest{Name: "shop", Policy: &core.PolicyPatch{AutoUpdate: &no}})
+		web := p.Cat.Components["web"]
+		web.Config = map[string]string{"NEW": "yes"}
+		p.SetComponent("web", web)
+		res := ok[core.ChangeResult](t)(p.ops.Refresh(t.Context(), core.SystemIdentity, "shop", false))
+		if res.Changed || res.ID != id || res.Revision != 1 || p.Env(id).Revision != 1 {
+			t.Errorf("refresh %+v", res)
+		}
+	})
+}
+
+func TestARollbackRestoresTheDescriptions(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		id := p.up(anna, core.CreateRequest{Name: "shop"})
+		web := p.Cat.Components["web"]
+		web.Config = map[string]string{"NEW": "yes"}
+		p.SetComponent("web", web)
+		ok[core.ChangeResult](t)(p.ops.Refresh(t.Context(), anna, "shop", false))
+		p.ready(id)
+		res := ok[core.ChangeResult](t)(p.ops.Rollback(t.Context(), anna, "shop", 1, core.ConfirmRequest{}))
+		p.ready(id)
+		rev := ok[core.Revision](t)(p.Store.Revision(t.Context(), id, p.Env(id).Revision))
+		if !res.Changed || rev.Number != 3 || rev.RollbackOf != 1 || rev.Descriptors["web"].Config["NEW"] != "" {
+			t.Errorf("rollback %+v to %+v", res, rev.Descriptors["web"].Config)
+		}
+	})
+}
+
+func TestTheNamesOfSecrets(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		for name, good := range map[string]bool{"_TOKEN": true, strings.Repeat("a", 128): true, strings.Repeat("a", 129): false, "9lives": false, "a b": false, "": false} {
+			err := p.ops.SetSecret(t.Context(), root, name, core.SecretRequest{Value: "long-enough"})
+			if good && err != nil {
+				t.Errorf("%q: %v", name, err)
+			} else if !good {
+				refused(t, err, core.ReasonInvalidRequest)
+			}
+		}
+	})
+}
+
+func TestTheCatalogSaysWhenMainIsMissing(t *testing.T) {
+	bubble(t, func(t *testing.T, p *platform) {
+		for _, down := range []bool{true, false} {
+			p.Git.SetDown(down)
+			c := ok[core.CatalogView](t)(p.ops.Catalog(t.Context(), anna))
+			if (c.Incomplete != "") != down || len(c.Components) == 0 {
+				t.Errorf("Git host down %v: %d components, incomplete %q", down, len(c.Components), c.Incomplete)
+			}
 		}
 	})
 }

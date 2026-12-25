@@ -31,6 +31,7 @@ const (
 	codeDependentObjects = "2BP01"
 	codeNotSupported     = "0A000"
 	codeUndefinedFile    = "58P01"
+	codeObjectInUse      = "55006"
 )
 
 // serverLock is the advisory lock for changes to the server's own databases.
@@ -52,26 +53,27 @@ func (d *driver) connect(ctx context.Context, database string) (*pgx.Conn, error
 	addr := d.Target.Addr(d.MainPort())
 	host, portText, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, core.Wrap(core.ReasonCatalogInvalid, err, "%s: bad server address %q", d.Dep.Name, addr)
+		return nil, d.BadAddress(addr, err)
 	}
 	port, err := strconv.ParseUint(portText, 10, 16)
 	if err != nil {
-		return nil, core.Wrap(core.ReasonCatalogInvalid, err, "%s: bad server address %q", d.Dep.Name, addr)
+		return nil, d.BadAddress(addr, err)
 	}
-	cfg, err := pgx.ParseConfig("host=unused sslmode=disable")
+	// PG* variables of the control process fill in what is not set here or below.
+	// Only PGSERVICE cannot be overruled: it still has to name a service that exists.
+	cfg, err := pgx.ParseConfig("host=unused port=5432 sslmode=disable sslrootcert='' sslcertmode=disable sslnegotiation=postgres connect_timeout=10 " +
+		"target_session_attrs=any channel_binding=prefer require_auth='' min_protocol_version=3.0 max_protocol_version=3.0")
 	if err != nil {
 		return nil, err
 	}
-	// Every field is set, so PG* variables of the control process have no effect.
 	cfg.Host, cfg.Port, cfg.Database = host, uint16(port), database
 	cfg.User, cfg.Password = d.Target.AdminUser, d.Target.AdminPass
-	cfg.Fallbacks, cfg.ConnectTimeout = nil, 10*time.Second
 	// Tenants create functions and operators in public that match better than the
 	// ones of the server, and the admin would run them as a superuser. A setting of
 	// the connection wins over what the owner of a database set as its default.
 	cfg.RuntimeParams = map[string]string{"application_name": "bento", "search_path": "pg_catalog, pg_temp"}
-	cfg.DialFunc = d.Dial
-	// Dial decides what a name means; it may exist only on a runner.
+	cfg.DialFunc = d.Target.Dial
+	// The dialer decides what a name means; it may exist only on a runner.
 	cfg.LookupFunc = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
 	if cfg.TLSConfig, err = d.TLS(addr); err != nil {
 		return nil, err
@@ -128,10 +130,92 @@ func (d *driver) Rotate(ctx context.Context, t core.Tenant) error {
 		if err := d.ensureRole(ctx, c, t); err != nil {
 			return err
 		}
-		if err := terminate(ctx, c, d.User(t.Env)); err != nil {
+		return terminate(ctx, c, d.User(t.Env))
+	})
+}
+
+// Copy uses the source as a template, which copies files and not rows, so it is
+// quick for a large database too. Settings from ALTER DATABASE SET stay behind.
+func (d *driver) Copy(ctx context.Context, from core.EnvID, to core.Tenant) error {
+	names, err := d.Databases(to)
+	if err != nil {
+		return err
+	}
+	return d.with(ctx, adminDatabase, "copy the databases", func(c *pgx.Conn) error {
+		source := d.User(from)
+		var exists bool
+		if err := c.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = $1)`, source).Scan(&exists); err != nil {
 			return err
 		}
-		return d.create(ctx, c, t)
+		if !exists {
+			return core.Errorf(core.ReasonNotFound, "%s: there is no data of %s to copy", d.Dep.Name, from)
+		}
+		if err := d.remove(ctx, c, to.Env); err != nil {
+			return err
+		}
+		if err := d.ensureRole(ctx, c, to); err != nil {
+			return err
+		}
+		for i, name := range names {
+			if err := d.copyDatabase(ctx, c, d.Database(from, to.Databases[i]), name, source, d.User(to.Env)); err != nil {
+				return err
+			}
+		}
+		return d.create(ctx, c, to)
+	})
+}
+
+func (d *driver) copyDatabase(ctx context.Context, c *pgx.Conn, from, to, source, owner string) error {
+	var exists bool
+	if err := c.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_database WHERE datname = $1)`, from).Scan(&exists); err != nil || !exists {
+		return err
+	}
+	// As in ensureDatabase, the new one belongs to the admin until it is complete.
+	for attempt := 1; ; attempt++ {
+		if _, err := c.Exec(ctx, `SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`, from); err != nil {
+			return err
+		}
+		err := exec(ctx, c, `CREATE DATABASE %s TEMPLATE %s ALLOW_CONNECTIONS false`, ident(to), ident(from))
+		if err == nil {
+			break
+		}
+		if sqlState(err) != codeObjectInUse || attempt == 5 { // somebody connected again in between
+			return err
+		}
+	}
+	for _, statement := range []string{`REVOKE ALL ON DATABASE %s FROM PUBLIC`, `ALTER DATABASE %s ALLOW_CONNECTIONS true`} {
+		if err := exec(ctx, c, statement, ident(to)); err != nil {
+			return err
+		}
+	}
+	if err := d.with(ctx, to, "hand over the copy", func(c *pgx.Conn) error { return reassign(ctx, c, source, owner) }); err != nil {
+		return err
+	}
+	return exec(ctx, c, `ALTER DATABASE %s OWNER TO %s`, ident(to), ident(owner))
+}
+
+// reassign gives everything of one role in this database to another one.
+// REASSIGN OWNED also moves the databases that the role owns, on the whole
+// server, so those go back before anybody can see it.
+func reassign(ctx context.Context, c *pgx.Conn, from, to string) error {
+	return pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT datname FROM pg_database WHERE datdba = (SELECT oid FROM pg_roles WHERE rolname = $1)`, from)
+		if err != nil {
+			return err
+		}
+		owned, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		if err := exec(ctx, c, `REASSIGN OWNED BY %s TO %s`, ident(from), ident(to)); err != nil {
+			return err
+		}
+		for _, name := range owned {
+			if err := exec(ctx, c, `ALTER DATABASE %s OWNER TO %s`, ident(name), ident(from)); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 

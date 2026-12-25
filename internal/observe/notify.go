@@ -24,7 +24,7 @@ import (
 )
 
 // Notifier sends operator alerts to every configured channel. A message for
-// the owners of an environment goes to them by e-mail, or to the chat when there
+// the people of an environment goes to them by e-mail, or to the chat when there
 // is no way to mail them. It implements core.Notifier.
 type Notifier struct {
 	Chat      core.Notifier // nil: none
@@ -33,9 +33,8 @@ type Notifier struct {
 	Log       *slog.Logger
 }
 
-// NewNotifier builds the channels that the config names. Without any, messages
-// only reach the log.
-func NewNotifier(cfg *config.Config, client *http.Client, log *slog.Logger) (*Notifier, error) {
+// NewNotifier builds the channels that the config names.
+func NewNotifier(cfg *config.Config, log *slog.Logger) (*Notifier, error) {
 	n := &Notifier{Operators: cfg.Alerts.Operators, Log: log}
 	hook := cfg.Alerts.Webhook
 	if cfg.Alerts.WebhookFile != "" {
@@ -43,16 +42,20 @@ func NewNotifier(cfg *config.Config, client *http.Client, log *slog.Logger) (*No
 		if hook, err = config.Secret(cfg.Alerts.WebhookFile, ""); err != nil {
 			return nil, fmt.Errorf("read alerts.webhook_file: %w", err)
 		}
+		if hook == "" {
+			log.Warn("alerts.webhook_file is empty, so nothing is sent to the chat", "file", cfg.Alerts.WebhookFile)
+		}
 	}
 	if hook != "" {
-		n.Chat = &Webhook{URL: hook, Client: client}
+		n.Chat = &Webhook{URL: hook}
 	}
 	if cfg.Alerts.SMTP != "" {
-		from := cmp.Or(cfg.Alerts.From, "bento@"+cfg.BaseDomain)
-		if _, err := mail.ParseAddress(from); err != nil {
-			return nil, fmt.Errorf("alerts.from %q: %w", from, err)
+		address := cmp.Or(cfg.Alerts.From, "bento@"+cfg.BaseDomain)
+		from, err := mail.ParseAddress(address)
+		if err != nil {
+			return nil, fmt.Errorf("alerts.from %q: %w", address, err)
 		}
-		n.Mail = &SMTP{Addr: cfg.Alerts.SMTP, From: from}
+		n.Mail = &SMTP{Addr: cfg.Alerts.SMTP, From: from, Log: log}
 	}
 	return n, nil
 }
@@ -60,9 +63,15 @@ func NewNotifier(cfg *config.Config, client *http.Client, log *slog.Logger) (*No
 // Notify succeeds when one channel took the message: repeating it for the sake
 // of the other would send it twice to the first.
 func (n *Notifier) Notify(ctx context.Context, m core.Notification) error {
-	if n.Log != nil {
-		n.Log.Info("notification", "audience", m.Audience, "subject", m.Subject, "resolved", m.Resolved)
+	operators := m.Audience == ""
+	if operators {
+		m.To = n.Operators
 	}
+	byMail := n.Mail != nil && len(m.To) > 0
+	if n.Chat == nil && !byMail {
+		return core.ErrNoChannel
+	}
+	n.Log.Info("notification", "audience", cmp.Or(m.Audience, string(Operators)), "subject", m.Subject, "resolved", m.Resolved)
 	var errs []error
 	delivered := false
 	try := func(c core.Notifier) bool {
@@ -71,21 +80,12 @@ func (n *Notifier) Notify(ctx context.Context, m core.Notification) error {
 		delivered = delivered || err == nil
 		return err == nil
 	}
-	if m.Audience == string(Operators) {
-		m.To = n.Operators
-		if n.Chat != nil {
-			try(n.Chat)
-		}
-		if n.Mail != nil && len(m.To) > 0 {
-			try(n.Mail)
-		}
-	} else if n.Mail == nil || len(m.To) == 0 || !try(n.Mail) {
-		if n.Chat != nil {
-			try(n.Chat)
-		}
+	mailed := byMail && try(n.Mail)
+	if n.Chat != nil && (operators || !mailed) {
+		try(n.Chat)
 	}
 	err := errors.Join(errs...)
-	if delivered && err != nil && n.Log != nil {
+	if delivered && err != nil {
 		n.Log.Warn("one channel did not take the notification", "subject", m.Subject, "error", err)
 	}
 	if delivered {
@@ -102,13 +102,10 @@ type Webhook struct {
 
 func (w *Webhook) Notify(ctx context.Context, m core.Notification) error {
 	text := title(m)
-	if m.Audience != string(Operators) && len(m.To) > 0 {
+	if m.Audience != "" && len(m.To) > 0 {
 		text += " (for " + strings.Join(m.To, ", ") + ")"
 	}
-	body, err := json.Marshal(map[string]string{"text": text + "\n" + m.Body})
-	if err != nil {
-		return err
-	}
+	body, _ := json.Marshal(map[string]string{"text": text + "\n" + m.Body})
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.URL, bytes.NewReader(body))
@@ -145,23 +142,20 @@ func title(m core.Notification) string {
 // SMTP sends plain text mail through a relay. It uses TLS when the relay offers it.
 type SMTP struct {
 	Addr string // host:port
-	From string
+	From *mail.Address
+	Log  *slog.Logger
 }
 
 func (s *SMTP) Notify(ctx context.Context, m core.Notification) error {
-	if len(m.To) == 0 {
-		return errors.New("the mail has no recipient")
-	}
-	from, err := mail.ParseAddress(s.From)
-	if err != nil {
-		return err
-	}
 	var to []*mail.Address
 	for _, address := range m.To {
 		// A bad address must not keep the message from the others, nor add header lines.
-		if a, err := mail.ParseAddress(address); err == nil {
-			to = append(to, a)
+		a, err := mail.ParseAddress(address)
+		if err != nil {
+			s.Log.WarnContext(ctx, "no mail to an address that is not valid", "address", address, "error", err)
+			continue
 		}
+		to = append(to, a)
 	}
 	if len(to) == 0 {
 		return fmt.Errorf("no valid address among %q", m.To)
@@ -178,13 +172,13 @@ func (s *SMTP) Notify(ctx context.Context, m core.Notification) error {
 	}
 	defer conn.Close()
 	defer context.AfterFunc(ctx, func() { conn.Close() })()
-	if err := s.talk(conn, host, from, to, message(from, to, m, time.Now())); err != nil {
+	if err := s.talk(conn, host, to, message(s.From, to, m, time.Now())); err != nil {
 		return fmt.Errorf("mail relay: %w", err)
 	}
 	return nil
 }
 
-func (s *SMTP) talk(conn net.Conn, host string, from *mail.Address, to []*mail.Address, body []byte) error {
+func (s *SMTP) talk(conn net.Conn, host string, to []*mail.Address, body []byte) error {
 	c, err := smtp.NewClient(conn, host)
 	if err != nil {
 		return err
@@ -195,13 +189,14 @@ func (s *SMTP) talk(conn net.Conn, host string, from *mail.Address, to []*mail.A
 			return err
 		}
 	}
-	if err := c.Mail(from.Address); err != nil {
+	if err := c.Mail(s.From.Address); err != nil {
 		return err
 	}
 	accepted := 0
 	var refused error
 	for _, a := range to {
 		if err := c.Rcpt(a.Address); err != nil {
+			s.Log.Warn("the mail relay refuses a recipient", "address", a.Address, "error", err)
 			refused = err
 			continue
 		}

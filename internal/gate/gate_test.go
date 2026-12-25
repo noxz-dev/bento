@@ -12,9 +12,12 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -124,7 +127,7 @@ func (w *world) output() string {
 func (w *world) dials() []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return append([]string(nil), w.dialed...)
+	return slices.Clone(w.dialed)
 }
 
 func (w *world) conn(port int) net.Conn {
@@ -189,6 +192,8 @@ func TestIngress(t *testing.T) {
 			t.Errorf("%s was connected", tc.name)
 		} else if _, ok := errors.AsType[*ConnectError](err); !ok {
 			t.Errorf("%s: %v is not a refusal", tc.name, err)
+		} else if tc.service == "stray" && !strings.Contains(err.Error(), "not on a network of this environment") {
+			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
 	for _, d := range w.dials() {
@@ -231,6 +236,48 @@ func TestForward(t *testing.T) {
 	}
 }
 
+// tiredListener runs out of file descriptors once, after its first connection.
+type tiredListener struct {
+	net.Listener
+	calls int
+}
+
+func (l *tiredListener) Accept() (net.Conn, error) {
+	if l.calls++; l.calls == 2 {
+		return nil, &net.OpError{Op: "accept", Err: os.NewSyscallError("accept", syscall.EMFILE)}
+	}
+	return l.Listener.Accept()
+}
+
+func TestAnAcceptErrorDoesNotCloseThePort(t *testing.T) {
+	w := &world{t: t}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.ports = map[string]string{":5432": l.Addr().String()}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		new(gate).accept(func(_ context.Context, c net.Conn) { io.Copy(c, c) })(ctx, &tiredListener{Listener: l})
+	}()
+	for _, name := range []string{"first", "second"} { // the first stays open
+		c := w.conn(5432)
+		io.WriteString(c, name)
+		b := make([]byte, len(name))
+		if _, err := io.ReadFull(c, b); string(b) != name {
+			t.Errorf("the %s connection got %q, %v", name, b, err)
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the port did not close with its context")
+	}
+}
+
 func proxyClient(w *world) *http.Client {
 	return &http.Client{Transport: &http.Transport{
 		Proxy:             http.ProxyURL(&url.URL{Scheme: "http", Host: w.ports[":"+strconv.Itoa(ProxyPort)]}),
@@ -247,7 +294,7 @@ func TestEgressHTTP(t *testing.T) {
 	defer web.Close()
 	addr := web.Listener.Addr().String()
 	w := start(t, Config{Egress: []Allow{
-		{Host: "api.example.com"}, {Host: "*.cdn.example.com"}, {Host: "rebound.example.com"},
+		{Host: "api.example.com", Port: 80}, {Host: "*.cdn.example.com", Port: 80}, {Host: "rebound.example.com", Port: 80},
 		{Host: "intranet.example.com", Port: 8080, Private: true}, {Host: "9.9.9.9", Port: 80},
 	}}, map[string][]string{
 		"api.example.com": {"93.184.216.34"}, "a.cdn.example.com": {"93.184.216.35"}, "cdn.example.com": {"93.184.216.35"},
@@ -310,7 +357,7 @@ func TestEgressHTTP(t *testing.T) {
 func TestEgressConnect(t *testing.T) {
 	web := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "tls") }))
 	defer web.Close()
-	w := start(t, Config{Egress: []Allow{{Host: "example.com"}}},
+	w := start(t, Config{Egress: []Allow{{Host: "example.com", Port: 443}}},
 		map[string][]string{"example.com": {"93.184.216.34"}},
 		map[string]string{"93.184.216.34:443": web.Listener.Addr().String()})
 	client := proxyClient(w)
@@ -368,7 +415,7 @@ func TestAHostNameThatCannotExist(t *testing.T) {
 func TestSharedServices(t *testing.T) {
 	answer := func(name string) *httptest.Server {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprintf(w, "%s %s %v", name, r.URL.Path, r.Header.Values(envHeader))
+			fmt.Fprintf(w, "%s %s %v", name, r.URL.Path, r.Header.Values("X-Bento-Environment"))
 			for k := range r.Header {
 				if strings.Contains(k, "_") {
 					fmt.Fprintf(w, " leaked %s", k)
@@ -411,7 +458,6 @@ func TestSharedServicesSeeTheAddressOfTheVisitor(t *testing.T) {
 	defer up.Close()
 	w := start(t, Config{Env: "login", Shared: []Shared{{Name: "auth", Port: 4000, Upstream: up.URL}}}, nil, nil)
 	c := w.conn(4000)
-	c.SetDeadline(time.Now().Add(10 * time.Second))
 	fmt.Fprint(c, "GET /start HTTP/1.1\r\nHost: auth\r\nX-Forwarded-Host: app-login.envs.example.test\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 6.6.6.6\r\nConnection: close\r\n\r\n")
 	if _, err := http.ReadResponse(bufio.NewReader(c), nil); err != nil {
 		t.Fatal(err)
@@ -448,7 +494,6 @@ func TestPathsOnlyControlMayCall(t *testing.T) {
 		got = nil
 		mu.Unlock()
 		c := w.conn(4000)
-		c.SetDeadline(time.Now().Add(10 * time.Second))
 		fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Length: 0\r\n%s\r\n", target, host, strings.Join(append(header, ""), "\r\n"))
 		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
 		if err != nil {
@@ -495,7 +540,7 @@ func TestConfigErrors(t *testing.T) {
 		"a shared service URL":        {Shared: []Shared{{Name: "a", Port: 1, Upstream: "a:1"}}},
 		"a path that has no one form": {Shared: []Shared{{Name: "a", Port: 1, Upstream: "http://a:1", Refuse: []string{"/x/../hook"}}}},
 	} {
-		if err := Run(t.Context(), cfg); err == nil {
+		if _, err := (&gate{cfg: cfg}).services(); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
 	}

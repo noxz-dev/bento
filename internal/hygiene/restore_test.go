@@ -2,14 +2,16 @@ package hygiene_test
 
 import (
 	"context"
-	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"bento/internal/blob"
 	"bento/internal/core"
 	"bento/internal/hygiene"
+	"bento/internal/reconciler/plan"
 	"bento/internal/reconciler/reconcilertest"
 )
 
@@ -24,19 +26,8 @@ func (f *fixture) snapshot() (restore func()) {
 	return func() {
 		f.t.Helper()
 		f.Stop()
-		f.Reopen(func(db string) error {
-			for _, suffix := range []string{"", "-wal", "-shm"} {
-				if err := os.Remove(db + suffix); err != nil && !os.IsNotExist(err) {
-					return err
-				}
-			}
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			return os.WriteFile(db, raw, 0o600)
-		})
-		if err := hygiene.MarkRestored(reconcilertest.Outside(), f.Store); err != nil {
+		f.Restore(path)
+		if err := hygiene.MarkRestored(reconcilertest.Outside(), f.Store, f.Blobs); err != nil {
 			f.t.Fatal(err)
 		}
 		f.restart()
@@ -239,6 +230,143 @@ func TestRestoreFindsDedicatedDataOnItsNewHost(t *testing.T) {
 		}
 		if after := f.incarnations(id); after != before {
 			t.Errorf("databases created %d times, before the restore %d times", after, before)
+		}
+	})
+}
+
+// The environment moved after the snapshot. Its containers run on a host that
+// the restored store does not name, with credentials that work.
+func TestRestoreFromBeforeAMove(t *testing.T) {
+	for name, cut := range map[string]bool{"the host is there": false, "the host is cut off": true} {
+		t.Run(name, func(t *testing.T) {
+			bubble(t, func(t *testing.T, f *fixture) {
+				id := f.Create("shop")
+				f.settled(id)
+				f.AddHost("h2", 16<<30)
+				restore := f.snapshot()
+				f.Change(id, func(e *core.Environment) { e.MoveTo = "h2" })
+				time.Sleep(time.Minute)
+				if e := f.settled(id); e.Host != "h2" {
+					t.Fatalf("stored %+v", e)
+				}
+				f.After = func(c reconcilertest.Call) {
+					if c.Op != "apply" {
+						return
+					}
+					at := 0
+					for _, h := range f.Hosts {
+						for _, p := range h.Truth() {
+							if p.Env == id && len(p.Containers) > 0 && !p.Containers[0].Stopped && p.Containers[0].LoggedIn {
+								at++
+							}
+						}
+					}
+					if at > 1 {
+						t.Errorf("%d copies work at once", at)
+					}
+				}
+				if cut {
+					f.Hosts["h2"].SetConnected(false)
+				}
+				restore()
+				if e := f.settled(id); e.Host != "h1" {
+					t.Errorf("stored %+v", e)
+				}
+				f.works(id)
+				f.Hosts["h2"].SetConnected(true)
+				time.Sleep(5 * time.Minute)
+				if n := len(f.Hosts["h2"].Running(id)); n != 0 {
+					t.Errorf("%d containers are left on h2", n)
+				}
+			})
+		})
+	}
+}
+
+// The volume that was loaded has another administrator than the one the older
+// store knows. The environment has to notice, long after the load was finished.
+func TestRestoreFromBeforeSavedDataWasLoaded(t *testing.T) {
+	modes(t, func(t *testing.T, f *fixture, mode func(*core.Environment)) {
+		shop, other := f.Create("shop", mode), f.Create("other", mode)
+		f.settled(shop)
+		f.settled(other)
+		if err := f.Store.SaveSavedData(t.Context(), core.SavedData{ID: "saved1", Name: "orders", From: "shop"}); err != nil {
+			t.Fatal(err)
+		}
+		f.Change(shop, func(e *core.Environment) { e.Saving = "saved1" })
+		f.settled(shop)
+		restore := f.snapshot()
+		f.Change(other, func(e *core.Environment) { e.Data, e.ResetWanted = "saved1", e.Applied.DataEpoch+1 })
+		f.settled(other)
+		time.Sleep(time.Hour)
+		restore()
+		for _, id := range []core.EnvID{shop, other} {
+			f.settled(id)
+			f.works(id)
+		}
+	})
+}
+
+// The copy is gone, so nothing may give up its own data for it.
+func TestRestoreFromBeforeSavedDataWasDeleted(t *testing.T) {
+	modes(t, func(t *testing.T, f *fixture, mode func(*core.Environment)) {
+		shop := f.Create("shop", mode)
+		f.settled(shop)
+		if err := f.Store.SaveSavedData(t.Context(), core.SavedData{ID: "saved1", Name: "orders", From: "shop"}); err != nil {
+			t.Fatal(err)
+		}
+		f.Change(shop, func(e *core.Environment) { e.Saving = "saved1" })
+		f.settled(shop)
+		f.Change(shop, func(e *core.Environment) { e.Data = "saved1" })
+		f.settled(shop)
+		restore := f.snapshot()
+		if err := f.m.DropSaved(t.Context(), "saved1"); err != nil {
+			t.Fatal(err)
+		}
+		restore()
+		f.settled(shop)
+		d, err := f.Store.SavedData(t.Context(), "saved1")
+		if err != nil || d.Ready || d.Problem == "" {
+			t.Errorf("listed as %+v, %v", d, err)
+		}
+		if e := f.Env(shop); e.Data != "" {
+			t.Errorf("a reset would load %s", e.Data)
+		}
+		f.works(shop)
+	})
+}
+
+// dated is a bucket whose files are from one moment of the clock of a test.
+type dated struct {
+	core.BlobStore
+	at time.Time
+}
+
+func (d dated) List(ctx context.Context, prefix string) ([]core.BlobInfo, error) {
+	list, err := d.BlobStore.List(ctx, prefix)
+	for i := range list {
+		list[i].ModTime = d.at
+	}
+	return list, err
+}
+
+func TestNotesAboutDeletedDataOutliveEverySnapshot(t *testing.T) {
+	still(t, func(t *testing.T, f *fixture) {
+		f.h.Blobs = dated{f.Blobs, time.Now()}
+		if err := f.Blobs.Put(t.Context(), plan.DroppedKey("saved1"), strings.NewReader("1"), 1); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct {
+			after time.Duration
+			left  int
+		}{{blob.KeepDaily, 1}, {25 * time.Hour, 0}} {
+			time.Sleep(c.after)
+			if err := f.h.Daily(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if notes, err := f.Blobs.List(t.Context(), plan.DroppedPrefix); err != nil || len(notes) != c.left {
+				t.Errorf("after %s more: %v, %v", c.after, notes, err)
+			}
 		}
 	})
 }

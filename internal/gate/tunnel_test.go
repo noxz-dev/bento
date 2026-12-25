@@ -106,7 +106,7 @@ func TestNoTunnelWithoutAKey(t *testing.T) {
 
 func TestSharedServiceThroughTheTunnel(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "%s for %s", r.URL.Path, r.Header.Get(envHeader))
+		fmt.Fprintf(w, "%s for %s", r.URL.Path, r.Header.Get("X-Bento-Environment"))
 	}))
 	defer s.Close()
 	w := start(t, Config{Env: "login", TunnelKey: "k", Shared: []Shared{{Name: "auth", Port: 4000, Upstream: "http://host.docker.internal:4000", Tunnel: true}}}, nil, nil)

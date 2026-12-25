@@ -57,7 +57,7 @@ func (p *Proxy) status(w http.ResponseWriter, r *http.Request, s site) {
 	case env.Goal == core.GoalStopped:
 		err = core.Errorf(core.ReasonConflict, "environment %q is stopped; start it with bento start %s", env.Name, env.Name)
 		page.Badge, page.Title, page.Lead = "stopped", env.Name+" is stopped", "Its data is kept. Start it to continue where you left off."
-		page.Text = "Owners and members can start it here or with bento start " + env.Name + "."
+		page.Text = "Start it here or with bento start " + env.Name + "."
 		if env.Asleep {
 			page.Badge, page.Title, page.Lead = "asleep", env.Name+" is asleep", "Nobody used it for a while, so Bento stopped it. Its data is kept."
 		}
@@ -142,7 +142,7 @@ func (p *Proxy) box(s site, named bool) *auth.Progress {
 		seen, _ := p.Pool.Observed(s.env.Host, s.env.ID)
 		for _, c := range seen.Containers {
 			health[c.Service] = "starting"
-			if c.State == "running" && c.Health == "healthy" {
+			if c.State == "running" && c.Health == core.Healthy {
 				health[c.Service] = "ready"
 			}
 		}

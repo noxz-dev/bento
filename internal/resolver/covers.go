@@ -46,20 +46,25 @@ func (r *Resolver) OnMain(ctx context.Context, repo core.RepoName, at core.Commi
 	if err != nil {
 		return nil, err
 	}
+	central := r.Central()
 	var out []string
 	for _, name := range sortedKeys(ds) {
-		if buildable(ds[name]) {
+		if buildable(ds[name]) && !central.Foreign(name, repo) {
 			out = append(out, name)
 		}
 	}
 	return out, nil
 }
 
-// Contains reports whether head is base or a descendant of it.
+// Contains reports whether head is base or a descendant of it. A commit of
+// another repository is neither: a component may have moved between them.
 func (r *Resolver) Contains(ctx context.Context, repo core.RepoName, base, head core.Commit) (bool, error) {
 	if base == head {
 		return true, nil
 	}
 	c, err := r.compare(ctx, repo, base, head)
+	if core.IsReason(err, core.ReasonRefNotFound) {
+		return false, nil
+	}
 	return c.Contains, err
 }

@@ -7,7 +7,7 @@ const { catalog } = defineProps<{ catalog: CatalogView }>()
 /** Dependency or shared service -> mode. Missing means shared. */
 const modes = defineModel<Record<string, Mode>>({ required: true })
 const rows = computed(() => [
-  ...Object.entries(catalog.dependencies).filter(([, d]) => d.modes.includes('dedicated')).map(([name]) => name),
+  ...Object.entries(catalog.dependencies).filter(([, d]) => d.modes.length > 1).map(([name]) => name),
   ...Object.entries(catalog.components).filter(([, d]) => d.scope === 'shared').map(([name]) => name),
 ].sort())
 const choices: { value: Mode; label: string }[] = [{ value: 'shared', label: 'Shared' }, { value: 'dedicated', label: 'Dedicated' }]

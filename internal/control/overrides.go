@@ -3,15 +3,12 @@ package control
 import (
 	"context"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 
 	"bento/internal/core"
+	"bento/internal/reconciler/plan"
 )
-
-// commitRE: images are tagged with the full hash, so nothing shorter can run.
-var commitRE = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 func branchName(ref string) string { return strings.TrimPrefix(strings.TrimSpace(ref), "refs/heads/") }
 
@@ -34,12 +31,11 @@ func (w wishes) checked() (wishes, error) {
 		switch {
 		case o.Ref == "" && o.Commit == "":
 			return out, invalid("the override of %s names neither a branch nor a commit", name)
-		case o.Commit != "" && !commitRE.MatchString(string(o.Commit)):
+		case o.Commit != "" && !o.Commit.Full():
 			return out, invalid("the commit of %s must be the full hash", name)
 		case o.Commit != "":
 			o.Pinned = true
 		}
-		o.Source = ""
 		out.set[name] = o
 	}
 	for repo, branch := range w.repositories {
@@ -65,7 +61,7 @@ func (w wishes) branches() []string {
 	return slices.Sorted(maps.Keys(seen))
 }
 
-// commits names what is pinned, for a name when nothing follows a branch.
+// commits names what is pinned, as a part of a derived name.
 func (w wishes) commits() []string {
 	var out []string
 	for name, o := range w.set {
@@ -144,6 +140,7 @@ func (s *Service) head(ctx context.Context, e core.Environment, rev core.Revisio
 		head, err := s.Provider.ResolveRef(ctx, repo, branch)
 		return repo, head, err
 	}
+	var broken []string
 	for _, repo := range slices.Sorted(maps.Keys(s.Central().Repositories())) {
 		head, err := s.Provider.ResolveRef(ctx, repo, branch)
 		if core.IsReason(err, core.ReasonRefNotFound) {
@@ -153,14 +150,19 @@ func (s *Service) head(ctx context.Context, e core.Environment, rev core.Revisio
 			return "", "", err
 		}
 		names, err := s.Resolver.Covers(ctx, e.Layers, repo, head)
-		if err != nil && !core.IsReason(err, core.ReasonCatalogInvalid) && !core.IsReason(err, core.ReasonInvalidRequest) {
+		switch {
+		case core.IsReason(err, core.ReasonCatalogInvalid), core.IsReason(err, core.ReasonInvalidRequest):
+			broken = append(broken, plan.Message(err))
+		case err != nil:
 			return "", "", err
-		}
-		if slices.Contains(names, component) {
+		case slices.Contains(names, component):
 			return repo, head, nil
 		}
 	}
 	err := core.Errorf(core.ReasonInvalidRequest, "no repository describes component %s on branch %s", component, branch)
+	if len(broken) > 0 {
+		err.Message += ": " + strings.Join(broken, "; ")
+	}
 	err.Component = component
 	return "", "", err
 }

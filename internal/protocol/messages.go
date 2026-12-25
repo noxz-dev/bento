@@ -16,11 +16,17 @@ const (
 	MethodRemove   = "remove"
 	MethodProjects = "projects"
 	MethodUpdate   = "update"
+	// MethodPrepare and MethodRemoveVolume are unknown to a runner of the version before.
+	MethodPrepare      = "prepare"
+	MethodRemoveVolume = "remove_volume"
 	// Control to runner, on the data connection.
 	MethodLogs       = "logs"
 	MethodOpenStream = "open_stream"
+	// Unknown to a runner of the version before as well.
+	MethodReadVolume  = "read_volume"
+	MethodWriteVolume = "write_volume"
 
-	// Runner to control: hello is the first call on both connections.
+	// Runner to control: hello is the first call on every connection.
 	MethodHello     = "hello"
 	MethodHeartbeat = "heartbeat"
 	MethodState     = "state"
@@ -31,13 +37,9 @@ const (
 
 type Hello struct {
 	Info core.HostInfo `json:"info"`
-	// Session is drawn once per runner process. It pairs the two connections, so
-	// a stream never goes to the data connection of a process that is gone.
+	// Session is drawn once per runner process. It pairs the control and the data
+	// connection, so a stream never goes to one of a process that is gone.
 	Session string `json:"session"`
-}
-
-type Welcome struct {
-	Version string `json:"version"`
 }
 
 // Update asks a runner to continue as the program that the control service runs,
@@ -49,6 +51,12 @@ type Update struct {
 
 type ProjectName struct {
 	Project string `json:"project"`
+}
+
+// Volume names a volume as the Compose file of its project does.
+type Volume struct {
+	Project string `json:"project"`
+	Volume  string `json:"volume"`
 }
 
 type OpenStream struct {
@@ -82,8 +90,6 @@ type JoinRequest struct {
 	Platform bool `json:"platform,omitempty"`
 	// OwnLogin says that the host has a registry login, so none is sent.
 	OwnLogin bool `json:"own_registry_login,omitempty"`
-	// Renews says that the runner renews its token, so the token may expire.
-	Renews bool `json:"renews,omitempty"`
 }
 
 // RenewRequest goes to RenewPath with the host token. The first request returns a

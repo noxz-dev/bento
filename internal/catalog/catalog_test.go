@@ -1,6 +1,8 @@
 package catalog_test
 
 import (
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -67,6 +69,19 @@ func TestParseDescriptorDefaults(t *testing.T) {
 	gw, err := catalog.ParseDescriptor("gateway", []byte("nginx: .bento/nginx.conf\nneeds: { shared: [auth] }\nexpose: { name: app, auth: self }\n"))
 	if err != nil || gw.Expose.Port != 8080 || gw.Health == nil || gw.Health.Port != 8080 || gw.Expose.Auth != core.AuthSelf {
 		t.Errorf("gateway: %+v, %v", gw, err)
+	}
+}
+
+func TestNoCommandIsTheImagesOwn(t *testing.T) {
+	for _, none := range []string{"null", "~", ""} {
+		d, err := catalog.ParseDescriptor("api", []byte("image: x\ncompose:\n  command: "+none+"\n  entrypoint: "+none))
+		if err != nil || d.Compose.Command != nil || d.Compose.Entrypoint != nil {
+			t.Errorf("descriptor with %q: %q %q, %v", none, d.Compose.Command, d.Compose.Entrypoint, err)
+		}
+		cat, err := catalog.ParseCentral([]byte("dependencies:\n  db:\n    engine: postgres\n    command: " + none))
+		if d := cat.Dependencies["db"]; err != nil || d.Command != nil {
+			t.Errorf("dependency with %q: %q, %v", none, d.Command, err)
+		}
 	}
 }
 
@@ -144,8 +159,11 @@ components:
 dependencies:
   postgres: { engine: postgres, image: "postgres:16", extensions: [pgcrypto] }
   newer: { engine: postgres, image: "postgres:18.1-alpine", ports: [5433], modes: [dedicated] }
-  cluster: { engine: clickhouse, image: "clickhouse:25.8", modes: [dedicated], full_access: true }
+  cluster: { name: "", engine: clickhouse, image: "clickhouse:25.8", modes: [dedicated], full_access: true }
   rabbitmq: { engine: rabbitmq, image: "rabbitmq:4.1-management", writable_root: false, capabilities: [] }
+  encrypted: { engine: clickhouse, image: "clickhouse:25.8", modes: [], server: { host: ch.internal, tls: true } }
+  unusual: { engine: rabbitmq, image: "rabbitmq:4", ports: [5672], server: { host: mq.internal, tls: true } }
+  pooled: { engine: postgres, image: "postgres:16", ports: [6432], server: { host: pg.internal, tls: true } }
   clickhouse:
     engine: clickhouse
     image: clickhouse/clickhouse-server:26.3
@@ -186,6 +204,9 @@ func TestCentralRoundTrip(t *testing.T) {
 
 func TestCentralDefaults(t *testing.T) {
 	deps := central(t).Dependencies
+	if d := deps["cluster"]; d.Name != "cluster" {
+		t.Errorf("an empty name gave %q", d.Name)
+	}
 	if d := deps["postgres"]; d.Ports[0] != 5432 || d.DataPath != "/var/lib/postgresql/data" || len(d.Modes) != 2 || d.WritableRoot || len(d.Capabilities) == 0 {
 		t.Errorf("postgres: %+v", d)
 	}
@@ -194,6 +215,14 @@ func TestCentralDefaults(t *testing.T) {
 	}
 	if d := deps["clickhouse"]; !reflect.DeepEqual(d.Ports, []int{8123, 9000}) || !d.WritableRoot || d.Memory != "2g" {
 		t.Errorf("clickhouse: %+v", d)
+	}
+	if d := deps["encrypted"]; !reflect.DeepEqual(d.Ports, []int{8443, 9440}) || !reflect.DeepEqual(d.Modes, deps["postgres"].Modes) {
+		t.Errorf("clickhouse with TLS: %+v", d)
+	}
+	for name, want := range map[string][]int{"encrypted": {8123, 9000}, "unusual": {5672}, "pooled": {6432}} {
+		if d := catalog.Dedicated(deps[name]); !reflect.DeepEqual(d.Ports, want) || d.Server != nil {
+			t.Errorf("%s as a container: %+v", name, d)
+		}
 	}
 }
 
@@ -267,11 +296,8 @@ func TestValidate(t *testing.T) {
 			}
 			d.Origin, d.Repository = core.OriginBranch, "later"
 			cat := central(t)
-			all := cat.Components
-			set := map[string]core.Descriptor{"later": d}
-			for n, c := range all {
-				set[n] = c
-			}
+			set := maps.Clone(cat.Components)
+			set["later"] = d
 			errs := catalog.Validate(set, cat, registry, "envs.example.internal")
 			for _, e := range errs {
 				if e.Reason == tt.reason && strings.Contains(e.Message, tt.mentions) && e.Component == "later" {
@@ -312,10 +338,11 @@ func TestFullAccessIsForServersOfOneEnvironment(t *testing.T) {
 	}
 }
 
-func TestGeneratedName(t *testing.T) {
+func TestNamesInTemplates(t *testing.T) {
 	for key, ok := range map[string]bool{
 		"generated.app-secret": true, "generated.app-secret.base64": true,
 		"generated": false, "generated.": false, "generated.app.hex": false, "generated.9": false,
+		"secret._TOKEN": true, "secret.graph.key": true, "secret.": false, "secret.9lives": false,
 	} {
 		cat, err := catalog.ParseCentral([]byte(`components: { api: { repository: api, image: ` + registry + `/api, config: { X: "{{ ` + key + ` }}" } } }`))
 		if err != nil {
@@ -408,6 +435,17 @@ func TestPathsForControlOnly(t *testing.T) {
 	}
 }
 
+func TestProblemsHaveAStableOrder(t *testing.T) {
+	cat := core.Catalog{Components: map[string]core.Descriptor{"auth": {Component: "auth", Image: registry + "/auth", Scope: core.ScopeShared, Origin: core.OriginCentral,
+		Shared: &core.SharedSpec{Port: 80, Authorize: "a", Redeem: "b", TestToken: "c", EnvHook: "d"}}}}
+	want := catalog.Validate(cat.Components, cat, registry, "b.c")
+	for range 50 {
+		if got := catalog.Validate(cat.Components, cat, registry, "b.c"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %v, before %v", got, want)
+		}
+	}
+}
+
 func TestValidateNames(t *testing.T) {
 	mk := func(names ...string) map[string]core.Descriptor {
 		out := map[string]core.Descriptor{}
@@ -443,7 +481,7 @@ func TestEnvSchema(t *testing.T) {
 # ---
 
 # The key
-# @required @sensitive @type=string(startsWith="sk_", minLength=4)
+# @type=string(startsWith="sk_", minLength=4) @required @sensitive
 KEY=
 # @optional @public
 # @type=enum(a, b)
@@ -452,8 +490,8 @@ PLAIN=plain # @required
 # @required=false @sensitive=false
 OFF=
 `, []core.SchemaVar{
-			{Name: "KEY", Required: true, Sensitive: true, Type: `string(startsWith="sk_", minLength=4)`},
-			{Name: "MODE", Type: "enum(a, b)", Default: "a"},
+			{Name: "KEY", Required: true, Sensitive: true},
+			{Name: "MODE", Default: "a"},
 			{Name: "PLAIN", Required: true, Default: "plain"},
 			{Name: "OFF"}}},
 		{"infer and prefix", "# @defaultRequired=infer\n# @defaultSensitive=inferFromPrefix(PUBLIC_)\n\nPUBLIC_URL=http://x\nTOKEN=\nREF=ref(TOKEN)\n", []core.SchemaVar{
@@ -462,6 +500,8 @@ OFF=
 		{"quotes, computed values and several lines", "# @defaultSensitive=false\nA=\"a b\" # x\nB='$literal'\nC=\"$A/x\"\nD=\"\"\"\none\ntwo\"\"\"\nE=exec(\n  `x`\n)\nF=undefined\n", []core.SchemaVar{
 			{Name: "A", Required: true, Default: "a b"}, {Name: "B", Required: true, Default: "$literal"}, {Name: "C", Required: true},
 			{Name: "D", Required: true, Default: "\none\ntwo"}, {Name: "E", Required: true}, {Name: "F", Required: true}}},
+		{"parentheses that belong to no call", "# @defaultSensitive=false\nA=ref(B) # see (part 1\nC=\nD=concat(\"(\", x) # @optional\nE=f(\n  # an open ( and a quote '\n  '#', ')'\n)\nF=1\n", []core.SchemaVar{
+			{Name: "A", Required: true}, {Name: "C", Required: true}, {Name: "D"}, {Name: "E", Required: true}, {Name: "F", Required: true, Default: "1"}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -524,6 +564,8 @@ server {
   location /b { set $up "http://worker:9000/;"; proxy_pass $up$request_uri; }
   location /c { proxy_pass http://frontend:3000; }
   location /d { proxy_pass http://${name}:1; }
+  location /e { proxy_pass http://[::1]:8080/x; }
+  location /f { proxy_pass http://[fd00::1]; }
 }`
 	if got := catalog.NginxPorts(conf); !reflect.DeepEqual(got, []int{80, 8081}) {
 		t.Errorf("ports %v", got)
@@ -535,9 +577,9 @@ server {
 	}
 	var hosts []string
 	for _, u := range catalog.NginxUpstreams(ds) {
-		hosts = append(hosts, u.Host)
+		hosts = append(hosts, fmt.Sprint(u.Host, " ", u.Port))
 	}
-	if !reflect.DeepEqual(hosts, []string{"api", "api2", "worker", "frontend"}) {
+	if !reflect.DeepEqual(hosts, []string{"api 8080", "api2 0", "worker 9000", "frontend 3000", "::1 8080", "fd00::1 0"}) {
 		t.Errorf("hosts %v", hosts)
 	}
 	for _, bad := range []string{"server {", "}", "listen 80", `a "b;`} {

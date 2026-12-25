@@ -2,6 +2,7 @@ package importer_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -37,6 +38,12 @@ func draft(t *testing.T, in importer.Input) importer.Draft {
 		t.Fatal(err)
 	}
 	return d
+}
+
+// services drafts a platform from the services of a Compose file alone.
+func services(t *testing.T, yaml string) importer.Draft {
+	t.Helper()
+	return draft(t, importer.Input{Registry: registry, Compose: []byte("services:\n" + yaml)})
 }
 
 func asked(d importer.Draft, component, text string) bool {
@@ -141,6 +148,19 @@ func TestNginxBecomesTheGateway(t *testing.T) {
 	}
 }
 
+func TestGatewayBesideOtherServices(t *testing.T) {
+	d := draft(t, importer.Input{Registry: registry, Nginx: []byte("server { listen 80; location / { proxy_pass http://mq:15672; } }"), Compose: []byte(`services:
+  gateway: { image: registry.internal/platform/gateway }
+  nginx: { build: ./nginx }
+  mq: { image: "rabbitmq:4" }`)})
+	if c := d.Catalog.Components; len(c) != 3 || c["nginx"].Image != registry+"/nginx" || c["gateway"].Image != registry+"/gateway" || c["gateway-2"].Nginx == "" {
+		t.Errorf("a service was replaced: %+v", c)
+	}
+	if asked(d, "gateway-2", "is not a service of the Compose file") || !asked(d, "gateway-2", "mq on line 1, a database or broker") {
+		t.Errorf("a route to a broker: %v", d.Questions)
+	}
+}
+
 func TestExposeWithoutNginx(t *testing.T) {
 	one := draft(t, importer.Input{Registry: registry, Compose: []byte("services: { web: { image: registry.internal/platform/web, ports: ['127.0.0.1:80:3000/tcp'] }, w: { image: registry.internal/platform/w } }")})
 	if e := one.Catalog.Components["web"].Expose; e == nil || e.Port != 3000 || !asked(one, "web", "only service") {
@@ -149,6 +169,90 @@ func TestExposeWithoutNginx(t *testing.T) {
 	two := draft(t, importer.Input{Registry: registry, Compose: []byte("services: { a: { image: registry.internal/platform/a, ports: [{ target: 80, published: 1 }] }, b: { image: registry.internal/platform/b, ports: ['81'] } }")})
 	if two.Catalog.Components["a"].Expose != nil || two.Catalog.Components["b"].Expose != nil || !asked(two, "", "a, b") {
 		t.Errorf("a choice was made silently: %v", two.Questions)
+	}
+	unread := services(t, "  proxy: { image: 'nginx:1', ports: ['80:80'], volumes: ['./a.conf:/etc/nginx/nginx.conf'] }")
+	if asked(unread, "", "No service publishes") || !asked(unread, "", "publish a port: proxy") {
+		t.Errorf("only an unread nginx publishes a port: %v", unread.Questions)
+	}
+}
+
+func TestHealthCheckURL(t *testing.T) {
+	for _, tt := range []struct {
+		url, expose string
+		want        *core.Health
+		question    string
+	}{
+		{"http://localhost:$${PORT}/healthz", "'3000'", &core.Health{HTTP: "/healthz", Port: 3000}, ""},
+		{"http://localhost:$$PORT/healthz", "'3000'", &core.Health{HTTP: "/healthz", Port: 3000}, ""},
+		{"http://localhost:${PORT}/healthz", "'3000'", &core.Health{HTTP: "/healthz", Port: 3000}, ""},
+		{"http://localhost:${PORT:-4000}/healthz", "'3000'", &core.Health{HTTP: "/healthz", Port: 4000}, ""},
+		{"http://localhost:${PORT}/healthz", "", nil, "asks for /healthz on a port"},
+		{"http://localhost/${CHECK}", "'3000'", &core.Health{Port: 3000}, "Which HTTP path or port"},
+		{"http://localhost", "'3000'", &core.Health{HTTP: "/", Port: 80}, ""},
+		{"https://localhost/healthz", "'3000'", &core.Health{HTTP: "/healthz", Port: 443}, "uses HTTPS"},
+	} {
+		d := services(t, "  api: { image: "+registry+"/api, expose: ["+tt.expose+"], healthcheck: { test: ['CMD', 'curl', '-f', '"+tt.url+"'] } }")
+		got := d.Catalog.Components["api"].Health
+		if got != nil {
+			got = &core.Health{HTTP: got.HTTP, Port: got.Port}
+		}
+		if !reflect.DeepEqual(got, tt.want) || asked(d, "api", "health check") != (tt.question != "") || !asked(d, "api", tt.question) && tt.question != "" {
+			t.Errorf("%s: %+v, %v", tt.url, got, d.Questions)
+		}
+	}
+}
+
+func TestLimitsFromVariables(t *testing.T) {
+	d := services(t, `
+  api: { image: registry.internal/platform/api, cpus: "${CPUS:-2}", pids_limit: "${PIDS:-99}", scale: 3 }
+  web: { image: registry.internal/platform/web, cpus: "${CPUS}", pids_limit: many }
+  all: { image: registry.internal/platform/all, pids_limit: -1 }
+  db: { image: "postgres:16", cpus: 2 }`)
+	if want := map[string]config.LimitEntry{"api": {CPUs: 2, PIDs: 99}, "db": {CPUs: 2}}; !reflect.DeepEqual(d.Limits, want) {
+		t.Errorf("limits %+v", d.Limits)
+	}
+	if !asked(d, "api", "runs 3 times") || !asked(d, "web", `CPU limit "${CPUS}"`) || !asked(d, "web", `process limit "many"`) || asked(d, "all", "limit") {
+		t.Errorf("%v", d.Questions)
+	}
+}
+
+func TestWhatAServerLosesIsAsked(t *testing.T) {
+	d := services(t, "  db: { image: 'postgres:16', build: ./x, entrypoint: [/my.sh], user: '999', profiles: [x], tmpfs: /run, cap_add: [CHOWN], mem_reservation: 1g, healthcheck: { test: x }, ports: ['1:1'] }")
+	for _, field := range []string{"build", "entrypoint", "user", "profiles", "tmpfs", "cap_add", "mem_reservation"} {
+		if !asked(d, "db", "not carry over "+field) {
+			t.Errorf("no question about %s", field)
+		}
+	}
+	if asked(d, "db", "healthcheck") || asked(d, "db", "ports") {
+		t.Errorf("bento does this itself: %v", d.Questions)
+	}
+}
+
+func TestInterpolation(t *testing.T) {
+	d := services(t, `  api: { image: registry.internal/platform/api, environment: { A: "${X:-${Y:-dflt}}", B: "${X:-$Y}", C: "$${X:-$$Y}" } }`)
+	if got, want := d.Catalog.Components["api"].Compose.Environment, (map[string]string{"A": "dflt", "C": "${X:-$Y}"}); !reflect.DeepEqual(got, want) || !asked(d, "api", "B comes from the variable Y") {
+		t.Errorf("%q, %v", got, d.Questions)
+	}
+}
+
+func TestNamesThatAreAlike(t *testing.T) {
+	d := services(t, "  A-b: { image: "+registry+"/one }\n  A.b: { image: "+registry+"/two }\n  a-b: { image: "+registry+"/three }\n")
+	images := map[string]string{}
+	for name, c := range d.Catalog.Components {
+		images[name] = c.Image
+	}
+	if want := map[string]string{"a-b": registry + "/three", "a-b-2": registry + "/one", "a-b-3": registry + "/two"}; !reflect.DeepEqual(images, want) {
+		t.Errorf("%v", images)
+	}
+}
+
+func TestRenamedServer(t *testing.T) {
+	d := services(t, `
+  postgres.main: { image: "postgres:16", environment: { POSTGRES_DB: shop } }
+  MQ: { image: "rabbitmq:4" }
+  api: { image: registry.internal/platform/api, environment: { ADDR: "postgres.main:5432", DB_HOST: postgres.main, BROKER: "amqp://MQ:5672" } }`)
+	if got, want := d.Catalog.Components["api"].Compose.Environment, (map[string]string{"ADDR": "postgres-main:5432", "DB_HOST": "postgres-main", "BROKER": "amqp://mq:5672"}); !reflect.DeepEqual(got, want) {
+		t.Errorf("%q", got)
 	}
 }
 
@@ -216,6 +320,65 @@ func TestSecretsStayOutOfTheDraft(t *testing.T) {
 	}
 }
 
+func TestPasswordsInParameters(t *testing.T) {
+	d := services(t, `
+  db: { image: "postgres:16", environment: { POSTGRES_USER: u, POSTGRES_PASSWORD: ppp, POSTGRES_DB: shop } }
+  api:
+    image: registry.internal/platform/api
+    environment:
+      JDBC_URL: jdbc:postgresql://db:5432/shop?user=u&password=ppp
+      OTHER_JDBC_URL: jdbc:postgresql://db:5432/shop?user=v&password=in-clear
+      REPORTS_URL: https://reports.example.com/x?api_key=in-clear
+      OPTIONS: --port=1 --auth-token=in-clear
+      PAGE_URL: https://reports.example.com/x?page=1
+  libpq: { image: registry.internal/platform/libpq, environment: { DATABASE_URL: host=db user=u password=in-clear dbname=shop } }
+  ado: { image: registry.internal/platform/ado, environment: { DATABASE_URL: Host=db;Username=u;Password=in-clear;Database=shop } }`)
+	raw, err := d.CatalogYAML()
+	if err != nil || bytes.Contains(raw, []byte("in-clear")) || bytes.Contains(raw, []byte("ppp")) {
+		t.Errorf("a password is in the draft: %v\n%s", err, raw)
+	}
+	want := map[string]string{
+		"JDBC_URL":       "jdbc:postgresql://db:5432/{{ db.shop.name }}?user={{ db.user }}&password={{ db.password }}",
+		"OTHER_JDBC_URL": "{{ secret.other-jdbc-url }}", "REPORTS_URL": "{{ secret.reports-url }}", "OPTIONS": "{{ secret.options }}",
+	}
+	if got := d.Catalog.Components["api"].Config; !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	for _, name := range []string{"libpq", "ado"} {
+		if _, needs := d.Catalog.Components[name].Needs.Dependencies["db"]; !needs || !asked(d, name, "{{ db.password }}") {
+			t.Errorf("%s: a connection string does not lead to db: %v", name, d.Questions)
+		}
+	}
+}
+
+func TestClickHouseDatabaseAsAParameter(t *testing.T) {
+	d := services(t, `
+  clickhouse: { image: "clickhouse:25.8", environment: { CLICKHOUSE_DB: shop } }
+  api: { image: registry.internal/platform/api, environment: { CH_URL: "http://u:p@clickhouse:8123/?database=shop&x=1", OPEN_URL: "http://clickhouse:8123?database=logs" } }`)
+	api := d.Catalog.Components["api"]
+	if want := map[string]string{
+		"CH_URL":   "http://{{ clickhouse.user }}:{{ clickhouse.password }}@clickhouse:8123/?database={{ clickhouse.shop.name }}&x=1",
+		"OPEN_URL": "http://clickhouse:8123?database={{ clickhouse.logs.name }}",
+	}; !reflect.DeepEqual(api.Config, want) || !slices.Equal(api.Needs.Dependencies["clickhouse"].Databases, []string{"logs", "shop"}) {
+		t.Errorf("%q, needs %+v", api.Config, api.Needs)
+	}
+}
+
+func TestDatabasesOfOthersStayAsTheyAre(t *testing.T) {
+	d := services(t, `
+  db: { image: "postgres:16", environment: { POSTGRES_DB: shop } }
+  api:
+    image: registry.internal/platform/api
+    environment: { DB_HOST: db, REDIS_DB: 0, CACHE_DB: /data/cache.sqlite, SQLITE_DB: /data/s.sqlite, DATABASE_NAME: orders, PG_DATABASE: users, MAIN_DB: shop }`)
+	api := d.Catalog.Components["api"]
+	if want := map[string]string{"DATABASE_NAME": "{{ db.orders.name }}", "PG_DATABASE": "{{ db.users.name }}", "MAIN_DB": "{{ db.shop.name }}"}; !reflect.DeepEqual(api.Config, want) {
+		t.Errorf("%q", api.Config)
+	}
+	if want := map[string]string{"DB_HOST": "db", "REDIS_DB": "0", "CACHE_DB": "/data/cache.sqlite", "SQLITE_DB": "/data/s.sqlite"}; !reflect.DeepEqual(api.Compose.Environment, want) || !asked(d, "api", "REDIS_DB") || !asked(d, "api", "CACHE_DB") {
+		t.Errorf("%q, %v", api.Compose.Environment, d.Questions)
+	}
+}
+
 func TestAmbiguousDatabase(t *testing.T) {
 	d := draft(t, importer.Input{Registry: registry, Compose: []byte(`services:
   one: { image: "postgres:16", environment: { POSTGRES_USER: u, POSTGRES_DB: a } }
@@ -237,8 +400,13 @@ func TestDraftIsAValidCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v\n%s", err, raw)
 	}
-	if !reflect.DeepEqual(cat, d.Catalog) {
-		t.Error("the file does not say what the draft says")
+	got, err := json.Marshal(cat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As JSON an empty map is the same as none.
+	if want, err := json.Marshal(d.Catalog); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("the file does not say what the draft says: %v", err)
 	}
 	if errs := catalog.Validate(cat.Components, cat, registry, "envs.example.internal"); len(errs) > 0 {
 		t.Errorf("%v", errs)

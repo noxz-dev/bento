@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { api, type UserInfo, type UserPatch, type UsersView } from '../api.ts'
+import { api, type UserInfo, type UsersView } from '../api.ts'
 import { ago, exact } from '../format.ts'
 import { me } from '../session.ts'
 import { personState } from '../upkeep.ts'
@@ -18,7 +18,7 @@ const called = (u: UserInfo) => u.name || u.id
 const passwords = (v: UsersView) => v.sign_in === 'admin-link'
 
 const add = (v: UsersView) => openDialog(InviteDialog, { passwords: passwords(v), after: people.refresh })
-const change = (u: UserInfo, patch: UserPatch, done: string) => api.changeUser(u.id, patch).then(() => { notify(done); void people.refresh() }, notifyError)
+const unblock = (u: UserInfo) => api.changeUser(u.id, { blocked: false }).then(() => { notify(`${called(u)} can sign in again.`); void people.refresh() }, notifyError)
 const ask = (props: object) => openDialog(ConfirmDialog, { after: people.refresh, ...props })
 const access = (only: boolean) => api.setAccess(only).then(() => { void people.refresh() }, notifyError)
 
@@ -28,13 +28,13 @@ function menu(u: UserInfo, v: UsersView): MenuItem[] {
   return [
     ...(passwords(v) ? [{ label: u.has_password ? 'New password link' : 'New link', icon: 'copy' as const, blocked: u.blocked ? 'Unblock the account first.' : undefined, run: () => openDialog(InviteDialog, { person: u, passwords: true, after: people.refresh }) }] : []),
     u.role === 'admin'
-      ? { label: 'Make a member', icon: 'user', blocked: kept, run: () => ask({ title: `Make ${called(u)} a member?`, verb: 'Make a member', text: 'They keep their own environments and lose control of everything else at once.', done: `${called(u)} is a member now.`, work: () => api.changeUser(u.id, { role: 'member' }) }) }
-      : { label: 'Make an admin', icon: 'user', run: () => ask({ title: `Make ${called(u)} an admin?`, verb: 'Make an admin', text: 'They control every environment, the people, the secrets and the hosts.', done: `${called(u)} is an admin now.`, work: () => api.changeUser(u.id, { role: 'admin' }) }) },
+      ? { label: 'Make a member', icon: 'user', blocked: kept ?? (u.provider_admin ? 'The sign-in provider makes this person an admin.' : undefined), run: () => ask({ title: `Make ${called(u)} a member?`, verb: 'Make a member', text: 'They keep working on environments and lose the people, the secrets and the hosts at once.', done: `${called(u)} is a member now.`, work: () => api.changeUser(u.id, { role: 'member' }) }) }
+      : { label: 'Make an admin', icon: 'user', run: () => ask({ title: `Make ${called(u)} an admin?`, verb: 'Make an admin', text: 'They control the people, the secrets and the hosts as well.', done: `${called(u)} is an admin now.`, work: () => api.changeUser(u.id, { role: 'admin' }) }) },
     { label: 'Sign out everywhere', icon: 'back', run: () => ask({ title: `Sign ${called(u)} out everywhere?`, verb: 'Sign out', text: 'Every browser and command line of theirs has to sign in again. The tokens of their agents stay valid.', done: `Signed ${called(u)} out.`, work: () => api.signOutUser(u.id) }) },
     u.blocked
-      ? { label: 'Unblock', icon: 'check', run: () => void change(u, { blocked: false }, `${called(u)} can sign in again.`) }
+      ? { label: 'Unblock', icon: 'check', run: () => void unblock(u) }
       : { label: 'Block', icon: 'stop', danger: true, blocked: kept, run: () => ask({ title: `Block ${called(u)}?`, verb: `Block ${called(u)}`, danger: true, text: `They cannot do anything in Bento from now on${u.agents ? `, and neither can their ${u.agents === 1 ? 'agent' : 'agents'}` : ''}. Their environments stay.`, done: `Blocked ${called(u)}.`, work: () => api.changeUser(u.id, { blocked: true }) }) },
-    { label: 'Remove', icon: 'trash', danger: true, blocked: kept, run: () => ask({ title: `Remove ${called(u)}?`, verb: `Remove ${called(u)}`, danger: true, text: `Their account, sessions and tokens are deleted.${passwords(v) || v.invited_only ? '' : ' They can come back through the provider; block them to prevent that.'}${u.environments ? ` The ${u.environments === 1 ? 'environment' : `${u.environments} environments`} they own ${u.environments === 1 ? 'stays' : 'stay'} until it expires; admins can name other owners.` : ''}`, done: `Removed ${called(u)}.`, work: () => api.removeUser(u.id) }) },
+    { label: 'Remove', icon: 'trash', danger: true, blocked: kept, run: () => ask({ title: `Remove ${called(u)}?`, verb: `Remove ${called(u)}`, danger: true, text: `Their account, sessions and tokens are deleted.${passwords(v) || v.invited_only ? '' : ' They can come back through the provider; block them to prevent that.'}${u.environments ? ` The ${u.environments === 1 ? 'environment' : `${u.environments} environments`} they created ${u.environments === 1 ? 'stays' : 'stay'}, and everybody else can go on with ${u.environments === 1 ? 'it' : 'them'}.` : ''}`, done: `Removed ${called(u)}.`, work: () => api.removeUser(u.id) }) },
   ]
 }
 </script>
@@ -58,8 +58,8 @@ function menu(u: UserInfo, v: UsersView): MenuItem[] {
       </table>
     </AppPanel>
     <AppPanel v-if="!passwords(v)" title="Access">
-      <ToggleSwitch :model-value="v.invited_only" class="min-h-12 w-full flex-row-reverse justify-between gap-3 px-3.5 py-2" @update:model-value="access">
-        <span class="text-ui text-zinc-900 dark:text-zinc-100">Only people on this list<span class="hint block">Otherwise everyone whom the provider lets through may enter, and joins the list then.</span></span>
+      <ToggleSwitch :model-value="v.invited_only" row class="min-h-12" @update:model-value="access">
+        Only people on this list<span class="hint block">Otherwise everyone whom the provider lets through may enter, and joins the list then.</span>
       </ToggleSwitch>
     </AppPanel>
   </LoadState>

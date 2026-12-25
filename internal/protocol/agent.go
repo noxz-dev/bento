@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
@@ -20,7 +21,7 @@ const (
 	reportTimeout  = 20 * time.Second
 )
 
-// Agent is the runner end: it keeps both connections up, reports to control
+// Agent is the runner end: it keeps its connections up, reports to control
 // and answers its calls with Runner. A simulated runner uses it as well.
 type Agent struct {
 	Session string // unique per process
@@ -110,7 +111,7 @@ func (a *Agent) keep(ctx context.Context, kind string, run func(context.Context,
 		if ctx.Err() != nil {
 			return
 		}
-		a.report(kind, err)
+		a.OnLink(kind, err)
 		if time.Since(started) > backoffMax {
 			wait = backoffMin
 		}
@@ -123,15 +124,7 @@ func (a *Agent) keep(ctx context.Context, kind string, run func(context.Context,
 	}
 }
 
-func (a *Agent) report(kind string, err error) {
-	if a.OnLink != nil {
-		a.OnLink(kind, err)
-	}
-}
-
 func (a *Agent) once(ctx context.Context, kind string, run func(context.Context, *Session) error) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	dialCtx, dialCancel := context.WithTimeout(ctx, reportTimeout)
 	conn, err := a.Dial(dialCtx, kind)
 	dialCancel()
@@ -142,11 +135,10 @@ func (a *Agent) once(ctx context.Context, kind string, run func(context.Context,
 	defer s.Close()
 	stop := context.AfterFunc(ctx, s.Close)
 	defer stop()
-	var w Welcome
-	if err := a.call(ctx, s, MethodHello, Hello{a.Info(ctx), a.Session}, &w); err != nil {
+	if err := a.call(ctx, s, MethodHello, Hello{a.Info(ctx), a.Session}, nil); err != nil {
 		return err
 	}
-	a.report(kind, nil)
+	a.OnLink(kind, nil)
 	return run(ctx, s)
 }
 
@@ -158,7 +150,6 @@ func (a *Agent) call(ctx context.Context, s *Session, method string, in, out any
 
 func (a *Agent) control(ctx context.Context, s *Session) error {
 	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel(nil)
@@ -175,6 +166,12 @@ func (a *Agent) control(ctx context.Context, s *Session) error {
 		}),
 		MethodProjects: Unary(func(ctx context.Context, _ struct{}) ([]core.ProjectState, error) {
 			return a.Runner.Projects(ctx)
+		}),
+		MethodPrepare: Unary(func(ctx context.Context, p core.Project) (struct{}, error) {
+			return struct{}{}, a.Runner.Prepare(ctx, p)
+		}),
+		MethodRemoveVolume: Unary(func(ctx context.Context, v Volume) (struct{}, error) {
+			return struct{}{}, a.Runner.RemoveVolume(ctx, v.Project, v.Volume)
 		}),
 		MethodUpdate: Unary(func(ctx context.Context, u Update) (struct{}, error) {
 			if a.Update == nil {
@@ -202,6 +199,12 @@ func (a *Agent) dataLink(ctx context.Context, s *Session) error {
 		MethodLogs: Unary(a.Runner.Logs),
 		MethodOpenStream: Pipe(func(ctx context.Context, o OpenStream) (net.Conn, error) {
 			return a.Runner.OpenStream(ctx, o.Env, o.Service, o.Port)
+		}),
+		MethodReadVolume: Download(func(ctx context.Context, v Volume, w io.Writer) error {
+			return a.Runner.ReadVolume(ctx, v.Project, v.Volume, w)
+		}),
+		MethodWriteVolume: Upload(func(ctx context.Context, v Volume, r io.Reader) error {
+			return a.Runner.WriteVolume(ctx, v.Project, v.Volume, r)
 		}),
 	})
 }

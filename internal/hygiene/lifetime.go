@@ -26,15 +26,13 @@ type fate struct {
 	at     time.Time
 	why    string // completes "will be destroyed at ..., because"
 	advice string
-	// warn is when the owners hear about it; zero for never.
+	// warn is when its people hear about it; zero for never.
 	warn time.Time
 }
 
 func (f fate) over(now time.Time) bool { return !f.at.IsZero() && !now.Before(f.at) }
 
-func (f fate) before(o fate) bool { return !f.at.IsZero() && (o.at.IsZero() || f.at.Before(o.at)) }
-
-// warned reports whether the owners were told about this end. An extension
+// warned reports whether its people were told about this end. An extension
 // moves warn past an earlier warning, so they are told again.
 func (f fate) warned(e core.Environment) bool {
 	return f.warn.IsZero() || (e.WarnedAt != nil && !e.WarnedAt.Before(f.warn))
@@ -58,7 +56,7 @@ func orphaned(e core.Environment) (start, end bool) {
 }
 
 func noticePeriod(e core.Environment) time.Duration {
-	if e.CarriedBy().Kind == core.IdentityAgent {
+	if e.Creator.Kind == core.IdentityAgent {
 		return warnAgents
 	}
 	return warnPeople
@@ -75,7 +73,7 @@ func fateOf(e core.Environment, cfg config.Lifetime, now time.Time) fate {
 			over = fate{at: at, warn: at.Add(-notice), why: "its lifetime ends", advice: "Run bento extend " + e.Name + " 24h to keep it."}
 		}
 		if e.OrphanedAt != nil {
-			grace := fate{at: e.OrphanedAt.Add(cfg.Grace.D()), why: "its last pull request is closed", advice: "Run bento extend " + e.Name + " 24h to keep it."}
+			grace := fate{at: e.OrphanedAt.Add(cfg.Grace.D()), why: "its last pull request is closed"}
 			if over.at.IsZero() || grace.at.After(over.at) { // it lives until both reasons are over
 				over = grace
 			}
@@ -94,14 +92,14 @@ func fateOf(e core.Environment, cfg config.Lifetime, now time.Time) fate {
 	if earliest := told.Add(notice); earliest.After(at) {
 		forgotten.at = earliest
 	}
-	if forgotten.before(over) {
+	if over.at.IsZero() || forgotten.at.Before(over.at) {
 		return forgotten
 	}
 	return over
 }
 
 // Lifetimes looks at every environment once: it starts and ends grace periods,
-// warns owners, destroys what is over and stops what is idle.
+// warns people, destroys what is over and stops what is idle.
 func (h *Hygiene) Lifetimes(ctx context.Context) error {
 	envs, err := h.Store.Environments(ctx, false)
 	if err != nil {
@@ -156,7 +154,7 @@ func (h *Hygiene) lifetime(ctx context.Context, id core.EnvID) error {
 			now := time.Now()
 			return fateOf(e, cfg, now).over(now)
 		})
-	case !f.at.IsZero() && !now.Before(f.warn) && !f.warned(e):
+	case !now.Before(f.warn) && !f.warned(e):
 		if err := h.warn(ctx, e, f, now); err != nil {
 			return err
 		}
@@ -195,8 +193,6 @@ func (h *Hygiene) warn(ctx context.Context, e core.Environment, f fate, now time
 	if err != nil {
 		return err
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.unsent[e.ID] = core.Notification{
 		Audience: e.Name, To: Recipients(e), Subject: "Environment " + e.Name + " will be destroyed",
 		Body: text + " All of its data is deleted then. " + f.advice,
@@ -206,20 +202,16 @@ func (h *Hygiene) warn(ctx context.Context, e core.Environment, f fate, now time
 
 // deliver sends the warnings and keeps those that fail for the next pass.
 func (h *Hygiene) deliver(ctx context.Context, alive map[core.EnvID]bool) error {
-	h.mu.Lock()
 	waiting := h.unsent
 	h.unsent = map[core.EnvID]core.Notification{}
-	h.mu.Unlock()
 	var errs []error
 	for id, n := range waiting {
 		if !alive[id] {
 			continue
 		}
-		if err := h.Notifier.Notify(ctx, n); err != nil {
-			errs = append(errs, fmt.Errorf("warn the owners of %s: %w", n.Audience, err))
-			h.mu.Lock()
+		if err := h.Notifier.Notify(ctx, n); err != nil && !errors.Is(err, core.ErrNoChannel) {
+			errs = append(errs, fmt.Errorf("warn the people of %s: %w", n.Audience, err))
 			h.unsent[id] = n
-			h.mu.Unlock()
 		}
 	}
 	return errors.Join(errs...)

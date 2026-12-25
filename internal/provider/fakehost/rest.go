@@ -1,6 +1,7 @@
 package fakehost
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io"
@@ -80,8 +81,8 @@ func (h *Host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name, tail, _ := strings.Cut(rest, "/")
 	body, err := h.route(w, r, name, strings.Split(tail, "/"))
 	if err != nil {
-		var re *restError
-		if !errors.As(err, &re) {
+		re, ok := errors.AsType[*restError](err)
+		if !ok {
 			re = &restError{status: http.StatusBadRequest, TypeKey: "ArgumentException", Message: err.Error()}
 		}
 		writeJSON(w, re.status, re)
@@ -156,6 +157,9 @@ func (h *Host) pullRoute(r *http.Request, p *pull, parts []string) (any, error) 
 	if len(parts) == 0 {
 		return wirePull(p), nil
 	}
+	if r.Method == http.MethodPost && parts[0] == "attachments" && len(parts) == 2 {
+		return h.attach(r, p, parts[1])
+	}
 	num := func(i int) int { n, _ := strconv.Atoi(parts[i]); return n }
 	var in struct {
 		State       string `json:"state"`
@@ -201,9 +205,31 @@ func (h *Host) pullRoute(r *http.Request, p *pull, parts []string) (any, error) 
 		if c.Author.Name != h.botUser.Name {
 			return nil, &restError{status: http.StatusForbidden, TypeKey: "GitNeedsPermissionException", Message: "only the author can edit a comment"}
 		}
-		return wireComment(*c), p.editComment(num(1), num(3), in.Content)
+		err := p.editComment(num(1), num(3), in.Content)
+		return wireComment(*c), err
 	}
 	return nil, missing("", "no such resource")
+}
+
+func (h *Host) attach(r *http.Request, p *pull, name string) (any, error) {
+	if h.readOnly {
+		return nil, &restError{status: http.StatusForbidden, TypeKey: "GitNeedsPermissionException", Message: "TF401027: You need the Git 'PullRequestContribute' permission to perform this action."}
+	}
+	if r.Header.Get("Content-Type") != "application/octet-stream" {
+		return nil, errInvalid("a file is sent as application/octet-stream")
+	}
+	content, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	if p.files == nil {
+		p.files = map[string][]byte{}
+	}
+	if _, taken := p.files[name]; taken {
+		return nil, errInvalid("an attachment named %s exists", name)
+	}
+	p.files[name] = content
+	return object{"id": len(p.files), "displayName": name, "url": "https://" + r.Host + r.URL.Path}, nil
 }
 
 func (h *Host) refs(w http.ResponseWriter, r *repo, filter, top, token string) object {
@@ -296,11 +322,7 @@ func wireState(s core.PRState) string {
 }
 
 func wireUser(u User) object {
-	d := u.Display
-	if d == "" {
-		d = u.Name
-	}
-	return object{"id": u.Name, "uniqueName": u.Name, "displayName": d}
+	return object{"id": u.Name, "uniqueName": u.Name, "displayName": cmp.Or(u.Display, u.Name)}
 }
 
 func wirePull(p *pull) object {

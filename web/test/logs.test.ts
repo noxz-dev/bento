@@ -21,6 +21,13 @@ it('returns the same view when nothing is new', () => {
   const first = appendPage(emptyLog, page('a', line('01', 'x')))
   expect(appendPage(first, page('a', line('01', 'x')))).toBe(first)
 })
+it('learns that the container ended, also without a last line', () => {
+  const first = appendPage(emptyLog, page('a', line('01', 'x')))
+  const last = page('a', line('01', 'x'))
+  const ended = appendPage(first, { ...last, instance: { ...last.instance, ended_at: '2026-01-01T00:01:00Z' } })
+  expect(ended.instance!.ended_at).toBe('2026-01-01T00:01:00Z')
+  expect(ended.rows).toBe(first.rows)
+})
 it('continues with a new container and says where it begins', () => {
   const first = appendPage(emptyLog, page('a', line('05', 'old')))
   const next = appendPage(first, page('b', line('04', 'boot'), line('06', 'ready')))
@@ -46,4 +53,9 @@ it('puts older lines in front and keeps them while new ones arrive', () => {
   expect(texts(older)).toEqual(['v', 'w', 'x', 'y'])
   expect(older.dropped).toBe(false)
   expect(texts(appendPage(older, page('a', line('06', 'y'), line('07', 'z'))))).toEqual(['v', 'w', 'x', 'y', 'z'])
+})
+it('keeps older lines of the same millisecond', () => {
+  const shown = appendPage(emptyLog, page('a', line('00.1239', 'c')))
+  const older = prependPage(shown, page('a', line('00.12', 'a'), line('00.1231', 'b'), line('00.1239', 'c')))
+  expect(texts(older)).toEqual(['a', 'b', 'c'])
 })

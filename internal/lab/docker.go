@@ -105,8 +105,9 @@ func waitHTTP(ctx context.Context, url string) error {
 	}
 }
 
-// remove deletes what carries the lab's label or the prefix of its Bento. Both
-// hold a random part, so nothing else on the machine can match.
+// remove deletes what carries the lab's label or the prefix of its Bento, which
+// both hold a random part, and the images of its registry. A registry with a
+// chosen port may share its address with other images, so only the lab's path counts.
 func remove(s state) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -120,7 +121,7 @@ func remove(s state) error {
 		var names []string
 		for name := range strings.FieldsSeq(out) {
 			// Docker's name filters match any part of a name.
-			if list[0] == "ps" || strings.HasPrefix(name, s.Prefix+"-") || list[0] == "images" && strings.HasPrefix(name, s.Registry+"/") {
+			if list[0] == "ps" || strings.HasPrefix(name, s.Prefix+"-") || list[0] == "images" && strings.HasPrefix(name, s.Registry+"/"+registryPath+"/") {
 				names = append(names, name)
 			}
 		}

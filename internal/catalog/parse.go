@@ -4,6 +4,7 @@ package catalog
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -22,9 +23,6 @@ const (
 	defaultHealthTimeout = core.Duration(60 * time.Second)
 	defaultJobTimeout    = core.Duration(10 * time.Minute)
 	defaultNginxPort     = 8080
-
-	RerunOnImageChange = "on-image-change"
-	RerunAlways        = "always"
 )
 
 // weakening lists the Compose fields that would open the sandbox. They get their
@@ -44,17 +42,9 @@ func init() {
 	}
 }
 
-// ParseDescriptor reads one descriptor file. name is the file name without its
-// extension; it is the component's name.
-func ParseDescriptor(name string, raw []byte) (core.Descriptor, error) {
-	d, err := parseBare(name, raw)
-	if err != nil {
-		return d, err
-	}
-	return WithDefaults(d), nil
-}
-
-// parseBare leaves the defaults out, so the loader can derive them from the nginx config.
+// parseBare reads one descriptor file. name is the file name without its
+// extension; it is the component's name. The defaults are left out, so the
+// loader can derive them from the nginx config.
 func parseBare(name string, raw []byte) (core.Descriptor, error) {
 	node, err := document(raw)
 	if err != nil {
@@ -76,7 +66,8 @@ func document(raw []byte) (*yaml.Node, error) {
 	if err := dec.Decode(&more); !errors.Is(err, io.EOF) {
 		return nil, errors.New("the file holds more than one YAML document")
 	}
-	return doc.Content[0], nil
+	root := doc.Content[0]
+	return root, resolveAliases(root)
 }
 
 func invalid(component, format string, a ...any) *core.Error {
@@ -96,9 +87,6 @@ func violation(component, format string, a ...any) *core.Error {
 
 func decodeDescriptor(name string, node *yaml.Node) (core.Descriptor, error) {
 	var d core.Descriptor
-	if err := resolveAliases(node); err != nil {
-		return d, invalid(name, "%v", err)
-	}
 	if err := normalizeDescriptor(name, node); err != nil {
 		return d, err
 	}
@@ -147,7 +135,7 @@ func normalizeCompose(name string, c *yaml.Node) error {
 		key, val := c.Content[i], c.Content[i+1]
 		switch key.Value {
 		case "command", "entrypoint":
-			if val.Kind == yaml.ScalarNode {
+			if val.Kind == yaml.ScalarNode && val.Tag != "!!null" {
 				words, err := SplitCommand(val.Value)
 				if err != nil {
 					return invalid(name, "line %d: compose.%s: %v", val.Line, key.Value, err)
@@ -257,7 +245,7 @@ func normalizeEgress(name string, n *yaml.Node) error {
 	return nil
 }
 
-// resolveAliases replaces YAML aliases with what they point at and applies
+// resolveAliases replaces YAML aliases with what they point at and refuses
 // merge keys, so every later check sees the fields that will take effect.
 func resolveAliases(n *yaml.Node) error {
 	budget := 20000
@@ -408,12 +396,7 @@ func SplitCommand(s string) ([]string, error) {
 	return words, nil
 }
 
-func setDefault[T comparable](p *T, v T) {
-	var zero T
-	if *p == zero {
-		*p = v
-	}
-}
+func setDefault[T comparable](p *T, v T) { *p = cmp.Or(*p, v) }
 
 // WithDefaults fills in what a descriptor leaves out. It does not change the
 // argument, and a second call changes nothing.
@@ -429,7 +412,7 @@ func WithDefaults(d core.Descriptor) core.Descriptor {
 	setDefault(&d.Kind, core.KindService)
 	setDefault(&d.Scope, core.ScopeEnvironment)
 	if d.Kind == core.KindJob {
-		setDefault(&d.Rerun, RerunOnImageChange)
+		setDefault(&d.Rerun, core.RerunOnImageChange)
 		setDefault(&d.Timeout, defaultJobTimeout)
 	}
 	if d.Expose != nil {
@@ -466,9 +449,6 @@ func ParseCentral(raw []byte) (core.Catalog, error) {
 	cat := core.Catalog{Components: map[string]core.Descriptor{}, Dependencies: map[string]core.Dependency{}}
 	root, err := document(raw)
 	if err != nil {
-		return cat, invalid("", "central catalog: %v", err)
-	}
-	if err := resolveAliases(root); err != nil {
 		return cat, invalid("", "central catalog: %v", err)
 	}
 	if root.Kind != yaml.MappingNode {

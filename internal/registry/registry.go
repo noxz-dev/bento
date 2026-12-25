@@ -32,6 +32,10 @@ const (
 	dockerHub   = "registry-1.docker.io"
 )
 
+// IdentityToken as the user says that the password is an identity token, which
+// the token service of the registry exchanges. Docker writes it the same way.
+const IdentityToken = "<token>"
+
 // Client implements core.Registry. It sends the configured credentials only to
 // the configured registry; every other registry is read anonymously.
 type Client struct {
@@ -53,33 +57,40 @@ type bearer struct {
 var _ core.Registry = (*Client)(nil)
 
 func New(cfg config.Registry, token func() (string, error)) *Client {
-	host, _, _ := strings.Cut(trimScheme(cfg.URL), "/")
 	return &Client{
-		host: host, user: cfg.User, insecure: cfg.Insecure, token: token,
+		host: Host(cfg.URL), user: cfg.User, insecure: cfg.Insecure, token: token,
 		http:   &http.Client{Timeout: 20 * time.Second},
 		bearer: map[string]bearer{},
 	}
 }
 
-func trimScheme(s string) string {
-	return strings.TrimPrefix(strings.TrimPrefix(s, "https://"), "http://")
+// Host is where the registry of an address such as registry.internal/platform
+// answers. Docker Hub does so under another name than the one in its images.
+func Host(address string) string {
+	host, _, _ := strings.Cut(address, "/")
+	if host == "docker.io" || host == "index.docker.io" {
+		return dockerHub
+	}
+	return host
+}
+
+// LoginKey is the name under which Docker keeps the login of that registry.
+func LoginKey(address string) string {
+	host, _, _ := strings.Cut(address, "/")
+	if host != Host(address) {
+		return "https://index.docker.io/v1/"
+	}
+	return host
 }
 
 // split separates the registry host from the repository, by Docker's rule: the
 // first segment is a host when it has a dot or a port, or is "localhost".
 func split(image string) (host, repo string) {
-	image = trimScheme(image)
-	first, rest, ok := strings.Cut(image, "/")
-	if ok && (strings.ContainsAny(first, ".:") || first == "localhost") {
-		if first == "docker.io" || first == "index.docker.io" {
-			host, repo = dockerHub, rest
-		} else {
-			return first, rest
-		}
-	} else {
-		host, repo = dockerHub, image
+	host, repo = dockerHub, image
+	if first, rest, ok := strings.Cut(image, "/"); ok && (strings.ContainsAny(first, ".:") || first == "localhost") {
+		host, repo = Host(first), rest
 	}
-	if !strings.Contains(repo, "/") {
+	if host == dockerHub && !strings.Contains(repo, "/") {
 		repo = "library/" + repo
 	}
 	return host, repo
@@ -184,7 +195,7 @@ func (c *Client) cached(key string) string {
 
 // credentials returns the configured login, or empty strings for a foreign registry.
 func (c *Client) credentials(host string) (user, pass string, err error) {
-	if host != c.host || c.token == nil {
+	if host != c.host {
 		return "", "", nil
 	}
 	if pass, err = c.token(); err != nil {
@@ -194,6 +205,15 @@ func (c *Client) credentials(host string) (user, pass string, err error) {
 }
 
 var challengeParam = regexp.MustCompile(`([a-zA-Z_]+)="([^"]*)"`)
+
+// ChallengeParams reads the parameters of a WWW-Authenticate header.
+func ChallengeParams(challenge string) map[string]string {
+	params := map[string]string{}
+	for _, m := range challengeParam.FindAllStringSubmatch(challenge, -1) {
+		params[strings.ToLower(m[1])] = m[2]
+	}
+	return params
+}
 
 // answer turns the registry's challenge into an Authorization header.
 func (c *Client) answer(ctx context.Context, host, key, scheme string, challenges []string) (string, error) {
@@ -208,11 +228,7 @@ func (c *Client) answer(ctx context.Context, host, key, scheme string, challenge
 		case "basic":
 			basic = true
 		case "bearer":
-			params := map[string]string{}
-			for _, m := range challengeParam.FindAllStringSubmatch(rest, -1) {
-				params[strings.ToLower(m[1])] = m[2]
-			}
-			return c.fetchBearer(ctx, host, key, scheme, params, user, pass)
+			return c.fetchBearer(ctx, host, key, scheme, ChallengeParams(rest), user, pass)
 		}
 	}
 	if !basic || pass == "" {
@@ -237,12 +253,22 @@ func (c *Client) fetchBearer(ctx context.Context, host, key, scheme string, para
 			q.Set(p, params[p])
 		}
 	}
+	method, form := http.MethodGet, ""
+	if user == IdentityToken {
+		q.Set("grant_type", "refresh_token")
+		q.Set("refresh_token", pass)
+		q.Set("client_id", "bento")
+		method, form = http.MethodPost, q.Encode()
+		q = realm.Query()
+	}
 	realm.RawQuery = q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, realm.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, method, realm.String(), strings.NewReader(form))
 	if err != nil {
 		return "", unavailable(err, "build the token request for registry %s", host)
 	}
-	if pass != "" {
+	if user == IdentityToken {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	} else if pass != "" {
 		req.SetBasicAuth(user, pass)
 	}
 	resp, err := c.http.Do(req)

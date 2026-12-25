@@ -3,12 +3,12 @@ package cli
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"bento/internal/api"
 	"bento/internal/api/apitest"
@@ -51,10 +53,17 @@ func setup(t *testing.T) *fixture {
 	f.exec = func(string) (string, error) { return "", nil }
 	f.app = &App{In: strings.NewReader(""), Out: f.out, Err: f.err, Dir: t.TempDir(), ConfigDir: t.TempDir(), Root: t.TempDir(), GOOS: "linux",
 		Getenv: func(k string) string { return f.env[k] },
-		Exec: func(_ context.Context, _, name string, args ...string) (string, error) {
+		Exec: func(ctx context.Context, _, name string, args ...string) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err // like os/exec
+			}
 			line := strings.Join(append([]string{name}, args...), " ")
 			f.commands = append(f.commands, line)
-			return f.exec(line)
+			out, err := f.exec(line)
+			if out == "" && strings.HasPrefix(line, "systemctl show ") {
+				out = "ActiveState=active\nNRestarts=0"
+			}
+			return out, err
 		},
 		OpenBrowser: func(context.Context, string) error { return errors.New("no browser") },
 		Lookup:      func(context.Context, string) ([]string, error) { return []string{"10.0.0.5"}, nil },
@@ -90,11 +99,9 @@ func (f *fixture) git(answers map[string]string) {
 	all := map[string]string{
 		"git rev-parse --show-toplevel": f.app.Dir, "git remote get-url origin": "https://git.example/Platform/_git/Api",
 		"git symbolic-ref --short -q HEAD": "feature/login", "git rev-parse HEAD": pushedCommit,
-		"git ls-remote --exit-code origin refs/heads/feature/login": pushedCommit + "\trefs/heads/feature/login",
+		"git ls-remote origin refs/heads/feature/login": pushedCommit + "\trefs/heads/feature/login",
 	}
-	for k, v := range answers {
-		all[k] = v
-	}
+	maps.Copy(all, answers)
 	f.exec = func(line string) (string, error) {
 		out := all[line]
 		if out == "FAIL" {
@@ -134,13 +141,25 @@ func TestUpPlansCreatesAndWaitsForThePushedCommit(t *testing.T) {
 
 func TestUpWithoutPushOrComponent(t *testing.T) {
 	f := setup(t)
-	f.git(map[string]string{"git ls-remote --exit-code origin refs/heads/feature/login": "FAIL"})
+	f.git(map[string]string{"git ls-remote origin refs/heads/feature/login": ""})
 	f.run(1, "up")
 	contains(t, f.err.String(), "git push -u origin feature/login")
+
+	f.git(map[string]string{"git ls-remote origin refs/heads/feature/login": "FAIL"})
+	contains(t, f.run(1, "up", "--json"), `"git_unavailable"`, "exit status 2")
+	if strings.Contains(f.out.String(), "git push") {
+		t.Errorf("nothing says that the branch is missing: %s", f.out)
+	}
 
 	f.git(map[string]string{"git remote get-url origin": "git@git.example:Platform/other.git"})
 	f.run(1, "up")
 	contains(t, f.err.String(), `"other" builds no component`)
+	f.ops.Set("Catalog", core.CatalogView{Incomplete: "the Git host does not answer"})
+	f.run(1, "up")
+	contains(t, f.err.String(), `"other"`, "the Git host does not answer")
+	f.ops.Set("Catalog", core.CatalogView{Components: map[string]core.Descriptor{"other": {Repository: "other"}}, Incomplete: "the Git host does not answer"})
+	f.run(1, "up", "--with", "web=feature/form")
+	contains(t, f.err.String(), `"web"`, "the Git host does not answer")
 	if n := len(f.ops.Calls("Create")); n != 0 {
 		t.Errorf("%d creates", n)
 	}
@@ -157,11 +176,9 @@ func TestDryRunChangesNothing(t *testing.T) {
 			t.Error("up --dry-run created an environment")
 		}
 	}
-	for _, m := range []string{"Destroy", "ResetData"} {
-		for _, c := range f.ops.Calls(m) {
-			if r := c.Args[1].(core.ConfirmRequest); !r.DryRun || r.Confirm {
-				t.Errorf("%s got %+v", m, r)
-			}
+	for _, c := range slices.Concat(f.ops.Calls("Destroy"), f.ops.Calls("ResetData")) {
+		if r := c.Args[1]; r != (core.ConfirmRequest{DryRun: true}) && r != (core.ResetRequest{DryRun: true}) {
+			t.Errorf("a dry run sent %+v", r)
 		}
 	}
 }
@@ -208,6 +225,7 @@ func TestExitCodes(t *testing.T) {
 	f := setup(t)
 	f.run(2, "nonsense")
 	f.run(2, "describe")
+	f.run(2, "user", "access", "foo")
 	f.run(2, "ls", "--nonsense")
 	f.run(0, "ls", "--help")
 	contains(t, f.out.String(), "--mine")
@@ -307,6 +325,11 @@ func TestSecretValueComesFromStandardInput(t *testing.T) {
 	if strings.Contains(out+f.err.String(), "s3cret") {
 		t.Error("the value was printed")
 	}
+	f.app.Interactive, f.app.In = true, strings.NewReader(" s3cret \n")
+	f.run(0, "secret", "set", "LICENSE")
+	if got := f.ops.Calls("SetSecret")[1].Args[1].(core.SecretRequest).Value; got != " s3cret " {
+		t.Errorf("a typed value became %q", got)
+	}
 }
 
 // press opens a page and submits its form, whose fields repeat the page's query.
@@ -344,17 +367,21 @@ func TestLoginThroughTheBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	dashboard := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
-	srv.Config.Handler = proxy.New(proxy.Deps{Config: cfg, Auth: service, Control: api.New(api.Deps{Ops: f.ops, Auth: service, Static: dashboard})})
+	srv.Config.Handler = proxy.New(proxy.Deps{Config: cfg, Auth: service, Metrics: prometheus.NewRegistry(), Control: api.New(api.Deps{Ops: f.ops, Auth: service, Static: dashboard})})
 	srv.Start()
 	defer srv.Close()
-	link, err := auth.CreateAdminLink(cfg, rand.Reader)
+	link, err := auth.CreateAdminLink(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	jar, _ := cookiejar.New(nil)
 	browser := &http.Client{Jar: jar, Transport: urls.Transport}
 	press(t, browser, link)
-	f.app.OpenBrowser = func(_ context.Context, target string) error { press(t, browser, target); return nil }
+	f.app.OpenBrowser = func(ctx context.Context, target string) error {
+		press(t, browser, target)
+		<-ctx.Done() // xdg-open may wait until the browser is closed
+		return ctx.Err()
+	}
 
 	f.run(0, "login", urls.Control(cfg))
 	contains(t, f.out.String(), "Signed in to http://bento.localhost:", "as admin")
@@ -419,19 +446,20 @@ func TestTokenForThePlatformHost(t *testing.T) {
 	f.run(2, "token", "create", "agent", "bot", "--platform")
 }
 
-func TestOwners(t *testing.T) {
+func TestListShowsWhatIsMine(t *testing.T) {
 	f := setup(t)
-	bot := core.Identity{Kind: core.IdentityAgent, ID: "bot", Responsible: "ada@example.com"}
-	f.ops.Set("Describe", core.Status{Owners: []core.Identity{{Kind: core.IdentityUser, ID: "ada@example.com"}, bot}})
-	if out := f.run(0, "owners", "shop"); out != "ada@example.com\nagent:bot\n" {
+	ada, bot := core.Identity{Kind: core.IdentityUser, ID: "ada@example.com"}, core.Identity{Kind: core.IdentityAgent, ID: "bot"}
+	f.ops.Set("List", []core.Summary{{Name: "shop", Creator: ada, Mine: true}, {Name: "other", Creator: bot}})
+	contains(t, f.run(0, "ls"), "CREATED BY", "shop", "ada@example.com", "other", "agent:bot")
+	if out := f.run(0, "ls", "--mine"); strings.Contains(out, "other") || !strings.Contains(out, "shop") {
 		t.Errorf("%q", out)
 	}
-	f.run(0, "owners", "shop", "agent:bot", "Ben@Example.com")
-	got := f.ops.Calls("SetOwners")[0].Args[1].([]core.Identity)
-	if want := []core.Identity{bot, {Kind: core.IdentityUser, ID: "ben@example.com"}}; !slices.Equal(got, want) {
-		t.Errorf("%+v", got)
-	}
-	f.run(2, "owners", "shop", "runner:x")
+}
+
+func TestDestroyNamesTheOthers(t *testing.T) {
+	f := setup(t)
+	f.ops.Set("Destroy", core.ChangeResult{Name: "shop", Others: []core.Identity{{Kind: core.IdentityUser, ID: "ben@example.com"}}})
+	contains(t, f.run(0, "rm", "shop", "--yes"), "It also has work of ben@example.com")
 }
 
 func TestEventsPrintThePastAndThenFollow(t *testing.T) {
@@ -508,13 +536,15 @@ func TestEveryCommandHasJSONOutput(t *testing.T) {
 	f.git(nil)
 	f.ops.Set("Wait", core.WaitResult{Done: true, Status: core.Status{Name: "a", State: core.StateReady}})
 	change := core.ChangeResult{Name: "a"}
-	for _, m := range []string{"Create", "Redeploy", "Refresh", "Rollback", "Start", "ResetData"} {
+	for _, m := range []string{"Create", "Redeploy", "Refresh", "Rollback", "Start", "ResetData", "SaveData", "Move", "LeavePullRequest"} {
 		f.ops.Set(m, change)
 	}
 	f.ops.Set("RunJob", core.JobRun{ID: "r1", Component: "e2e", State: "succeeded"})
 	for _, args := range []string{
 		"up", "up a --dry-run", "ls", "logs a api", "logs a api --instances", "rm a --yes", "rm a --dry-run", "describe a", "wait a", "redeploy a api", "redeploy a --no-wait",
-		"refresh a", "revisions a", "rollback a 1", "stop a", "start a", "reset-data a --yes", "extend a 24h", "owners a", "owners a ada@example.com",
+		"pr ls", "pr up api#1", "pr up api#1 web#2 --name a --dry-run", "pr leave a api#1",
+		"data ls", "data save a orders", "data save a orders --dry-run", "data rm orders --yes", "reset-data a --data orders --yes",
+		"refresh a", "revisions a", "rollback a 1", "stop a", "start a", "move a h2 --dry-run", "move a --no-wait", "reset-data a --yes", "extend a 24h",
 		"job run a e2e", "job ls a", "job report a r1", "catalog", "audit",
 		"host ls", "host drain h", "host rm h --yes", "token ls", "token create agent bot", "token rm t",
 		"secret ls", "secret set S", "secret rm S --yes", "egress ls", "egress allow api x.test:443", "egress revoke api x.test",
@@ -535,8 +565,6 @@ func TestLocalModeUsesTheOrdinaryCommands(t *testing.T) {
 	defer func(l func(context.Context, *App, []string) error, m func(context.Context, *App) error) {
 		Local, LocalMCP = l, m
 	}(Local, LocalMCP)
-	f.run(1, "local", "up")
-	contains(t, f.err.String(), "no local mode")
 	contains(t, f.run(0, "help"), "local <command>")
 
 	here := apitest.New()
@@ -549,6 +577,7 @@ func TestLocalModeUsesTheOrdinaryCommands(t *testing.T) {
 	contains(t, f.run(0, "local", "logs", "shop", "api"), "hello")
 	contains(t, f.run(1, "local", "wait", "shop"), "shop is failed")
 	f.run(2, "local", "logs")
+	contains(t, f.err.String(), "bento local logs: ", "Usage: bento local logs [--name <environment>] <component> [flags]")
 	if n := len(f.ops.Calls("")); n != 0 {
 		t.Errorf("the server received %d calls", n)
 	}
@@ -588,5 +617,122 @@ func TestAServerRoleThatIsStoppedHasNotFailed(t *testing.T) {
 				t.Errorf("exit code %d, want %d", code, tc.code)
 			}
 		})
+	}
+}
+
+// keyboard is a person who presses Ctrl-C at the first question.
+type keyboard struct {
+	interrupt func()
+	never     chan struct{}
+}
+
+func (k keyboard) Read([]byte) (int, error) {
+	k.interrupt()
+	<-k.never
+	return 0, io.EOF
+}
+
+func TestAnInterruptEndsAQuestion(t *testing.T) {
+	for _, args := range [][]string{{"host", "rm", "h"}, {"secret", "set", "S"}} {
+		f := setup(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		k := keyboard{cancel, make(chan struct{})}
+		defer close(k.never)
+		f.app.Interactive, f.app.In = true, k
+		exit := make(chan int, 1)
+		go func() { exit <- f.app.Run(ctx, args) }()
+		select {
+		case code := <-exit:
+			if code != 130 {
+				t.Errorf("%v: exit %d", args, code)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%v still waits for an answer", args)
+		}
+	}
+}
+
+func TestWaitSaysWhyThereIsNoStatus(t *testing.T) {
+	f := setup(t)
+	f.ops.Set("Wait", core.WaitResult{Status: core.Status{Name: "shop", State: core.StateStarting}})
+	contains(t, f.run(3, "wait", "shop", "--timeout", "0"), "shop is starting")
+	f.env["BENTO_SERVER"] = "http://127.0.0.1:1"
+	f.run(1, "wait", "shop", "--timeout", "50ms")
+	contains(t, f.err.String(), "connection refused")
+}
+
+func TestEventsFromTheBeginning(t *testing.T) {
+	f := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	f.app.Run(ctx, []string{"events", "--after", "0"})
+	if calls := f.ops.Calls("Events"); len(calls) != 1 || calls[0].Args[1] != int64(0) || len(f.ops.Calls("Timeline")) != 0 {
+		t.Errorf("%+v", f.ops.Calls(""))
+	}
+	f.run(2, "events", "--after", "-1")
+}
+
+func TestFollowedLogsSayWhatIsMissing(t *testing.T) {
+	f := setup(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reads := 0
+	f.ops.Set("Logs", func(apitest.Call) (core.LogPage, error) {
+		if reads++; reads == 3 {
+			cancel()
+		}
+		return core.LogPage{Truncated: reads == 2, Lines: []core.LogLine{{At: time.Now(), Text: "hello"}}}, nil
+	})
+	f.app.Run(ctx, []string{"logs", "shop", "api", "-f"})
+	if n := strings.Count(f.err.String(), "lines are left out"); n != 1 {
+		t.Errorf("%d warnings: %s", n, f.err)
+	}
+}
+
+func TestAMissingJobReportIsNamed(t *testing.T) {
+	f := setup(t)
+	f.ops.Set("RunJob", core.JobRun{ID: "r1", Component: "e2e", State: "succeeded"})
+	f.run(0, "job", "run", "shop", "e2e", "--report", "out.xml")
+	contains(t, f.err.String(), "out.xml", "no report")
+	f.run(2, "job", "run", "shop", "e2e", "--report", "out.xml", "--no-wait")
+}
+
+func TestLogoutLeavesTheServerInUse(t *testing.T) {
+	f := setup(t)
+	f.env = map[string]string{"BENTO_SERVER": "https://b.test"}
+	login := auth.LoginResponse{Token: "person"}
+	if err := f.app.saveCredentials(credentials{Current: "https://a.test", Servers: map[string]auth.LoginResponse{"https://a.test": login, "https://b.test": login}}); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, f.run(0, "logout"), "Signed out of https://b.test")
+	creds, err := f.app.credentials()
+	if _, still := creds.Servers["https://a.test"]; err != nil || !still || len(creds.Servers) != 1 {
+		t.Errorf("%+v, %v", creds, err)
+	}
+}
+
+func TestHostUpdateAsJSON(t *testing.T) {
+	f := setup(t)
+	for hosts, want := range map[string]string{
+		`{"h1":true,"h2":true,"h3":false}`: `{"manual":{"h3":"It is not connected"},"updated":["h1","h2"]}`,
+		`{}`:                               `{"manual":{},"updated":[]}`,
+	} {
+		var able map[string]bool
+		if err := json.Unmarshal([]byte(hosts), &able); err != nil {
+			t.Fatal(err)
+		}
+		var view core.SystemView
+		for _, id := range slices.Sorted(maps.Keys(able)) {
+			h := core.HostVersion{ID: core.HostID(id), CanUpdate: able[id], Connected: true, State: core.VersionCurrent}
+			if !able[id] {
+				h.Manual = "It is not connected"
+			}
+			view.Hosts = append(view.Hosts, h)
+		}
+		f.ops.Set("System", view)
+		var got bytes.Buffer
+		if err := json.Compact(&got, []byte(f.run(0, "host", "update", "--all", "--json"))); err != nil || got.String() != want {
+			t.Errorf("%s, %v", got.String(), err)
+		}
 	}
 }

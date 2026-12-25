@@ -54,8 +54,8 @@ func (s *stack) agentWorksAlone(t *testing.T) {
 		}
 	}
 
-	if tools, err := session.ListTools(s.ctx, nil); err != nil || len(tools.Tools) != 10 {
-		t.Errorf("want ten tools, got %+v, %v", tools, err)
+	if tools, err := session.ListTools(s.ctx, nil); err != nil || len(tools.Tools) != 13 {
+		t.Errorf("want thirteen tools, got %+v, %v", tools, err)
 	}
 	if text := must("list_components", nil); !strings.Contains(text, `"frontend"`) {
 		t.Errorf("the catalog lacks the frontend: %s", text)
@@ -87,7 +87,6 @@ func (s *stack) agentWorksAlone(t *testing.T) {
 		t.Errorf("the page does not show the agent's version: status %d, %v", a.status, err)
 	}
 
-	refused(core.ReasonQuotaExceeded, "start_environment", map[string]any{"name": "one-too-many", "branches": map[string]string{"frontend": branch}})
 	refused(core.ReasonForbidden, "destroy_environment", map[string]any{"name": "not-the-agents", "confirm": true})
 
 	report := must("run_job", map[string]any{"name": name, "component": "e2e"})
@@ -102,13 +101,15 @@ func (s *stack) agentWorksAlone(t *testing.T) {
 	}
 
 	env := s.find(t, name)
-	if env.Owner.Kind != core.IdentityAgent || env.ExpiresAt == nil {
-		t.Errorf("want an environment of the agent that expires, got owner %v, expiry %v", env.Owner, env.ExpiresAt)
+	if env.Creator.Kind != core.IdentityAgent || env.ExpiresAt == nil {
+		t.Errorf("want an environment of the agent that expires, got creator %v, expiry %v", env.Creator, env.ExpiresAt)
 	}
 	if plan := must("destroy_environment", map[string]any{"name": name}); !strings.Contains(plan, "plan") {
 		t.Errorf("without confirm there is no plan: %s", plan)
 	}
-	s.find(t, name)
+	if st := s.find(t, name); st.State != core.StateReady {
+		t.Errorf("without confirm the environment became %s", st.State)
+	}
 	must("destroy_environment", map[string]any{"name": name, "confirm": true})
 	s.gone(t, env)
 	s.destroy(t, "not-the-agents")

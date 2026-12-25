@@ -1,9 +1,7 @@
 <script setup lang="ts">
-import { computed } from 'vue'
 import { api, type Token } from '../api.ts'
-import { adminOnly } from '../access.ts'
 import { ago, exact, person, until } from '../format.ts'
-import { me } from '../session.ts'
+import { me, noAdmin } from '../session.ts'
 import { now, openDialog, useResource } from '../ui.ts'
 import AppIcon from '../components/AppIcon.vue'
 import AppPanel from '../components/AppPanel.vue'
@@ -12,10 +10,9 @@ import EmptyState from '../components/EmptyState.vue'
 import LoadState from '../components/LoadState.vue'
 import TokenDialog from '../components/TokenDialog.vue'
 
-const noAdmin = computed(() => adminOnly(me.value.identity))
 const tokens = useResource(api.tokens)
 const purposes: Record<string, string> = {
-  login: 'Command line', agent: 'Agent', pipeline: 'Pipeline', runner: 'Host', join: 'Host, not joined yet', 'admin-link': 'Sign-in link', session: 'Browser session', invite: 'Link to choose a password',
+  login: 'Command line', agent: 'Agent', pipeline: 'Pipeline', runner: 'Host', join: 'Host, not joined yet',
 }
 const revoke = (t: Token) => openDialog(ConfirmDialog, {
   title: `Revoke the token of ${person(t.identity)}?`, verb: 'Revoke token', danger: true, done: `Revoked the token of ${person(t.identity)}.`, after: tokens.refresh,

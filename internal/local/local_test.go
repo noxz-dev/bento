@@ -20,10 +20,13 @@ import (
 	"testing"
 	"time"
 
+	"bento/internal/catalog"
+	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/local/bundle"
 	"bento/internal/provider/checkout"
 	"bento/internal/runner"
+	"bento/internal/store"
 )
 
 func needs(deps []string, services ...string) core.Needs {
@@ -60,12 +63,12 @@ func TestSelection(t *testing.T) {
 		{[]string{"gateway"}, "api e2e frontend gateway migrator smoke worker"},
 		{[]string{"seed"}, "seed"},
 	} {
-		got, err := selection(shop(), c.asked)
+		got, err := selection(shop(), nil, c.asked)
 		if err != nil || strings.Join(got, " ") != c.want {
 			t.Errorf("%v: got %v, %v, want %s", c.asked, got, err, c.want)
 		}
 	}
-	if _, err := selection(shop(), []string{"api", "apj"}); err == nil || !strings.Contains(err.Error(), "apj") || !strings.Contains(err.Error(), "bystander") {
+	if _, err := selection(shop(), nil, []string{"api", "apj"}); err == nil || !strings.Contains(err.Error(), "apj") || !strings.Contains(err.Error(), "bystander") {
 		t.Errorf("an unknown name: %v", err)
 	}
 }
@@ -203,12 +206,12 @@ func TestSecretsOfThisMachine(t *testing.T) {
 func TestSettings(t *testing.T) {
 	h := home(t.TempDir())
 	s, err := h.settings()
-	if err != nil || s.Prefix != defaultPrefix || s.NetworkPool != defaultPool {
+	if err != nil || s.Prefix != defaultPrefix || s.NetworkPool != config.DefaultNetworkPool {
 		t.Errorf("defaults: %+v, %v", s, err)
 	}
 	for text, ok := range map[string]bool{
 		"prefix: mine\nport: 7800\nnetwork_pool: 10.9.0.0/16\n": true,
-		"prefix: Mine": false, "prefix: \"\"": false, "port: 70000": false, "network_pool: 10.9": false, "- no": false,
+		"prefix: Mine": false, "prefix: \"\"": false, "port: 70000": false, "network_pool: 10.9": false, "network_pool: fd00::/8": false, "network_pool: 10.9.0.0/28": false, "- no": false,
 	} {
 		if err := write(h.file("config.yaml"), []byte(text)); err != nil {
 			t.Fatal(err)
@@ -220,8 +223,8 @@ func TestSettings(t *testing.T) {
 }
 
 func TestCommandLines(t *testing.T) {
-	name, rest := takeName([]string{"api", "--name", "shop", "--tail", "5", "--name=other"})
-	if name != "other" || !slices.Equal(rest, []string{"api", "--tail", "5"}) {
+	name, rest, err := takeName([]string{"api", "--name", "shop", "--tail", "5", "--name=other"})
+	if err != nil || name != "other" || !slices.Equal(rest, []string{"api", "--tail", "5"}) {
 		t.Errorf("got %q and %v", name, rest)
 	}
 	if got := positional([]string{"shop", "--tail", "5", "-f", "api", "--since=1h", "--instances"}); !slices.Equal(got, []string{"shop", "api"}) {
@@ -240,8 +243,6 @@ func TestEnvironmentOfACheckout(t *testing.T) {
 		}
 	}
 }
-
-// ---- without a server -------------------------------------------------------------------
 
 func TestSettingsBesideACatalog(t *testing.T) {
 	cat := func(images ...string) core.Catalog {
@@ -285,10 +286,10 @@ func TestRegistryLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"credsStore":"test","auths":{"reg.example":{"auth":"YWRhOnBhc3M6d29yZA=="},"kept.example":{},"gone.example":{}}}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"credsStore":"test","auths":{"reg.example":{"auth":"YWRhOnBhc3M6d29yZA=="},"https://index.docker.io/v1/":{"auth":"YWRhOnBhc3M6d29yZA=="},"kept.example":{},"gone.example":{},"token.example":{"auth":"MDAwMDo=","identitytoken":"refresh"}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for host, want := range map[string]string{"reg.example": "ada pass:word", "kept.example": "eva from-helper", "unknown.example": " "} {
+	for host, want := range map[string]string{"reg.example": "ada pass:word", "docker.io": "ada pass:word", "kept.example": "eva from-helper", "unknown.example": " ", "token.example": "<token> refresh"} {
 		if user, password, err := registryLogin(t.Context(), host+"/p"); err != nil || user+" "+password != want {
 			t.Errorf("%s: got %q %q, %v", host, user, password, err)
 		}
@@ -352,9 +353,31 @@ func TestMirrors(t *testing.T) {
 	if _, err := m.main(t.Context(), "missing"); !core.IsReason(err, core.ReasonGitUnavailable) {
 		t.Errorf("a missing repository: %v", err)
 	}
-}
 
-// ---- docker and the background process ----------------------------------------------------
+	// A file that is named after a component of somebody else says nothing about main.
+	if err := os.Mkdir(filepath.Join(work, ".bento"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"api.yaml", "web.yaml", "default.conf"} {
+		if err := os.WriteFile(filepath.Join(work, ".bento", name), []byte("nginx: .bento/default.conf\nhealth: { port: 80 }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("add", "-A")
+	git("commit", "-qm", "folder")
+	st, err := store.Open(filepath.Join(root, "bento.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m = &mirrors{Provider: m.Provider, dir: m.dir, sibling: m.sibling, fetched: map[core.RepoName]error{}}
+	cat := core.Catalog{Components: map[string]core.Descriptor{"api": {Repository: "api"}, "web": {}}}
+	loader := &catalog.Loader{Provider: m, Store: st, Central: func() core.Catalog { return cat }}
+	want := map[string]core.Commit{"api": core.Commit(git("rev-parse", "HEAD"))}
+	if base, _, err := newestImages(t.Context(), m, nil, loader, cat); err != nil || !maps.Equal(base.Commits, want) {
+		t.Errorf("the newest images: %v, %v, want %v", base.Commits, err, want)
+	}
+}
 
 type fakeDocker struct {
 	answer func(args []string) (string, error)
@@ -364,8 +387,8 @@ type fakeDocker struct {
 
 func (d *fakeDocker) Run(_ context.Context, c runner.Command) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.calls = append(d.calls, c.Args)
+	d.mu.Unlock()
 	out, err := d.answer(c.Args)
 	if c.Stdout != nil {
 		_, _ = io.WriteString(c.Stdout, out)
@@ -513,9 +536,9 @@ func TestDaemon(t *testing.T) {
 	ended := make(chan error, 1)
 	go func() { ended <- daemon(ctx, h, none) }()
 
-	m := &machine{home: h, progress: io.Discard}
+	m := &machine{home: h}
 	var s status
-	for tick := time.NewTicker(10 * time.Millisecond); s.PID == 0; <-tick.C {
+	for tick := time.NewTicker(10 * time.Millisecond); s.Build == ""; <-tick.C {
 		s, _ = m.status(ctx)
 		select {
 		case err := <-ended:
@@ -523,7 +546,7 @@ func TestDaemon(t *testing.T) {
 		default:
 		}
 	}
-	if s.PID != os.Getpid() || s.Build != buildID() {
+	if s.Build != buildID() {
 		t.Errorf("it says %+v", s)
 	}
 	addr, err := os.ReadFile(h.file(addrFile))
@@ -558,9 +581,9 @@ func TestDaemon(t *testing.T) {
 		}
 	}
 
-	for name, want := range map[string]core.Reason{"other": core.ReasonInvalidRequest, "UP": core.ReasonInvalidRequest} {
-		if err := m.ask(ctx, http.MethodPut, "/local/environments/"+name, Spec{Name: "shop"}, nil); !core.IsReason(err, want) {
-			t.Errorf("a description under the name %s: %v", name, err)
+	for name, want := range map[string]core.Reason{"shop": core.ReasonInvalidRequest, "OTHER": core.ReasonInvalidName} {
+		if err := m.ask(ctx, http.MethodPut, "/local/environments/other", Spec{Name: name}, nil); !core.IsReason(err, want) {
+			t.Errorf("a description of %s under the name other: %v", name, err)
 		}
 	}
 	if _, err := m.client().Describe(ctx, core.Identity{}, "shop"); !core.IsReason(err, core.ReasonNotFound) || !strings.Contains(fmt.Sprint(err), "bento local ls") {

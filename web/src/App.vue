@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { person } from './format.ts'
 import { connection, follow } from './live.ts'
@@ -7,6 +7,7 @@ import { hasSession, loadMe, me, signedOut, signInUrl, signOut } from './session
 import { asApiError, closeDialog, dialog, notifyError } from './ui.ts'
 import type { ApiError } from './api.ts'
 import AppIcon, { type IconName } from './components/AppIcon.vue'
+import BentoLogo from './components/BentoLogo.vue'
 import ErrorNotice from './components/ErrorNotice.vue'
 import ToastHost from './components/ToastHost.vue'
 
@@ -32,13 +33,16 @@ watch(hasSession, (yes) => {
 })
 watch(() => route.path, closeDialog)
 
-const nav = computed<{ to: string; label: string; icon: IconName }[]>(() => [
+const nav: { to: string; label: string; icon: IconName }[] = [
   { to: '/environments', label: 'Environments', icon: 'box' },
+  { to: '/pull-requests', label: 'Pull requests', icon: 'pull' },
   { to: '/capacity', label: 'Capacity', icon: 'gauge' },
   { to: '/catalog', label: 'Catalog', icon: 'book' },
   { to: '/audit', label: 'Audit', icon: 'history' },
   { to: '/settings', label: 'Settings', icon: 'sliders' },
-])
+]
+// Saved data is reached from the environments and belongs to them.
+const inside = (to: string) => route.path.startsWith(to) || to === '/environments' && route.path === '/saved-data'
 const live = {
   connecting: { label: 'Connecting', dot: 'bg-zinc-400', title: 'Opening the event stream' },
   live: { label: 'Live', dot: 'bg-ok', title: 'Changes appear by themselves' },
@@ -50,20 +54,14 @@ const leave = () => signOut().catch(notifyError)
 <template>
   <a class="outline-button fixed top-2 left-2 z-50 bg-white not-focus:-translate-y-16 dark:bg-zinc-900" href="#main">Skip to content</a>
   <header class="sticky top-0 z-20 flex h-11 items-center gap-1 border-b border-zinc-200/80 bg-white pr-[max(--spacing(2),env(safe-area-inset-right))] pl-[max(--spacing(3.5),env(safe-area-inset-left))] lg:pl-6 lg:pr-4 dark:border-zinc-800 dark:bg-zinc-900">
-    <RouterLink to="/environments" class="focus-ring mr-3 flex h-7 items-center gap-1.5 rounded text-ui font-semibold">
-      <svg class="size-4" viewBox="0 0 24 24" aria-hidden="true">
-        <g class="fill-zinc-600 dark:fill-zinc-400"><rect x="2" y="3" width="12" height="10" rx="2" /><rect x="16" y="3" width="6" height="10" rx="2" /></g>
-        <rect class="fill-accent-600 dark:fill-accent-400" x="2" y="15" width="20" height="6" rx="2" />
-      </svg>
-      Bento
-    </RouterLink>
-    <template v-if="hasSession">
+    <RouterLink to="/environments" class="focus-ring mr-3 flex h-7 items-center rounded" :target="route.meta.bare ? '_blank' : undefined"><BentoLogo class="h-4" /></RouterLink>
+    <template v-if="hasSession && !route.meta.bare">
       <!-- On a phone the sections move to the bottom, within reach of a thumb. -->
       <nav aria-label="Main" class="fixed inset-x-0 bottom-0 z-20 flex justify-around border-t border-zinc-200/80 bg-white pb-[env(safe-area-inset-bottom)] md:static md:gap-0.5 md:border-0 md:pb-0 dark:border-zinc-800 dark:bg-zinc-900">
         <RouterLink
           v-for="n in nav" :key="n.to" :to="n.to"
-          class="focus-ring quiet flex h-13 flex-1 flex-col items-center justify-center gap-0.5 rounded-md text-tiny transition-colors duration-150 hover:text-zinc-800 md:h-7 md:flex-none md:flex-row md:px-2 md:text-xs md:hover:bg-zinc-100 dark:hover:text-zinc-200 md:dark:hover:bg-zinc-800"
-          :class="route.path.startsWith(n.to) && 'here'" :aria-current="route.path === n.to ? 'page' : route.path.startsWith(n.to) || undefined"
+          class="focus-ring quiet flex h-13 flex-auto flex-col items-center justify-center gap-0.5 rounded-md text-tiny whitespace-nowrap transition-colors duration-150 hover:text-zinc-800 md:h-7 md:flex-none md:flex-row md:px-2 md:text-xs md:hover:bg-zinc-100 dark:hover:text-zinc-200 md:dark:hover:bg-zinc-800"
+          :class="inside(n.to) && 'here'" :aria-current="route.path === n.to ? 'page' : inside(n.to) || undefined"
         ><AppIcon :name="n.icon" class="md:hidden" />{{ n.label }}</RouterLink>
       </nav>
       <p class="ml-auto flex items-center gap-1.5 px-2 text-xs" :class="connection === 'offline' ? 'text-warn-ink font-medium' : 'quiet'" role="status" :title="live[connection].title">
@@ -75,7 +73,7 @@ const leave = () => signOut().catch(notifyError)
           <p class="font-medium wrap-anywhere">{{ person(me.identity) }} <span v-if="me.identity.admin" class="tag">Admin</span></p>
           <p class="hint wrap-anywhere">{{ me.identity.id }}</p>
         </div>
-        <p v-if="me.quota.environments || me.version" class="hint"><template v-if="me.quota.environments">Owns {{ me.environments }} of {{ me.quota.environments }} environments<br></template><template v-if="me.version">Bento {{ me.version }}</template></p>
+        <p v-if="me.version" class="hint">Bento {{ me.version }}</p>
         <a v-if="me.password" class="outline-button" href="/auth/password">Change password</a>
         <button type="button" class="outline-button" @click="leave">Sign out</button>
       </div>
@@ -86,7 +84,7 @@ const leave = () => signOut().catch(notifyError)
     <section v-if="signedOut" class="mx-auto mt-[18vh] max-w-sm px-6 text-center">
       <h1 class="text-xl leading-tight font-semibold tracking-tight">Sign in to Bento</h1>
       <p class="quiet mt-1.5 text-sm text-pretty">Feature environments for this platform: what runs, where, and with which branches.</p>
-      <a class="main-button mt-5" :href="signInUrl()">Sign in</a>
+      <a class="main-button mt-5" :href="signInUrl(route.fullPath)">Sign in</a>
       <p class="hint mt-6">No sign-in connected yet? Run <code class="code">bento admin-link</code> on the server and open the link it prints.</p>
     </section>
     <section v-else-if="failed" class="mx-auto mt-[18vh] max-w-lg space-y-3 px-4"><h1 class="text-xl font-semibold tracking-tight">Bento cannot be reached</h1><ErrorNotice :error="failed" :retry="begin" /></section>

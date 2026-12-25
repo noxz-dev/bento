@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/hygiene"
 )
@@ -32,7 +33,7 @@ type Audience string
 
 const (
 	Operators Audience = "operators"
-	Owners    Audience = "owners" // of the environment
+	People    Audience = "people" // with work in the environment
 )
 
 // Rule is one row of the alert table.
@@ -56,7 +57,7 @@ type Finding struct {
 	Since time.Time
 	// Unclear: neither true nor false now. An alert that is out stays out.
 	Unclear bool
-	Env     *core.Environment // for Owners
+	Env     *core.Environment // for People
 }
 
 // Rules is the alert table. "Control process unreachable for 2 minutes" is
@@ -70,10 +71,11 @@ var Rules = []Rule{
 	{"shared-down", Operators, time.Minute, sharedDown},
 	{"capacity-low", Operators, 0, capacityLow},
 	{"queue-long", Operators, 30 * time.Minute, queueLong},
-	{"environment-failed", Owners, 0, environmentFailed},
-	{"environment-degraded", Owners, 15 * time.Minute, environmentDegraded},
+	{"environment-failed", People, 0, environmentFailed},
+	{"environment-degraded", People, 15 * time.Minute, environmentDegraded},
 	{"git-token-rejected", Operators, 0, tokenRejected},
 	{"git-token-expiring", Operators, 0, tokenExpiring},
+	{"certificate-expiring", Operators, 0, certificateExpiring},
 	{"disk-low", Operators, 0, diskLow},
 	{"baseline-failed", Operators, 0, baselineFailed},
 	{"sweep-halted", Operators, 0, sweepHalted},
@@ -111,8 +113,8 @@ func snapshotOld(f Facts) ([]Finding, bool) {
 }
 
 func gitUnreachable(f Facts) ([]Finding, bool) {
-	if f.Git.TokenRejected { // has its own alert
-		return nil, true
+	if f.Git.TokenRejected { // has its own alert, but the repositories cannot be read either
+		return []Finding{{Unclear: true}}, true
 	}
 	var why []string
 	for _, repo := range slices.Sorted(maps.Keys(f.Git.Failing)) {
@@ -225,6 +227,14 @@ func tokenExpiring(f Facts) ([]Finding, bool) {
 		Body: "It ends on " + f.TokenExpires.Format(time.DateOnly) + ". Create a new token, write it to git.token_file and set git.token_expires; bento takes both over without a restart."}}, true
 }
 
+func certificateExpiring(f Facts) ([]Finding, bool) {
+	if f.CertificateEnds.IsZero() || f.Now.Before(f.CertificateEnds.Add(-config.CertificateWarning)) {
+		return nil, true
+	}
+	return []Finding{{Subject: "The certificate expires",
+		Body: "It ends on " + f.CertificateEnds.Format(time.DateOnly) + ". After that no browser opens an environment or the dashboard. Replace the files certificate.cert and certificate.key; bento takes them over without a restart. If they are new already, its log says why it does not use them."}}, true
+}
+
 func diskLow(f Facts) (found []Finding, known bool) {
 	for _, h := range f.Hosts {
 		if h.DiskTotal <= 0 { // not reported yet
@@ -265,13 +275,13 @@ func clock(t time.Time) string {
 	return t.Local().Format("2006-01-02 15:04 MST")
 }
 
-// ---- evaluation -------------------------------------------------------------------
-
 // alert is what is remembered about a finding, over restarts, so that nobody
 // hears about the same thing twice.
 type alert struct {
 	Since  time.Time `json:"since"`
 	Raised bool      `json:"raised,omitempty"`
+	// Unsent: no channel existed for it. It is sent once there is one.
+	Unsent bool `json:"unsent,omitempty"`
 	// What the end of the alert has to say, and to whom.
 	Audience string     `json:"audience,omitempty"`
 	To       []string   `json:"to,omitempty"`
@@ -283,12 +293,6 @@ type alert struct {
 // Evaluate checks every rule once. An alert is sent once when it is raised and
 // once when it is over. What cannot be delivered is tried again next time.
 func (o *Observer) Evaluate(ctx context.Context) error {
-	select {
-	case o.alerting <- struct{}{}:
-		defer func() { <-o.alerting }()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 	f := o.facts(ctx)
 	f.RegistryErr = o.probeRegistry(ctx)
 	o.repositories(f.Git, f.Now)
@@ -301,7 +305,7 @@ func (o *Observer) Evaluate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if ok && len(raw) > 0 {
+	if ok {
 		if err := json.Unmarshal(raw, &before); err != nil {
 			return core.Wrap(core.ReasonInternal, err, "read the open alerts")
 		}
@@ -322,13 +326,9 @@ func (o *Observer) Evaluate(ctx context.Context) error {
 // Open lists the alerts that are out, the oldest first. One that could not be
 // delivered is among them.
 func (o *Observer) Open(ctx context.Context) ([]core.Alert, error) {
-	raw, ok, err := o.Store.KV(ctx, alertsKey)
-	if err != nil || !ok || len(raw) == 0 {
+	known, _, err := core.LoadKV[map[string]alert](ctx, o.Store, alertsKey)
+	if err != nil {
 		return nil, err
-	}
-	known := map[string]alert{}
-	if err := json.Unmarshal(raw, &known); err != nil {
-		return nil, core.Wrap(core.ReasonInternal, err, "read the open alerts")
 	}
 	var out []core.Alert
 	for key, a := range known {
@@ -336,7 +336,7 @@ func (o *Observer) Open(ctx context.Context) ([]core.Alert, error) {
 			continue
 		}
 		rule, _, _ := strings.Cut(key, "/")
-		x := core.Alert{Rule: rule, Title: a.Subject, Text: a.Body, Since: a.Since, Delivered: a.Raised}
+		x := core.Alert{Rule: rule, Title: a.Subject, Text: a.Body, Since: a.Since, Delivered: a.Raised && !a.Unsent}
 		if a.Env != "" {
 			x.Environment = a.Audience
 		}
@@ -354,6 +354,9 @@ func (o *Observer) evaluate(ctx context.Context, r Rule, f Facts, before, after 
 	open := map[string]alert{}
 	for key, a := range before {
 		if rule, _, _ := strings.Cut(key, "/"); rule == r.Name {
+			if a.Env == "" {
+				a.Audience = "" // older versions stored "operators"
+			}
 			open[key] = a
 		}
 	}
@@ -382,27 +385,32 @@ func (o *Observer) evaluate(ctx context.Context, r Rule, f Facts, before, after 
 		case !holds && a.Raised: // it began anew, so what was raised is over
 			open[key] = a
 			continue
-		case holds && !a.Raised:
-			a.Audience, a.Subject, a.Body = string(Operators), n.Subject, strings.TrimSpace(n.Body)
-			if r.Audience == Owners {
+		case holds && (!a.Raised || a.Unsent):
+			a.Subject, a.Body = n.Subject, strings.TrimSpace(n.Body)
+			if r.Audience == People {
 				a.Audience, a.To, a.Env = n.Env.Name, hygiene.Recipients(*n.Env), n.Env.ID
 			}
-			o.Log.Warn("alert", "rule", r.Name, "subject", n.Subject)
+			if !a.Raised {
+				o.Log.Warn("alert", "rule", r.Name, "subject", n.Subject)
+			}
 			err := o.send(ctx, core.Notification{Audience: a.Audience, To: a.To, Subject: n.Subject, Body: a.Body})
-			a.Raised = err == nil
-			errs = append(errs, err)
+			a.Unsent = errors.Is(err, core.ErrNoChannel)
+			a.Raised = err == nil || a.Unsent
+			if !a.Unsent {
+				errs = append(errs, err)
+			}
 		}
-		if a.Raised || n.Since.IsZero() { // otherwise the facts know when it began
+		if holds || n.Since.IsZero() { // otherwise the facts know when it began
 			after[key] = a
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(open)) {
 		a := open[key]
-		if !a.Raised || a.Env != "" && gone(f, a.Env) { // nobody waits for news of a destroyed environment
+		if !a.Raised || a.Unsent || a.Env != "" && gone(f, a.Env) { // nobody waits for news of a destroyed environment
 			continue
 		}
 		o.Log.Info("alert is over", "rule", r.Name, "subject", a.Subject)
-		if err := o.send(ctx, core.Notification{Audience: a.Audience, To: a.To, Subject: a.Subject, Body: "This is over since " + clock(f.Now) + ".", Resolved: true}); err != nil {
+		if err := o.send(ctx, core.Notification{Audience: a.Audience, To: a.To, Subject: a.Subject, Body: "This is over since " + clock(f.Now) + ".", Resolved: true}); err != nil && !errors.Is(err, core.ErrNoChannel) {
 			errs = append(errs, err)
 			after[key] = a
 		}

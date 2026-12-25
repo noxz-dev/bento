@@ -52,7 +52,7 @@ type Shared struct {
 
 // Allow is one allowed destination of the HTTP proxy.
 type Allow struct {
-	Host    string `json:"host"`    // may start with "*."
-	Port    int    `json:"port"`    // 0: 80 and 443
+	Host    string `json:"host"` // may start with "*."
+	Port    int    `json:"port"`
 	Private bool   `json:"private"` // private addresses are allowed for this host
 }

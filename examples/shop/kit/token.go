@@ -124,7 +124,11 @@ type Verifier struct {
 	mu   sync.Mutex
 	keys map[string]ed25519.PublicKey
 	last time.Time
+	err  error // of the last fetch
 }
+
+// ErrNoKeys means that nothing can be said about a token.
+var ErrNoKeys = errors.New("fetch the signing keys")
 
 func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 	return Verify(token, UseInternal, func(kid string) (ed25519.PublicKey, error) { return v.key(ctx, kid) })
@@ -136,21 +140,11 @@ func (v *Verifier) key(ctx context.Context, kid string) (ed25519.PublicKey, erro
 	if k, ok := v.keys[kid]; ok {
 		return k, nil
 	}
-	if time.Since(v.last) < time.Second { // tokens with made-up key IDs must not cause a flood
-		return nil, errors.New("the signing key is not known")
+	if time.Since(v.last) >= time.Second { // tokens with made-up key IDs must not cause a flood
+		v.last, v.err = time.Now(), v.fetch(ctx)
 	}
-	v.last = time.Now()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	var set Keys
-	if err := GetJSON(ctx, v.URL, nil, &set); err != nil {
-		return nil, fmt.Errorf("fetch the signing keys: %w", err)
-	}
-	v.keys = map[string]ed25519.PublicKey{}
-	for _, k := range set.Keys {
-		if x, err := b64.DecodeString(k.X); err == nil && len(x) == ed25519.PublicKeySize {
-			v.keys[k.ID] = x
-		}
+	if v.err != nil {
+		return nil, v.err
 	}
 	if k, ok := v.keys[kid]; ok {
 		return k, nil
@@ -158,14 +152,28 @@ func (v *Verifier) key(ctx context.Context, kid string) (ed25519.PublicKey, erro
 	return nil, errors.New("the signing key is not known")
 }
 
+func (v *Verifier) fetch(ctx context.Context) error {
+	// Every request of the next second depends on the result, not only this one.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	var set Keys
+	if err := GetJSON(ctx, v.URL, &set); err != nil {
+		return fmt.Errorf("%w: %w", ErrNoKeys, err)
+	}
+	v.keys = map[string]ed25519.PublicKey{}
+	for _, k := range set.Keys {
+		if x, err := b64.DecodeString(k.X); err == nil && len(x) == ed25519.PublicKeySize {
+			v.keys[k.ID] = x
+		}
+	}
+	return nil
+}
+
 // GetJSON fetches a document. Any status but 200 is an error.
-func GetJSON(ctx context.Context, url string, h http.Header, out any) error {
+func GetJSON(ctx context.Context, url string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
-	}
-	if h != nil {
-		req.Header = h
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {

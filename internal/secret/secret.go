@@ -17,6 +17,7 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -42,9 +43,7 @@ type Source struct {
 	aeads      []cipher.AEAD // the first one seals, all of them open
 	versionKey []byte
 	rand       io.Reader
-	// lock guards rand and every read-then-write. It is a channel, not a mutex,
-	// so that waiting for it ends with the context and counts as blocked in a
-	// synctest bubble.
+	// lock guards rand and every read-then-write. See core.Hold.
 	lock chan struct{}
 }
 
@@ -87,7 +86,7 @@ func ciphers(keys [][]byte) []cipher.AEAD {
 
 // Generated returns 40 characters from A-Z, a-z, 0-9, "-" and "_".
 func (s *Source) Generated(ctx context.Context, env core.EnvID, name string) (string, error) {
-	unlock, err := s.acquire(ctx)
+	unlock, err := core.Hold(ctx, s.lock)
 	if err != nil {
 		return "", err
 	}
@@ -113,12 +112,58 @@ func (s *Source) RotateGenerated(ctx context.Context, env core.EnvID) error {
 }
 
 func (s *Source) DeleteGenerated(ctx context.Context, env core.EnvID) error {
-	unlock, err := s.acquire(ctx)
+	unlock, err := core.Hold(ctx, s.lock)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	return s.store.DeleteSecrets(ctx, envScope(env), "")
+}
+
+// below cuts a prefix that ends with a slash. Any other one is a whole name, so
+// that login/1 does not take login/10 along.
+func below(name, prefix string) (rest string, ok bool) {
+	if strings.HasSuffix(prefix, "/") {
+		return strings.CutPrefix(name, prefix)
+	}
+	return "", name == prefix
+}
+
+func (s *Source) CopyGenerated(ctx context.Context, from core.EnvID, fromPrefix string, to core.EnvID, toPrefix string) error {
+	unlock, err := core.Hold(ctx, s.lock)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	old, err := s.store.ListSecrets(ctx, envScope(to))
+	if err != nil {
+		return err
+	}
+	for name := range old {
+		if _, ok := below(name, toPrefix); ok {
+			if err := s.store.DeleteSecrets(ctx, envScope(to), name); err != nil {
+				return err
+			}
+		}
+	}
+	names, err := s.store.ListSecrets(ctx, envScope(from))
+	if err != nil {
+		return err
+	}
+	for name := range names {
+		rest, ok := below(name, fromPrefix)
+		if !ok {
+			continue
+		}
+		value, _, err := s.get(ctx, envScope(from), name)
+		if err != nil {
+			return err
+		}
+		if err := s.put(ctx, envScope(to), toPrefix+rest, value, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Source) Named(ctx context.Context, name, component string) (string, error) {
@@ -175,7 +220,7 @@ func (s *Source) SetNamed(ctx context.Context, name, value string, grants []stri
 	if err != nil {
 		return core.Wrap(core.ReasonInternal, err, "encode secret %s", name)
 	}
-	unlock, err := s.acquire(ctx)
+	unlock, err := core.Hold(ctx, s.lock)
 	if err != nil {
 		return err
 	}
@@ -185,7 +230,7 @@ func (s *Source) SetNamed(ctx context.Context, name, value string, grants []stri
 
 // GrantNamed changes the grants alone, so nobody has to know the value for it.
 func (s *Source) GrantNamed(ctx context.Context, name string, grants []string, actor string) error {
-	unlock, err := s.acquire(ctx)
+	unlock, err := core.Hold(ctx, s.lock)
 	if err != nil {
 		return err
 	}
@@ -227,16 +272,12 @@ func (s *Source) DeleteNamed(ctx context.Context, name string) error {
 	if name == "" { // the store would delete the whole scope
 		return core.Errorf(core.ReasonInvalidRequest, "a secret name is required")
 	}
-	return s.store.DeleteSecrets(ctx, namedScope, name)
-}
-
-func (s *Source) acquire(ctx context.Context) (unlock func(), err error) {
-	select {
-	case s.lock <- struct{}{}:
-		return func() { <-s.lock }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	unlock, err := core.Hold(ctx, s.lock)
+	if err != nil {
+		return err
 	}
+	defer unlock()
+	return s.store.DeleteSecrets(ctx, namedScope, name)
 }
 
 func envScope(env core.EnvID) string { return "env/" + string(env) }

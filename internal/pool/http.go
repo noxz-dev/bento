@@ -2,7 +2,6 @@ package pool
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,19 +10,18 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"bento/internal/api/wire"
+	"bento/internal/auth"
 	"bento/internal/core"
 	"bento/internal/protocol"
 	"bento/internal/urls"
 )
-
-var hostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?$`)
 
 // Handler serves /runner/v1/*. A connection ends with the request's context,
 // so the server's BaseContext must end at shutdown.
@@ -53,7 +51,7 @@ func (p *Pool) connect(w http.ResponseWriter, r *http.Request) {
 	c.SetReadLimit(-1)
 	kind := r.URL.Query().Get("kind")
 	// NetConn's context closes the socket, which ends the session.
-	err = p.serve(r.Context(), core.HostID(stored.Identity.ID), &stored.Platform, kind, websocket.NetConn(r.Context(), c, websocket.MessageBinary))
+	err = p.serve(r.Context(), core.HostID(stored.Identity.ID), &stored, kind, websocket.NetConn(r.Context(), c, websocket.MessageBinary))
 	slog.Info("runner connection ended", "host", stored.Identity.ID, "kind", kind, "error", err)
 }
 
@@ -70,31 +68,37 @@ func (p *Pool) caller(r *http.Request) (core.Token, error) {
 	}
 	p.joinMu.Lock()
 	defer p.joinMu.Unlock()
-	t, err := p.store.TokenByHash(r.Context(), HashToken(token))
-	if core.IsReason(err, core.ReasonNotFound) {
-		return t, core.Errorf(core.ReasonUnauthorized, "the host token is not valid")
-	}
+	t, err := p.hostToken(r.Context(), core.HashToken(token))
 	if err != nil {
 		return t, err
 	}
 	return t, p.dropTokens(r.Context(), t.Identity, func(other core.Token) bool { return other.CreatedAt.Before(t.CreatedAt) })
 }
 
+// hostToken finds a token that may have ended since it was last seen. The caller
+// holds joinMu.
+func (p *Pool) hostToken(ctx context.Context, hash string) (core.Token, error) {
+	t, err := p.store.TokenByHash(ctx, hash)
+	if core.IsReason(err, core.ReasonNotFound) {
+		return t, core.Errorf(core.ReasonUnauthorized, "the host token is not valid")
+	}
+	return t, err
+}
+
+// Revoke ends the tokens of a host, also one it has not used yet, and its connections.
+func (p *Pool) Revoke(ctx context.Context, id core.HostID) error {
+	p.joinMu.Lock()
+	err := p.dropTokens(ctx, core.Identity{Kind: core.IdentityRunner, ID: string(id)}, func(core.Token) bool { return true })
+	p.joinMu.Unlock()
+	p.Disconnect(id)
+	return err
+}
+
 // dropTokens deletes tokens of one host. The caller holds joinMu.
 func (p *Pool) dropTokens(ctx context.Context, host core.Identity, match func(core.Token) bool) error {
-	all, err := p.store.Tokens(ctx)
-	if err != nil {
-		return err
-	}
-	for _, t := range all {
-		if t.Purpose != "runner" || !t.Identity.Same(host) || !match(t) {
-			continue
-		}
-		if err := p.store.DeleteToken(ctx, t.ID); err != nil && !core.IsReason(err, core.ReasonNotFound) {
-			return err
-		}
-	}
-	return nil
+	return core.DeleteTokens(ctx, p.store, func(t core.Token) bool {
+		return t.Purpose == core.PurposeRunner && t.Identity.Same(host) && match(t)
+	})
 }
 
 // renew gives a host a new token. The present one works until the host uses the
@@ -117,17 +121,15 @@ func (p *Pool) renew(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(resp)
+	wire.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (p *Pool) nextToken(ctx context.Context, present core.Token) (string, error) {
 	p.joinMu.Lock()
 	defer p.joinMu.Unlock()
 	// The host may have joined again or been removed in the meantime.
-	if _, err := p.store.TokenByHash(ctx, present.Hash); err != nil {
-		return "", core.Errorf(core.ReasonUnauthorized, "the host token is not valid")
+	if _, err := p.hostToken(ctx, present.Hash); err != nil {
+		return "", err
 	}
 	// Tokens that were given out and never used.
 	if err := p.dropTokens(ctx, present.Identity, func(t core.Token) bool { return t.ID != present.ID }); err != nil {
@@ -138,21 +140,18 @@ func (p *Pool) nextToken(ctx context.Context, present core.Token) (string, error
 	if first := present.CreatedAt.Add(time.Millisecond); now.Before(first) {
 		now = first
 	}
-	return p.newToken(ctx, present.Identity, present.Platform, now, true)
+	return p.newToken(ctx, present.Identity, present.Platform, now)
 }
 
-func (p *Pool) newToken(ctx context.Context, host core.Identity, platform bool, now time.Time, expires bool) (string, error) {
+func (p *Pool) newToken(ctx context.Context, host core.Identity, platform bool, now time.Time) (string, error) {
 	raw := make([]byte, 40)
 	if _, err := io.ReadFull(p.Rand, raw); err != nil {
 		return "", fmt.Errorf("draw a token: %w", err)
 	}
-	token := "bento_host_" + hex.EncodeToString(raw[8:])
+	token := auth.TokenPrefix + "host_" + hex.EncodeToString(raw[8:])
+	end := now.Add(core.HostTokenLife)
 	t := core.Token{
-		ID: "host-" + hex.EncodeToString(raw[:8]), Hash: HashToken(token), Identity: host, Purpose: "runner", Platform: platform, CreatedAt: now,
-	}
-	if expires {
-		end := now.Add(core.HostTokenLife)
-		t.ExpiresAt = &end
+		ID: "host-" + hex.EncodeToString(raw[:8]), Hash: core.HashToken(token), Identity: host, Purpose: core.PurposeRunner, Platform: platform, CreatedAt: now, ExpiresAt: &end,
 	}
 	return token, p.store.SaveToken(ctx, t)
 }
@@ -165,10 +164,6 @@ func (p *Pool) program(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	platform := r.URL.Query().Get("platform")
-	if p.Program == nil {
-		writeError(w, core.Errorf(core.ReasonNotFound, "this control service hands out no program"))
-		return
-	}
 	f, ok, err := p.Program(platform)
 	if err != nil {
 		writeError(w, core.Wrap(core.ReasonInternal, err, "read the program"))
@@ -195,9 +190,7 @@ func (p *Pool) join(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(resp)
+	wire.WriteJSON(w, http.StatusOK, resp)
 }
 
 // private reports whether nobody on a network can read the answer: it is
@@ -220,38 +213,32 @@ func private(r *http.Request) bool {
 	return urls.OwnMachine(from) && urls.OwnMachine(to)
 }
 
-// HashToken is how the store keeps a token.
-func HashToken(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])
-}
-
 // exchange spends a one-time join token on a host token. A host that joins
 // again gets a new token, and its old one stops working.
 func (p *Pool) exchange(ctx context.Context, req protocol.JoinRequest, private bool) (protocol.JoinResponse, error) {
 	var none protocol.JoinResponse
-	if req.Host != "" && !hostRE.MatchString(string(req.Host)) {
-		return none, core.Errorf(core.ReasonInvalidRequest, "host name %q must be lowercase letters, digits, dots and hyphens", req.Host)
-	}
 	refused := core.Errorf(core.ReasonUnauthorized, "the join token is not valid, was used or has expired")
 	// One control process owns the store, so this lock makes the token one-time.
 	p.joinMu.Lock()
 	defer p.joinMu.Unlock()
-	t, err := p.store.TokenByHash(ctx, HashToken(req.Token))
-	if core.IsReason(err, core.ReasonNotFound) || core.IsReason(err, core.ReasonUnauthorized) {
+	t, err := p.store.TokenByHash(ctx, core.HashToken(req.Token))
+	if core.IsReason(err, core.ReasonNotFound) {
 		return none, refused
 	} else if err != nil {
 		return none, err
 	}
 	now := time.Now()
-	if t.Purpose != "join" || (t.ExpiresAt != nil && now.After(*t.ExpiresAt)) {
+	if t.Purpose != core.PurposeJoin || t.Expired(now) {
 		return none, refused
 	}
 	if req.Host == "" {
 		req.Host = core.HostID(t.Identity.ID)
 	}
-	if !hostRE.MatchString(string(req.Host)) {
+	if req.Host == "" {
 		return none, core.Errorf(core.ReasonInvalidRequest, "the join token names no host; give the name with --host")
+	}
+	if err := core.ValidateHostName(string(req.Host)); err != nil {
+		return none, err
 	}
 	if t.Identity.ID != "" && t.Identity.ID != string(req.Host) {
 		return none, core.Errorf(core.ReasonForbidden, "the join token is for host %q", t.Identity.ID)
@@ -268,7 +255,7 @@ func (p *Pool) exchange(ctx context.Context, req protocol.JoinRequest, private b
 		return none, err
 	}
 	identity := core.Identity{Kind: core.IdentityRunner, ID: string(req.Host)}
-	mine := func(old core.Token) bool { return old.Purpose == "runner" && old.Identity.Same(identity) }
+	mine := func(old core.Token) bool { return old.Purpose == core.PurposeRunner && old.Identity.Same(identity) }
 	if t.Identity.ID == "" {
 		// Whoever holds such a token could otherwise take over any host.
 		hosts, err := p.store.Hosts(ctx)
@@ -286,7 +273,7 @@ func (p *Pool) exchange(ctx context.Context, req protocol.JoinRequest, private b
 	if err := p.dropTokens(ctx, identity, func(core.Token) bool { return true }); err != nil {
 		return none, err
 	}
-	token, err := p.newToken(ctx, identity, t.Platform, now, req.Renews)
+	token, err := p.newToken(ctx, identity, t.Platform, now)
 	if err != nil {
 		return none, err
 	}
@@ -296,9 +283,6 @@ func (p *Pool) exchange(ctx context.Context, req protocol.JoinRequest, private b
 
 // settings is asked before the token is spent, so a refusal costs nothing.
 func (p *Pool) settings(req protocol.JoinRequest, private bool) (protocol.HostSettings, error) {
-	if p.Settings == nil {
-		return protocol.HostSettings{}, nil
-	}
 	s, err := p.Settings()
 	if err != nil {
 		return s, err
@@ -313,12 +297,8 @@ func (p *Pool) settings(req protocol.JoinRequest, private bool) (protocol.HostSe
 }
 
 func writeError(w http.ResponseWriter, err error) {
-	e, ok := errors.AsType[*core.Error](err)
-	if !ok {
+	if e, ok := errors.AsType[*core.Error](err); !ok || e.Reason == core.ReasonInternal {
 		slog.Error("runner endpoint failed", "error", err)
-		e = core.Errorf(core.ReasonInternal, "internal error")
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(e.Reason.Info().HTTP)
-	json.NewEncoder(w).Encode(map[string]*core.Error{"error": e})
+	wire.WriteError(w, err)
 }

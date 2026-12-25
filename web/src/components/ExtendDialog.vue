@@ -12,7 +12,7 @@ const { env, after } = defineProps<{ env: Summary; after?: () => void }>()
 const choices = [4, 8, 24, 72, 168].map((h) => ({ value: h, label: duration(h * 3_600_000) }))
 const hours = ref(24)
 const task = useTask()
-const until_ = computed(() => new Date((time(env.expires_at) ?? now.value) + hours.value * 3_600_000).toISOString())
+const until_ = computed(() => new Date(Math.max(time(env.expires_at) ?? 0, now.value) + hours.value * 3_600_000).toISOString())
 const max = computed(() => goDuration(me.value.quota.max_lifetime))
 
 async function extend() {

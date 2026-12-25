@@ -7,7 +7,7 @@ export type TextSize = keyof typeof TEXT_SIZES
 
 export const textSize = useChoice('bento:text-size', Object.keys(TEXT_SIZES) as TextSize[], 'default')
 /** Less room around everything, so more rows fit. */
-export const compact = usePreference('bento:compact', false)
+export const compact = usePreference('bento:compact')
 
 /** Text and spacing scale with these (see style.css). Set before the first paint, so a large text never jumps. */
 watchEffect(() => {

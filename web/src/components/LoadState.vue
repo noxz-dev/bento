@@ -20,6 +20,6 @@ defineSlots<{ default(p: { data: T }): unknown }>()
       <AppIcon name="alert" />
       <span>{{ sentence(of.error.value.message) }}. This is from {{ age(now - of.at.value) === 'now' ? 'less than a minute' : age(now - of.at.value) }} ago.</span>
     </p>
-    <slot :data="of.data.value as T" />
+    <slot :data="of.data.value" />
   </template>
 </template>

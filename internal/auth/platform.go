@@ -5,10 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
-	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,28 +14,6 @@ import (
 	"bento/internal/reconciler"
 	"bento/internal/urls"
 )
-
-// SharedAddress returns where the control process reaches a shared service: its
-// own url, else the address the platform project publishes it on.
-func SharedAddress(cfg *config.Config) func(name string, d core.Descriptor) string {
-	return func(name string, d core.Descriptor) string {
-		if d.Shared.URL != "" {
-			return d.Shared.URL
-		}
-		host := cfg.Shared.Bind
-		if host == "" {
-			host = "172.17.0.1"
-			if runtime.GOOS == "darwin" {
-				host = "127.0.0.1"
-			}
-		}
-		port := d.Shared.Port
-		if p := cfg.Shared.Ports[name][port]; p != 0 {
-			port = p
-		}
-		return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
-	}
-}
 
 // Platform makes the other calls to shared services. It implements
 // reconciler.Hook.
@@ -63,7 +38,7 @@ type Platform struct {
 var _ reconciler.Hook = (*Platform)(nil)
 
 func NewPlatform(cfg *config.Config) *Platform {
-	return &Platform{address: SharedAddress(cfg), http: &http.Client{
+	return &Platform{address: cfg.Shared.ServiceURL, http: &http.Client{
 		Timeout: 15 * time.Second, Transport: urls.Transport,
 		// A redirect is a sign-in page or a mistake, never an acceptance.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -72,11 +47,8 @@ func NewPlatform(cfg *config.Config) *Platform {
 
 // Call announces an environment to one shared service.
 func (p *Platform) Call(ctx context.Context, d core.Descriptor, n reconciler.HookNotice) error {
-	raw, err := json.Marshal(n)
-	if err != nil {
-		return err
-	}
-	_, err = p.send(ctx, http.MethodPost, d, d.Shared.EnvHook, n.Name, raw)
+	raw, _ := json.Marshal(n) // strings only
+	_, err := p.send(ctx, http.MethodPost, d, d.Shared.EnvHook, n.Name, raw)
 	return err
 }
 
@@ -90,8 +62,11 @@ func (p *Platform) TestLogin(ctx context.Context, d core.Descriptor, env string)
 		Token     string     `json:"token"`
 		ExpiresAt *time.Time `json:"expires_at"`
 	}
-	if json.Unmarshal(raw, &body) != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		body.Token = strings.TrimSpace(string(raw))
+		if strings.IndexAny(body.Token, `{["`) == 0 {
+			return nil, core.Wrap(core.ReasonSharedServerDown, err, "the test token of %s cannot be read", d.Component)
+		}
 	}
 	if body.Token == "" || strings.ContainsAny(body.Token, " \r\n<") {
 		return nil, core.Errorf(core.ReasonSharedServerDown, "%s answered without a test token", d.Component)
@@ -108,7 +83,7 @@ func (p *Platform) send(ctx context.Context, method string, d core.Descriptor, p
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("X-Bento-Environment", env)
+	req.Header.Set(core.EnvHeader, env)
 	res, err := p.http.Do(req)
 	if err != nil {
 		return nil, core.Wrap(core.ReasonSharedServerDown, err, "%s does not answer", d.Component)

@@ -8,39 +8,19 @@ import (
 	"time"
 
 	"bento/internal/core"
-	"bento/internal/driver"
 	"bento/internal/driver/drivertest"
 )
 
 func TestRabbitMQ(t *testing.T) {
 	server := drivertest.Start(t, "rabbitmq:3-management-alpine", []int{5672, 15672}, "-e", "RABBITMQ_DEFAULT_USER="+drivertest.AdminUser, "-e", "RABBITMQ_DEFAULT_PASS="+drivertest.AdminPass)
-	open := func(t *testing.T, n core.Naming, target core.ServerTarget) core.Driver {
-		t.Helper()
-		d, err := driver.NewFactory(n).Open(t.Context(), core.Dependency{Name: "rabbitmq", Engine: core.EngineRabbitMQ, Ports: []int{5672}}, target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return d
-	}
-	d := open(t, core.Naming{}, server.Target())
+	dep := core.Dependency{Name: "rabbitmq", Engine: core.EngineRabbitMQ, Ports: []int{5672}}
+	d := drivertest.Open(t, core.Naming{Prefix: "env"}, dep, server.Target())
 	defer d.Close()
 	drivertest.Ready(t, d)
 
-	drivertest.Contract(t, drivertest.Subject{
-		Open: func(t *testing.T, n core.Naming) core.Driver { return open(t, n, server.Target()) },
-		OpenBroken: func(t *testing.T, n core.Naming, after int) core.Driver {
-			target := server.Target()
-			target.Dial = drivertest.CutAfter(target.Dial, after)
-			return open(t, n, target)
-		},
-		Login: func(ctx context.Context, url string) (drivertest.Session, error) {
-			c, err := dialAMQP(ctx, server.Dial, url)
-			if err != nil {
-				return nil, err
-			}
-			return c, nil
-		},
-	})
+	drivertest.Contract(t, server.Subject(dep, func(ctx context.Context, url string) (drivertest.Session, error) {
+		return dialAMQP(ctx, server.Dial, url)
+	}))
 
 	admin := func(t *testing.T, path, user, password string, out any) int {
 		t.Helper()
@@ -67,7 +47,7 @@ func TestRabbitMQ(t *testing.T) {
 		if err := d.Create(t.Context(), tenant); err != nil {
 			t.Fatal(err)
 		}
-		defer d.Remove(context.WithoutCancel(t.Context()), tenant.Env)
+		defer d.Remove(t.Context(), tenant.Env)
 		c, err := dialAMQP(t.Context(), server.Dial, d.Outputs("rabbitmq", tenant)["url"].V)
 		if err != nil {
 			t.Fatal(err)

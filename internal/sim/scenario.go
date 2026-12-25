@@ -25,19 +25,24 @@ const (
 	MainMoves  Kind = "main"       // Repo, Alt (migration), Build
 
 	// People and agents on the API. Name is the environment.
-	Create   Kind = "create"   // Who, Name, Flag (join), Alt (odd: with the branch of pull request N)
+	Create   Kind = "create"   // Who, Name, Flag (join), Alt (odd: with the branch of pull request N), Branch (ownServer: a database server of its own)
 	Override Kind = "override" // Who, Name, Repo, N (which commit), Flag (remove it again)
 	Rollback Kind = "rollback" // Who, Name, N (revision)
 	Stop     Kind = "stop"     // Who, Name
 	Start    Kind = "start"    // Who, Name
 	Reset    Kind = "reset"    // Who, Name, Flag (without confirmation)
+	Save     Kind = "save"     // Who, Name, N (which saved data)
+	Load     Kind = "load"     // Who, Name, N (which saved data), Flag (into a new environment)
+	Discard  Kind = "discard"  // Who, N (which saved data)
 	Extend   Kind = "extend"   // Who, Name, D
 	Destroy  Kind = "destroy"  // Who, Name, Flag (without confirmation)
 	Redeploy Kind = "redeploy" // Who, Name
 	Refresh  Kind = "refresh"  // Who, Name
 	RunJob   Kind = "job"      // Who, Name
 	Join     Kind = "join"     // Who, Name, N
-	Owners   Kind = "owners"   // Who, Name, Alt (the new owner)
+	Choose   Kind = "choose"   // Who, Name, Flag (join), Alt (even: no name), pull requests N and N+Alt
+	Leave    Kind = "leave"    // Who, Name, N
+	Move     Kind = "move"     // Who, Name, N (host, 0: any)
 	Drain    Kind = "drain"    // Name (host), Flag (end it)
 	AddHost  Kind = "add-host" // N (GiB)
 
@@ -64,6 +69,7 @@ const (
 	SlowJob      Kind = "slow-job"      // Alt (job), D (per run), N (seconds it lasts)
 	LoseHost     Kind = "lose-host"     // Name (host)
 	BlobsDown    Kind = "blobs-down"    // D
+	Heat         Kind = "heat"          // Name (host), D (its CPU is busy)
 
 	// Settle ends all faults, waits until the system is idle and checks everything.
 	Settle Kind = "settle"
@@ -102,7 +108,7 @@ func (st Step) String() string {
 	fmt.Fprintf(&b, "+%s %s", st.Gap, st.Kind)
 	add := func(name string, v any) { fmt.Fprintf(&b, " %s=%v", name, v) }
 	switch st.Kind {
-	case Open, Comment, Create, Override, Rollback, Stop, Start, Reset, Extend, Destroy, Redeploy, Refresh, RunJob, Join, Owners:
+	case Open, Comment, Create, Override, Rollback, Stop, Start, Reset, Save, Load, Discard, Extend, Destroy, Redeploy, Refresh, RunJob, Join, Choose, Leave, Move:
 		add("who", actorName(st.Who))
 	}
 	if st.Repo != "" {
@@ -158,6 +164,13 @@ func actorName(n int) string {
 	return actor(n).ID
 }
 
+// ownServer as the branch of a create step asks for a database server inside the
+// environment.
+const ownServer = "own-server"
+
+// maxHosts is how many hosts a run gets. AddHost does nothing beyond it.
+const maxHosts = 4
+
 var (
 	envNames = []string{"alpha", "beta", "gamma", "delta", "omega"}
 	branches = []string{"feature/login", "bugfix/login", "feature/search", "feature/pay", "fix/a-very-long-branch-name-that-has-to-be-cut"}
@@ -174,14 +187,14 @@ type weighted struct {
 
 var actions = []weighted{
 	{Open, 10}, {Retitle, 6}, {Push, 10}, {Rebase, 2}, {Merge, 5}, {Abandon, 2}, {Reactivate, 1}, {Comment, 5}, {MainMoves, 4},
-	{Create, 4}, {Override, 3}, {Rollback, 3}, {Stop, 3}, {Start, 3}, {Reset, 2}, {Extend, 1}, {Destroy, 3}, {Redeploy, 2},
-	{Refresh, 2}, {RunJob, 2}, {Join, 1}, {Owners, 1}, {Drain, 1}, {AddHost, 0.5},
+	{Create, 4}, {Override, 3}, {Rollback, 3}, {Stop, 3}, {Start, 3}, {Reset, 2}, {Save, 2}, {Load, 2}, {Discard, 0.7}, {Extend, 1}, {Destroy, 3}, {Redeploy, 2},
+	{Refresh, 2}, {RunJob, 2}, {Join, 1}, {Choose, 3}, {Leave, 1.5}, {Move, 5}, {Drain, 1}, {AddHost, 0.5},
 }
 
 var faults = []weighted{
 	{Crash, 6}, {Restart, 1.5}, {Restore, 1}, {Wipe, 0.3}, {CutRunner, 3}, {LoseReply, 2}, {Duplicate, 2}, {Delay, 2},
 	{StaleState, 1}, {GitDown, 2}, {RejectToken, 1}, {GitStale, 1}, {RegistryDown, 2}, {ServerDown, 2}, {ServerFail, 2},
-	{SlowStart, 1}, {CrashLoop, 2}, {Kill, 2}, {FailJob, 2}, {SlowJob, 1}, {LoseHost, 0.5}, {BlobsDown, 1},
+	{SlowStart, 1}, {CrashLoop, 2}, {Kill, 2}, {FailJob, 2}, {SlowJob, 1}, {LoseHost, 0.5}, {BlobsDown, 1}, {Heat, 4},
 }
 
 func pick(r *rand.Rand, from []weighted) Kind {
@@ -212,6 +225,11 @@ func Generate(seed uint64) []Step {
 	length := 25 + r.IntN(40)
 	var steps []Step
 	hosts := 2
+	if r.IntN(2) == 0 { // room to move in
+		steps = append(steps, Step{Gap: gap(r), Kind: AddHost, N: 8})
+		hosts++
+	}
+	var made []string // names that may exist by now
 	for i := 0; len(steps) < length; i++ {
 		st := Step{Gap: gap(r)}
 		switch {
@@ -237,6 +255,7 @@ func Generate(seed uint64) []Step {
 			st.Who, st.Repo, st.Branch, st.Build, st.N = r.IntN(len(people)), oneOf(r, repos), oneOf(r, branches), build(r), 0
 			switch x := r.IntN(10); {
 			case x < 6:
+				made = append(made, st.Name)
 				st.Name = "[env:" + st.Name + "]"
 			case x < 8:
 				st.Name = "[env]"
@@ -283,6 +302,10 @@ func Generate(seed uint64) []Step {
 			case x < 6:
 				st.Name = oneOf(r, []string{"scratch", "trial"})
 			}
+			if r.IntN(2) == 0 {
+				st.Branch, st.Name = ownServer, oneOf(r, []string{"scratch", "trial"})
+			}
+			made = append(made, st.Name)
 		case Override:
 			st.Repo, st.Flag = oneOf(r, repos), r.IntN(5) == 0
 		case Rollback:
@@ -291,17 +314,25 @@ func Generate(seed uint64) []Step {
 			st.N, st.Alt = 0, 0
 		case Reset, Destroy:
 			st.N, st.Alt, st.Flag = 0, 0, r.IntN(6) == 0
+		case Save, Load:
+			st.Name = aimed(r, made, st.Name)
+			st.N, st.Alt, st.Flag = r.IntN(3), 0, st.Kind == Load && r.IntN(3) == 0
+		case Discard:
+			st.N, st.Alt, st.Name = r.IntN(3), 0, ""
 		case Extend:
 			st.N, st.Alt, st.D = 0, 0, between(r, time.Hour, 20*time.Hour)
-		case Join:
+		case Join, Leave:
 			st.Alt = 0
-		case Owners:
-			st.N, st.Alt = 0, r.IntN(len(people))
+		case Choose:
+			st.Flag = r.IntN(3) > 0
+		case Move:
+			st.Name = aimed(r, made, st.Name)
+			st.N, st.Alt = r.IntN(hosts+1), 0
 		case Drain:
 			st.Who, st.N, st.Alt, st.Name, st.Flag = 0, 0, 0, host, r.IntN(2) == 0
 		case AddHost:
 			st.Who, st.Alt, st.Name, st.N = 0, 0, "", 2+r.IntN(2)
-			hosts = min(hosts+1, 4)
+			hosts = min(hosts+1, maxHosts)
 		case Crash:
 			st.Who, st.Alt, st.Name, st.N, st.D = 0, 0, "", 1+r.IntN(40), between(r, 5*time.Second, 2*time.Minute)
 		case Restart:
@@ -323,7 +354,7 @@ func Generate(seed uint64) []Step {
 		case ServerDown:
 			st.Who, st.Alt, st.N, st.Name, st.D = 0, 0, 0, oneOf(r, servers), between(r, 20*time.Second, 6*time.Minute)
 		case ServerFail:
-			st.Who, st.Name, st.Alt, st.N = 0, oneOf(r, servers), r.IntN(4), r.IntN(4)
+			st.Who, st.Name, st.Alt, st.N = 0, oneOf(r, servers), r.IntN(5), r.IntN(4)
 		case SlowStart:
 			st.Who, st.Alt, st.Name, st.D, st.N = 0, 0, host, between(r, 10*time.Second, 90*time.Second), 60+r.IntN(300)
 		case CrashLoop:
@@ -334,12 +365,32 @@ func Generate(seed uint64) []Step {
 			st.Who, st.Name, st.Alt, st.N = 0, "", r.IntN(len(jobs)), 1+r.IntN(6)
 		case SlowJob:
 			st.Who, st.Name, st.Alt, st.D, st.N = 0, "", r.IntN(len(jobs)), between(r, 30*time.Second, 3*time.Minute), 60+r.IntN(300)
+		case Heat:
+			st.Who, st.Alt, st.N, st.Name, st.D = 0, 0, 0, host, between(r, 5*time.Minute, 25*time.Minute)
 		case LoseHost:
 			st.Who, st.N, st.Alt, st.Name = 0, 0, 0, host
 		}
 		steps = append(steps, st)
+		if st.Branch == ownServer { // its volume only matters when it goes somewhere
+			for range 1 + r.IntN(3) {
+				next := Step{Gap: between(r, time.Minute, 4*time.Minute), Kind: oneOf(r, []Kind{Move, Save, Load, Crash}), Who: st.Who, Name: st.Name, N: r.IntN(3)}
+				if next.Kind == Crash {
+					next.Who, next.Name, next.N, next.D = 0, "", 1+r.IntN(40), between(r, 5*time.Second, 2*time.Minute)
+				}
+				steps = append(steps, next)
+			}
+		}
 	}
 	return steps
+}
+
+// aimed picks a name that an earlier step used, because a step without a target
+// does nothing.
+func aimed(r *rand.Rand, made []string, other string) string {
+	if len(made) == 0 {
+		return other
+	}
+	return oneOf(r, made)
 }
 
 func gap(r *rand.Rand) time.Duration {

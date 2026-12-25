@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"slices"
 	"strings"
@@ -25,7 +24,7 @@ func (s *Service) System(ctx context.Context, actor core.Identity) (core.SystemV
 	out := core.SystemView{
 		Version: s.Version, Build: build.ID(), Platform: build.Platform, StartedAt: s.started,
 		Hosts: []core.HostVersion{}, Alerts: []core.Alert{}, Notices: []core.Notice{},
-		SnapshotTo: cmp.Or(cfg.Blob.Bucket, cfg.Blob.Dir), KeyFile: cfg.KeyFile, CatalogFile: cfg.Catalog,
+		SnapshotTo: cmp.Or(cfg.Blob.Bucket, cfg.Blob.Dir), KeyFile: cfg.KeyFile,
 	}
 	hosts, err := s.Store.Hosts(ctx)
 	if err != nil {
@@ -35,23 +34,18 @@ func (s *Service) System(ctx context.Context, actor core.Identity) (core.SystemV
 	for _, h := range hosts {
 		_, connected := s.Pool.Runner(h.ID)
 		v := s.hostVersion(h, connected)
-		if v.State == core.VersionOutdated || v.State == core.VersionUnknown {
+		if v.State == core.VersionOutdated {
 			old = append(old, string(h.ID))
 		}
 		out.Hosts = append(out.Hosts, v)
 	}
-	slices.SortFunc(out.Hosts, func(a, b core.HostVersion) int { return cmp.Compare(a.ID, b.ID) })
-	if s.Alerts != nil {
-		alerts, err := s.Alerts(ctx)
-		if err != nil {
-			return out, err
-		}
-		out.Alerts = append(out.Alerts, alerts...)
+	alerts, err := s.Alerts(ctx)
+	if err != nil {
+		return out, err
 	}
-	if s.LastSnapshot != nil {
-		if at := s.LastSnapshot(); !at.IsZero() {
-			out.LastSnapshot = &at
-		}
+	out.Alerts = append(out.Alerts, alerts...)
+	if at := s.LastSnapshot(); !at.IsZero() {
+		out.LastSnapshot = &at
 	}
 
 	note := func(kind, level, title, format string, a ...any) {
@@ -59,7 +53,6 @@ func (s *Service) System(ctx context.Context, actor core.Identity) (core.SystemV
 	}
 	if s.Files != nil {
 		f := s.Files()
-		out.ConfigFile = f.Path
 		if f.Error != "" {
 			note("config", "error", "The changed config or catalog is not used",
 				"Bento keeps working with the values from before %s. A restart would fail until this is corrected: %s", f.Since.Local().Format("2006-01-02 15:04"), f.Error)
@@ -69,17 +62,26 @@ func (s *Service) System(ctx context.Context, actor core.Identity) (core.SystemV
 				"New values of %s in %s count after sudo systemctl restart bento.", strings.Join(f.Restart, ", "), f.Path)
 		}
 	}
+	if misread := cfg.Misread(); len(misread) > 0 {
+		note("config", "warning", "Settings without effect", "%s", strings.Join(misread, " "))
+	}
 	if !cfg.InsecureTLS {
 		if end, err := certificateEnd(cfg.Certificate.Cert, cfg.Certificate.Key); err != nil {
-			note("certificate", "error", "The certificate cannot be read", "The next start of the control service fails: %s", err)
+			note("certificate", "error", "The certificate cannot be read", "Bento keeps using the one it has read before. The next start of the control service fails: %s", err)
 		} else {
 			out.CertificateEnds = &end
-			ending(note, "certificate", "The certificate", end, "Replace "+cfg.Certificate.Cert+" and restart the control service.")
+			ending(note, "certificate", "The certificate", end, "Replace "+cfg.Certificate.Cert+" and its key. Bento takes them over within a minute.")
 		}
 	}
 	if end, err := time.ParseInLocation(time.DateOnly, cfg.Git.TokenExpires, time.Local); err == nil {
 		out.GitTokenEnds = &end
 		ending(note, "git-token", "The token of the Git host", end, "Make a new one, put it into "+cfg.Git.TokenFile+", and set git.token_expires.")
+	}
+	if !cfg.Alerts.ReachOperators() {
+		note("alerts", "warning", "Alerts reach nobody", "They are only on this page and in the log. Set alerts.webhook, or alerts.smtp with alerts.operators, in the config.")
+	}
+	if cfg.Blob.LostWith(cfg.DataDir) {
+		note("snapshots", "warning", "Snapshots stay on this server", "They are in %s and are lost together with it. Set blob.bucket in the config, and keep a copy of %s elsewhere: a restore needs both.", cfg.Blob.Dir, cfg.KeyFile)
 	}
 	secrets, err := s.Secrets(ctx, actor)
 	if err != nil {
@@ -103,7 +105,9 @@ func (s *Service) System(ctx context.Context, actor core.Identity) (core.SystemV
 	if len(refused) > 0 {
 		note("secret", "warning", "Components may not read their secrets", "These use a secret that is not granted to them, so they cannot start: %s.", strings.Join(refused, ", "))
 	}
-	if keys, err := secret.LoadKeys(cfg.KeyFile, false); err == nil && len(keys) > 1 {
+	if keys, err := secret.LoadKeys(cfg.KeyFile, false); err != nil {
+		note("key", "error", "The key file cannot be read", "Bento keeps using the keys it has read before. The next start of the control service fails: %s", err)
+	} else if len(keys) > 1 {
 		note("key", "warning", "The key file holds more than one key", "Run sudo bento secret rotate-key on the server. It encrypts every secret with the first key and removes the others.")
 	}
 	if err := s.hostTokens(ctx, out.Hosts, note); err != nil {
@@ -115,7 +119,7 @@ func (s *Service) System(ctx context.Context, actor core.Identity) (core.SystemV
 	}
 	var behind []string
 	for _, e := range envs {
-		if !alive(e) {
+		if !e.Alive() {
 			continue
 		}
 		rev, err := s.Store.Revision(ctx, e.ID, e.Revision)
@@ -144,7 +148,7 @@ func (s *Service) hostTokens(ctx context.Context, hosts []core.HostVersion, note
 	for _, h := range hosts {
 		var last *core.Token
 		for i, t := range tokens {
-			if t.Purpose == string(core.IdentityRunner) && t.Identity.ID == string(h.ID) && (last == nil || last.CreatedAt.Before(t.CreatedAt)) {
+			if t.Purpose == core.PurposeRunner && t.Identity.ID == string(h.ID) && (last == nil || last.CreatedAt.Before(t.CreatedAt)) {
 				last = &tokens[i]
 			}
 		}
@@ -174,18 +178,12 @@ func certificateEnd(cert, key string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
-		return time.Time{}, err
-	}
-	return leaf.NotAfter, nil
+	return pair.Leaf.NotAfter, nil
 }
 
 func (s *Service) hostVersion(h core.Host, connected bool) core.HostVersion {
 	v := core.HostVersion{ID: h.ID, Version: h.Version, Build: h.Build, Platform: h.Arch, Docker: h.DockerVersion, Connected: connected, StartedAt: h.StartedAt, Problem: h.UpdateProblem}
 	switch {
-	case h.Build == "":
-		v.State = core.VersionUnknown
 	case h.Build == build.ID():
 		v.State = core.VersionCurrent
 	case h.Arch != build.Platform && h.Version == s.Version:
@@ -197,14 +195,12 @@ func (s *Service) hostVersion(h core.Host, connected bool) core.HostVersion {
 	case v.State == core.VersionCurrent || v.State == core.VersionOther:
 	case !connected:
 		v.Manual = "It is not connected. Start its runner first."
-	case v.State == core.VersionUnknown:
-		v.Manual = "This runner is too old to update itself. Run sudo ./bento update on the host, once."
 	case !h.SelfUpdate:
 		v.Manual = "Replace the program on the host and start the runner again."
 	case h.Arch != build.Platform:
 		v.Manual = fmt.Sprintf("The control service has a program for %s only. Build bento %s for %s and run sudo ./bento update on the host.", build.Platform, s.Version, h.Arch)
 	default:
-		v.CanUpdate = s.UpdateRunner != nil
+		v.CanUpdate = true
 	}
 	return v
 }
@@ -238,9 +234,6 @@ func (s *Service) UpdateHost(ctx context.Context, actor core.Identity, id core.H
 func (s *Service) Snapshot(ctx context.Context, actor core.Identity) error {
 	if err := s.adminWork(actor); err != nil {
 		return err
-	}
-	if s.TakeSnapshot == nil {
-		return core.Errorf(core.ReasonNotFound, "this installation takes no snapshots")
 	}
 	if err := s.TakeSnapshot(ctx); err != nil {
 		return core.Wrap(core.ReasonInternal, err, "the snapshot failed")

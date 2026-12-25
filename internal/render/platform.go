@@ -40,7 +40,7 @@ func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Dige
 	publish := func(name string, ports []int) ([]string, error) {
 		var out []string
 		for _, port := range ports {
-			host := publishedPort(cfg, name, port)
+			host := cfg.Shared.Published(name, port)
 			if other, clash := taken[host]; clash {
 				return nil, invalid(name, "host port %d is already used by %s; map port %d to a free one under shared_servers.ports.%s", host, other, port, name)
 			}
@@ -117,5 +117,5 @@ func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Dige
 	if err != nil {
 		return fail(err)
 	}
-	return core.Project{Name: cfg.Naming().Platform(), EnvName: core.PlatformProject, Compose: file, Services: p.entries}, p.values, nil
+	return core.Project{Name: cfg.Naming().Platform(), Compose: file, Services: p.entries}, p.values, nil
 }

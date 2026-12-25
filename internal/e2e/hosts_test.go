@@ -2,7 +2,6 @@ package e2e_test
 
 import (
 	"fmt"
-	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -70,13 +69,9 @@ health: { http: /healthz, port: 8080 }
 
 func (s *stack) gateConfig(t *testing.T, host core.HostID, env core.EnvID) string {
 	t.Helper()
-	ids, err := exec.Command("docker", "ps", "-q", "--filter", "label=bento.host="+string(host), "--filter", "label=bento.env="+string(env), "--filter", "label=com.docker.compose.service="+core.GateService).Output()
-	if err != nil || len(strings.Fields(string(ids))) != 1 {
-		t.Fatalf("gates of %s on %s: %q, %v", env, host, ids, err)
+	ids := strings.Fields(mustDocker(t, "ps", "-q", "--filter", "label=bento.host="+string(host), "--filter", "label=bento.env="+string(env), "--filter", "label=com.docker.compose.service="+core.GateService))
+	if len(ids) != 1 {
+		t.Fatalf("gates of %s on %s: %q", env, host, ids)
 	}
-	raw, err := exec.Command("docker", "inspect", "--format", "{{json .Config.Env}}", strings.TrimSpace(string(ids))).Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(raw)
+	return mustDocker(t, "inspect", "--format", "{{json .Config.Env}}", ids[0])
 }

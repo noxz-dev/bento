@@ -2,7 +2,6 @@ package serve
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -15,11 +14,11 @@ import (
 
 	"bento/internal/cli"
 	"bento/internal/config"
+	"bento/internal/core"
 	"bento/internal/gate"
 	"bento/internal/observe"
 	"bento/internal/protocol"
 	"bento/internal/runner"
-	"bento/internal/secret"
 	"bento/internal/selfupdate"
 	"bento/internal/urls"
 )
@@ -29,12 +28,9 @@ func Gate(ctx context.Context, args []string) error {
 	if err := cli.ParseRole(flag.NewFlagSet("bento gate", flag.ContinueOnError), args); err != nil {
 		return err
 	}
-	if os.Getenv(gate.ConfigEnv) == "" {
-		return fmt.Errorf("%s is not set; a runner starts the gate and passes it", gate.ConfigEnv)
-	}
-	var cfg gate.Config
-	if err := json.Unmarshal([]byte(os.Getenv(gate.ConfigEnv)), &cfg); err != nil {
-		return fmt.Errorf("%s: %w", gate.ConfigEnv, err)
+	cfg, err := gate.FromEnv()
+	if err != nil {
+		return err
 	}
 	return gate.Run(ctx, cfg)
 }
@@ -59,6 +55,10 @@ func Runner(ctx context.Context, args []string) error {
 		webhook = c.AlertWebhook
 	}
 	client := &http.Client{Transport: urls.Transport}
+	var alerts core.Notifier
+	if webhook != "" {
+		alerts = &observe.Webhook{URL: webhook, Client: client}
+	}
 	updater, err := selfupdate.New(c.DataDir)
 	if err != nil {
 		return err
@@ -93,10 +93,9 @@ func Runner(ctx context.Context, args []string) error {
 		Update: update, UpdateProblem: updater.Problem, Connected: updater.Connected,
 		Alive:      alive,
 		ControlURL: c.Server, TokenFile: c.TokenFile, DataDir: c.DataDir, HostID: c.Host, Version: cli.Version,
-		Platform: c.Platform, Prefix: c.Prefix, Registry: c.Registry, AlertWebhook: webhook,
+		Platform: c.Platform, Prefix: c.Prefix, Registry: c.Registry, Alerts: alerts,
 		NetworkPool: c.NetworkPool, HTTPClient: client,
 		SandboxRuntime: c.SandboxRuntime, Insecure: c.Insecure, GateBinary: *gateBinary,
-		NewRedactor: func(values []string) runner.Redactor { return secret.NewRedactor(values) },
 	})
 	if asked.Err() == nil && (updated.Load() || updater.GaveUp()) {
 		return updater.Restart()

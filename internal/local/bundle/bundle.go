@@ -14,9 +14,9 @@ import (
 	"maps"
 	"net/url"
 	"slices"
-	"strings"
 	"time"
 
+	"bento/internal/catalog"
 	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/provider/checkout"
@@ -45,11 +45,12 @@ type Bundle struct {
 // Images are digests by image and commit.
 type Images map[string]core.Digest
 
-func imageKey(image string, commit core.Commit) string { return image + ":" + string(commit) }
+func (i Images) Of(image string, commit core.Commit) core.Digest {
+	return i[core.ImageRef(image, commit)]
+}
 
-func (i Images) Of(image string, commit core.Commit) core.Digest { return i[imageKey(image, commit)] }
 func (i Images) Set(image string, commit core.Commit, d core.Digest) {
-	i[imageKey(image, commit)] = d
+	i[core.ImageRef(image, commit)] = d
 }
 
 type Registry struct {
@@ -106,7 +107,8 @@ func forOneMachine(cat core.Catalog) core.Catalog {
 		out.Components[name] = d
 	}
 	for name, d := range cat.Dependencies {
-		d.Server, d.Modes = nil, []core.Mode{core.ModeDedicated}
+		d = catalog.Dedicated(d)
+		d.Modes = []core.Mode{core.ModeDedicated}
 		out.Dependencies[name] = d
 	}
 	return out
@@ -117,9 +119,6 @@ func forOneMachine(cat core.Catalog) core.Catalog {
 func Addresses(cat core.Catalog) map[string]string {
 	out := map[string]string{}
 	for name, d := range cat.Shared() {
-		if d.Shared == nil {
-			continue
-		}
 		if d.Shared.URL != "" {
 			out[name] = d.Shared.URL
 		} else if u, err := url.Parse(d.Shared.SignIn); err == nil && u.Host != "" {
@@ -213,41 +212,27 @@ func (s *Source) revision(ctx context.Context, from string) (core.Revision, erro
 
 // snapshot reads a repository once per commit.
 func (s *Source) snapshot(ctx context.Context, cat core.Catalog, repo core.RepoName, at, main core.Commit) (checkout.Snapshot, error) {
-	var snap checkout.Snapshot
 	var known []byte
 	for _, name := range slices.Sorted(slices.Values(cat.Repositories()[repo])) {
 		raw, err := json.Marshal(cat.Components[name])
 		if err != nil {
-			return snap, err
+			return checkout.Snapshot{}, err
 		}
 		known = append(known, raw...)
 	}
 	sum := sha256.Sum256(known)
 	key := fmt.Sprintf("local:1:%s:%s", main, hex.EncodeToString(sum[:8]))
-	if raw, ok, err := s.Store.GitCache(ctx, repo, at, key); err != nil {
+	return core.Cached(ctx, s.Store, repo, at, key, func() (checkout.Snapshot, error) {
+		snap, _, err := checkout.Take(ctx, s.Provider, cat, repo, at, main)
 		return snap, err
-	} else if ok && json.Unmarshal(raw, &snap) == nil {
-		return snap, nil
-	}
-	snap, _, err := checkout.Take(ctx, s.Provider, cat, repo, at, main)
-	if err != nil {
-		return snap, err
-	}
-	raw, err := json.Marshal(snap)
-	if err != nil {
-		return snap, err
-	}
-	return snap, s.Store.SaveGitCache(ctx, repo, at, key, raw)
+	})
 }
 
 // Pin gives an image reference its digest. "" means that the registry has none.
 func Pin(ctx context.Context, reg core.Registry, ref string) (string, error) {
-	if ref == "" || strings.Contains(ref, "@") {
+	image, tag, digest := core.SplitImage(ref)
+	if ref == "" || digest != "" {
 		return ref, nil
-	}
-	image, tag := ref, "latest"
-	if i := strings.LastIndexByte(ref, ':'); i > strings.LastIndexByte(ref, '/') {
-		image, tag = ref[:i], ref[i+1:]
 	}
 	d, found, err := reg.Resolve(ctx, image, tag)
 	if err != nil || !found {
@@ -260,7 +245,7 @@ func Pin(ctx context.Context, reg core.Registry, ref string) (string, error) {
 func (s *Source) tokenService() core.Descriptor {
 	shared := s.Central().Shared()
 	for _, name := range slices.Sorted(maps.Keys(shared)) {
-		if d := shared[name]; d.Shared != nil && d.Shared.TestToken != "" && s.TestLogin != nil {
+		if d := shared[name]; d.Shared.TestToken != "" && s.TestLogin != nil {
 			d.Component = name
 			return d
 		}

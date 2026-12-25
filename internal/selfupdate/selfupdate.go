@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"bento/internal/atomicfile"
 	"bento/internal/build"
 	"bento/internal/core"
 	"bento/internal/protocol"
@@ -99,11 +100,7 @@ func (u *Updater) save(s state) error {
 	if err != nil {
 		return err
 	}
-	tmp := u.path("state.new")
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, u.path("state.json"))
+	return atomicfile.Write(u.path("state.json"), raw, 0o600)
 }
 
 // Become continues as the newest program that works. It returns when that is the
@@ -201,7 +198,10 @@ func (u *Updater) GaveUp() bool { return u.gaveUp.Load() }
 
 // Problem is why the last update is not in use.
 func (u *Updater) Problem() string {
-	s, _, _ := u.load()
+	s, _, err := u.load()
+	if err != nil {
+		return "the record of the last update cannot be read: " + err.Error()
+	}
 	return s.Failed
 }
 

@@ -1,11 +1,9 @@
 import {
-  onScopeDispose, readonly, ref, shallowRef, watch, type Component, type Ref, type ShallowRef,
+  nextTick, onScopeDispose, readonly, ref, shallowRef, watch, type Component, type Ref, type ShallowRef,
 } from 'vue'
 import { ApiError } from './api.ts'
 import { sentence } from './format.ts'
 import { signedOut } from './session.ts'
-
-// ---- reading ---------------------------------------------------------------
 
 export interface Resource<T> {
   data: ShallowRef<T | undefined>
@@ -110,8 +108,6 @@ setInterval(() => { if (!document.hidden) clock.value = Date.now() }, 1000)
 /** The current time, for ages that move by themselves. */
 export const now = readonly(clock)
 
-// ---- toasts ----------------------------------------------------------------
-
 export interface Toast { id: number; kind: 'ok' | 'bad'; text: string; hint?: string }
 export const toasts = ref<Toast[]>([])
 let nextToast = 1
@@ -119,19 +115,20 @@ let nextToast = 1
 export function dismiss(id: number) { toasts.value = toasts.value.filter((t) => t.id !== id) }
 export function notify(text: string) {
   const id = nextToast++
-  toasts.value = [...toasts.value.slice(-3), { id, kind: 'ok', text }]
+  const crowded = toasts.value.filter((t) => t.kind === 'ok').slice(0, -3)
+  toasts.value = [...toasts.value.filter((t) => !crowded.includes(t)), { id, kind: 'ok', text }]
   setTimeout(() => dismiss(id), 6000)
 }
 /** Errors stay until dismissed. */
 export function notifyError(e: unknown) {
   const err = asApiError(e)
-  toasts.value = [...toasts.value.slice(-3), { id: nextToast++, kind: 'bad', text: sentence(err.message), hint: err.hint }]
+  toasts.value = [...toasts.value, { id: nextToast++, kind: 'bad', text: sentence(err.message), hint: err.hint }]
 }
-
-// ---- dialogs ---------------------------------------------------------------
 
 export const dialog = shallowRef<{ component: Component; props: Record<string, unknown> }>()
 export function openDialog(component: Component, props: Record<string, unknown> = {}) {
   dialog.value = { component, props }
 }
 export function closeDialog() { dialog.value = undefined }
+/** Moves the focus to the first field that was filled in wrong, once it is marked. */
+export function focusMistake() { void nextTick(() => document.querySelector<HTMLElement>('dialog [aria-invalid=true]')?.focus()) }

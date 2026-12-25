@@ -2,7 +2,7 @@ package runner
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -13,12 +13,9 @@ import (
 	"strings"
 	"sync"
 
+	"bento/internal/config"
 	"bento/internal/core"
 )
-
-// DefaultNetworkPool is where project networks get their addresses when no
-// other range is configured.
-const DefaultNetworkPool = "10.231.0.0/16"
 
 const (
 	subnetBits = 26 // 61 containers per network
@@ -40,10 +37,11 @@ type subnets struct {
 	mu     sync.Mutex // held from a choice until it is stored
 }
 
-func parsePool(pool string) (netip.Prefix, error) {
+// ParsePool reads the range that project networks come from.
+func ParsePool(pool string) (netip.Prefix, error) {
 	p, err := netip.ParsePrefix(pool)
 	if err != nil || !p.Addr().Is4() || p.Bits() > subnetBits {
-		return p, fmt.Errorf("network pool %q must be an IPv4 range of at least a /%d, like %s", pool, subnetBits, DefaultNetworkPool)
+		return p, fmt.Errorf("network pool %q must be an IPv4 range of at least a /%d, like %s", pool, subnetBits, config.DefaultNetworkPool)
 	}
 	return p.Masked(), nil
 }
@@ -52,9 +50,8 @@ func poolSize(pool netip.Prefix) uint32 { return 1 << (subnetBits - pool.Bits())
 
 func subnetAt(pool netip.Prefix, i uint32) netip.Prefix {
 	b := pool.Addr().As4()
-	n := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
-	n += i << (32 - subnetBits)
-	return netip.PrefixFrom(netip.AddrFrom4([4]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}), subnetBits)
+	binary.BigEndian.PutUint32(b[:], binary.BigEndian.Uint32(b[:])+i<<(32-subnetBits))
+	return netip.PrefixFrom(netip.AddrFrom4(b), subnetBits)
 }
 
 func overlapsAny(p netip.Prefix, taken []netip.Prefix) bool {
@@ -79,7 +76,6 @@ func free(pool netip.Prefix, key string, taken []netip.Prefix) (netip.Prefix, bo
 // dockerNetwork is the part of `docker network inspect` the runner reads.
 type dockerNetwork struct {
 	ID     string `json:"Id"`
-	Name   string
 	Labels map[string]string
 	IPAM   struct{ Config []struct{ Subnet string } }
 }
@@ -103,20 +99,7 @@ func networks(ctx context.Context, d Docker, labels ...string) ([]dockerNetwork,
 	if err != nil {
 		return nil, fmt.Errorf("list networks: %w", err)
 	}
-	if ids == "" {
-		return nil, nil
-	}
-	raw, err := output(ctx, d, append([]string{"network", "inspect"}, strings.Fields(ids)...)...)
-	if err != nil && !missing(err) { // one may have gone since the listing
-		return nil, fmt.Errorf("inspect networks: %w", err)
-	}
-	var list []dockerNetwork
-	if raw != "" {
-		if err := json.Unmarshal([]byte(raw), &list); err != nil {
-			return nil, fmt.Errorf("read docker network inspect: %w", err)
-		}
-	}
-	return list, nil
+	return inspect[dockerNetwork](ctx, d, "network", strings.Fields(ids)...)
 }
 
 // address gives every network of the project a subnet and keeps those it has.
@@ -173,7 +156,7 @@ func (r *runner) address(ctx context.Context, project string, names []string, re
 
 // overlap reports whether Docker refused a network because of its subnet.
 func overlap(err error) bool {
-	e, ok := isExit(err)
+	e, ok := errors.AsType[*ExitError](err)
 	if !ok {
 		return false
 	}
@@ -182,7 +165,7 @@ func overlap(err error) bool {
 }
 
 func nameTaken(err error) bool {
-	e, ok := isExit(err)
+	e, ok := errors.AsType[*ExitError](err)
 	return ok && strings.Contains(e.Stderr, "is already in use by container")
 }
 

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -142,7 +143,7 @@ func chat(t *testing.T, status int) (url string, texts chan string) {
 
 func notifier(t *testing.T, a config.Alerts) core.Notifier {
 	t.Helper()
-	n, err := observe.NewNotifier(&config.Config{BaseDomain: "envs.test", Alerts: a}, nil, nil)
+	n, err := observe.NewNotifier(&config.Config{BaseDomain: "envs.test", Alerts: a}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,8 +151,8 @@ func notifier(t *testing.T, a config.Alerts) core.Notifier {
 }
 
 var (
-	toOperators = core.Notification{Audience: "operators", Subject: "Snapshots fail", Body: "Check the bucket."}
-	toOwners    = core.Notification{Audience: "demo", To: []string{"ann@test", "ben@test"}, Subject: "Environment demo failed – again\r\nBcc: eve@test", Body: strings.Repeat("Größe ", 40) + "\n.\nend"}
+	toOperators = core.Notification{Subject: "Snapshots fail", Body: "Check the bucket."}
+	toPeople    = core.Notification{Audience: "demo", To: []string{"ann@test", "ben@test"}, Subject: "Environment demo failed – again\r\nBcc: eve@test", Body: strings.Repeat("Größe ", 40) + "\n.\nend"}
 )
 
 func TestOperatorsHearOnEveryChannel(t *testing.T) {
@@ -178,15 +179,15 @@ func TestOperatorsHearOnEveryChannel(t *testing.T) {
 	contains(t, r.next(t).msg.Header.Get("Subject"), "Resolved")
 }
 
-func TestOwnersGetAMail(t *testing.T) {
+func TestPeopleGetAMail(t *testing.T) {
 	url, texts := chat(t, 200)
 	r := newRelay(t)
 	n := notifier(t, config.Alerts{Webhook: url, SMTP: r.addr, From: "Bento <noreply@envs.test>", Operators: []string{"ops@test"}})
-	if err := n.Notify(t.Context(), toOwners); err != nil {
+	if err := n.Notify(t.Context(), toPeople); err != nil {
 		t.Fatal(err)
 	}
 	d := r.next(t)
-	if !slices.Equal(d.to, toOwners.To) || !strings.Contains(d.from, "<noreply@envs.test>") {
+	if !slices.Equal(d.to, toPeople.To) || !strings.Contains(d.from, "<noreply@envs.test>") {
 		t.Errorf("mail from %s to %v", d.from, d.to)
 	}
 	subject, err := new(mime.WordDecoder).DecodeHeader(d.msg.Header.Get("Subject"))
@@ -198,17 +199,29 @@ func TestOwnersGetAMail(t *testing.T) {
 		t.Error("the subject added a header")
 	}
 	body, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, d.msg.Body))
-	if err != nil || strings.TrimSpace(string(body)) != toOwners.Body {
+	if err != nil || strings.TrimSpace(string(body)) != toPeople.Body {
 		t.Errorf("body %q, %v", body, err)
 	}
 	if len(texts) > 0 {
-		t.Error("the chat got a message for the owners")
+		t.Error("the chat got a message for the people")
 	}
 }
 
-func TestOwnersHearInTheChatWithoutMail(t *testing.T) {
+func TestAnEnvironmentMayBeNamedOperators(t *testing.T) {
+	r := newRelay(t)
+	m := toPeople
+	m.Audience = "operators"
+	if err := notifier(t, config.Alerts{SMTP: r.addr, Operators: []string{"ops@test"}}).Notify(t.Context(), m); err != nil {
+		t.Fatal(err)
+	}
+	if d := r.next(t); !slices.Equal(d.to, m.To) {
+		t.Errorf("mail to %v", d.to)
+	}
+}
+
+func TestPeopleHearInTheChatWithoutMail(t *testing.T) {
 	url, texts := chat(t, 200)
-	if err := notifier(t, config.Alerts{Webhook: url}).Notify(t.Context(), toOwners); err != nil {
+	if err := notifier(t, config.Alerts{Webhook: url}).Notify(t.Context(), toPeople); err != nil {
 		t.Fatal(err)
 	}
 	contains(t, <-texts, "ann@test, ben@test", "demo failed")
@@ -217,13 +230,23 @@ func TestOwnersHearInTheChatWithoutMail(t *testing.T) {
 func TestOneBadRecipientDoesNotKeepOthersFromHearing(t *testing.T) {
 	r := newRelay(t)
 	r.refuse = "ann@test"
-	m := toOwners
+	m := toPeople
 	m.To = []string{"no address\r\nRCPT TO:<eve@test>", "ann@test", "ben@test"}
-	if err := notifier(t, config.Alerts{SMTP: r.addr}).Notify(t.Context(), m); err != nil {
+	var log bytes.Buffer
+	n, err := observe.NewNotifier(&config.Config{BaseDomain: "envs.test", Alerts: config.Alerts{SMTP: r.addr}}, slog.New(slog.NewTextHandler(&log, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Notify(t.Context(), m); err != nil {
 		t.Fatal(err)
 	}
 	if d := r.next(t); !slices.Equal(d.to, []string{"ben@test"}) {
 		t.Errorf("mail to %v", d.to)
+	}
+	for _, address := range []string{"no address", "ann@test"} {
+		if !strings.Contains(log.String(), address) {
+			t.Errorf("the log does not name %s: %s", address, &log)
+		}
 	}
 }
 
@@ -242,7 +265,7 @@ func TestDelivery(t *testing.T) {
 		"one channel is enough":         {config.Alerts{Webhook: broken, SMTP: r.addr, Operators: []string{"ops@test"}}, false},
 		"no channel took it":            {config.Alerts{Webhook: broken}, true},
 		"the relay hangs":               {config.Alerts{SMTP: silent.Addr().String(), Operators: []string{"ops@test"}}, true},
-		"nothing is configured":         {config.Alerts{}, false},
+		"nothing is configured":         {config.Alerts{}, true},
 		"an unreachable webhook is bad": {config.Alerts{Webhook: "http://127.0.0.1:1/secret-path"}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -261,7 +284,7 @@ func TestDelivery(t *testing.T) {
 
 func TestBadConfigIsRefused(t *testing.T) {
 	for _, a := range []config.Alerts{{WebhookFile: "/does/not/exist"}, {SMTP: "relay:25", From: "nobody"}} {
-		if _, err := observe.NewNotifier(&config.Config{BaseDomain: "envs.test", Alerts: a}, nil, nil); err == nil {
+		if _, err := observe.NewNotifier(&config.Config{BaseDomain: "envs.test", Alerts: a}, slog.Default()); err == nil {
 			t.Errorf("%+v is taken", a)
 		}
 	}

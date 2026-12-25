@@ -2,16 +2,17 @@ package auth
 
 import (
 	"cmp"
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
+	"bento/internal/atomicfile"
 	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/urls"
@@ -19,11 +20,9 @@ import (
 
 const adminLinkTTL = 24 * time.Hour
 
-// adminLink is the sign-in of a new installation and the way in when another
-// sign-in is broken: one admin, through a link that works once. A command on the server writes the hash of the link's token into the
-// data directory, because only someone with access to that directory may create one.
-type adminLink struct{ *Service }
-
+// adminLinkFile holds the hash of an admin link's token. A command on the server
+// writes it into the data directory, because only someone with access to that
+// directory may create one.
 type adminLinkFile struct {
 	Hash      string    `json:"hash"`
 	ExpiresAt time.Time `json:"expires_at"`
@@ -33,12 +32,12 @@ func adminLinkPath(cfg *config.Config) string { return filepath.Join(cfg.DataDir
 
 // CreateAdminLink replaces any earlier link and returns the new one. It works
 // while the control service runs, stops or has never started.
-func CreateAdminLink(cfg *config.Config, rand io.Reader) (string, error) {
-	secret, err := NewSecret(rand)
+func CreateAdminLink(cfg *config.Config) (string, error) {
+	secret, err := NewSecret(rand.Reader)
 	if err != nil {
 		return "", err
 	}
-	raw, err := json.Marshal(adminLinkFile{Hash: HashToken(secret), ExpiresAt: time.Now().Add(adminLinkTTL)})
+	raw, err := json.Marshal(adminLinkFile{Hash: core.HashToken(secret), ExpiresAt: time.Now().Add(adminLinkTTL)})
 	if err != nil {
 		return "", err
 	}
@@ -50,23 +49,15 @@ func CreateAdminLink(cfg *config.Config, rand io.Reader) (string, error) {
 
 // leaveForService writes a file into the data directory for the control service.
 // The caller is root and the directory belongs to the service's user, who could
-// have put a link where the file goes. A new file under a random name that is
-// then renamed never follows one. The content is only a hash of 256 random bits,
-// so everyone may read it.
+// have put a link where the file goes; it is not followed. The content is only a
+// hash of 256 random bits, so everyone may read it.
 func leaveForService(path string, content []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".new-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(content)
-	if err = errors.Join(err, tmp.Chmod(0o644), tmp.Close()); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return atomicfile.Write(path, content, 0o644)
 }
 
-func (a *adminLink) routes(mux *http.ServeMux) {
+// adminLinkRoutes is the sign-in of a new installation. It works beside every
+// method, so nobody is locked out when that one is broken.
+func (s *Service) adminLinkRoutes(mux *http.ServeMux) {
 	// Opening the link only shows a button, so a chat client that previews links does not use it up.
 	mux.HandleFunc("GET /auth/admin", func(w http.ResponseWriter, r *http.Request) {
 		WritePage(w, http.StatusOK, Page{
@@ -74,14 +65,14 @@ func (a *adminLink) routes(mux *http.ServeMux) {
 			Form: &Form{Action: "/auth/admin", Button: "Sign in", Fields: map[string]string{"token": r.URL.Query().Get("token")}},
 		})
 	})
-	mux.HandleFunc("POST /auth/admin", a.redeem)
+	mux.HandleFunc("POST /auth/admin", s.redeemAdminLink)
 }
 
-func (a *adminLink) redeem(w http.ResponseWriter, r *http.Request) {
+func (s *Service) redeemAdminLink(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
-	ok, err := a.consume(r.PostFormValue("token"))
+	ok, err := s.consumeAdminLink(r.PostFormValue("token"))
 	if err != nil {
-		a.fail(w, r, err)
+		s.fail(w, r, err)
 		return
 	}
 	if !ok {
@@ -89,12 +80,12 @@ func (a *adminLink) redeem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := core.Identity{Kind: core.IdentityUser, ID: "admin", Name: "Admin", Admin: true}
-	if len(a.cfg.Auth.Admins) > 0 {
-		id = a.user(a.cfg.Auth.Admins[0], "", nil)
+	if len(s.cfg.Auth.Admins) > 0 {
+		id = s.user(s.cfg.Auth.Admins[0], "", nil)
 	}
 	// Whoever can write to the data directory rules the installation, so the link
 	// also undoes a block or a lost role.
-	_, err = a.people.UpdateUser(r.Context(), id.ID, func(u *core.User, exists bool) error {
+	_, err = s.people.UpdateUser(r.Context(), id.ID, func(u *core.User, exists bool) error {
 		if !exists {
 			*u = core.User{CreatedAt: time.Now(), CreatedBy: "admin-link"}
 		}
@@ -102,16 +93,16 @@ func (a *adminLink) redeem(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		a.fail(w, r, err)
+		s.fail(w, r, err)
 		return
 	}
-	a.openSession(w, r, id, adminSessionTTL, "/")
+	s.openSession(w, r, id, adminSessionTTL, "/")
 }
 
-func (a *adminLink) consume(token string) (bool, error) {
-	a.Tokens.mu.Lock()
-	defer a.Tokens.mu.Unlock()
-	path := adminLinkPath(a.cfg)
+func (s *Service) consumeAdminLink(token string) (bool, error) {
+	s.Tokens.mu.Lock()
+	defer s.Tokens.mu.Unlock()
+	path := adminLinkPath(s.cfg)
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -123,7 +114,7 @@ func (a *adminLink) consume(token string) (bool, error) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return false, core.Wrap(core.ReasonInternal, err, "read the admin link")
 	}
-	if subtle.ConstantTimeCompare([]byte(f.Hash), []byte(HashToken(token))) != 1 || !time.Now().Before(f.ExpiresAt) {
+	if subtle.ConstantTimeCompare([]byte(f.Hash), []byte(core.HashToken(token))) != 1 || !time.Now().Before(f.ExpiresAt) {
 		return false, nil
 	}
 	if err := os.Remove(path); err != nil {

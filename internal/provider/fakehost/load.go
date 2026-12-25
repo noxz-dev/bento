@@ -42,7 +42,7 @@ func (h *Host) Load(name core.RepoName, s Snapshot) {
 		for p, b := range c.Files {
 			files[p] = h.blob(b)
 		}
-		r.commits[c.ID] = &commit{id: c.ID, parents: slices.Clone(c.Parents), files: files}
+		r.commits[c.ID] = &commit{parents: slices.Clone(c.Parents), files: files}
 	}
 	r.def, r.branches = s.Default, s.Branches
 }

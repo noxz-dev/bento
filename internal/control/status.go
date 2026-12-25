@@ -6,7 +6,6 @@ import (
 	"maps"
 	"net/url"
 	"slices"
-	"strconv"
 	"time"
 
 	"bento/internal/catalog"
@@ -26,9 +25,6 @@ func (s *Service) List(ctx context.Context, actor core.Identity) ([]core.Summary
 	}
 	out := make([]core.Summary, 0, len(envs))
 	for _, e := range envs {
-		if e.State == core.StateDestroyed {
-			continue
-		}
 		sum, _, err := s.summary(ctx, e, actor)
 		if err != nil {
 			return nil, err
@@ -44,12 +40,9 @@ func (s *Service) summary(ctx context.Context, e core.Environment, actor core.Id
 		return core.Summary{}, rev, err
 	}
 	sum := core.Summary{
-		ID: e.ID, Name: e.Name, State: e.State, Role: e.RoleOf(actor), Host: e.Host, Reserved: e.Reserved, Revision: e.Revision,
+		ID: e.ID, Name: e.Name, State: e.State, Creator: e.Creator, Role: e.RoleOf(actor), Mine: e.Involves(actor), Host: e.Host, MoveTo: e.MoveTo, Reserved: e.Reserved, Revision: e.Revision,
 		Branches: map[string]string{}, URLs: map[string]string{}, Problem: e.Problem, Behind: e.Behind, OldCatalog: s.oldCatalog(rev),
 		CreatedAt: e.CreatedAt, ExpiresAt: e.ExpiresAt, LastUsed: e.LastUsed, Asleep: e.Asleep && e.Goal == core.GoalStopped,
-	}
-	if len(e.Owners) > 0 {
-		sum.Owner = e.Owners[0]
 	}
 	for name, pin := range rev.Components {
 		if pin.Override {
@@ -104,8 +97,8 @@ func (s *Service) status(ctx context.Context, e core.Environment, actor core.Ide
 	}
 	doing := s.Manager.Activity(e.ID)
 	st := core.Status{
-		Summary: sum, Step: doing.Step, Message: doing.Message, Dependencies: rev.Dependencies, Applied: e.Applied.Revision,
-		WaitingFor: doing.WaitingFor, Owners: e.Owners, Policy: e.Layers.Policy, Baseline: e.Layers.Baseline, Members: []core.Member{},
+		Summary: sum, Goal: e.Goal, Step: doing.Step, Message: doing.Message, Dependencies: rev.Dependencies, Applied: e.Applied.Revision,
+		WaitingFor: doing.WaitingFor, Policy: e.Layers.Policy, Baseline: e.Layers.Baseline, Members: []core.Member{},
 	}
 	for _, key := range slices.Sorted(maps.Keys(e.Layers.Members)) {
 		st.Members = append(st.Members, e.Layers.Members[key])
@@ -133,20 +126,23 @@ func (s *Service) status(ctx context.Context, e core.Environment, actor core.Ide
 	if err := s.logLinks(ctx, &st, e, runs); err != nil {
 		return core.Status{}, err
 	}
-	if s.DataBytes != nil {
-		if st.DataBytes, err = s.DataBytes(ctx, e.ID); err != nil {
-			s.Log.Warn("read the data sizes", "env", e.Name, "error", err)
+	if e.Data != "" {
+		if saved, err := s.Store.SavedData(ctx, e.Data); err == nil {
+			st.Data = saved.Name
+		} else if !core.IsReason(err, core.ReasonNotFound) {
+			return core.Status{}, err
 		}
 	}
-	if sum.Role != core.RoleReader && alive(e) {
+	if st.DataBytes, err = s.DataBytes(ctx, e.ID); err != nil {
+		s.Log.Warn("read the data sizes", "env", e.Name, "error", err)
+	}
+	if sum.Role != core.RoleReader && e.Alive() {
 		if st.Login, err = s.login(ctx, e, rev); err != nil {
 			return core.Status{}, err
 		}
 	}
 	return st, nil
 }
-
-// ---- components ---------------------------------------------------------------
 
 func (s *Service) components(ctx context.Context, e core.Environment, rev core.Revision, doing reconciler.Activity, runs []core.JobRun) map[string]core.ComponentStatus {
 	behind, err := s.Resolver.Behind(ctx, rev)
@@ -172,12 +168,12 @@ func (s *Service) components(ctx context.Context, e core.Environment, rev core.R
 	for name, pin := range rev.Components {
 		d, limit := rev.Descriptors[name], cfg.Limit(name)
 		c := core.ComponentStatus{
-			Kind: d.Kind, Commit: pin.Commit, Ref: pin.Ref, Source: pin.Source, Override: pin.Override, Pinned: pin.Pinned,
+			Kind: d.Kind, Stage: d.Stage, Commit: pin.Commit, Ref: pin.Ref, Source: pin.Source, Override: pin.Override, Pinned: pin.Pinned,
 			Behind: behind[name], Origin: d.Origin, Reserve: limit.Reserve, Limit: limit.Memory,
 		}
 		// What is not there yet waits for its image or for its turn.
 		c.State = "pending"
-		if slices.Contains(doing.WaitingFor, d.Image+":"+string(pin.Commit)) {
+		if slices.Contains(doing.WaitingFor, core.ImageRef(d.Image, pin.Commit)) {
 			c.State = "waiting_image"
 		}
 		if d.Kind == core.KindJob {
@@ -207,9 +203,9 @@ func containerState(c core.ContainerState, probed bool) string {
 	switch c.State {
 	case "running":
 		switch {
-		case c.Health == "healthy", c.Health == "" && !probed:
+		case c.Health == core.Healthy, c.Health == "" && !probed:
 			return "healthy"
-		case c.Health == "unhealthy":
+		case c.Health == core.Unhealthy:
 			return "unhealthy"
 		}
 		return "starting"
@@ -227,21 +223,19 @@ func jobState(c *core.ComponentStatus, run core.JobRun, done bool) {
 	switch {
 	case run.ID == "" || run.Commit != c.Commit:
 		// The image of this commit can be the one that ran for another commit.
-		if done && c.State == "pending" && run.State != reconciler.JobRunning {
+		if done && c.State == "pending" && run.State != core.JobRunning {
 			c.State = "succeeded"
 		}
 		return
-	case run.State == reconciler.JobRunning:
+	case run.State == core.JobRunning:
 		c.State = "starting"
-	case run.State == reconciler.JobSucceeded:
+	case run.State == core.JobSucceeded:
 		c.State = "succeeded"
 	default:
 		c.State = "failed"
 	}
 	c.ExitCode, c.Instance = run.ExitCode, run.LogRef
 }
-
-// ---- queue --------------------------------------------------------------------
 
 // queue lists the environments that wait for room, in order.
 func queue(envs []core.Environment) []core.Environment {
@@ -261,8 +255,6 @@ func (s *Service) position(ctx context.Context, e core.Environment) (int, error)
 	envs, err := s.Store.Environments(ctx, false)
 	return slices.IndexFunc(queue(envs), func(o core.Environment) bool { return o.ID == e.ID }) + 1, err
 }
-
-// ---- logs ---------------------------------------------------------------------
 
 // logLinks points to the log that explains the problem, and to the one before
 // it: a container that crashes says why before it restarts.
@@ -290,12 +282,10 @@ func logLink(env, component, instance string) string {
 	if instance != "" {
 		link += "&instance=" + url.QueryEscape(instance)
 	}
-	return link + "&tail=" + strconv.Itoa(200)
+	return link + "&tail=200"
 }
 
-// ---- login --------------------------------------------------------------------
-
-// login is how the owners and members get into the environment: the generated
+// login is how those who may change it get into the environment: the generated
 // administrator, a token of the test identity, or both.
 func (s *Service) login(ctx context.Context, e core.Environment, rev core.Revision) (*core.Login, error) {
 	var out core.Login
@@ -321,43 +311,45 @@ const (
 	maxTokens = 500
 )
 
+type keptToken struct {
+	login core.Login
+	until time.Time
+}
+
 // testToken asks the shared service that offers one. Without an answer the
 // status has no token.
 func (s *Service) testToken(ctx context.Context, e core.Environment, rev core.Revision) *core.Login {
-	if s.TestLogin == nil {
-		return nil
-	}
 	shared := s.Central().Shared()
 	for _, name := range slices.Sorted(maps.Keys(shared)) {
 		d := shared[name]
-		if _, used := rev.Dependencies[name]; d.Shared == nil || d.Shared.TestToken == "" || (!used && s.Config().Auth.Service != name) {
+		if d.Shared == nil || d.Shared.TestToken == "" {
 			continue
 		}
-		if d.Component == "" {
-			d.Component = name
+		// A copy of its own does not know the tokens of the shared service.
+		if mode, used := rev.Dependencies[name]; (!used || mode == core.ModeDedicated) && s.Config().Auth.Service != name {
+			continue
 		}
 		key, now := name+"/"+string(e.ID), time.Now()
 		s.mu.Lock()
 		t, ok := s.tokens[key]
 		s.mu.Unlock()
-		if ok && t.ExpiresAt.After(now.Add(tokenWait)) {
-			return &t
+		if ok && t.until.After(now.Add(tokenWait)) {
+			return &t.login
 		}
 		ask, cancel := context.WithTimeout(ctx, tokenWait)
 		got, err := s.TestLogin(ask, d, e.Name)
 		cancel()
-		if err != nil || got == nil {
+		if err != nil {
 			s.Log.Warn("get a test token", "env", e.Name, "service", name, "error", err)
 			return nil
 		}
-		kept := *got
-		if kept.ExpiresAt == nil || kept.ExpiresAt.After(now.Add(time.Hour)) {
-			until := now.Add(tokenKept)
-			kept.ExpiresAt = &until
+		until := now.Add(tokenKept)
+		if got.ExpiresAt != nil && !got.ExpiresAt.After(now.Add(time.Hour)) {
+			until = *got.ExpiresAt
 		}
 		s.mu.Lock()
-		maps.DeleteFunc(s.tokens, func(_ string, t core.Login) bool { return !t.ExpiresAt.After(now) || len(s.tokens) > maxTokens })
-		s.tokens[key] = kept
+		maps.DeleteFunc(s.tokens, func(_ string, t keptToken) bool { return !t.until.After(now) || len(s.tokens) > maxTokens })
+		s.tokens[key] = keptToken{*got, until}
 		s.mu.Unlock()
 		return got
 	}

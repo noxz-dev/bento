@@ -6,19 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/http"
-	"net/http/cookiejar"
 	"net/netip"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,11 +25,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"bento/internal/client"
+	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/lab"
+	"bento/internal/lab/labtest"
 	"bento/internal/render"
-	"bento/internal/runner"
-	"bento/internal/urls"
 )
 
 // TestLocalMode plays a developer's day on real Docker: a lab with a Bento
@@ -128,8 +124,10 @@ func newWorld(t *testing.T) *world {
 
 	built := make(chan error, 2)
 	arch := docker(t, "version", "--format", "{{.Server.Arch}}")
-	go func() { built <- buildBento(ctx, w.bento) }()
-	go func() { built <- buildBento(ctx, w.bento+"-linux", "GOOS=linux", "GOARCH="+arch) }()
+	go func() { built <- labtest.Build(ctx, w.bento, versionOf(w.bento)) }()
+	go func() {
+		built <- labtest.Build(ctx, w.bento+"-linux", versionOf(w.bento), "GOOS=linux", "GOARCH="+arch)
+	}()
 	t.Cleanup(func() { w.cleanUp(t) })
 	w.lab, err = lab.New(ctx, lab.Options{Dir: filepath.Join(dir, "lab")})
 	if err := errors.Join(err, <-built, <-built); err != nil {
@@ -152,23 +150,9 @@ func (w *world) say(t *testing.T, what string) {
 
 func (w *world) checkout(repo string) string { return filepath.Join(w.dir, "work", repo) }
 
-func (w *world) config() string {
-	if runtime.GOOS == "darwin" {
-		return filepath.Join(w.home, "Library", "Application Support", "bento")
-	}
-	return filepath.Join(w.home, ".config", "bento")
-}
+func (w *world) config() string { return labtest.ConfigDir(w.home) }
 
 func (w *world) local() string { return filepath.Join(w.config(), "local") }
-
-func buildBento(ctx context.Context, out string, env ...string) error {
-	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags", "-s -w -X bento/internal/cli.Version="+versionOf(out), "-o", out, "bento/cmd/bento")
-	cmd.Env = append(append(cmd.Environ(), "CGO_ENABLED=0"), env...)
-	if raw, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("build bento: %w\n%s", err, raw)
-	}
-	return nil
-}
 
 // versionOf names the gate image, which must not be the one of another Bento here.
 func versionOf(binary string) string {
@@ -204,7 +188,7 @@ func dockerSettings(t *testing.T, dir string) []string {
 // freePools finds address ranges that no network on this machine uses.
 func freePools(t *testing.T, n int) []string {
 	t.Helper()
-	used := []netip.Prefix{netip.MustParsePrefix(runner.DefaultNetworkPool), netip.MustParsePrefix("10.232.0.0/16")} // of an ordinary Bento and of the shop
+	used := []netip.Prefix{netip.MustParsePrefix(config.DefaultNetworkPool), netip.MustParsePrefix("10.232.0.0/16")} // of an ordinary Bento and of the shop
 	ids := strings.Fields(docker(t, "network", "ls", "-q"))
 	for f := range strings.FieldsSeq(docker(t, append([]string{"network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"}, ids...)...)) {
 		if p, err := netip.ParsePrefix(f); err == nil {
@@ -224,8 +208,6 @@ func freePools(t *testing.T, n int) []string {
 	t.Fatal("no free address range for project networks")
 	return nil
 }
-
-// ---- processes ------------------------------------------------------------------
 
 type process struct {
 	cmd  *exec.Cmd
@@ -459,7 +441,7 @@ func (w *world) cleanUp(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	image := render.GateImage + ":" + versionOf(w.bento)
+	image := core.GateImage + ":" + versionOf(w.bento)
 	if out, err := dockerRun("images", "-q", image); err == nil && out != "" {
 		if _, err := dockerRun("rmi", image); err != nil {
 			t.Error(err)
@@ -495,99 +477,17 @@ func (w *world) eventually(t *testing.T, what string, limit time.Duration, try f
 	}
 }
 
-// ---- the server -----------------------------------------------------------------
-
-func browser(jar http.CookieJar) *http.Client {
-	return &http.Client{Timeout: 30 * time.Second, Transport: urls.Transport, Jar: jar}
-}
-
-var (
-	urlRE    = regexp.MustCompile(`http://\S+`)
-	actionRE = regexp.MustCompile(`<form[^>]*action="([^"]+)"`)
-	inputRE  = regexp.MustCompile(`<input[^>]*>`)
-	nameRE   = regexp.MustCompile(`\bname="([^"]*)"`)
-	valueRE  = regexp.MustCompile(`\bvalue="([^"]*)"`)
-)
-
-// submit opens a page and sends its form, as a person who presses the button.
-func (w *world) submit(t *testing.T, web *http.Client, address string) {
-	t.Helper()
-	res, err := web.Get(address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	page, err := io.ReadAll(res.Body)
-	res.Body.Close()
-	action := actionRE.FindSubmatch(page)
-	if err != nil || action == nil {
-		t.Fatalf("no form on the page of a sign-in link (status %d, %v)", res.StatusCode, err)
-	}
-	target, err := res.Request.URL.Parse(html.UnescapeString(string(action[1])))
-	if err != nil {
-		t.Fatal(err)
-	}
-	form := url.Values{}
-	for _, tag := range inputRE.FindAll(page, -1) {
-		if name := nameRE.FindSubmatch(tag); name != nil {
-			value := ""
-			if v := valueRE.FindSubmatch(tag); v != nil {
-				value = html.UnescapeString(string(v[1]))
-			}
-			form.Set(string(name[1]), value)
-		}
-	}
-	req, err := http.NewRequestWithContext(w.ctx, http.MethodPost, target.String(), strings.NewReader(form.Encode()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Origin", w.server)
-	if res, err = web.Do(req); err != nil {
-		t.Fatal(err)
-	}
-	res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("the sign-in form was answered with status %d", res.StatusCode)
-	}
-}
-
 func (w *world) startServer(t *testing.T) {
 	w.control = w.spawn(t, "control", nil, "serve", "--config", w.lab.Config)
 	w.eventually(t, "the server answers", 30*time.Second, func() error {
-		res, err := browser(nil).Get(w.server + "/healthz")
+		res, err := labtest.Browser(nil).Get(w.server + "/healthz")
 		if err == nil {
 			res.Body.Close()
 		}
 		return err
 	})
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	web := browser(jar)
 	link := w.run(t, w.dir, "", "admin-link", "--config", w.lab.Config)
-	w.submit(t, web, urlRE.FindString(link.stdout))
-
-	login := w.command(w.dir, "login", w.server, "--no-browser")
-	stderr, err := login.StderrPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := login.Start(); err != nil {
-		t.Fatal(err)
-	}
-	var said bytes.Buffer
-	for buf := make([]byte, 4096); urlRE.FindString(said.String()) == "" || !strings.HasSuffix(said.String(), "\n"); {
-		n, err := stderr.Read(buf)
-		said.Write(buf[:n])
-		if err != nil {
-			t.Fatalf("bento login printed no address: %v\n%s", err, &said)
-		}
-	}
-	w.submit(t, web, urlRE.FindString(said.String()))
-	if err := login.Wait(); err != nil {
-		t.Fatalf("bento login: %v", err)
-	}
+	labtest.SignIn(t, w.server, link.stdout, w.command(w.dir, "login", w.server, "--no-browser"))
 	w.say(t, "signed in")
 
 	if err := w.lab.WaitBuilds(w.ctx); err != nil {
@@ -621,8 +521,6 @@ func (w *world) startServer(t *testing.T) {
 	})
 	w.say(t, "the sign-in service runs")
 }
-
-// ---- the day --------------------------------------------------------------------
 
 func (w *world) looksWithoutAnything(t *testing.T) {
 	r := w.must(t, "ls", "--json")
@@ -708,7 +606,7 @@ func (w *world) ask(method, address, token, body string, edit ...func(*http.Requ
 	for _, e := range edit {
 		e(req)
 	}
-	c := browser(nil)
+	c := labtest.Browser(nil)
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	res, err := c.Do(req)
 	if err != nil {
@@ -831,13 +729,13 @@ func (w *world) rebuildsOne(t *testing.T) {
 		t.Errorf("an environment that never came to be left images: %v", now)
 	}
 	put(t, file, string(source))
-	if again := w.containers(t); !mapsEqual(again, after) {
+	if again := w.containers(t); !maps.Equal(again, after) {
 		t.Errorf("a build that failed replaced something: %v, then %v", after, again)
 	}
 	start := time.Now()
 	w.must(t, "up", "--timeout", upTime)
 	w.say(t, fmt.Sprintf("an up without a change took %.1fs", time.Since(start).Seconds()))
-	if again := w.containers(t); !mapsEqual(again, after) {
+	if again := w.containers(t); !maps.Equal(again, after) {
 		t.Errorf("an up without a change replaced something: %v, then %v", after, again)
 	}
 }
@@ -851,17 +749,7 @@ func (w *world) fromEnvironment(t *testing.T) {
 	if _, err := w.lab.WaitBuild(w.ctx, "worker", commit); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(filepath.Join(w.config(), "credentials.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var logins struct {
-		Servers map[string]struct{ Token string }
-	}
-	if err := json.Unmarshal(raw, &logins); err != nil {
-		t.Fatal(err)
-	}
-	server := client.New(w.server, client.Static(logins.Servers[w.server].Token))
+	server := client.New(w.server, client.Static(labtest.Token(t, w.home, w.server)))
 	if _, err := server.Create(w.ctx, core.Identity{}, core.CreateRequest{Name: "theirs", Repositories: map[core.RepoName]string{"worker": "theirs"}, Overrides: map[string]core.Override{}}); err != nil {
 		t.Fatal(err)
 	}
@@ -888,12 +776,6 @@ func (w *world) fromEnvironment(t *testing.T) {
 		t.Error(r)
 	}
 	w.say(t, "the versions of another environment ran")
-}
-
-func mapsEqual(a, b map[string]string) bool {
-	x, _ := json.Marshal(a)
-	y, _ := json.Marshal(b)
-	return bytes.Equal(x, y)
 }
 
 func (w *world) logsAndJobs(t *testing.T) {
@@ -989,23 +871,15 @@ func (w *world) daemonDies(t *testing.T) {
 	st := w.status(t)
 	order := w.order(t, st.URLs["app"], st.Login.Token)
 	before, pid := w.containers(t), w.daemonPID(t)
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
-		t.Fatal(err)
-	}
-	w.eventually(t, "it is gone", 10*time.Second, func() error {
-		if w.daemonPID(t) != 0 {
-			return errors.New("it still runs")
-		}
-		return nil
-	})
-	if after := w.containers(t); !mapsEqual(before, after) {
+	w.killDaemon(t)
+	if after := w.containers(t); !maps.Equal(before, after) {
 		t.Errorf("containers changed with the death: %v, then %v", before, after)
 	}
 	w.must(t, "wait", "--timeout", "2m")
 	if now := w.daemonPID(t); now == 0 || now == pid {
 		t.Errorf("no new background process: %d", now)
 	}
-	if after := w.containers(t); !mapsEqual(before, after) {
+	if after := w.containers(t); !maps.Equal(before, after) {
 		t.Errorf("the restart replaced containers: %v, then %v", before, after)
 	}
 	if again := w.status(t); again.URLs["app"] != st.URLs["app"] {
@@ -1051,7 +925,7 @@ func (w *world) wrongDocker(t *testing.T) {
 	if now := w.daemonPID(t); now == pid {
 		t.Error("the background process was not replaced")
 	}
-	if after := w.containers(t); !mapsEqual(before, after) {
+	if after := w.containers(t); !maps.Equal(before, after) {
 		t.Errorf("containers changed: %v, then %v", before, after)
 	}
 	w.say(t, "it is back on the right Docker")
@@ -1129,9 +1003,6 @@ func (w *world) catalogFile(t *testing.T) {
 	for _, repo := range w.lab.Repositories() {
 		dir := filepath.Join(w.dir, "main", string(repo))
 		if err := w.lab.WriteCheckout(w.ctx, repo, "main", dir); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(remotes, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		git(w.dir, "clone", "--quiet", "--bare", dir, filepath.Join(remotes, string(repo)))

@@ -17,8 +17,6 @@ type SystemView struct {
 	LastSnapshot *time.Time `json:"last_snapshot,omitempty"`
 	SnapshotTo   string     `json:"snapshot_to"`
 	KeyFile      string     `json:"key_file"`
-	ConfigFile   string     `json:"config_file,omitempty"`
-	CatalogFile  string     `json:"catalog_file"`
 	// CertificateEnds is missing when bento speaks plain HTTP.
 	CertificateEnds *time.Time `json:"certificate_ends,omitempty"`
 	GitTokenEnds    *time.Time `json:"git_token_ends,omitempty"`
@@ -31,8 +29,7 @@ const (
 	VersionCurrent  VersionState = "current"
 	VersionOutdated VersionState = "outdated"
 	// VersionOther: built for another platform, so only the version can be compared.
-	VersionOther   VersionState = "same_version"
-	VersionUnknown VersionState = "unknown" // a runner from before builds were reported
+	VersionOther VersionState = "same_version"
 )
 
 type HostVersion struct {
@@ -61,7 +58,7 @@ type Alert struct {
 
 // Notice is something an admin should do.
 type Notice struct {
-	Kind  string `json:"kind"`  // "config", "restart", "certificate", "git-token", "secret", "key", "host-token", "catalog", "version"
+	Kind  string `json:"kind"`  // "config", "restart", "certificate", "git-token", "alerts", "snapshots", "secret", "key", "host-token", "catalog", "version"
 	Level string `json:"level"` // "error", "warning" or "info"
 	Title string `json:"title"`
 	Text  string `json:"text,omitempty"`

@@ -27,20 +27,21 @@ type fixture struct {
 
 	host     core.HostView
 	hostSeen time.Time // zero: it answers all the time
-	hostsErr error
 	shared   map[string]core.SharedHealth
 	snapshot time.Time // zero: just now
 	never    bool      // no snapshot at all
 	git      intake.Health
 	polled   time.Time // zero: just now
 	noPoll   bool
+	certEnds time.Time
 	baseline hygiene.BaselineCheck
 	sweep    core.SweepReport
 	loops    []observe.Loop
 	client   *http.Client
 
-	sent []core.Notification
-	down bool // of the notifier
+	sent     []core.Notification
+	down     bool          // of the notifier
+	notifier core.Notifier // nil: the fixture itself
 }
 
 func bubble(t *testing.T, test func(t *testing.T, f *fixture)) {
@@ -65,12 +66,16 @@ func orNow(t time.Time) time.Time {
 
 // restart is a new process on the same store.
 func (f *fixture) restart() {
+	notifier := f.notifier
+	if notifier == nil {
+		notifier = f
+	}
 	f.o = observe.New(observe.Deps{
-		Store: f.Store, Registry: f.Registry, Notifier: f, Loops: f.loops, Client: f.client,
+		Store: f.Store, Registry: f.Registry, Notifier: notifier, Loops: f.loops, Client: f.client, Log: f.Logger(),
 		Hosts: func(context.Context) ([]core.HostView, error) {
 			h := f.host
 			h.LastHeartbeat = orNow(f.hostSeen)
-			return []core.HostView{h}, f.hostsErr
+			return []core.HostView{h}, nil
 		},
 		Shared: func() map[string]core.SharedHealth { return f.shared },
 		Snapshot: func() time.Time {
@@ -86,10 +91,11 @@ func (f *fixture) restart() {
 			}
 			return g
 		},
-		Baseline: func(context.Context) (hygiene.BaselineCheck, error) { return f.baseline, nil },
-		Sweep:    func(context.Context) (core.SweepReport, error) { return f.sweep, nil },
-		Config:   func() *config.Config { return f.Config },
-		Central:  f.Central,
+		Baseline:        func(context.Context) (hygiene.BaselineCheck, error) { return f.baseline, nil },
+		Sweep:           func(context.Context) (core.SweepReport, error) { return f.sweep, nil },
+		Config:          func() *config.Config { return f.Config },
+		Central:         f.Central,
+		CertificateEnds: func() time.Time { return f.certEnds },
 	})
 }
 
@@ -126,22 +132,14 @@ func (f *fixture) quiet(d time.Duration, when string) {
 func (f *fixture) env(name string, change func(*core.Environment)) core.EnvID {
 	f.t.Helper()
 	id := f.Create(name, func(e *core.Environment) {
-		e.Owners = []core.Identity{{Kind: core.IdentityUser, ID: "ann@test"}, {Kind: core.IdentityAgent, ID: "bot", Responsible: "ben@test"}}
+		e.Creator = core.Identity{Kind: core.IdentityAgent, ID: "bot", Responsible: "ann@test"}
 	})
-	f.edit(id, func(e *core.Environment) { e.State = core.StateReady })
-	f.edit(id, change)
+	f.Edit(id, func(e *core.Environment) {
+		m := core.Member{PRKey: core.PRKey{Repo: "web", Number: 1}, State: core.PROpen, Author: core.Identity{Kind: core.IdentityUser, ID: "ben@test"}}
+		e.State, e.Layers.Members = core.StateReady, map[string]core.Member{m.PRKey.String(): m}
+	})
+	f.Edit(id, change)
 	return id
-}
-
-func (f *fixture) edit(id core.EnvID, change func(*core.Environment)) {
-	f.t.Helper()
-	_, err := f.Store.UpdateEnvironment(reconcilertest.Outside(), id, func(e *core.Environment) (*core.Revision, []core.Event, error) {
-		change(e)
-		return nil, nil, nil
-	})
-	if err != nil {
-		f.t.Fatal(err)
-	}
 }
 
 func contains(t *testing.T, text string, parts ...string) {

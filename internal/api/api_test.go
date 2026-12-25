@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"bento/internal/api"
 	"bento/internal/api/apitest"
+	"bento/internal/api/wire"
 	"bento/internal/config"
 	"bento/internal/core"
 )
@@ -42,7 +44,7 @@ func setup(t *testing.T, change ...func(*api.Deps)) *fixture {
 	d := api.Deps{
 		Ops: f.ops, Auth: f.auth, Secure: true,
 		Quota: func(core.IdentityKind) config.Quota {
-			return config.Quota{Environments: 3, Lifetime: core.Duration(time.Hour)}
+			return config.Quota{Lifetime: core.Duration(time.Hour)}
 		},
 		Webhook:   func(*http.Request) error { f.pokes++; return nil },
 		ImageHint: func(_ context.Context, h api.ImageHint) error { f.hints = append(f.hints, h); return nil },
@@ -92,18 +94,19 @@ func TestWhoMayCallWhat(t *testing.T) {
 		{"POST", "/environments/a/reset-data", `{"confirm":true}`, everyone},
 		{"POST", "/environments/a/stop", "", everyone},
 		{"POST", "/environments/a/start", "{}", everyone},
+		{"POST", "/environments/a/wait", "{}", everyone},
 		{"GET", "/environments/a/logs?component=api", "", everyone},
 		{"GET", "/audit", "", everyone},
 		{"GET", "/catalog", "", everyone},
 		{"GET", "/schema", "", everyone},
 		{"GET", "/egress", "", everyone},
-		{"POST", "/environments/a/owners", `{"owners":[{"kind":"user","id":"x"}]}`, people},
 		{"GET", "/tokens", "", people},
 		{"POST", "/tokens", `{"kind":"agent","id":"x"}`, people},
 		{"DELETE", "/tokens/x", "", people},
 		{"POST", "/tokens", `{"kind":"runner","id":"x"}`, admins},
 		{"POST", "/tokens", `{"kind":"pipeline","id":"x"}`, admins},
 		{"POST", "/hosts/h/drain", `{"drain":true}`, admins},
+		{"POST", "/hosts/h/update", "", admins},
 		{"DELETE", "/hosts/h", "", admins},
 		{"GET", "/secrets", "", admins},
 		{"PUT", "/secrets/s", `{"value":"v","grants":[]}`, admins},
@@ -178,14 +181,12 @@ func TestMalformedRequestsAreRefused(t *testing.T) {
 		{"field on stop", "POST", "/environments/a/stop", `{"dryrun":true}`},
 		{"unknown parameter", "DELETE", "/environments/a?dryrun=true&confirm=true", ""},
 		{"bad flag", "DELETE", "/environments/a?confirm=yes!", ""},
-		{"no component", "GET", "/environments/a/logs", ""},
 		{"bad time", "GET", "/environments/a/logs?component=api&since=yesterday", ""},
 		{"bad number", "GET", "/audit?limit=-1", ""},
 		{"no revision", "POST", "/environments/a/rollback", `{}`},
-		{"no duration", "POST", "/environments/a/extend", `{}`},
-		{"no owner", "POST", "/environments/a/owners", `{"owners":[]}`},
 		{"no pull request", "POST", "/environments/a/join", `{"repo":"api"}`},
-		{"user token", "POST", "/tokens", `{"kind":"user","id":"x"}`},
+		{"no number to leave", "POST", "/environments/a/leave", `{"repo":"api"}`},
+		{"no name for the data", "POST", "/environments/a/save-data", `{}`},
 		{"bad resume", "GET", "/events?after=x", ""},
 	} {
 		rec := f.do("admin", c.method, api.Base+c.path, c.body)
@@ -231,6 +232,32 @@ func TestErrorsCarryAHintAndHideCauses(t *testing.T) {
 	}
 }
 
+// A stopping server cancels its requests and still answers them.
+func TestAnInterruptedRequestIsNoSuccess(t *testing.T) {
+	f := setup(t)
+	requests, end := context.WithCancel(t.Context())
+	f.ops.Set("Create", func(apitest.Call) (core.ChangeResult, error) {
+		end()
+		return core.ChangeResult{}, context.Canceled
+	})
+	srv := httptest.NewUnstartedServer(f.h)
+	srv.Config.BaseContext = func(net.Listener) context.Context { return requests }
+	srv.Start()
+	defer srv.Close()
+	req, _ := http.NewRequest("POST", srv.URL+api.Base+"/environments", strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer user")
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var body wire.ErrorBody
+	if err := json.NewDecoder(res.Body).Decode(&body); err != nil || res.StatusCode != 500 || !strings.Contains(body.Error.Message, "stopped") {
+		t.Errorf("%d %+v, %v", res.StatusCode, body, err)
+	}
+}
+
 func TestAnswersAreBounded(t *testing.T) {
 	f := setup(t)
 	f.do("user", "GET", api.Base+"/environments/a/logs?component=api", "")
@@ -261,6 +288,10 @@ func TestAnswersAreBounded(t *testing.T) {
 	}
 	if rec.Body.Len() > 5<<20 || !page.Truncated || page.Lines[len(page.Lines)-1].Text != "newest" {
 		t.Errorf("%d bytes, truncated %v", rec.Body.Len(), page.Truncated)
+	}
+	f.ops.Set("Logs", core.LogPage{Lines: []core.LogLine{{Text: "x" + strings.Repeat("ü", 40<<10)}}})
+	if body := f.do("user", "GET", api.Base+"/environments/a/logs?component=api", "").Body.String(); !strings.Contains(body, "ü... (cut)") {
+		t.Errorf("the line is cut to …%s", body[len(body)-80:])
 	}
 }
 
@@ -357,14 +388,13 @@ func TestWebhooksAreLimited(t *testing.T) {
 	}
 }
 
-func TestMeCountsOwnEnvironments(t *testing.T) {
+func TestMe(t *testing.T) {
 	f := setup(t)
-	f.ops.Set("List", []core.Summary{{Owner: users["user"]}, {Owner: users["admin"]}, {Owner: users["user"]}})
 	var me api.Me
 	if err := json.Unmarshal(f.do("user", "GET", api.Base+"/me", "").Body.Bytes(), &me); err != nil {
 		t.Fatal(err)
 	}
-	if me.Environments != 2 || me.Quota.Environments != 3 || me.Identity.ID != users["user"].ID {
+	if me.Quota.Lifetime != core.Duration(time.Hour) || me.Identity.ID != users["user"].ID {
 		t.Errorf("%+v", me)
 	}
 }
@@ -381,7 +411,7 @@ func TestSchemaDescribesRequests(t *testing.T) {
 	if err := json.Unmarshal(f.do("agent", "GET", api.Base+"/schema", "").Body.Bytes(), &s); err != nil {
 		t.Fatal(err)
 	}
-	if s.Defs["CreateRequest"].Properties["lifetime"].Type != "string" || s.Defs["Descriptor"].Properties["component"].Type != "string" {
+	if s.Defs["CreateRequest"].Properties["lifetime"].Type != "string" || s.Defs["Descriptor"].Properties["component"].Type != "string" || s.Defs["DrainRequest"].Properties["drain"].Type != "boolean" {
 		t.Errorf("%+v", s.Defs)
 	}
 }

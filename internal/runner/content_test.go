@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -31,7 +32,7 @@ func TestOutputThatGrowsOnTheWire(t *testing.T) {
 		"eeeeeeeeeeee": {"quiet"},
 	}
 	var ids, inspected []string
-	for i, id := range slices.Sorted(maps(logs)) { // the noisy ones started first, so they are sent first
+	for i, id := range slices.Sorted(maps.Keys(logs)) { // the noisy ones started first, so they are sent first
 		ids = append(ids, id)
 		inspected = append(inspected, fmt.Sprintf(`{"Id":%q,"State":{"Status":"exited","StartedAt":"2026-01-02T03:04:0%dZ","FinishedAt":"2026-01-02T04:00:00Z"},
 			"Config":{"Labels":{"bento.prefix":"env","bento.host":"h1","bento.env":"k3f9q2","bento.component":%q,"com.docker.compose.project":"env-a-k3f9q2","com.docker.compose.service":%q}}}`, id, i, id[:1], id[:1]))
@@ -57,7 +58,7 @@ func TestOutputThatGrowsOnTheWire(t *testing.T) {
 	}}
 	a := newArchive()
 	a.refuseOf = ids[0]
-	r := connectTo(t, a, fakeOptions(t, d))
+	r := connectTo(t.Context(), t, a, fakeOptions(t, d))
 	check := func(where, id, got, want string) {
 		t.Helper()
 		if text, cut := strings.CutSuffix(got, " [truncated]"); got != want && !(cut && len(text) > 100_000 && strings.HasPrefix(want, text)) {
@@ -90,16 +91,6 @@ func TestOutputThatGrowsOnTheWire(t *testing.T) {
 	}
 	if !slices.Equal(a.text("bbbbbbbbbbbb"), logs["bbbbbbbbbbbb"]) {
 		t.Error("lines of an ordinary length were cut")
-	}
-}
-
-func maps(m map[string][]string) func(func(string) bool) {
-	return func(yield func(string) bool) {
-		for k := range m {
-			if !yield(k) {
-				return
-			}
-		}
 	}
 }
 
@@ -141,7 +132,7 @@ func TestHealthAnswerWithoutAnEnd(t *testing.T) {
 	r := connect(t, fakeOptions(t, d))
 	_, err = r.Apply(t.Context(), core.ApplyRequest{
 		Project: core.Project{Name: "env-a-k3f9q2", Env: "k3f9q2", Compose: compose("a"),
-			Services: []core.ProjectEntry{{Service: "api", Kind: core.KindService, Health: &core.Health{HTTP: "/", Port: 3000}}}},
+			Services: []core.ProjectEntry{{Service: "api", Health: &core.Health{HTTP: "/", Port: 3000}}}},
 		Values: core.Values{"api": {"TOKEN": {V: "value-of-token", Sensitive: true}}},
 	})
 	if err != nil {
@@ -179,7 +170,7 @@ func TestCheckThatPrintsMuch(t *testing.T) {
 	r := connect(t, fakeOptions(t, d))
 	if _, err := r.Apply(t.Context(), core.ApplyRequest{
 		Project: core.Project{Name: "env-a-k3f9q2", Env: "k3f9q2", Compose: compose("a"),
-			Services: []core.ProjectEntry{{Service: "api", Kind: core.KindService, Precheck: []string{"check"}}}},
+			Services: []core.ProjectEntry{{Service: "api", Precheck: []string{"check"}}}},
 		Values: core.Values{"api": {"TOKEN": {V: "value-of-token", Sensitive: true}}},
 	}); err != nil {
 		t.Fatal(err)

@@ -2,13 +2,19 @@ package core
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
+	"strings"
 	"time"
 )
 
 // Values are config and secret values for one container start, by service and
 // variable name. They travel in memory only and are never logged or stored.
 type Values map[string]map[string]Value
+
+// Redacted stands in a text for a sensitive value.
+const Redacted = "[redacted]"
 
 type Value struct {
 	V         string `json:"v"`
@@ -20,7 +26,7 @@ type Value struct {
 
 func (v Value) String() string {
 	if v.Sensitive {
-		return "[redacted]"
+		return Redacted
 	}
 	return v.V
 }
@@ -30,7 +36,6 @@ func (v Value) GoString() string { return v.String() }
 type Project struct {
 	Name     string         `json:"name"` // docker compose project name
 	Env      EnvID          `json:"env"`  // "" for the platform project
-	EnvName  string         `json:"env_name"`
 	Revision int            `json:"revision"`
 	Compose  []byte         `json:"compose"`
 	Services []ProjectEntry `json:"services"`
@@ -39,8 +44,6 @@ type Project struct {
 // ProjectEntry is what the runner has to know beside the Compose file.
 type ProjectEntry struct {
 	Service string  `json:"service"`
-	Kind    Kind    `json:"kind"`
-	Commit  Commit  `json:"commit,omitempty"`
 	Health  *Health `json:"health,omitempty"` // probed through the gate; nil means running is healthy
 	// Precheck runs in a throwaway container before the service is replaced (nginx -t).
 	Precheck []string `json:"precheck,omitempty"`
@@ -82,14 +85,19 @@ type JobResult struct {
 	ReportName string `json:"report_name,omitempty"`
 }
 
+// How many lines of a log one answer has.
+const (
+	DefaultLogLines = 200
+	MaxLogLines     = 5000
+)
+
 type LogQuery struct {
 	Env       EnvID     `json:"env"`
 	Component string    `json:"component"`
 	Instance  string    `json:"instance,omitempty"` // empty: current
-	Revision  int       `json:"revision,omitempty"`
 	Since     time.Time `json:"since,omitzero"`
 	Until     time.Time `json:"until,omitzero"`
-	Tail      int       `json:"tail,omitempty"` // default 200, at most 5000
+	Tail      int       `json:"tail,omitempty"` // default DefaultLogLines, at most MaxLogLines
 }
 
 type LogPage struct {
@@ -98,14 +106,22 @@ type LogPage struct {
 	Truncated bool        `json:"truncated"`
 }
 
+// Values of ContainerState.Health.
+const (
+	HealthStarting = "starting"
+	Healthy        = "healthy"
+	Unhealthy      = "unhealthy"
+)
+
 type ContainerState struct {
 	Service     string    `json:"service"`
 	Instance    string    `json:"instance"`
-	State       string    `json:"state"`  // docker: created, running, exited, restarting, ...
-	Health      string    `json:"health"` // "starting", "healthy", "unhealthy"
+	State       string    `json:"state"` // docker: created, running, exited, restarting, ...
+	Health      string    `json:"health"`
 	ExitCode    int       `json:"exit_code"`
 	Restarts    int       `json:"restarts"`
 	MemoryBytes int64     `json:"memory_bytes"`
+	CPU         float64   `json:"cpu,omitempty"` // in use lately, 1 is one whole CPU
 	Commit      Commit    `json:"commit,omitempty"`
 	StartedAt   time.Time `json:"started_at"`
 }
@@ -119,17 +135,21 @@ type ProjectState struct {
 
 // HostInfo is sent with every heartbeat.
 type HostInfo struct {
-	ID            HostID    `json:"id"`
-	Version       string    `json:"version"`
-	DockerVersion string    `json:"docker_version"`
-	MemoryTotal   int64     `json:"memory_total"`
-	MemoryUsed    int64     `json:"memory_used"`
-	DiskTotal     int64     `json:"disk_total"`
-	DiskFree      int64     `json:"disk_free"`
-	Platform      bool      `json:"platform"` // runs on the server of the shared servers and the control process
-	StartedAt     time.Time `json:"started_at"`
+	ID            HostID `json:"id"`
+	Version       string `json:"version"`
+	DockerVersion string `json:"docker_version"`
+	MemoryTotal   int64  `json:"memory_total"`
+	MemoryUsed    int64  `json:"memory_used"`
+	// CPUs is how many the host has, and CPUUsed how much of all of them was in use
+	// lately, from 0 to 1. Older runners send neither.
+	CPUs      int       `json:"cpus,omitempty"`
+	CPUUsed   float64   `json:"cpu_used,omitempty"`
+	DiskTotal int64     `json:"disk_total"`
+	DiskFree  int64     `json:"disk_free"`
+	Platform  bool      `json:"platform"` // runs on the server of the shared servers and the control process
+	StartedAt time.Time `json:"started_at"`
 	// Build is the SHA-256 of the runner's program and Arch what it was built for,
-	// such as linux/amd64. Older runners send neither.
+	// such as linux/amd64.
 	Build string `json:"build,omitempty"`
 	Arch  string `json:"arch,omitempty"`
 	// SelfUpdate: the runner can continue as the program of the control service.
@@ -149,7 +169,6 @@ type Host struct {
 	Draining      bool      `json:"draining"`
 	Connected     bool      `json:"connected"`
 	LastHeartbeat time.Time `json:"last_heartbeat"`
-	JoinedAt      time.Time `json:"joined_at"`
 }
 
 // Runner is the control side of one connected host. Every call is idempotent.
@@ -161,6 +180,25 @@ type Runner interface {
 	Projects(ctx context.Context) ([]ProjectState, error)
 	Logs(ctx context.Context, q LogQuery) (LogPage, error)
 	OpenStream(ctx context.Context, env EnvID, service string, port int) (net.Conn, error)
+
+	// Prepare stores a project and fetches its images, so that an Apply is quick.
+	// From then on the host reports the project.
+	Prepare(ctx context.Context, p Project) error
+	// ReadVolume writes a volume of a project that is stopped to w, as a tar
+	// archive that only WriteVolume has to understand. Without an error the archive is
+	// complete. ReasonNotFound: there is no such volume.
+	ReadVolume(ctx context.Context, project, volume string, w io.Writer) error
+	// WriteVolume replaces a volume by an archive. The containers that use it are
+	// removed. When r fails, no volume is left.
+	WriteVolume(ctx context.Context, project, volume string, r io.Reader) error
+	// RemoveVolume removes a volume and the containers that use it.
+	RemoveVolume(ctx context.Context, project, volume string) error
+}
+
+// Unsupported reports whether a runner is too old to know a method.
+func Unsupported(err error) bool {
+	e, ok := errors.AsType[*Error](err)
+	return ok && e.Reason == ReasonInvalidRequest && strings.HasPrefix(e.Message, "unknown method")
 }
 
 // RunnerPool hands out connected runners.

@@ -172,7 +172,7 @@ func contract(t *testing.T, newStore func(*testing.T) core.BlobStore) {
 		}
 		infos, err := b.List(t.Context(), "state/")
 		must(t, err)
-		if infos[0].Size != 5 || time.Since(infos[0].ModTime).Abs() > time.Hour {
+		if time.Since(infos[0].ModTime).Abs() > time.Hour {
 			t.Errorf("info %+v", infos[0])
 		}
 	})

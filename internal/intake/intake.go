@@ -11,7 +11,6 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,7 +23,7 @@ import (
 type Control interface {
 	// SyncMembers makes the environment's pull request layer equal to members. It
 	// creates the environment when name is unknown and members is not empty; the
-	// first member's author becomes the owner. Idempotent: equal members change
+	// first member's author becomes the creator. Idempotent: equal members change
 	// nothing.
 	//
 	// A pull request whose record says that it was dismissed, or that belongs to
@@ -38,10 +37,11 @@ type Control interface {
 	SetConflict(ctx context.Context, id core.EnvID, message string) error // "" clears
 	// MoveMerged moves the baseline of the pull request's components to commit and removes the member.
 	MoveMerged(ctx context.Context, id core.EnvID, key core.PRKey, commit core.Commit) error
-	// FollowBranches reports new heads of the branches API overrides follow. The key of heads is the component.
-	FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Commit) error
+	// FollowBranches reports new heads of the branches API overrides follow: by component, the
+	// override with the newest commit. One that follows another branch by now stays.
+	FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Override) error
 	Redeploy(ctx context.Context, id core.EnvID, components []string, actor core.Identity) error
-	Status(ctx context.Context, id core.EnvID) (core.Status, error)
+	Status(ctx context.Context, id core.EnvID) (core.Status, error) // the members in a fixed order
 }
 
 // Resolver is the part of resolver.Resolver the intake uses.
@@ -63,9 +63,9 @@ type Deps struct {
 
 // Health is the state of the polling, for alerts.
 type Health struct {
-	LastPoll      time.Time                `json:"last_poll"` // last pass that read every repository
-	TokenRejected bool                     `json:"token_rejected"`
-	Failing       map[core.RepoName]string `json:"failing,omitempty"`
+	LastPoll      time.Time // last pass that read every repository
+	TokenRejected bool
+	Failing       map[core.RepoName]string
 }
 
 type Intake struct {
@@ -75,32 +75,34 @@ type Intake struct {
 	mu     sync.Mutex
 	poked  map[core.RepoName]bool
 	health Health
+	open   map[core.RepoName]Reading
 	wake   chan struct{}
 
 	lastPass atomic.Int64 // Unix nanoseconds, 0 before the first
 }
 
+// Reading is what the last successful read of a repository found.
+type Reading struct {
+	At           time.Time
+	PullRequests []core.PullRequest // open ones
+}
+
 func New(d Deps) *Intake {
 	return &Intake{
 		Deps: d, passing: make(chan struct{}, 1), poked: map[core.RepoName]bool{}, wake: make(chan struct{}, 1),
-		health: Health{Failing: map[core.RepoName]string{}},
+		health: Health{Failing: map[core.RepoName]string{}}, open: map[core.RepoName]Reading{},
 	}
 }
 
 // Poke asks for a poll of one repository now. It never blocks, and unknown
 // names do nothing.
 func (in *Intake) Poke(repo core.RepoName) {
-	known := core.RepoName("")
-	for name := range in.Central().Repositories() {
-		if strings.EqualFold(string(name), string(repo)) {
-			known = name
-		}
-	}
-	if known == "" {
+	repo, known := in.Central().Repository(repo)
+	if !known {
 		return
 	}
 	in.mu.Lock()
-	in.poked[known] = true
+	in.poked[repo] = true
 	in.mu.Unlock()
 	select {
 	case in.wake <- struct{}{}:
@@ -114,6 +116,14 @@ func (in *Intake) Health() Health {
 	h := in.health
 	h.Failing = maps.Clone(h.Failing)
 	return h
+}
+
+// Open returns the open pull requests as they were read last, by repository.
+// Callers must not change the lists.
+func (in *Intake) Open() map[core.RepoName]Reading {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return maps.Clone(in.open)
 }
 
 // LastPass is when the last pass of Run ended, well or not, for the liveness
@@ -138,14 +148,15 @@ func (in *Intake) Run(ctx context.Context) error {
 		in.log(in.pass(ctx, sc))
 		in.lastPass.Store(time.Now().UnixNano())
 	}
-	pass(scope{comments: true})
 	comments := time.Now()
+	pass(scope{comments: true})
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tick.C:
-			sc := scope{comments: time.Since(comments) >= commentsEvery}
+			// A tick comes a little early or late, and must not put it off to the next one.
+			sc := scope{comments: time.Since(comments) > commentsEvery-pollEvery/2}
 			if sc.comments {
 				comments = time.Now()
 			}

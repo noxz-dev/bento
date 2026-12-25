@@ -3,7 +3,9 @@ package mcp_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -20,14 +22,19 @@ import (
 	"bento/internal/mcp"
 )
 
-func connect(t *testing.T, ops core.Operations, options ...mcp.Option) *sdk.ClientSession {
+func connect(t *testing.T, ops core.Operations) *sdk.ClientSession {
+	t.Helper()
+	return connectTo(t, func(ctx context.Context, server sdk.Transport) error { return mcp.Serve(ctx, ops, "test", server) })
+}
+
+func connectTo(t *testing.T, serve func(context.Context, sdk.Transport) error) *sdk.ClientSession {
 	t.Helper()
 	server, client := sdk.NewInMemoryTransports()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = mcp.Serve(ctx, ops, "test", server, options...)
+		_ = serve(ctx, server)
 	}()
 	session, err := sdk.NewClient(&sdk.Implementation{Name: "agent"}, nil).Connect(t.Context(), client, nil)
 	if err != nil {
@@ -77,21 +84,14 @@ func TestTools(t *testing.T) {
 		got  []string
 		want string
 	}{
-		{"tools", names, "destroy_environment extend_environment get_environment list_components list_environments read_logs redeploy reset_data run_job start_environment"},
-		{"read-only", readOnly, "get_environment list_components list_environments read_logs"},
+		{"tools", names, "destroy_environment extend_environment get_environment list_components list_environments list_pull_requests list_saved_data read_logs redeploy reset_data run_job save_data start_environment"},
+		{"read-only", readOnly, "get_environment list_components list_environments list_pull_requests list_saved_data read_logs"},
 		{"destructive", destructive, "destroy_environment reset_data"},
 	} {
 		slices.Sort(c.got)
 		if got := strings.Join(c.got, " "); got != c.want {
 			t.Errorf("%s: %s", c.what, got)
 		}
-	}
-}
-
-func TestToolsCanBeLeftOut(t *testing.T) {
-	list, err := connect(t, apitest.New(), mcp.Without("extend_environment")).ListTools(t.Context(), nil)
-	if err != nil || len(list.Tools) != 9 || slices.ContainsFunc(list.Tools, func(x *sdk.Tool) bool { return x.Name == "extend_environment" }) {
-		t.Errorf("%d tools, %v", len(list.Tools), err)
 	}
 }
 
@@ -121,11 +121,12 @@ func TestDestructiveToolsNeedConfirm(t *testing.T) {
 		}
 		use(t, s, tool, args{"name": "a", "confirm": true})
 		calls := ops.Calls(method)
-		if first := calls[0].Args[1].(core.ConfirmRequest); first.Confirm || !first.DryRun {
-			t.Errorf("%s without confirm sent %+v", tool, first)
+		var first, second any = core.ConfirmRequest{DryRun: true}, core.ConfirmRequest{Confirm: true}
+		if method == "ResetData" {
+			first, second = core.ResetRequest{DryRun: true}, core.ResetRequest{Confirm: true}
 		}
-		if second := calls[1].Args[1].(core.ConfirmRequest); !second.Confirm || second.DryRun {
-			t.Errorf("%s with confirm sent %+v", tool, second)
+		if calls[0].Args[1] != first || calls[1].Args[1] != second {
+			t.Errorf("%s sent %+v without confirm and %+v with it", tool, calls[0].Args[1], calls[1].Args[1])
 		}
 	}
 }
@@ -133,7 +134,7 @@ func TestDestructiveToolsNeedConfirm(t *testing.T) {
 func TestStartEnvironment(t *testing.T) {
 	missing := core.Errorf(core.ReasonNotFound, "no such environment")
 	ready := core.WaitResult{Done: true, Status: core.Status{Summary: core.Summary{Name: "a", State: core.StateReady, URLs: map[string]string{"app": "https://app-a"}}}}
-	in := args{"name": "a", "branches": args{"api": "feature/x"}, "components": args{"web": args{"commit": strings.Repeat("a", 40)}}, "dependencies": args{"postgres": "dedicated"}, "commits": args{"api": "4f9c2e1"}}
+	in := args{"name": "a", "confirm": true, "branches": args{"api": "feature/x"}, "components": args{"web": args{"commit": strings.Repeat("a", 40)}}, "dependencies": args{"postgres": "dedicated"}, "commits": args{"api": "4f9c2e1"}}
 
 	for _, c := range []struct {
 		name     string
@@ -145,7 +146,9 @@ func TestStartEnvironment(t *testing.T) {
 		{"creates again while the old one is torn down", core.Status{Summary: core.Summary{Name: "a", State: core.StateDestroying}}, in, "Describe Create Wait"},
 		{"changes", core.Status{Summary: core.Summary{Name: "a", State: core.StateReady}}, in, "Describe Update Wait"},
 		{"starts", core.Status{Summary: core.Summary{Name: "a", State: core.StateStopped}}, args{"name": "a"}, "Describe Start Wait"},
+		{"starts what is still stopping", core.Status{Summary: core.Summary{Name: "a", State: core.StateReady}, Goal: core.GoalStopped}, args{"name": "a"}, "Describe Start Wait"},
 		{"changes and starts", core.Status{Summary: core.Summary{Name: "a", State: core.StateStopped}}, in, "Describe Update Start Wait"},
+		{"adds pull requests", core.Status{Summary: core.Summary{Name: "a", State: core.StateReady}}, args{"name": "a", "pull_requests": []string{"api#412"}, "dependencies": args{"postgres": "dedicated"}, "confirm": true}, "Describe Create Wait"},
 		{"without a name", nil, args{"branches": args{"api": "x"}}, "Create Wait"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -166,10 +169,14 @@ func TestStartEnvironment(t *testing.T) {
 				t.Errorf("wait %+v", w)
 			}
 
-			dry := args{"plan_only": true}
-			for k, v := range c.args {
-				dry[k] = v
+			if creates := ops.Calls("Create"); c.args["confirm"] == true && len(creates) > 0 {
+				if r := creates[0].Args[0].(core.CreateRequest); !r.Confirm || r.Dependencies["postgres"] != core.ModeDedicated {
+					t.Errorf("request %+v", r)
+				}
 			}
+
+			dry := args{"plan_only": true}
+			maps.Copy(dry, c.args)
 			use(t, s, "start_environment", dry)
 			for _, call := range ops.Calls("")[len(strings.Fields(c.calls)):] {
 				switch call.Method {
@@ -193,7 +200,7 @@ func TestStartEnvironment(t *testing.T) {
 	s := connect(t, ops)
 	use(t, s, "start_environment", in)
 	req := ops.Calls("Create")[0].Args[0].(core.CreateRequest)
-	if req.Repositories["api"] != "feature/x" || !req.Overrides["web"].Pinned || req.Dependencies["postgres"] != core.ModeDedicated {
+	if req.Repositories["api"] != "feature/x" || !req.Overrides["web"].Pinned {
 		t.Errorf("request %+v", req)
 	}
 }
@@ -243,6 +250,10 @@ func TestLogsAreMarkedAsProgramOutput(t *testing.T) {
 	text, _ = use(t, s, "read_logs", args{"name": "a", "component": "api"})
 	if len(text) > 60<<10 || !strings.Contains(text, "newest") || !strings.Contains(text, "left out") {
 		t.Errorf("%d bytes", len(text))
+	}
+	ops.Set("Logs", core.LogPage{Lines: []core.LogLine{{Text: strings.Repeat("ü", 3000)}, {Text: "x" + strings.Repeat("ü", 3000)}}})
+	if text, _ = use(t, s, "read_logs", args{"name": "a", "component": "api"}); strings.Count(text, "ü... (cut)") != 2 {
+		t.Errorf("a character is cut in half:\n%s", text)
 	}
 }
 
@@ -323,17 +334,26 @@ func TestReportNameIsNotRepeated(t *testing.T) {
 	}
 }
 
+func TestAReportThatCannotBeRead(t *testing.T) {
+	ops := apitest.New()
+	ops.Set("JobRun", core.JobRun{ID: "r1", Component: "e2e", State: "failed", ReportRef: "jobs/r1"})
+	ops.Set("JobReport", core.Errorf(core.ReasonInternal, "the report cannot be read"))
+	text, failed := use(t, connect(t, ops), "run_job", args{"name": "a", "run_id": "r1"})
+	if failed || !strings.Contains(text, "report cannot be read") || !strings.Contains(text, "The end of its log follows.") {
+		t.Error(text)
+	}
+}
+
 func TestRunJob(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ops := apitest.New()
 		started := time.Now()
-		one := 1
 		ops.Set("RunJob", core.JobRun{ID: "r1", Component: "e2e", State: "running", StartedAt: started})
 		ops.Set("JobRun", func(c apitest.Call) (core.JobRun, error) {
 			run := core.JobRun{ID: "r1", Component: "e2e", State: "running", StartedAt: started}
 			if time.Since(started) > 90*time.Second {
 				end := started.Add(90 * time.Second)
-				run.State, run.ExitCode, run.FinishedAt, run.ReportRef = "failed", &one, &end, "jobs/r1"
+				run.State, run.ExitCode, run.FinishedAt, run.ReportRef = "failed", new(1), &end, "jobs/r1"
 			}
 			return run, nil
 		})
@@ -350,6 +370,19 @@ func TestRunJob(t *testing.T) {
 		}
 		if n := len(ops.Calls("RunJob")); n != 1 {
 			t.Errorf("the job was started %d times", n)
+		}
+		_ = s.Close()
+	})
+}
+
+func TestALostAnswerKeepsTheRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ops := apitest.New()
+		ops.Set("RunJob", core.JobRun{ID: "r1", Component: "e2e", State: "running"})
+		ops.Set("JobRun", errors.New("connection reset"))
+		s := connect(t, ops)
+		if text, failed := use(t, s, "run_job", args{"name": "a", "component": "e2e"}); failed || !strings.Contains(text, `"run_id":"r1"`) {
+			t.Error(text)
 		}
 		_ = s.Close()
 	})
@@ -414,5 +447,51 @@ func TestHTTPIdentifiesEachRequestByItsToken(t *testing.T) {
 			_ = s.Close()
 			t.Errorf("%s may use the tools", name)
 		}
+	}
+}
+
+func TestPullRequestsForAnAgent(t *testing.T) {
+	ops := apitest.New()
+	ops.Set("PullRequests", core.PullRequestsView{Unread: []core.RepoName{"jobs"}, PullRequests: []core.PullRequestView{
+		{PRKey: core.PRKey{Repo: "api", Number: 412}, Title: "Checkout", Environment: &core.PullRequestPlace{Name: "shop", State: core.StateReady}},
+	}})
+	s := connect(t, ops)
+	text, failed := use(t, s, "list_pull_requests", args{})
+	for _, want := range []string{`"api#412"`, `"shop"`, `"not_read":["jobs"]`} {
+		if failed || !strings.Contains(text, want) {
+			t.Errorf("no %s in %s", want, text)
+		}
+	}
+	use(t, s, "start_environment", args{"pull_requests": []string{"api#412", "web#88"}, "plan_only": true})
+	if req := ops.Calls("Create")[0].Args[0].(core.CreateRequest); !req.DryRun || len(req.PullRequests) != 2 || req.PullRequests[0].Number != 412 {
+		t.Errorf("%+v", req)
+	}
+	if text, failed := use(t, s, "start_environment", args{"pull_requests": []string{"412"}}); !failed || !strings.Contains(text, "api#412") {
+		t.Errorf("%s", text)
+	}
+}
+
+func TestSavedDataTools(t *testing.T) {
+	ops := apitest.New()
+	ops.Set("SavedData", []core.SavedDataView{{Name: "orders", State: core.SavedReady, From: "shop", Dependencies: []string{"postgres"}, LeftOut: []string{"mongodb"}}})
+	ops.Set("SaveData", core.ChangeResult{Name: "shop", Changed: true})
+	ops.Set("Describe", core.Errorf(core.ReasonNotFound, "no such environment"))
+	ops.Set("Create", core.ChangeResult{Name: "a"})
+	ops.Set("ResetData", core.ChangeResult{Name: "a"})
+	s := connect(t, ops)
+	if text, failed := use(t, s, "list_saved_data", args{}); failed || !strings.Contains(text, `"starts_empty":["mongodb"]`) {
+		t.Error(text)
+	}
+	use(t, s, "save_data", args{"environment": "shop", "name": "orders"})
+	if c := ops.Calls("SaveData"); len(c) != 1 || c[0].Args[0] != "shop" || c[0].Args[1] != (core.SaveDataRequest{Name: "orders"}) {
+		t.Errorf("%+v", c)
+	}
+	use(t, s, "start_environment", args{"name": "a", "saved_data": "orders", "plan_only": true})
+	if req := ops.Calls("Create")[0].Args[0].(core.CreateRequest); req.Data != "orders" {
+		t.Errorf("%+v", req)
+	}
+	use(t, s, "reset_data", args{"name": "a", "saved_data": "orders"})
+	if req := ops.Calls("ResetData")[0].Args[1]; req != (core.ResetRequest{Data: "orders", DryRun: true}) {
+		t.Errorf("%+v", req)
 	}
 }

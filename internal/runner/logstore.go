@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"bento/internal/atomicfile"
 	"bento/internal/core"
 	"bento/internal/protocol"
 )
@@ -24,8 +26,6 @@ const (
 	segmentSize   = 8 << 20
 	chunkLines    = 1000
 	chunkBytes    = 1 << 20 // as sent; one longer line goes alone
-	defaultTail   = 200
-	maxTail       = 5000
 	maxLogReply   = 7 << 20 // as sent
 	segmentSuffix = ".log"
 )
@@ -68,8 +68,7 @@ type logFile struct {
 
 type logMeta struct {
 	core.LogInstance
-	Project     string `json:"project"`
-	ContainerID string `json:"container_id"`
+	Project string `json:"project"`
 	// Sent is the archive's progress; everything before it is at the control process.
 	SentSegment int   `json:"sent_segment"`
 	SentOffset  int64 `json:"sent_offset"`
@@ -167,7 +166,8 @@ func (f *logFile) segments() ([]int, error) {
 	return out, nil
 }
 
-// scan reads complete lines of a segment from offset. f gets the offset after each line.
+// scan reads complete lines of a segment from offset. each gets the
+// offset after its line and returns false to stop.
 func (f *logFile) scan(segment int, offset int64, each func(l core.LogLine, end int64) bool) error {
 	file, err := os.Open(filepath.Join(f.dir, segmentName(segment)))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -201,14 +201,16 @@ func (f *logFile) saveMeta() error {
 	if err != nil {
 		return err
 	}
-	return writeFile(filepath.Join(f.dir, "meta.json"), raw)
+	return atomicfile.Write(filepath.Join(f.dir, "meta.json"), raw, 0o600)
 }
 
-func (f *logFile) update(change func(m *logMeta)) error {
+func (f *logFile) update(change func(m *logMeta)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	change(&f.meta)
-	return f.saveMeta()
+	if err := f.saveMeta(); err != nil {
+		slog.Warn("the progress of a log was not saved", "instance", f.meta.ID, "error", err)
+	}
 }
 
 func (f *logFile) info() logMeta {
@@ -241,6 +243,12 @@ func (f *logFile) append(lines []core.LogLine) error {
 		f.active = file
 	}
 	n, err := f.active.Write(buf.Bytes())
+	if err != nil {
+		// A full disk leaves a torn line, which would run into the next. The complete
+		// ones before it stay, because the upload may have read them already.
+		n = bytes.LastIndexByte(buf.Bytes()[:n], '\n') + 1
+		err = errors.Join(err, f.active.Truncate(f.size+int64(n)))
+	}
 	f.size += int64(n)
 	return err
 }
@@ -289,11 +297,7 @@ func (f *logFile) chunk() (lines []core.LogLine, segment int, offset int64, err 
 // tail returns the newest lines that match, oldest first, and whether older
 // matching ones were left out.
 func (f *logFile) tail(q core.LogQuery) ([]core.LogLine, bool, error) {
-	limit := q.Tail
-	if limit <= 0 {
-		limit = defaultTail
-	}
-	limit = min(limit, maxTail)
+	limit := min(cmp.Or(q.Tail, core.DefaultLogLines), core.MaxLogLines)
 	segments, err := f.segments()
 	if err != nil {
 		return nil, false, err
@@ -338,7 +342,7 @@ func (f *logFile) tail(q core.LogQuery) ([]core.LogLine, bool, error) {
 }
 
 // pruneLogs deletes what is older than keep, then the oldest segments until
-// the rest fits into limit. It returns the directories it removed.
+// the rest fits into limit. It returns the logs it removed.
 func pruneLogs(files []*logFile, keep time.Duration, limit int64, now time.Time) (removed []*logFile) {
 	type segment struct {
 		file   *logFile
@@ -365,7 +369,7 @@ func pruneLogs(files []*logFile, keep time.Duration, limit int64, now time.Time)
 			}
 		}
 	}
-	slices.SortFunc(all, func(a, b segment) int { return cmp.Compare(a.at.UnixNano(), b.at.UnixNano()) })
+	slices.SortFunc(all, func(a, b segment) int { return a.at.Compare(b.at) })
 	for _, s := range all {
 		if s.active && s.file.info().EndedAt == nil {
 			continue // its container still writes to it
@@ -377,21 +381,4 @@ func pruneLogs(files []*logFile, keep time.Duration, limit int64, now time.Time)
 		}
 	}
 	return removed
-}
-
-// writeFile replaces a file so that a crash leaves the old or the new content.
-func writeFile(path string, content []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*") // mode 0600
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(content); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
 }

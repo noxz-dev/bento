@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -104,12 +105,11 @@ func (s *stack) environmentsAreIsolated(t *testing.T) {
 	})
 
 	t.Run("the gate lets through what an admin allows", func(t *testing.T) {
-		service := s.outsideService(t)
-		_, outside, _ := net.SplitHostPort(service)
+		outside := s.outsideService(t)
 		curl := func(host string) string {
 			return sh(t, "curl -s -o /tmp/answer -w '%{http_code} ' -m 5 http://"+host+"/; cat /tmp/answer; rm -f /tmp/answer")
 		}
-		host := net.JoinHostPort(hostName, outside)
+		host := net.JoinHostPort(hostName, strconv.Itoa(outside))
 		for _, refused := range []string{host, "blocked.example"} {
 			if out := curl(refused); !strings.HasPrefix(out, "403") {
 				t.Errorf("%s: want the gate's refusal, got %q", refused, out)
@@ -118,7 +118,7 @@ func (s *stack) environmentsAreIsolated(t *testing.T) {
 		s.eventually(t, "the refused calls are listed", 20*time.Second, func() error {
 			var calls []core.RefusedCall
 			s.cliJSON(t, &calls, "egress", "ls")
-			for _, want := range []core.RefusedCall{{Env: "inside", Host: hostName, Port: atoi(outside)}, {Env: "inside", Host: "blocked.example", Port: 80}} {
+			for _, want := range []core.RefusedCall{{Env: "inside", Host: hostName, Port: outside}, {Env: "inside", Host: "blocked.example", Port: 80}} {
 				if !slices.ContainsFunc(calls, func(c core.RefusedCall) bool {
 					return c.Env == want.Env && c.Host == want.Host && c.Port == want.Port && c.Count > 0
 				}) {
@@ -152,8 +152,11 @@ func (s *stack) serversHaveNoWayOut(t *testing.T) {
 		return err
 	}
 	const connect, resolve = "nc -z -w 3 1.1.1.1 443", "nslookup example.com"
+	if _, err := docker(s.ctx, "run", "--rm", "alpine:3", "sh", "-c", connect+" && "+resolve); err != nil {
+		t.Skipf("containers on this machine have no internet: %v", err)
+	}
 	if err := in("auth", connect+" && "+resolve); err != nil {
-		t.Skipf("this machine has no internet, or a shared service has none: %v", err)
+		t.Fatalf("a shared service has no internet: %v", err)
 	}
 	for service, port := range map[string]int{"postgres": 5432, "mongodb": 27017, "clickhouse": 9000, "rabbitmq": 5672} {
 		if err := in(service, fmt.Sprintf("nc -z -w 3 127.0.0.1 %d", port)); err != nil {
@@ -176,7 +179,7 @@ const hostName = "host.docker.internal"
 
 // outsideService answers on this machine where containers reach it. It takes the
 // place of a company service outside of Bento.
-func (s *stack) outsideService(t *testing.T) string {
+func (s *stack) outsideService(t *testing.T) (port int) {
 	t.Helper()
 	address := "172.17.0.1:0"
 	if runtime.GOOS == "darwin" {
@@ -189,7 +192,7 @@ func (s *stack) outsideService(t *testing.T) string {
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "hello from outside") })}
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(func() { server.Close() })
-	return listener.Addr().String()
+	return listener.Addr().(*net.TCPAddr).Port
 }
 
 func addresses(t *testing.T, container string) []string {

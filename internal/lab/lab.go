@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	mathrand "math/rand/v2"
 	"net"
 	"net/http"
@@ -49,11 +50,13 @@ const (
 	label         = "bento.lab"
 )
 
+// DefaultDir is the folder of a lab whose command names none.
+func DefaultDir() string { return filepath.Join(os.TempDir(), "bento-lab") }
+
 type Options struct {
-	Dir      string // for the config and Bento's data; default a temporary one that Close removes
-	Examples string // default the examples folder of this source tree
-	GitPort  int    // 0 picks a free port, also for the next one
-	Listen   int    // the port Bento will listen on
+	Dir     string // for the config and Bento's data; default a temporary one that Close removes
+	GitPort int    // 0 picks a free port, also for the next one
+	Listen  int    // the port Bento will listen on
 	// RegistryPort stays the same over restarts for a Bento that outlives the lab.
 	RegistryPort int
 	// SharedSignIn makes Bento's own dashboard use the shop's auth service.
@@ -79,7 +82,8 @@ type Lab struct {
 	git      *azuredevops.Provider
 	rewrite  *strings.Replacer
 	arch     string
-	ownDir   bool
+	ownDir   bool // Dir is a temporary one
+	claimed  bool // Dir held nothing of labFiles, so all of them are this lab's
 	repos    []core.RepoName
 	cfg      *config.Config
 
@@ -113,7 +117,7 @@ func New(ctx context.Context, o Options) (_ *Lab, err error) {
 			err = errors.Join(err, l.Close())
 		}
 	}()
-	if l.examples, err = findExamples(o.Examples); err != nil {
+	if l.examples, err = findExamples(); err != nil {
 		return nil, err
 	}
 	if l.Dir == "" {
@@ -128,6 +132,12 @@ func New(ctx context.Context, o Options) (_ *Lab, err error) {
 	if err = os.MkdirAll(l.Dir, 0o700); err != nil {
 		return nil, err
 	}
+	for _, name := range labFiles {
+		if _, err := os.Lstat(filepath.Join(l.Dir, name)); err == nil {
+			return nil, fmt.Errorf("%s holds %s already, and a lab replaces and removes it; move it away or name another folder", l.Dir, name)
+		}
+	}
+	l.claimed = true
 	if l.arch, err = docker(ctx, "version", "--format", "{{.Server.Arch}}"); err != nil {
 		return nil, fmt.Errorf("the lab needs Docker: %w", err)
 	}
@@ -191,18 +201,15 @@ func sharedHost() string {
 	return "172.17.0.1"
 }
 
-func findExamples(dir string) (string, error) {
-	candidates := []string{dir}
-	if dir == "" {
-		_, source, _, _ := runtime.Caller(0)
-		candidates = []string{filepath.Join(filepath.Dir(source), "..", "..", "examples"), "examples"}
-	}
+func findExamples() (string, error) {
+	_, source, _, _ := runtime.Caller(0)
+	candidates := []string{filepath.Join(filepath.Dir(source), "..", "..", "examples"), "examples"}
 	for _, c := range candidates {
 		if _, err := os.Stat(filepath.Join(c, "shop", "catalog.yaml")); err == nil {
 			return filepath.Abs(c)
 		}
 	}
-	return "", fmt.Errorf("no example repositories in %s; name the folder", strings.Join(candidates, " or "))
+	return "", fmt.Errorf("no example repositories in %s", strings.Join(candidates, " or "))
 }
 
 // FreePorts chooses below the ranges from which macOS and Linux take the ports of
@@ -224,8 +231,6 @@ func FreePorts(n int) ([]int, error) {
 	return nil, errors.New("no free ports between 20000 and 32000")
 }
 
-// ---- config ---------------------------------------------------------------------
-
 const configHead = `# Written by the lab for the example shop. Every name, token and password is made up.
 # Start Bento with: bento serve --config %s
 `
@@ -240,10 +245,7 @@ func (l *Lab) writeConfig(shared map[string]map[int]int) error {
 	if err != nil {
 		return err
 	}
-	for repo := range cat.Repositories() {
-		l.repos = append(l.repos, repo)
-	}
-	slices.Sort(l.repos)
+	l.repos = slices.Sorted(maps.Keys(cat.Repositories()))
 
 	seconds := func(n int) core.Duration { return core.Duration(time.Duration(n) * time.Second) }
 	identities, people := map[string]string{}, []string{}
@@ -267,8 +269,8 @@ func (l *Lab) writeConfig(shared map[string]map[int]int) error {
 		},
 		Capacity: config.Capacity{SystemReserve: 512 << 20, SharedServers: 3 << 30},
 		Quotas: config.Quotas{
-			People: config.Quota{Environments: 8, ChangesPerMinute: 120},
-			Agents: config.Quota{Environments: 4, ChangesPerMinute: 120},
+			People: config.Quota{ChangesPerMinute: 120},
+			Agents: config.Quota{ChangesPerMinute: 120},
 		},
 		Intake:     config.Intake{PollEvery: seconds(2), CommentsEvery: seconds(2), ImageEvery: seconds(2), ImageTimeout: seconds(300)},
 		Baseline:   config.BaselineCheck{TestJob: "e2e"},
@@ -301,8 +303,6 @@ func (l *Lab) writeConfig(shared map[string]map[int]int) error {
 
 // Loaded is the config Bento will see, with its defaults.
 func (l *Lab) Loaded() *config.Config { return l.cfg }
-
-// ---- end ------------------------------------------------------------------------
 
 const stateFile = "lab.json"
 
@@ -346,18 +346,24 @@ func (l *Lab) Close() error {
 	if l.arch != "" { // else Docker never answered
 		err = remove(state{ID: l.ID, Prefix: l.Prefix, Registry: l.Registry})
 	}
-	if l.ownDir || l.Dir == "" {
-		return errors.Join(err, os.RemoveAll(l.Dir))
+	switch {
+	case l.ownDir:
+		err = errors.Join(err, os.RemoveAll(l.Dir))
+	case l.claimed:
+		err = errors.Join(err, removeFiles(l.Dir))
 	}
-	return errors.Join(err, removeFiles(l.Dir))
+	return err
 }
+
+// labFiles are what a lab and its Bento write into the folder.
+var labFiles = []string{"bento.yaml", "catalog.yaml", "git-token", "registry-token", "secret.key", "data", stateFile}
 
 // removeFiles empties a lab's folder. The folder itself may be one a person
 // chose, so only what belongs to a lab goes. Bento's data goes too, because the
 // Git host it describes is gone.
 func removeFiles(dir string) error {
 	var errs []error
-	for _, name := range []string{"bento.yaml", "catalog.yaml", "git-token", "registry-token", "secret.key", "data", stateFile} {
+	for _, name := range labFiles {
 		errs = append(errs, os.RemoveAll(filepath.Join(dir, name)))
 	}
 	return errors.Join(errs...)

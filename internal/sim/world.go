@@ -72,7 +72,7 @@ func newPerson(name string) person {
 
 var (
 	people = []person{newPerson("Anna"), newPerson("Ben"), newPerson("Cara")}
-	// dora never owns or joins anything, so everything she tries has to be refused.
+	// dora has no pull requests. She only uses the API.
 	dora = newPerson("Dora")
 	root = core.Identity{Kind: core.IdentityUser, ID: "root@example.test", Name: "Root", Admin: true}
 	bot  = core.Identity{Kind: core.IdentityAgent, ID: "bot", Responsible: people[0].id.ID}
@@ -147,8 +147,6 @@ type Sim struct {
 	out      *outage
 	blobs    *blobs
 	planted  map[core.HostID]string // projects on the hosts that are not bento's
-	// ownersMoved: an admin named another owner, which may put somebody over the quota.
-	ownersMoved bool
 
 	gmu   sync.Mutex // guards what the hooks read of the model
 	model *model
@@ -261,19 +259,26 @@ func (s *Sim) end() {
 	s.bg.Wait()
 }
 
-// ---- the control process -------------------------------------------------------
-
 // process is the hook of the world: it builds the parts that run beside the manager.
 func (s *Sim) process(ctx context.Context, m *reconciler.Manager) []func(context.Context) error {
 	w := s.w
 	cfg := func() *config.Config { return w.Config }
 	p := &process{ctx: ctx, manager: m}
-	p.pool = pool.New(w.Store, events{m, &logs.Archive{Store: w.Store, Blobs: w.Blobs}}, protocol.DevVersion, nil)
+	refused := &logs.Refused{}
+	p.pool = pool.New(w.Store, events{m, &logs.Archive{Store: w.Store, Blobs: w.Blobs, Refused: refused}}, protocol.DevVersion, nil)
 	p.pool.Rand = w.Rand
-	m.UsePool(watched{RunnerPool: p.pool, seen: s.seen})
+	m.Pool = watched{RunnerPool: p.pool, seen: s.seen}
 	p.ops = control.New(control.Deps{
 		Store: w.Store, Manager: m, Pool: watched{RunnerPool: p.pool, seen: s.seen}, Resolver: w.Resolver, Provider: w.Provider, Secrets: w.Secrets, Blobs: w.Blobs,
-		Config: cfg, Central: w.Central, Identity: identity, Rand: w.Rand, Refused: &logs.Refused{}, Log: s.log,
+		Config: cfg, Central: w.Central, Identity: identity, Rand: w.Rand, Refused: refused, Log: s.log,
+		OpenPullRequests: func() (map[core.RepoName]intake.Reading, map[core.RepoName]string) {
+			return p.intake.Open(), p.intake.Health().Failing
+		},
+		PokeIntake:   func(repo core.RepoName) { p.intake.Poke(repo) },
+		DataBytes:    func(context.Context, core.EnvID) (map[string]int64, error) { return nil, nil },
+		SharedHealth: func() map[string]core.SharedHealth { return nil },
+		LastSnapshot: func() time.Time { return time.Time{} },
+		PokePlatform: func() {},
 	})
 	p.hygiene = hygiene.New(hygiene.Deps{
 		Store: w.Store, Pool: watched{RunnerPool: p.pool, seen: s.seen, sweep: true}, Control: p.ops, Reconciler: m,
@@ -392,8 +397,6 @@ func call[T any](s *Sim, do func(ctx context.Context, ops *control.Service) (T, 
 	return zero, errors.New("the control process died during every attempt")
 }
 
-// ---- hosts and their connections --------------------------------------------------
-
 // link is the runner of one host: the real runner end of the protocol over
 // pipes, in front of the simulated Docker host.
 type link struct {
@@ -414,18 +417,19 @@ type link struct {
 	twice     int       // calls delivered twice
 	delay     time.Duration
 	old       *core.StateReport // reported once after the next reconnect
+	hot       int               // faults that keep its CPU busy
 }
 
 func (s *Sim) addHost(id core.HostID, memory int64) *link {
 	l := &link{s: s, id: id, host: s.w.AddRemoteHost(id, memory), ping: make(chan struct{}, 1), memory: memory}
 	info := l.host.Info
-	info.Version = protocol.DevVersion
+	info.Version, info.CPUs = protocol.DevVersion, 4
 	if s.bad.bigHost && id == "h2" {
 		info.MemoryTotal += 8 * gib
 	}
 	l.agent = &protocol.Agent{
 		Session: string(id) + "-1", Dial: l.dial, Runner: runner{l},
-		Info: func(context.Context) core.HostInfo { return info }, State: l.state, Changed: l.ping,
+		Info: func(context.Context) core.HostInfo { return l.load(info) }, State: l.state, Changed: l.ping, OnLink: func(string, error) {},
 	}
 	s.mu.Lock()
 	s.links[id] = l
@@ -473,7 +477,35 @@ func (l *link) state(context.Context) (core.StateReport, error) {
 		l.wake() // the true state follows
 		return *old, nil
 	}
-	return l.host.Report(), nil
+	report := l.host.Report()
+	if l.isHot() {
+		for _, p := range report.Projects {
+			for i := range p.Containers {
+				p.Containers[i].CPU = 0.3
+			}
+		}
+	}
+	return report, nil
+}
+
+func (l *link) heat(more int) {
+	l.mu.Lock()
+	l.hot += more
+	l.mu.Unlock()
+	l.wake()
+}
+
+func (l *link) isHot() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.hot > 0
+}
+
+func (l *link) load(info core.HostInfo) core.HostInfo {
+	if l.isHot() {
+		info.CPUUsed = 0.95
+	}
+	return info
 }
 
 // wake makes the runner report now.
@@ -482,17 +514,6 @@ func (l *link) wake() {
 	case l.ping <- struct{}{}:
 	default:
 	}
-}
-
-// wakeIn makes the runner report when a container had the time to become healthy.
-func (l *link) wakeIn(d time.Duration) {
-	l.s.bg.Go(func() {
-		select {
-		case <-time.After(d):
-			l.wake()
-		case <-l.s.ctx.Done():
-		}
-	})
 }
 
 // sever closes the connections. The runner connects again when it can.
@@ -506,12 +527,17 @@ func (l *link) sever() {
 	}
 }
 
+// givenUpAfter is how long a host is cut off until it may count as lost. The
+// control process waits three minutes from the last heartbeat, which can be a
+// little older than the cut.
+const givenUpAfter = 150 * time.Second
+
 func (l *link) setCut(cut bool) {
 	l.mu.Lock()
 	if cut && !l.cut {
 		l.cutSince = time.Now()
 	}
-	if !cut && l.cut && time.Since(l.cutSince) >= 150*time.Second {
+	if !cut && l.cut && time.Since(l.cutSince) >= givenUpAfter {
 		l.longCut = time.Now()
 	}
 	l.cut = cut
@@ -526,7 +552,7 @@ func (l *link) setCut(cut bool) {
 func (l *link) wasAway(since time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.longCut.After(since) || l.cut && time.Since(l.cutSince) >= 150*time.Second
+	return l.longCut.After(since) || l.cut && time.Since(l.cutSince) >= givenUpAfter
 }
 
 func (l *link) reachable() bool {
@@ -584,6 +610,24 @@ func (r runner) Stop(ctx context.Context, project string) error {
 
 func (r runner) Remove(ctx context.Context, project string) error {
 	_, err := deliver(r, ctx, "remove", func() (struct{}, error) { return struct{}{}, r.l.host.Remove(ctx, project) })
+	return err
+}
+
+func (r runner) Prepare(ctx context.Context, p core.Project) error {
+	_, err := deliver(r, ctx, "prepare", func() (struct{}, error) { return struct{}{}, r.l.host.Prepare(ctx, p) })
+	return err
+}
+
+func (r runner) ReadVolume(ctx context.Context, project, volume string, w io.Writer) error {
+	return r.l.host.ReadVolume(ctx, project, volume, w)
+}
+
+func (r runner) WriteVolume(ctx context.Context, project, volume string, archive io.Reader) error {
+	return r.l.host.WriteVolume(ctx, project, volume, archive)
+}
+
+func (r runner) RemoveVolume(ctx context.Context, project, volume string) error {
+	_, err := deliver(r, ctx, "remove volume", func() (struct{}, error) { return struct{}{}, r.l.host.RemoveVolume(ctx, project, volume) })
 	return err
 }
 
@@ -651,7 +695,7 @@ func (g *gitLink) Reply(ctx context.Context, key core.PRKey, thread, text string
 	return done()
 }
 
-func (g *gitLink) Report(ctx context.Context, key core.PRKey, at core.Commit, r core.PRReport) error {
+func (g *gitLink) Report(ctx context.Context, key core.PRKey, r core.PRReport) error {
 	done, err := g.s.w.Effect(ctx, "report")
 	if err != nil {
 		return err
@@ -659,15 +703,13 @@ func (g *gitLink) Report(ctx context.Context, key core.PRKey, at core.Commit, r 
 	if g.s.bad.deafGit {
 		return done()
 	}
-	if err := g.Provider.Report(ctx, key, at, r); err != nil {
+	if err := g.Provider.Report(ctx, key, r); err != nil {
 		return err
 	}
 	return done()
 }
 
-// ---- small fakes --------------------------------------------------------------------
-
-// mailbox keeps what bento sends to owners and operators.
+// mailbox keeps what bento sends to people and operators.
 type mailbox struct {
 	mu   sync.Mutex
 	sent []core.Notification

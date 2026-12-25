@@ -16,6 +16,7 @@ import (
 
 	"bento/internal/catalog"
 	"bento/internal/core"
+	"bento/internal/urls"
 )
 
 const (
@@ -50,14 +51,11 @@ type knownIdentity struct {
 	until time.Time
 }
 
-func newShared(s *Service, o Options) *shared {
-	client := *o.HTTP
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	m := &shared{Service: s, central: o.Central, address: o.SharedURL, http: &client, known: map[[32]byte]knownIdentity{}}
-	if m.address == nil {
-		m.address = SharedAddress(s.cfg)
-	}
-	return m
+func newShared(s *Service, central func() core.Catalog) *shared {
+	return &shared{Service: s, central: central, address: s.cfg.Shared.ServiceURL, known: map[[32]byte]knownIdentity{}, http: &http.Client{
+		Timeout: 10 * time.Second, Transport: urls.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
 }
 
 func (m *shared) descriptor() (core.Descriptor, error) {
@@ -76,11 +74,7 @@ func (m *shared) begin(w http.ResponseWriter, r *http.Request, returnTo string) 
 		m.fail(w, r, err)
 		return
 	}
-	target, err := url.Parse(cat.Components[m.cfg.Auth.Service].Shared.SignIn)
-	if err != nil {
-		m.fail(w, r, err)
-		return
-	}
+	target, _ := url.Parse(cat.Components[m.cfg.Auth.Service].Shared.SignIn) // CheckSignIn has parsed it
 	f, err := m.startFlow(w, returnTo)
 	if err != nil {
 		m.fail(w, r, err)
@@ -102,7 +96,7 @@ func (m *shared) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f, ok := m.finishFlow(w, r, q.Get("state"))
 	if !ok {
-		writeExpired(w)
+		writeExpired(w, "/auth/login")
 		return
 	}
 	id, ok, err := m.redeem(r.Context(), q.Get("ticket"), m.returnAddress(r, f))
@@ -127,10 +121,7 @@ func (m *shared) redeem(ctx context.Context, ticket, returnTo string) (core.Iden
 	if err != nil {
 		return core.Identity{}, false, err
 	}
-	body, err := json.Marshal(map[string]string{"ticket": ticket, "return_to": returnTo})
-	if err != nil {
-		return core.Identity{}, false, err
-	}
+	body, _ := json.Marshal(map[string]string{"ticket": ticket, "return_to": returnTo})
 	req, err := m.request(ctx, http.MethodPost, d, d.Shared.Redeem, bytes.NewReader(body))
 	if err != nil {
 		return core.Identity{}, false, err
@@ -170,7 +161,7 @@ func (m *shared) authorize(r *http.Request, env string) (core.Identity, bool, er
 	h.Set("X-Original-Url", m.URL(r, Hostname(r), r.URL.RequestURI()))
 	h.Set("X-Forwarded-Host", r.Host)
 	h.Set("X-Forwarded-Proto", m.Scheme)
-	h.Set("X-Bento-Environment", env)
+	h.Set(core.EnvHeader, env)
 	req, err := m.request(r.Context(), http.MethodGet, d, d.Shared.Authorize, nil)
 	if err != nil {
 		return core.Identity{}, false, err
@@ -214,17 +205,21 @@ func (m *shared) parse(res *http.Response) (core.Identity, error) {
 	for role := range strings.SplitSeq(res.Header.Get("X-Auth-Request-Groups"), ",") {
 		roles = append(roles, strings.TrimSpace(role))
 	}
+	var unread error
 	if kind, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type")); kind == "application/json" {
 		var body struct {
 			Email string     `json:"email"`
 			Name  string     `json:"name"`
 			Roles stringList `json:"roles"`
 		}
-		if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&body); err == nil && body.Email != "" {
+		if unread = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&body); unread == nil && body.Email != "" {
 			email, name, roles = body.Email, body.Name, body.Roles
 		}
 	}
-	if email == "" {
+	switch {
+	case email == "" && unread != nil:
+		return core.Identity{}, core.Wrap(core.ReasonSharedServerDown, unread, "the answer of the authentication service cannot be read")
+	case email == "":
 		return core.Identity{}, core.Errorf(core.ReasonSharedServerDown, "the authentication service accepted the request but named no e-mail address")
 	}
 	return m.user(email, name, roles), nil

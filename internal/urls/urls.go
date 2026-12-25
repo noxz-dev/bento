@@ -3,6 +3,7 @@
 package urls
 
 import (
+	"cmp"
 	"context"
 	"net"
 	"net/http"
@@ -40,10 +41,21 @@ func Environment(cfg *config.Config, expose, env string) string {
 
 func build(cfg *config.Config, host string) string {
 	scheme := Scheme(cfg)
-	if p := port(cfg); p != "" && p != "0" && p != map[string]string{"http": "80", "https": "443"}[scheme] {
+	if p := port(cfg); p != "" && p != "0" && p != defaultPorts[scheme] {
 		host = net.JoinHostPort(host, p)
 	}
 	return scheme + "://" + host
+}
+
+var defaultPorts = map[string]string{"http": "80", "https": "443"}
+
+// Port is where an address leads, such as 443 for https without a port.
+func Port(address string) string {
+	u, err := url.Parse(address)
+	if err != nil {
+		return ""
+	}
+	return cmp.Or(u.Port(), defaultPorts[u.Scheme])
 }
 
 // port is what clients connect to: the port written in control_host, for a

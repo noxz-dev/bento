@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -69,7 +70,7 @@ func (m *oidcMethod) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f, ok := m.finishFlow(w, r, q.Get("state"))
 	if !ok {
-		writeExpired(w)
+		writeExpired(w, "/auth/login")
 		return
 	}
 	if code := q.Get("error"); code != "" {
@@ -118,12 +119,7 @@ func (m *oidcMethod) identify(r *http.Request, code string, f flow) (core.Identi
 	if c.Verified != nil && !*c.Verified {
 		return core.Identity{}, core.Errorf(core.ReasonForbidden, "the identity provider has not verified this e-mail address")
 	}
-	email := c.Email
-	for _, v := range []string{c.Username, c.UPN} {
-		if email == "" {
-			email = v
-		}
-	}
+	email := cmp.Or(c.Email, c.Username, c.UPN)
 	if email == "" {
 		return core.Identity{}, core.Errorf(core.ReasonForbidden, "the identity provider sent no e-mail address")
 	}

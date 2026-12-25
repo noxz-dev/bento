@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +34,7 @@ func TestAdminLinkSaysHowToReachTheServer(t *testing.T) {
 	}
 	a := ask()
 	want := []route{{"bento.test:443", "127.0.0.1:8443", false}, {"*.envs.test:443", "127.0.0.1:8443", false}, {"sso.test:8091", "127.0.0.1:8091", true}}
-	if len(a.Routes) != 3 || a.Routes[0] != want[0] || a.Routes[1] != want[1] || a.Routes[2] != want[2] {
+	if !slices.Equal(a.Routes, want) {
 		t.Errorf("routes %+v", a.Routes)
 	}
 	if !strings.HasPrefix(a.Link, "https://bento.test/auth/admin?token=") || a.Certificate != read(t, cfg.Certificate.Cert) || strings.Contains(a.Certificate, "PRIVATE") {

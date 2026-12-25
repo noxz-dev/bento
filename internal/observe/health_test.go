@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -163,6 +164,12 @@ func TestMetrics(t *testing.T) {
 		registry := f.o.CountRegistryFailures(f.Registry)
 		f.Registry.SetDown(true)
 		_, _, _ = registry.Resolve(t.Context(), "reg.test/p/api", "x")
+		late, cancel := context.WithTimeout(t.Context(), 0)
+		defer cancel()
+		_, _, _ = registry.Resolve(late, "reg.test/p/api", "x")
+		ended, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, _, _ = registry.Resolve(ended, "reg.test/p/api", "x") // says nothing about the registry
 		f.Registry.SetDown(false)
 		_, _, _ = registry.Resolve(t.Context(), "reg.test/p/api", "x")
 		f.o.Registerer().MustRegister(prometheus.NewCounter(prometheus.CounterOpts{Name: "bento_other_total"}))
@@ -183,6 +190,22 @@ func TestMetrics(t *testing.T) {
 			`bento_runner_info{docker_version="29.0",host="h1",version="v1"} 1`,
 			`bento_intake_poll_age_seconds{repository="web"} 90`, `bento_intake_poll_age_seconds{repository="api"} 0`,
 			`bento_snapshot_age_seconds 90`, `bento_shared_up{name="postgres"} 1`, `bento_shared_up{name="redis"} 0`,
-			`bento_registry_failures_total 1`, `bento_git_token_rejected 0`, `bento_sweep_halted 0`, `bento_other_total 0`)
+			`bento_registry_failures_total 2`, `bento_git_token_rejected 0`, `bento_sweep_halted 0`, `bento_other_total 0`)
+	})
+}
+
+func TestARepositoryThatLeftTheCatalogHasNoPollAge(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		const age = `bento_intake_poll_age_seconds{repository="web"}`
+		scrape := func() string {
+			w := httptest.NewRecorder()
+			f.o.Metrics().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+			return w.Body.String()
+		}
+		contains(t, scrape(), age)
+		maps.DeleteFunc(f.Cat.Components, func(_ string, d core.Descriptor) bool { return d.Repository == "web" })
+		if strings.Contains(scrape(), age) {
+			t.Error("its age goes on growing")
+		}
 	})
 }

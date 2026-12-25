@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+
+	"bento/internal/config"
 )
 
 // CheckResult is one answer about the host, for bento doctor and bento install.
@@ -23,25 +25,27 @@ type CheckResult struct {
 }
 
 type CheckOptions struct {
-	NetworkPool string // default DefaultNetworkPool
+	NetworkPool string // default config.DefaultNetworkPool
 	HostRoutes  Routes // default: the routing table of this machine
 }
 
 const minDocker = 28
+
+var installDocker = fmt.Sprintf("Install Docker %d or newer", minDocker)
 
 // Check looks at the settings a host needs. It creates and removes one empty network.
 func Check(ctx context.Context, d Docker, opts CheckOptions) []CheckResult {
 	if opts.HostRoutes == nil {
 		opts.HostRoutes = hostRoutes
 	}
-	pool, err := parsePool(cmp.Or(opts.NetworkPool, DefaultNetworkPool))
+	pool, err := ParsePool(cmp.Or(opts.NetworkPool, config.DefaultNetworkPool))
 	if err != nil {
 		return []CheckResult{{Name: "address-pools", Required: true, Message: err.Error() + ".", Fix: "Correct network_pool in the config."}}
 	}
 	version, err := output(ctx, d, "version", "--format", "{{.Server.Version}}")
 	if err != nil {
 		return []CheckResult{{Name: "docker", Required: true, Message: "Docker does not answer: " + err.Error(),
-			Fix: "Install Docker 28 or newer, start it, and give the runner's user access to it."}}
+			Fix: installDocker + ", start it, and give the runner's user access to it."}}
 	}
 	return []CheckResult{
 		checkVersion(version),
@@ -66,7 +70,7 @@ func checkVersion(version string) CheckResult {
 	c := CheckResult{Name: "docker-version", Required: true, Message: "Docker " + version + "."}
 	major, _, _ := strings.Cut(version, ".")
 	if n, err := strconv.Atoi(major); err != nil || n < minDocker {
-		c.Fix = "Install Docker 28 or newer. In older releases, other machines on the network can reach ports that are published to loopback only."
+		c.Fix = installDocker + ". In older releases, other machines on the network can reach ports that are published to loopback only."
 		return c
 	}
 	c.OK = true
@@ -88,12 +92,14 @@ func checkIsolation(ctx context.Context, d Docker, pool netip.Prefix) CheckResul
 	c := CheckResult{Name: "isolated-networks", Required: true}
 	name := "bento-check-" + strings.ToLower(rand.Text()[:10])
 	err := freeNetwork(ctx, d, pool, name, "--internal", "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated")
-	if err == nil {
-		_, err = output(context.WithoutCancel(ctx), d, "network", "rm", name)
-	}
 	if err != nil {
 		c.Message = "A network in isolated gateway mode cannot be created: " + err.Error()
-		c.Fix = "Install Docker 28 or newer. If the network pool is used up, set network_pool to a larger range."
+		c.Fix = installDocker + ". If the network pool is used up, set network_pool to a larger range."
+		return c
+	}
+	if _, err := output(context.WithoutCancel(ctx), d, "network", "rm", name); err != nil {
+		c.Message = "The test network " + name + " cannot be removed: " + err.Error()
+		c.Fix = "Remove it with docker network rm " + name + "."
 		return c
 	}
 	c.OK, c.Message = true, "Networks in isolated gateway mode work."
@@ -103,7 +109,12 @@ func checkIsolation(ctx context.Context, d Docker, pool netip.Prefix) CheckResul
 func checkUserns(ctx context.Context, d Docker) CheckResult {
 	c := CheckResult{Name: "userns-remap"}
 	raw, err := output(ctx, d, "info", "--format", "{{json .SecurityOptions}}")
-	if c.OK = err == nil && strings.Contains(raw, "name=userns"); c.OK {
+	if err != nil {
+		c.Message = "The security options of Docker cannot be read: " + err.Error() + "."
+		c.Fix = "Check that docker info works."
+		return c
+	}
+	if c.OK = strings.Contains(raw, "name=userns"); c.OK {
 		c.Message = "Root inside a container is an unprivileged user on the host."
 		return c
 	}

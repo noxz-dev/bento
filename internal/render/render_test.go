@@ -3,6 +3,7 @@ package render_test
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -97,7 +98,7 @@ func input(t *testing.T, edit ...func(cat *core.Catalog)) render.Input {
 		e(&cat)
 	}
 	in := render.Input{
-		Config: testConfig(), Catalog: cat, GateImage: render.GateImage + ":1.2.3",
+		Config: testConfig(), Catalog: cat, GateImage: core.GateImage + ":1.2.3",
 		Env: core.Environment{ID: "k3f9q2", Name: "checkout-v2"},
 		Revision: core.Revision{Number: 7, Components: map[string]core.Pin{}, Descriptors: map[string]core.Descriptor{},
 			Dependencies: map[string]core.Mode{}, Policy: core.Policy{SeedSet: "demo"}},
@@ -159,7 +160,7 @@ func TestValues(t *testing.T) {
 		"NO_PROXY":     {V: "api,auth,gateway,postgres,rabbitmq,worker,localhost,127.0.0.1"},
 	}
 	for name, v := range want {
-		if got := out.Values["api"][name]; !reflect.DeepEqual(got, v) {
+		if got := out.Values["api"][name]; got.V != v.V || got.Sensitive != v.Sensitive || !slices.Equal(got.Pieces, v.Pieces) {
 			t.Errorf("%s = %q (sensitive %v), want %q (%v)", name, got.V, got.Sensitive, v.V, v.Sensitive)
 		}
 	}
@@ -297,7 +298,7 @@ func TestEveryContainerIsHardened(t *testing.T) {
 	if got := svcs["api"]["tmpfs"]; !reflect.DeepEqual(got, []any{"/tmp:mode=1777", "/var/cache/api:mode=1777"}) {
 		t.Errorf("api: tmpfs %v", got)
 	}
-	if got := svcs["worker"]["cap_add"]; !reflect.DeepEqual(got, []any{"CHOWN", "SETUID"}) {
+	if got := svcs["worker"]["cap_add"]; !reflect.DeepEqual(got, []any{"CHOWN", "KILL", "SETUID"}) {
 		t.Errorf("worker: cap_add %v", got)
 	}
 	if got := svcs["api"]["image"]; got != "registry.internal/platform/api@"+string(digest) {
@@ -312,6 +313,34 @@ func TestEveryContainerIsHardened(t *testing.T) {
 }
 
 func asList(v any) []any { l, _ := v.([]any); return l }
+
+// An external server has TLS on ports of its own; a container of an environment has none.
+func TestPortsOfAServerWithTLS(t *testing.T) {
+	cat, err := catalog.ParseCentral([]byte("dependencies: { rabbitmq: { engine: rabbitmq, image: 'rabbitmq:4', server: { host: mq.example.com, tls: true } } }"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := input(t, func(c *core.Catalog) { c.Dependencies["rabbitmq"] = cat.Dependencies["rabbitmq"] })
+	out, _ := mustRender(t, in)
+	if want := (gate.Forward{Name: "rabbitmq", Port: 5671, Upstream: "mq.example.com:5671", Private: true}); !slices.Contains(gateConfig(t, out).Forwards, want) {
+		t.Errorf("shared: %+v", gateConfig(t, out).Forwards)
+	}
+	in.Revision.Dependencies["rabbitmq"] = core.ModeDedicated
+	in.DependencyAdmin = map[string]string{"rabbitmq": "adminpw"}
+	out, _ = mustRender(t, in)
+	if !slices.Contains(gateConfig(t, out).Ingress, gate.Target{Service: "rabbitmq", Port: 5672}) || slices.Contains(gateConfig(t, out).Ingress, gate.Target{Service: "rabbitmq", Port: 5671}) {
+		t.Errorf("dedicated: %+v", gateConfig(t, out).Ingress)
+	}
+}
+
+// gateConfig is what the gate reads when it starts.
+func gateConfig(t *testing.T, out render.Output) (g gate.Config) {
+	t.Helper()
+	if err := json.Unmarshal([]byte(out.Values[core.GateService][gate.ConfigEnv].V), &g); err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
 
 func TestGateConfig(t *testing.T) {
 	in := input(t)
@@ -337,8 +366,8 @@ func TestGateConfig(t *testing.T) {
 			{Host: "intranet.example.com", Port: 80, Private: true}, {Host: "intranet.example.com", Port: 443, Private: true},
 		},
 	}
-	if !reflect.DeepEqual(out.Gate, want) {
-		t.Errorf("got  %+v\nwant %+v", out.Gate, want)
+	if got := gateConfig(t, out); !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
 	}
 	aliases := svcs["gate"]["networks"].(map[string]any)["inside"].(map[string]any)["aliases"]
 	if !reflect.DeepEqual(aliases, []any{"postgres", "rabbitmq", "auth"}) {
@@ -355,21 +384,23 @@ func TestGateOnAnotherHost(t *testing.T) {
 	here, _ := mustRender(t, in)
 	in.TunnelKey = func() (string, error) { return "tunnelsecret", nil }
 	there, _ := mustRender(t, in)
-	for _, f := range there.Gate.Forwards {
+	g := gateConfig(t, there)
+	for _, f := range g.Forwards {
 		if managed := f.Name != "smtp.example.com"; f.Tunnel != managed {
 			t.Errorf("%s: tunnel %v", f.Name, f.Tunnel)
 		}
 	}
 	value := there.Values["gate"][gate.ConfigEnv]
-	if !there.Gate.Shared[0].Tunnel || there.Gate.TunnelKey == "" || !value.Sensitive || !slices.Equal(value.Pieces, []string{there.Gate.TunnelKey}) {
-		t.Errorf("gate %+v, sensitive %v", there.Gate, value.Sensitive)
+	if !g.Shared[0].Tunnel || g.TunnelKey == "" || !value.Sensitive || !slices.Equal(value.Pieces, []string{g.TunnelKey}) {
+		t.Errorf("gate %+v, sensitive %v", g, value.Sensitive)
 	}
 	if here.ValueHash["gate"] != there.ValueHash["gate"] {
 		t.Error("the place of an environment looks like a change of its gate")
 	}
 	in.Config.Shared.Address = "10.0.0.5"
-	if direct, _ := mustRender(t, in); direct.Gate.TunnelKey != "" || direct.Gate.Forwards[0].Tunnel || direct.Values["gate"][gate.ConfigEnv].Sensitive {
-		t.Errorf("servers with an address of their own: %+v", direct.Gate)
+	direct, _ := mustRender(t, in)
+	if g := gateConfig(t, direct); g.TunnelKey != "" || g.Forwards[0].Tunnel || direct.Values["gate"][gate.ConfigEnv].Sensitive {
+		t.Errorf("servers with an address of their own: %+v", g)
 	}
 }
 
@@ -379,16 +410,21 @@ func TestDedicatedMode(t *testing.T) {
 	in.DependencyAdmin = map[string]string{"postgres": "dedicatedadmin"}
 	in.Secrets = func(string, string) (string, error) { return "a-long-secret", nil }
 	out, svcs := mustRender(t, in)
-	if len(out.Gate.Shared) != 0 || len(out.Gate.Forwards) != 2 {
-		t.Errorf("the gate still forwards: %+v", out.Gate)
+	g := gateConfig(t, out)
+	if len(g.Shared) != 0 || len(g.Forwards) != 2 {
+		t.Errorf("the gate still forwards: %+v", g)
 	}
 	for _, target := range []gate.Target{{Service: "postgres", Port: 5432}, {Service: "auth", Port: 8090}} {
-		if !slices.Contains(out.Gate.Ingress, target) {
+		if !slices.Contains(g.Ingress, target) {
 			t.Errorf("the runner cannot reach %v", target)
 		}
 	}
 	if v := out.Values["postgres"]["POSTGRES_PASSWORD"]; v.V != "dedicatedadmin" || !v.Sensitive {
 		t.Errorf("admin password %q, sensitive %v", v.V, v.Sensitive)
+	}
+	// Its data is copied after a stop, so it has to end by itself.
+	if s := svcs["postgres"]; s["stop_grace_period"] != "1m0s" || !slices.Contains(asList(s["cap_add"]), any("KILL")) {
+		t.Errorf("a stop would cut the server off: %v, %v", s["stop_grace_period"], s["cap_add"])
 	}
 	if svcs["postgres"]["image"] != "postgres:16" || svcs["auth"] == nil {
 		t.Errorf("services %v", svcs)
@@ -539,6 +575,9 @@ func TestRenderRefuses(t *testing.T) {
 		}), func(in *render.Input) { in.Config.Shared.Address = "shared.platform.example.com" }, core.ReasonCatalogInvalid, "needs.shared"},
 		{"foreign image", component("api", func(d *core.Descriptor) { d.Image = "docker.io/library/api" }), nil, core.ReasonSandboxViolation, "registry"},
 		{"secret not granted", component("api", func(d *core.Descriptor) { d.Config["X"] = "{{ secret.stripe-key }}" }), nil, core.ReasonSecretMissing, "api"},
+		{"secret that cannot be read now", component("worker", func(*core.Descriptor) {}), func(in *render.Input) {
+			in.Secrets = func(string, string) (string, error) { return "", core.Errorf(core.ReasonInternal, "disk I/O error") }
+		}, core.ReasonInternal, "disk I/O error"},
 		{"no login to hand out", nil, func(in *render.Input) { in.AdminLogin = nil }, core.ReasonCatalogInvalid, "bootstrap"},
 		{"no digest", nil, func(in *render.Input) { delete(in.Digests, "api") }, core.ReasonImageTimeout, "api"},
 		{"mode not offered", nil, func(in *render.Input) { in.Revision.Dependencies["rabbitmq"] = core.ModeDedicated }, core.ReasonCatalogInvalid, "rabbitmq"},

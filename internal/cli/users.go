@@ -9,10 +9,7 @@ import (
 )
 
 func (c *call) userList() error {
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -62,11 +59,7 @@ func userState(u core.UserInfo, signIn string) string {
 func (c *call) userInvite() error {
 	name := c.flags.String("name", "", "the person's `name`")
 	admin := c.flags.Bool("admin", false, "the person manages Bento, too")
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -78,11 +71,7 @@ func (c *call) userInvite() error {
 }
 
 func (c *call) userLink() error {
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -140,11 +129,7 @@ func (c *call) changeUser(id string, patch core.UserPatch, say string, a ...any)
 
 func (c *call) userRemove() error {
 	c.confirmFlag()
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -155,11 +140,7 @@ func (c *call) userRemove() error {
 }
 
 func (c *call) userSignOut() error {
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -173,7 +154,7 @@ func (c *call) userAccess() error {
 	}
 	invited := strings.EqualFold(args[0], "invited")
 	if !invited && !strings.EqualFold(args[0], "everyone") {
-		return core.Errorf(core.ReasonInvalidRequest, "say invited or everyone")
+		return c.wrong("say invited or everyone")
 	}
 	cl, err := c.client()
 	if err != nil {

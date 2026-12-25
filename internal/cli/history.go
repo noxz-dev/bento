@@ -15,12 +15,14 @@ import (
 // events prints the newest events and then every new one, until it is interrupted.
 func (c *call) events() error {
 	tail := c.flags.Int("tail", 20, "`number` of earlier events to begin with")
-	after := c.flags.Int64("after", 0, "begin after the event with this `number` instead")
-	args, err := c.parse(0, 1)
-	if err != nil {
+	var last int64
+	resume := false
+	c.flags.Func("after", "begin after the event with this `number` instead; 0 prints everything that is still stored", func(s string) error {
+		n, err := strconv.ParseUint(s, 10, 63)
+		last, resume = int64(n), true
 		return err
-	}
-	cl, err := c.client()
+	})
+	args, cl, err := c.begin(0, 1)
 	if err != nil {
 		return err
 	}
@@ -28,8 +30,7 @@ func (c *call) events() error {
 	if len(args) == 1 {
 		env = args[0]
 	}
-	last := *after
-	if last == 0 {
+	if !resume {
 		// At least one, because its number is where the stream has to continue.
 		recent, err := cl.Timeline(c.ctx, nobody, core.AuditFilter{Env: env, Limit: max(*tail, 1)})
 		if err != nil {
@@ -94,13 +95,10 @@ func (c *call) audit() error {
 	var f core.AuditFilter
 	c.flags.StringVar(&f.Env, "env", "", "only this `environment`")
 	c.flags.StringVar(&f.Actor, "actor", "", "only this `identity`, such as user:ada@example.com")
-	c.flags.StringVar(&f.Type, "type", "", "only this `type`: state, revision, job, action, sweep or admin")
+	c.flags.StringVar(&f.Type, "type", "", "only this `type`: state, revision, job, action, move, admin, sweep or baseline")
 	c.flags.Int64Var(&f.Before, "before", 0, "only records before this `number`, to read further back")
 	c.flags.IntVar(&f.Limit, "limit", 50, "`number` of records")
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -121,11 +119,7 @@ func (c *call) audit() error {
 }
 
 func (c *call) revisions() error {
-	args, err := c.parse(1, 1)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(1, 1)
 	if err != nil {
 		return err
 	}
@@ -173,10 +167,7 @@ func changed(before, after map[string]core.Pin) string {
 
 func (c *call) confirmSweep() error {
 	c.confirmFlag()
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -194,15 +185,15 @@ func (c *call) confirmSweep() error {
 	for _, name := range report.Removed {
 		c.say("Removed %s", name)
 	}
-	c.say("%d of %d leftovers are removed.", len(report.Removed), max(len(report.Orphans), len(report.Removed)))
+	c.say("%d of %d leftovers are removed.", len(report.Removed), len(report.Orphans))
+	if report.Halted {
+		c.say("The sweep is halted for the rest. Read its newest entry in the audit log, and confirm it again in an hour.")
+	}
 	return nil
 }
 
 func (c *call) verifyBaseline() error {
-	if _, err := c.parse(0, 0); err != nil {
-		return err
-	}
-	cl, err := c.client()
+	_, cl, err := c.begin(0, 0)
 	if err != nil {
 		return err
 	}
@@ -211,11 +202,7 @@ func (c *call) verifyBaseline() error {
 
 func (c *call) jobReport() error {
 	file := c.flags.String("output", "", "write it to this `file` instead of standard output")
-	args, err := c.parse(2, 2)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
+	args, cl, err := c.begin(2, 2)
 	if err != nil {
 		return err
 	}

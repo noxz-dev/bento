@@ -18,7 +18,7 @@ import (
 	"bento/internal/render"
 )
 
-// local renders the platform with the api left out.
+// local is the input of a local project with the api left out.
 func local(t *testing.T, edit ...func(*render.Input)) render.Input {
 	in := input(t)
 	in.Config.NetworkPool = "10.99.0.0/16"
@@ -59,7 +59,7 @@ func TestLocalProject(t *testing.T) {
 				t.Errorf("%s publishes %v to the network", name, p)
 			}
 		}
-		if s["read_only"] == nil && name != "worker" {
+		if s["read_only"] != (name != "worker") {
 			t.Errorf("%s is not hardened as on the server", name)
 		}
 	}
@@ -102,6 +102,9 @@ func TestLocalSharedAddresses(t *testing.T) {
 	if c := conf(local(t, needsAuth)); !strings.Contains(c, "http://host.docker.internal:8090") || !strings.Contains(c, "Host localhost:8090") {
 		t.Errorf("a service on this machine is not forwarded: %s", c)
 	}
+	if c := conf(local(t, needsAuth, func(in *render.Input) { in.Local.Shared["auth"] = "http://LOCALHOST:8090" })); !strings.Contains(c, "http://host.docker.internal:8090") {
+		t.Errorf("a service on this machine, in capitals, is not forwarded: %s", c)
+	}
 	far := func(in *render.Input) {
 		in.Local.Shared["auth"], in.Local.CA = "https://auth.example.com/base", "-----BEGIN CERTIFICATE-----"
 	}
@@ -113,6 +116,18 @@ func TestLocalSharedAddresses(t *testing.T) {
 	}
 	if c := conf(local(t, needsAuth, func(in *render.Input) { in.Local.Shared = nil })); !strings.Contains(c, "address of the shared service auth is not known") {
 		t.Errorf("a service without an address: %s", c)
+	}
+	both := func(in *render.Input) {
+		d := in.Revision.Descriptors["worker"]
+		d.Needs.Shared = []string{"auth"}
+		in.Revision.Descriptors["worker"], in.Local.Shared = d, nil
+		in.Local.LeftOut["other"] = in.Local.LeftOut["api"]
+		auth := in.Catalog.Components["auth"]
+		auth.Shared = &core.SharedSpec{Port: 8080}
+		in.Catalog.Components["auth"] = auth
+	}
+	if c := conf(local(t, both)); !strings.Contains(c, "The address of the shared service auth is not known. Set shared.url or shared.sign_in in the central catalog. Left out of this local environment: api, other. Start") {
+		t.Errorf("a port of left-out services and of a service without an address: %s", c)
 	}
 	for _, bad := range []string{"auth", "ftp://auth", "http://auth;} evil", "http://a$b"} {
 		if _, err := render.Render(local(t, needsAuth, func(in *render.Input) { in.Local.Shared["auth"] = bad })); err == nil {
@@ -127,8 +142,8 @@ func TestLocalRefuses(t *testing.T) {
 		in.Revision.Descriptors[render.StandIn], in.Revision.Components[render.StandIn] = d, core.Pin{Commit: "x"}
 		in.Digests[render.StandIn] = digest
 	})
-	if _, err := render.Render(in); err == nil {
-		t.Error("a component may take the name of the stand-in")
+	if _, err := render.Render(in); err == nil || !strings.Contains(err.Error(), "bento uses this name itself") {
+		t.Errorf("a component with the name of the stand-in: %v", err)
 	}
 }
 

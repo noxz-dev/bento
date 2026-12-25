@@ -68,3 +68,25 @@ func TestControlSurface(t *testing.T) {
 		t.Errorf("HTTP %d while down", resp.StatusCode)
 	}
 }
+
+func TestEditOfACommentAnswersWithTheNewText(t *testing.T) {
+	h := fakehost.New("")
+	h.CreateRepository("api")
+	if _, err := h.OpenPullRequest("api", fakehost.PR{Source: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	threads := "/c/p/_apis/git/repositories/api/pullRequests/1/threads"
+	for _, call := range []struct{ method, path, body string }{
+		{"POST", threads, `{"comments":[{"content":"old"}]}`},
+		{"PATCH", threads + "/1/comments/1", `{"content":"new"}`},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(call.method, call.path+"?api-version=7.0", strings.NewReader(call.body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: HTTP %d %s", call.method, w.Code, w.Body)
+		}
+		if call.method == "PATCH" && !strings.Contains(w.Body.String(), `"content":"new"`) {
+			t.Errorf("the answer to the edit is %s", w.Body)
+		}
+	}
+}

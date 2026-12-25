@@ -96,9 +96,6 @@ func TestEveryOperationSurvivesTheRoundTrip(t *testing.T) {
 				in = append(in, v)
 				sent = append(sent, v.Interface())
 			}
-			if m.Name == "SetOwners" { // the API lets nobody hand out the admin role
-				sent = []any{sent[0], []core.Identity{{Kind: "agent", ID: "a/id %1", Name: "a/name %1", Responsible: "a/responsible %1"}}, sent[2]}
-			}
 
 			var want []any
 			switch m.Name {
@@ -199,10 +196,13 @@ func TestUnixSocket(t *testing.T) {
 	local.Start()
 	defer local.Close()
 
-	if _, err := client.NewUnix(socket).Create(t.Context(), core.Identity{}, core.CreateRequest{Name: "shop"}); err != nil {
+	c := client.NewDial(func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	})
+	if _, err := c.Create(t.Context(), core.Identity{}, core.CreateRequest{Name: "shop"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.NewUnix(socket).DeleteSecret(t.Context(), core.Identity{}, "x"); err != nil {
+	if err := c.DeleteSecret(t.Context(), core.Identity{}, "x"); err != nil {
 		t.Errorf("admin work: %v", err)
 	}
 	if got := ops.Calls("Create"); len(got) != 1 || got[0].Actor != admin {

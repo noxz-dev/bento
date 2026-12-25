@@ -27,7 +27,7 @@ import (
 
 const (
 	sessionTTL      = 12 * time.Hour
-	adminSessionTTL = 30 * 24 * time.Hour // the only way to renew it is a command on the server
+	adminSessionTTL = 30 * 24 * time.Hour // long, because this may be the only sign-in that works
 	envSessionTTL   = 8 * time.Hour
 	codeTTL         = time.Minute
 	loginTTL        = 24 * time.Hour
@@ -43,12 +43,8 @@ type Options struct {
 	Store  Store
 	// Central is needed for auth.kind shared.
 	Central func() core.Catalog
-	// SharedURL says where the control process reaches a shared service. Default:
-	// its url, else the address managed servers publish on and the service's port.
-	SharedURL func(name string, d core.Descriptor) string
-	Rand      io.Reader    // default crypto/rand
-	HTTP      *http.Client // for the identity provider and the shared service
-	Log       *slog.Logger
+	Rand    io.Reader // default crypto/rand
+	Log     *slog.Logger
 }
 
 // method is one way to sign in on the control hostname.
@@ -66,8 +62,7 @@ type Service struct {
 	rand    io.Reader
 	log     *slog.Logger
 	method  method
-	admin   *adminLink // works beside every method, so nobody is locked out
-	shared  *shared    // nil unless auth.kind is shared
+	shared  *shared // nil unless auth.kind is shared
 	handler http.Handler
 }
 
@@ -75,23 +70,19 @@ func New(o Options) (*Service, error) {
 	if o.Rand == nil {
 		o.Rand = rand.Reader
 	}
-	if o.HTTP == nil {
-		o.HTTP = &http.Client{Timeout: 10 * time.Second, Transport: urls.Transport}
-	}
 	if o.Log == nil {
 		o.Log = slog.Default()
 	}
-	s := &Service{Sites: SitesOf(o.Config), Tokens: NewTokens(o.Store, o.Rand), people: o.Store, cfg: o.Config, rand: o.Rand, log: o.Log}
-	s.admin = &adminLink{Service: s}
+	s := &Service{Sites: SitesOf(o.Config), Tokens: &Tokens{store: o.Store, rand: o.Rand}, people: o.Store, cfg: o.Config, rand: o.Rand, log: o.Log}
 	switch o.Config.Auth.Kind {
 	case "oidc":
 		secret, err := config.Secret(o.Config.Auth.ClientSecretFile, "")
 		if err != nil {
 			return nil, core.Wrap(core.ReasonInternal, err, "read auth.client_secret_file")
 		}
-		s.method = &oidcMethod{Service: s, secret: secret, http: o.HTTP}
+		s.method = &oidcMethod{Service: s, secret: secret, http: &http.Client{Timeout: 10 * time.Second, Transport: urls.Transport}}
 	case "shared":
-		s.shared = newShared(s, o)
+		s.shared = newShared(s, o.Central)
 		s.method = s.shared
 	default:
 		m, err := newPasswords(s)
@@ -142,9 +133,7 @@ func (s *Service) AuthenticateBento(r *http.Request) (core.Identity, bool, error
 	if secret := s.cookie(r, cookieSession); secret != "" {
 		purpose, bind := s.sessionScope(Hostname(r))
 		tok, ok, err := s.find(r.Context(), secret, []string{purpose}, bind...)
-		if err != nil || ok {
-			return tok.Identity, ok, err
-		}
+		return tok.Identity, ok, err
 	}
 	return core.Identity{}, false, nil
 }
@@ -187,7 +176,7 @@ func (s *Service) routes() http.Handler {
 	control.HandleFunc("GET /auth/cli", s.confirmLogin)
 	control.HandleFunc("POST /auth/cli", s.issueLoginCode)
 	control.HandleFunc("POST /auth/token", s.redeemLoginCode)
-	s.admin.routes(control)
+	s.adminLinkRoutes(control)
 	s.method.register(control)
 	env := http.NewServeMux()
 	env.HandleFunc("GET "+EnvPath+"auth", s.redeemEnvCode)
@@ -215,7 +204,12 @@ func sameOrigin(next http.Handler) http.Handler {
 
 func (s *Service) signIn(w http.ResponseWriter, r *http.Request) {
 	returnTo := s.safeReturn(r, r.URL.Query().Get("next"))
-	if _, ok, err := s.session(r); err == nil && ok {
+	_, ok, err := s.session(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if ok {
 		http.Redirect(w, r, returnTo, http.StatusFound)
 		return
 	}
@@ -233,21 +227,30 @@ func (s *Service) session(r *http.Request) (core.Token, bool, error) {
 
 // openSession ends a successful sign-in on the control hostname.
 func (s *Service) openSession(w http.ResponseWriter, r *http.Request, id core.Identity, ttl time.Duration, returnTo string) {
-	secret, _, err := s.Tokens.issue(r.Context(), id, PurposeSession, ttl, false)
+	secret, _, err := s.Tokens.issue(r.Context(), id, PurposeSession, ttl)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
 	s.setCookie(w, cookieSession, secret, ttl)
-	http.Redirect(w, r, s.safeReturn(r, returnTo), http.StatusSeeOther)
+	next := s.safeReturn(r, returnTo)
+	if r.Method == http.MethodPost && strings.HasPrefix(next, s.URL(r, s.Control, "/auth/env?")) {
+		// Browsers apply the form-action policy to every redirect after a post, also
+		// to those of the environment. A page that goes on by itself ends the post.
+		w.Header().Set("Refresh", "0;url="+next)
+		WritePage(w, http.StatusOK, Page{Title: "Signed in", Lead: "Bento takes you back to the environment.", Links: []Link{{Text: "Continue", URL: next, Main: true}}})
+		return
+	}
+	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
-// signOut ends this session and the sessions it led to on environment hostnames.
+// signOut ends this session, and the person's sessions on every environment
+// hostname, in all browsers.
 func (s *Service) signOut(w http.ResponseWriter, r *http.Request) {
 	s.clearCookie(w, cookieSession)
 	tok, ok, err := s.session(r)
 	if err == nil && ok {
-		err = s.Tokens.deleteWhere(r.Context(), func(t core.Token) bool {
+		err = core.DeleteTokens(r.Context(), s.Tokens.store, func(t core.Token) bool {
 			return t.ID == tok.ID || t.Purpose == purposeEnvSession && t.Identity.Same(tok.Identity)
 		})
 	}

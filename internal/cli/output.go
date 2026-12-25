@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"maps"
@@ -117,12 +118,7 @@ func counted(n int, what string) string {
 	return fmt.Sprint(n, " ", what)
 }
 
-func orDash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
-}
+func orDash(s string) string { return cmp.Or(s, "-") }
 
 func (a *App) printPlan(p core.Plan) {
 	if len(p.Actions) == 0 {
@@ -147,6 +143,18 @@ func (a *App) printPlan(p core.Plan) {
 	for _, pr := range p.Problems {
 		a.say("! %s: %s %s", pr.Reason, pr.Message, pr.Reason.Info().Hint)
 	}
+}
+
+// printOthers says who else is hit, before a question that asks for a confirmation.
+func (c *call) printOthers(res core.ChangeResult) {
+	if c.json || len(res.Others) == 0 {
+		return
+	}
+	var names []string
+	for _, id := range res.Others {
+		names = append(names, name(id))
+	}
+	c.say("! It also has work of %s", strings.Join(names, ", "))
 }
 
 func (a *App) printStatus(st core.Status) {

@@ -88,7 +88,7 @@ func (s *stack) schemaConflict(t *testing.T) {
 	before := s.containers(t, st.ID)
 
 	edited := s.push(t, "migrator", branch, map[string]string{migration: "ALTER TABLE orders ADD COLUMN remark text;\n"})
-	out := s.run(t, "", nil, "wait", name, "--commit", "migrator="+string(edited), "--timeout", settle.String(), "--json")
+	out := s.run(t, "", "wait", name, "--commit", "migrator="+string(edited), "--timeout", settle.String(), "--json")
 	var res core.WaitResult
 	if err := json.Unmarshal([]byte(out.stdout), &res); err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -101,7 +101,7 @@ func (s *stack) schemaConflict(t *testing.T) {
 	}
 	s.get(t, st, order)
 
-	if out := s.run(t, "", nil, "reset-data", name); out.code != 1 || !strings.Contains(out.stderr, "--yes") {
+	if out := s.run(t, "", "reset-data", name); out.code != 1 || !strings.Contains(out.stderr, "--yes") {
 		t.Errorf("a reset without a confirmation: %s", out)
 	}
 	s.cli(t, "reset-data", name, "--yes")

@@ -43,10 +43,13 @@ func CodeChallenge(verifier string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-type loginParams struct{ redirect, state, challenge, device string }
+type loginParams struct {
+	redirect, state, challenge, device string
+	origin                             string // of redirect
+}
 
 func parseLogin(v url.Values) (loginParams, bool) {
-	p := loginParams{v.Get("redirect_uri"), v.Get("state"), v.Get("code_challenge"), v.Get("device")}
+	p := loginParams{redirect: v.Get("redirect_uri"), state: v.Get("state"), challenge: v.Get("code_challenge"), device: v.Get("device")}
 	if len(p.device) > 80 {
 		p.device = p.device[:80]
 	}
@@ -54,6 +57,7 @@ func parseLogin(v url.Values) (loginParams, bool) {
 	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "/callback" || u.RawQuery != "" || u.Fragment != "" {
 		return p, false
 	}
+	p.origin = "http://" + net.JoinHostPort(u.Hostname(), u.Port())
 	addr, err := netip.ParseAddr(u.Hostname())
 	return p, err == nil && addr.IsLoopback() && u.Port() != "" && p.state != "" && len(p.state) <= 200 && stateRE.MatchString(p.challenge)
 }
@@ -86,16 +90,8 @@ func (s *Service) confirmLogin(w http.ResponseWriter, r *http.Request) {
 		Form: &Form{Action: "/auth/cli", Button: "Continue", Fields: map[string]string{
 			"redirect_uri": p.redirect, "state": p.state, "code_challenge": p.challenge, "device": p.device,
 		}},
-		formTargets: []string{"http://" + hostOf(p.redirect)},
+		formTargets: []string{p.origin},
 	})
-}
-
-func hostOf(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return ""
-	}
-	return net.JoinHostPort(u.Hostname(), u.Port())
 }
 
 func (s *Service) issueLoginCode(w http.ResponseWriter, r *http.Request) {
@@ -114,7 +110,7 @@ func (s *Service) issueLoginCode(w http.ResponseWriter, r *http.Request) {
 		WritePage(w, http.StatusBadRequest, badLogin)
 		return
 	}
-	code, _, err := s.Tokens.issue(r.Context(), tok.Identity, purposeLoginCode, codeTTL, true, p.challenge)
+	code, _, err := s.Tokens.issue(r.Context(), tok.Identity, purposeLoginCode, codeTTL, p.challenge)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -141,7 +137,7 @@ func (s *Service) redeemLoginCode(w http.ResponseWriter, r *http.Request) {
 		wire.WriteError(w, core.Errorf(core.ReasonUnauthorized, "the sign-in code is not valid any more"))
 		return
 	}
-	secret, info, err := s.Tokens.issue(r.Context(), tok.Identity, PurposeLogin, loginTTL, false)
+	secret, info, err := s.Tokens.issue(r.Context(), tok.Identity, PurposeLogin, loginTTL)
 	if err != nil {
 		wire.WriteError(w, err)
 		return

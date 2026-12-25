@@ -1,7 +1,6 @@
 package reconcilertest
 
 import (
-	"context"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,7 +16,7 @@ func TestANewRunOfAJobWaitsForTheOneBefore(t *testing.T) {
 		run := func(id, component string) chan core.JobResult {
 			out := make(chan core.JobResult, 1)
 			go func() {
-				res, err := h.RunJob(context.Background(), core.JobRequest{
+				res, err := h.RunJob(t.Context(), core.JobRequest{
 					RunID: id, Component: component, Project: core.Project{Name: "bento-k3f9q2", Env: "k3f9q2"}, Timeout: core.Duration(time.Hour),
 				})
 				if err != nil {

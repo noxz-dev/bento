@@ -7,8 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
+
+	"bento/internal/urls"
 )
 
 // Shop is the platform as it runs without Bento: examples/shop/compose.yaml.
@@ -82,46 +83,48 @@ func (s *Shop) Stop() error {
 
 // Guide tells a person what to do with a new lab.
 func (l *Lab) Guide() string {
-	port := l.BentoAddr[strings.LastIndex(l.BentoAddr, ":")+1:]
-	server := "http://" + l.cfg.ControlHost + ":" + port
+	lab := "go run ./internal/lab/cmd/lab"
+	if l.Dir != DefaultDir() {
+		lab += " --dir " + l.Dir
+	}
 	return fmt.Sprintf(`The lab runs until Ctrl-C, which also removes everything it made.
 
-  Git host   %s
-  Registry   %s
-  Config     %s
+  Git host   %[1]s
+  Registry   %[2]s
+  Config     %[3]s
 
 Next steps, in another terminal:
 
   1. Start Bento
-     go run ./cmd/bento serve --config %s
+     go run ./cmd/bento serve --config %[3]s
 
   2. Open the dashboard with a one-time link
-     go run ./cmd/bento admin-link --config %s
+     go run ./cmd/bento admin-link --config %[3]s
 
   3. Add this machine as a host; the join asks for the token
      make go linux
-     bin/bento login %s
+     bin/bento login %[4]s
      bin/bento token create runner host1 --platform
-     bin/bento runner join %s
+     bin/bento runner join %[4]s
      bin/bento runner
 
   4. Play a feature over two repositories
-     go run ./internal/lab/cmd/lab feature gift-wrap
-     go run ./internal/lab/cmd/lab status
-     go run ./internal/lab/cmd/lab pr show 1
-     The environment is http://app-gift-wrap.envs.localhost:%s once it is ready.
+     %[6]s feature gift-wrap
+     %[6]s status
+     %[6]s pr show 1
+     The environment is %[5]s once it is ready.
 
   5. Change something, comment, merge
-     go run ./internal/lab/cmd/lab push api feature/gift-wrap VERSION=1.1.1-gift-wrap
-     go run ./internal/lab/cmd/lab comment 1 "/bento status"
-     go run ./internal/lab/cmd/lab merge 2
+     %[6]s push api feature/gift-wrap VERSION=1.1.1-gift-wrap
+     %[6]s comment 1 "/bento status"
+     %[6]s merge 2
 
   6. Work from a checkout
-     go run ./internal/lab/cmd/lab checkout /tmp/shop
+     %[6]s checkout /tmp/shop
 
   7. Let the pipelines report to Bento, with an admin token. Without this, Bento looks for new images by itself
-     go run ./internal/lab/cmd/lab connect <token>
+     %[6]s connect <token>
 
-All commands: go run ./internal/lab/cmd/lab help
-`, l.GitURL, l.Registry, l.Config, l.Config, l.Config, server, server, port)
+All commands: %[6]s help
+`, l.GitURL, l.Registry, l.Config, urls.Control(l.cfg), urls.Environment(l.cfg, "app", "gift-wrap"), lab)
 }

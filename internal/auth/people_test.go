@@ -22,21 +22,6 @@ func addUser(t *testing.T, store *authtest.Store, id string, role core.UserRole)
 	}
 }
 
-func invite(t *testing.T, store *authtest.Store, id string) string {
-	t.Helper()
-	secret, err := auth.NewSecret(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	end := time.Now().Add(time.Hour)
-	err = store.SaveToken(t.Context(), core.Token{ID: secret[6:18], Hash: auth.HashToken(secret), Purpose: auth.PurposeInvite, OneTime: true,
-		Identity: core.Identity{Kind: core.IdentityUser, ID: id}, ExpiresAt: &end})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return secret
-}
-
 func text(t *testing.T, res *http.Response) string {
 	t.Helper()
 	raw, err := io.ReadAll(res.Body)
@@ -49,8 +34,9 @@ func text(t *testing.T, res *http.Response) string {
 func TestInviteAndPassword(t *testing.T) {
 	cfg := testConfig(t)
 	s, store := newService(t, cfg)
-	addUser(t, store, "anna@example.test", core.RoleUser)
-	token := invite(t, store, "anna@example.test")
+	// What a provider said stays in the record, but counts only while it signs people in.
+	_, _ = store.UpdateUser(t.Context(), "anna@example.test", func(u *core.User, _ bool) error { u.Role, u.ProviderAdmin = core.RoleUser, true; return nil })
+	token := addToken(t, store, auth.PurposeInvite, core.Identity{Kind: core.IdentityUser, ID: "anna@example.test"}, time.Hour)
 	b := newBrowser(t, site(s))
 
 	if page := text(t, b.get(control+"/auth/invite?token="+token)); !strings.Contains(page, "anna@example.test") || strings.Contains(page, "role=\"alert\"") {
@@ -78,24 +64,29 @@ func TestInviteAndPassword(t *testing.T) {
 	// Somebody who opened an environment gets back there.
 	other := newBrowser(t, site(s))
 	next := location(t, other.get(envA+"/orders"))
-	res := other.get(next)
-	if policy := res.Header.Get("Content-Security-Policy"); !strings.Contains(policy, "form-action 'self' "+envA) {
-		t.Errorf("the browser would refuse the way back: %s", policy)
-	}
+	other.get(next)
 	enter := func(b *browser, password string) *http.Response {
 		return b.post(control+"/auth/login", url.Values{"email": {" Anna@Example.test"}, "password": {password}, "next": {next}}, control)
 	}
 	if res := enter(other, "wrong password"); res.StatusCode != http.StatusUnauthorized {
 		t.Errorf("a wrong password: %d", res.StatusCode)
 	}
-	if got := location(t, enter(other, first)); got != next {
-		t.Errorf("after the sign-in: %q", got)
+	// Not with a redirect: the form-action policy would hold for it and for those of the environment.
+	if res := enter(other, first); res.StatusCode != http.StatusOK || res.Header.Get("Refresh") != "0;url="+next {
+		t.Errorf("after the sign-in: %d, %q", res.StatusCode, res.Header.Get("Refresh"))
+	}
+	if got := location(t, other.get(next)); !strings.HasPrefix(got, envA+"/.bento/auth?") {
+		t.Errorf("on the way back: %q", got)
 	}
 
 	// A new password ends the other sessions.
 	const second = "another good password"
 	change := func(current string) *http.Response {
 		return b.post(control+"/auth/password", url.Values{"current": {current}, "password": {second}, "again": {second}}, control)
+	}
+	next = control + "/audit"
+	if got := location(t, enter(newBrowser(t, site(s)), first)); got != next {
+		t.Errorf("after the sign-in for Bento itself: %q", got)
 	}
 	if res := change("wrong password"); res.StatusCode != http.StatusUnauthorized {
 		t.Errorf("a wrong present password: %d", res.StatusCode)
@@ -135,7 +126,7 @@ func TestRightsCountAtOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = store.SaveToken(t.Context(), core.Token{ID: "a", Hash: auth.HashToken(agent), Purpose: "agent", Identity: core.Identity{Kind: core.IdentityAgent, ID: "bot", Responsible: "admin"}})
+	_ = store.SaveToken(t.Context(), core.Token{ID: "a", Hash: core.HashToken(agent), Purpose: "agent", Identity: core.Identity{Kind: core.IdentityAgent, ID: "bot", Responsible: "admin"}})
 	asAgent := func() bool {
 		req := httptest.NewRequest("GET", control+"/", nil)
 		req.Header.Set("Authorization", "Bearer "+agent)

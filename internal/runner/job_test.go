@@ -168,6 +168,21 @@ func TestAReportThatIsTooLarge(t *testing.T) {
 	}
 }
 
+func TestAReportThatCannotBeRead(t *testing.T) {
+	d := &fakeDocker{answers: map[string]func(runner.Command) (string, error){
+		"ps --all": says("f00"),
+		"container inspect": says(`[{"Id":"f00","State":{"Status":"exited","StartedAt":"2026-01-02T03:04:05Z","FinishedAt":"2026-01-02T03:04:06Z"},
+			"Config":{"Labels":{"bento.prefix":"env","bento.host":"h1","bento.env":"k3f9q2","bento.component":"migrate","bento.run":"run-1","bento.timeout":"60",
+				"com.docker.compose.project":"env-a-k3f9q2","com.docker.compose.service":"migrate","com.docker.compose.oneoff":"True"}},
+			"Mounts":[{"Type":"volume","Name":"report","Destination":"/bento/report"}]}]`),
+		"cp f00": fails("no space left on device"),
+	}}
+	res, err := connect(t, fakeOptions(t, d)).RunJob(t.Context(), core.JobRequest{RunID: "run-1", Component: "migrate", Project: core.Project{Name: "env-a-k3f9q2", Env: "k3f9q2"}})
+	if err != nil || res.ReportName != "report-not-kept.txt" || !strings.Contains(string(res.Report), "could not be read") {
+		t.Errorf("%+v, %v", res, err)
+	}
+}
+
 // The branch names its report, and one byte must not switch redaction off.
 func TestAReportIsNotTrusted(t *testing.T) {
 	h := newHost(t)

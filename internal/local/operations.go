@@ -4,7 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"maps"
-	"slices"
 	"sync"
 	"time"
 
@@ -77,7 +76,11 @@ func (o *operations) signIn(ctx context.Context, st *core.Status) {
 		return
 	}
 	shared := s.Bundle.Catalog.Shared()
-	if !slices.ContainsFunc(slices.Collect(maps.Keys(st.Dependencies)), func(d string) bool { _, ok := shared[d]; return ok }) {
+	maps.DeleteFunc(shared, func(name string, _ core.Descriptor) bool {
+		mode, used := st.Dependencies[name]
+		return !used || mode == core.ModeDedicated // its own copy does not know the token
+	})
+	if len(shared) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, tokenWait)
@@ -113,8 +116,8 @@ func (o *operations) token(ctx context.Context, s Spec) (core.Login, error) {
 	return l, err
 }
 
-// Catalog is the platform as the environment of this checkout has it, or as the
-// server has it now when there is none yet.
+// Catalog is the platform as the environment of this checkout has it, else as the
+// first other one here has it, else as the server has it now.
 func (o *operations) Catalog(ctx context.Context, _ core.Identity) (core.CatalogView, error) {
 	specs, err := o.m.specs()
 	if err != nil {

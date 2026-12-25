@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -24,7 +25,8 @@ const usersDB = "admin"
 
 type driver struct {
 	engine.Server
-	client *mongo.Client
+	connect func() (*mongo.Client, error)
+	client  *mongo.Client // nil until connect was called
 }
 
 type dialer func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -39,7 +41,7 @@ func Open(s engine.Server) (core.Driver, error) {
 		SetAppName("bento").
 		SetHosts([]string{addr}).
 		SetDirect(true).
-		SetDialer(dialer(s.Dial)).
+		SetDialer(dialer(s.Target.Dial)).
 		SetServerSelectionTimeout(10 * time.Second)
 	if s.Target.AdminUser != "" {
 		opts.SetAuth(options.Credential{AuthSource: usersDB, Username: s.Target.AdminUser, Password: s.Target.AdminPass, PasswordSet: true})
@@ -51,14 +53,23 @@ func Open(s engine.Server) (core.Driver, error) {
 	if tlsConfig != nil {
 		opts.SetTLSConfig(tlsConfig)
 	}
-	client, err := mongo.Connect(opts)
-	if err != nil {
-		return nil, core.Wrap(core.ReasonCatalogInvalid, err, "%s: bad server address %q", s.Dep.Name, addr)
-	}
-	return &driver{Server: s, client: client}, nil
+	d := &driver{Server: s}
+	// Not here, because mongo.Connect dials at once.
+	d.connect = sync.OnceValues(func() (*mongo.Client, error) {
+		client, err := mongo.Connect(opts)
+		if err != nil {
+			return nil, s.BadAddress(addr, err)
+		}
+		d.client = client
+		return client, nil
+	})
+	return d, nil
 }
 
 func (d *driver) Close() error {
+	if d.client == nil {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return d.client.Disconnect(ctx)
@@ -74,12 +85,20 @@ func (d *driver) fail(err error, doing string) error {
 }
 
 func (d *driver) users(ctx context.Context, command bson.D) error {
-	return d.client.Database(usersDB).RunCommand(ctx, command).Err()
+	client, err := d.connect()
+	if err != nil {
+		return err
+	}
+	return client.Database(usersDB).RunCommand(ctx, command).Err()
 }
 
 func (d *driver) Check(ctx context.Context) error {
+	client, err := d.connect()
+	if err != nil {
+		return err
+	}
 	// Needs a login, unlike ping.
-	if _, err := d.client.ListDatabaseNames(ctx, bson.D{}); err != nil {
+	if _, err := client.ListDatabaseNames(ctx, bson.D{}); err != nil {
 		return d.Down(err)
 	}
 	return nil
@@ -119,11 +138,15 @@ func (d *driver) Reset(ctx context.Context, t core.Tenant) error {
 }
 
 func (d *driver) Remove(ctx context.Context, env core.EnvID) error {
+	client, err := d.connect()
+	if err != nil {
+		return err
+	}
 	// The user goes first. A write that is still running would bring its database back.
 	if err := d.dropUser(ctx, env); err != nil {
 		return d.fail(err, "remove the user")
 	}
-	names, err := d.client.ListDatabaseNames(ctx, bson.D{})
+	names, err := client.ListDatabaseNames(ctx, bson.D{})
 	if err != nil {
 		return d.fail(err, "list the databases")
 	}
@@ -131,7 +154,7 @@ func (d *driver) Remove(ctx context.Context, env core.EnvID) error {
 		if !d.Owns(env, name) {
 			continue
 		}
-		if err := d.client.Database(name).Drop(ctx); err != nil {
+		if err := client.Database(name).Drop(ctx); err != nil {
 			return d.fail(err, "drop the databases")
 		}
 	}
@@ -156,13 +179,17 @@ func (d *driver) dropUser(ctx context.Context, env core.EnvID) error {
 }
 
 func (d *driver) List(ctx context.Context) ([]core.Tenancy, error) {
+	client, err := d.connect()
+	if err != nil {
+		return nil, err
+	}
 	var out []core.Tenancy
 	add := func(name string, size int64) {
 		if t, ok := d.Tenancy(name, size); ok {
 			out = append(out, t)
 		}
 	}
-	databases, err := d.client.ListDatabases(ctx, bson.D{})
+	databases, err := client.ListDatabases(ctx, bson.D{})
 	if err != nil {
 		return nil, d.fail(err, "list the databases")
 	}
@@ -174,7 +201,7 @@ func (d *driver) List(ctx context.Context) ([]core.Tenancy, error) {
 			User string `bson:"user"`
 		} `bson:"users"`
 	}
-	if err := d.client.Database(usersDB).RunCommand(ctx, bson.D{{Key: "usersInfo", Value: 1}}).Decode(&users); err != nil {
+	if err := client.Database(usersDB).RunCommand(ctx, bson.D{{Key: "usersInfo", Value: 1}}).Decode(&users); err != nil {
 		return nil, d.fail(err, "list the users")
 	}
 	for _, u := range users.Users {

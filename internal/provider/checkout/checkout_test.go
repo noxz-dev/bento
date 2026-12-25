@@ -1,7 +1,6 @@
 package checkout_test
 
 import (
-	"context"
 	"maps"
 	"os"
 	"os/exec"
@@ -105,8 +104,8 @@ func TestStateOfAWorkingCopy(t *testing.T) {
 	dir := repository(t)
 	head := core.Commit(git(t, dir, "rev-parse", "HEAD"))
 	s := state(t, filepath.Join(dir, "db")) // a folder inside is enough
-	if s.Commit != head || s.Changed || s.Repo != "api" || s.Branch != "feature/x" {
-		t.Errorf("a clean copy: %s changed=%v repo=%s branch=%s", s.Commit, s.Changed, s.Repo, s.Branch)
+	if s.Commit != head || s.Repo != "api" || s.Branch != "feature/x" {
+		t.Errorf("a clean copy: %s repo=%s branch=%s", s.Commit, s.Repo, s.Branch)
 	}
 	before := inside(t, dir)
 	seen := map[core.Commit]string{head: "clean"}
@@ -114,8 +113,8 @@ func TestStateOfAWorkingCopy(t *testing.T) {
 		t.Helper()
 		change()
 		s := state(t, dir)
-		if other, known := seen[s.Commit]; known || !s.Changed {
-			t.Errorf("%s: got the state of %q, changed=%v", what, other, s.Changed)
+		if other, known := seen[s.Commit]; known {
+			t.Errorf("%s: got the state of %q", what, other)
 		}
 		seen[s.Commit] = what
 	}
@@ -131,8 +130,8 @@ func TestStateOfAWorkingCopy(t *testing.T) {
 		t.Errorf("the same content has two hashes: %s and %s", changed, again)
 	}
 	write(t, dir, map[string]string{"main.go": "package main\n"})
-	if s := state(t, dir); s.Commit != head || s.Changed {
-		t.Errorf("after undoing everything: %s, changed=%v", s.Commit, s.Changed)
+	if s := state(t, dir); s.Commit != head {
+		t.Errorf("after undoing everything: %s", s.Commit)
 	}
 	if after := inside(t, dir); !maps.Equal(before, after) {
 		t.Error("reading the working copy changed something below .git")
@@ -194,7 +193,7 @@ func TestSnapshotOfAWorkingCopy(t *testing.T) {
 }
 
 func TestProviderKnowsOnlySnapshots(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	p := checkout.New(
 		checkout.Snapshot{Repo: "api", Commit: "main1", Files: map[string][]byte{"a/b": []byte("1"), "ab": []byte("2")}},
 		checkout.Snapshot{Repo: "api", Commit: "mine", Compared: map[core.Commit]core.Comparison{"main1": {Behind: 3}}},

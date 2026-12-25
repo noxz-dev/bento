@@ -15,7 +15,6 @@ import (
 
 	"bento/internal/config"
 	"bento/internal/core"
-	"bento/internal/runner"
 )
 
 // hog is a component that only the queueing test's branch describes. It
@@ -72,7 +71,7 @@ func (d dockerHost) hogLimit() config.LimitEntry {
 // freePools finds address ranges that no network on this machine uses.
 func (d dockerHost) freePools(t *testing.T, n int) []string {
 	t.Helper()
-	used := []netip.Prefix{netip.MustParsePrefix(runner.DefaultNetworkPool), netip.MustParsePrefix("10.232.0.0/16")} // of a default installation and of the shop
+	used := []netip.Prefix{netip.MustParsePrefix(config.DefaultNetworkPool), netip.MustParsePrefix("10.232.0.0/16")} // of a default installation and of the shop
 	ids := strings.Fields(mustDocker(t, "network", "ls", "-q"))
 	out := mustDocker(t, append([]string{"network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"}, ids...)...)
 	for f := range strings.FieldsSeq(out) {
@@ -180,9 +179,4 @@ func (s *stack) resources(t *testing.T, containing string) []string {
 	}
 	slices.Sort(found)
 	return found
-}
-
-func atoi(s string) int {
-	n, _ := strconv.Atoi(s)
-	return n
 }

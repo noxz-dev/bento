@@ -3,27 +3,24 @@
 import type { CatalogView, Identity, Member, NextAction, Status, Summary } from './api.ts'
 
 export type EnvAction =
-  | 'start' | 'stop' | 'redeploy' | 'run-job' | 'change' | 'modes' | 'policy' | 'refresh'
-  | 'rollback' | 'reset-data' | 'extend' | 'owners' | 'destroy'
+  | 'start' | 'stop' | 'redeploy' | 'run-job' | 'change' | 'refresh' | 'rollback'
+  | 'save-data' | 'move' | 'reset-data' | 'extend' | 'destroy'
+
+/** People share every environment but the one that Bento keeps for itself. */
+export const readOnly = 'Bento keeps this environment for itself. Only an admin can change it.'
 
 /** undefined when allowed, otherwise the reason in words. */
 export type Blocked = string | undefined
 
-const memberActions: EnvAction[] = ['start', 'stop', 'redeploy', 'run-job', 'change']
-
 const inProgress = new Set(['requested', 'resolving', 'provisioning', 'migrating', 'starting'])
 
-export function blocked(action: EnvAction, env: Pick<Summary, 'role' | 'state'>, who: Identity): Blocked {
+export function blocked(action: EnvAction, env: Pick<Summary, 'name' | 'role' | 'state'>): Blocked {
   if (env.state === 'destroying') return 'This environment is being destroyed.'
   if (env.state === 'destroyed') return 'This environment is destroyed.'
-  if (action === 'owners' && who.kind === 'agent') return 'Agents cannot name owners.'
-  if (env.role === 'reader') {
-    return memberActions.includes(action)
-      ? 'Only owners and members can do this.'
-      : 'Only an owner can do this.'
-  }
-  if (env.role === 'member' && !memberActions.includes(action)) return 'Only an owner can do this.'
+  if (env.role === 'reader') return readOnly
   switch (action) {
+    case 'change':
+      return env.name === 'main' ? 'This environment runs main only.' : undefined
     case 'start':
       return env.state === 'stopped' ? undefined : 'It is not stopped.'
     case 'stop':
@@ -31,6 +28,12 @@ export function blocked(action: EnvAction, env: Pick<Summary, 'role' | 'state'>,
     case 'run-job':
       if (env.state === 'ready' || env.state === 'degraded') return undefined
       return env.state === 'stopped' ? 'Start the environment first.' : 'Jobs run once the environment is ready.'
+    case 'save-data':
+      if (env.state === 'ready') return undefined
+      return env.state === 'stopped' ? 'Start the environment first.' : 'Its data can be saved once it is ready.'
+    case 'move':
+      if (env.state === 'ready' || env.state === 'degraded') return undefined
+      return env.state === 'stopped' ? 'Start the environment first.' : 'It can move once it runs.'
     case 'redeploy':
       return env.state === 'stopped' ? 'Start the environment first.' : undefined
   }
@@ -39,23 +42,9 @@ export function blocked(action: EnvAction, env: Pick<Summary, 'role' | 'state'>,
 
 export const isInProgress = (state: string) => inProgress.has(state)
 
-/** Members change only the components their own pull requests or overrides cover. */
-export function mayOverride(
-  component: string, env: Pick<Status, 'role' | 'members' | 'components'>, who: Identity, catalog?: CatalogView,
-): boolean {
-  if (env.role === 'owner') return true
-  if (env.role === 'reader') return false
-  if (env.components[component]?.source === `${who.kind}:${who.id}`) return true
-  const repo = catalog?.components[component]?.repository
-  return env.members.some((m) => m.repo === repo && m.author.kind === who.kind && m.author.id === who.id)
-}
-
 export function adminOnly(who: Identity): Blocked {
   return who.admin && who.kind !== 'agent' ? undefined : 'Only an admin can do this.'
 }
-
-export const canOwn = (owner: Identity, who: Identity) =>
-  (owner.kind === who.kind && owner.id === who.id) || (owner.kind === 'agent' && owner.responsible === who.id)
 
 export type NextStep =
   | { kind: 'do'; action: 'redeploy' | 'reset-data'; label: string; blocked: Blocked }
@@ -80,9 +69,9 @@ export function nextSteps(env: Status, who: Identity, catalog?: CatalogView): Ne
   function toStep(a: NextAction): NextStep[] {
     switch (a) {
       case 'redeploy':
-        return [{ kind: 'do', action: 'redeploy', label: 'Redeploy', blocked: blocked('redeploy', env, who) }]
+        return [{ kind: 'do', action: 'redeploy', label: 'Redeploy', blocked: blocked('redeploy', env) }]
       case 'reset-data':
-        return [{ kind: 'do', action: 'reset-data', label: 'Reset data', blocked: blocked('reset-data', env, who) }]
+        return [{ kind: 'do', action: 'reset-data', label: 'Reset data', blocked: blocked('reset-data', env) }]
       case 'read-logs':
         return component ? [{ kind: 'logs', component, label: `Read the ${component} log` }] : []
       case 'push-fix':

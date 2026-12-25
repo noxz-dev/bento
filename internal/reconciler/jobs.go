@@ -18,16 +18,7 @@ import (
 	"bento/internal/render"
 )
 
-// States of core.JobRun.
 const (
-	JobRunning   = "running"
-	JobSucceeded = "succeeded"
-	JobFailed    = "failed"
-	JobTimeout   = "timeout"
-)
-
-const (
-	defaultJobTimeout = 10 * time.Minute
 	// jobGrace is what a job gets on top of its timeout to pull its image and to
 	// survive a connection that comes back.
 	jobGrace = 10 * time.Minute
@@ -70,7 +61,7 @@ func (m *Manager) raise(ctx context.Context, runner core.Runner, e core.Environm
 
 func (m *Manager) openRuns(ctx context.Context, id core.EnvID) ([]core.JobRun, error) {
 	runs, err := m.Store.JobRuns(ctx, id, runsKept)
-	return slices.DeleteFunc(runs, func(j core.JobRun) bool { return j.State != JobRunning }), err
+	return slices.DeleteFunc(runs, func(j core.JobRun) bool { return j.State != core.JobRunning }), err
 }
 
 // closeRuns ends the records of runs whose containers are gone.
@@ -80,7 +71,7 @@ func (m *Manager) closeRuns(ctx context.Context, id core.EnvID, why string) erro
 		return err
 	}
 	for _, j := range runs {
-		if err := m.closeRun(ctx, j, JobFailed, j.Component+" did not finish: "+why); err != nil {
+		if err := m.closeRun(ctx, j, core.JobFailed, j.Component+" did not finish: "+why); err != nil {
 			return err
 		}
 	}
@@ -109,7 +100,7 @@ func (m *Manager) openRun(ctx context.Context, e core.Environment, rev core.Revi
 	}
 	j := core.JobRun{
 		ID: id, Env: e.ID, Component: component, Stage: rev.Descriptors[component].Stage, Revision: rev.Number,
-		Commit: rev.Components[component].Commit, Digest: digest, Actor: by, State: JobRunning, StartedAt: time.Now(),
+		Commit: rev.Components[component].Commit, Digest: digest, Actor: by, State: core.JobRunning, StartedAt: time.Now(),
 	}
 	if err := m.Store.SaveJobRun(ctx, j); err != nil {
 		return j, err
@@ -124,9 +115,6 @@ func (m *Manager) attach(ctx context.Context, e core.Environment, out render.Out
 	if err != nil {
 		return err
 	}
-	if timeout <= 0 {
-		timeout = core.Duration(defaultJobTimeout)
-	}
 	var res core.JobResult
 	if err = m.raise(ctx, runner, e, &out.Project); err == nil {
 		res, err = runner.RunJob(ctx, core.JobRequest{RunID: j.ID, Project: out.Project, Component: j.Component, Values: out.Values, Timeout: timeout})
@@ -135,7 +123,7 @@ func (m *Manager) attach(ctx context.Context, e core.Environment, out render.Out
 		if ctx.Err() != nil || core.IsReason(err, core.ReasonRunnerUnavailable) {
 			return err
 		}
-		return errors.Join(err, m.closeRun(ctx, j, JobFailed, j.Component+" could not run"))
+		return errors.Join(err, m.closeRun(ctx, j, core.JobFailed, j.Component+" could not run"))
 	}
 	j.ExitCode, j.StartedAt, j.LogRef = &res.ExitCode, res.StartedAt, res.Instance
 	if len(res.Report) > 0 {
@@ -155,14 +143,12 @@ func (m *Manager) attach(ctx context.Context, e core.Environment, out render.Out
 	}
 	switch {
 	case res.TimedOut:
-		return failed(core.ReasonJobTimeout, JobTimeout, fmt.Sprintf("%s did not finish within %s", j.Component, timeout.D()))
+		return failed(core.ReasonJobTimeout, core.JobTimeout, fmt.Sprintf("%s did not finish within %s", j.Component, timeout.D()))
 	case res.ExitCode != 0:
-		return failed(core.ReasonJobExitNonzero, JobFailed, fmt.Sprintf("%s exited with code %d", j.Component, res.ExitCode))
+		return failed(core.ReasonJobExitNonzero, core.JobFailed, fmt.Sprintf("%s exited with code %d", j.Component, res.ExitCode))
 	}
-	return m.closeRun(ctx, j, JobSucceeded, j.Component+" succeeded")
+	return m.closeRun(ctx, j, core.JobSucceeded, j.Component+" succeeded")
 }
-
-// ---- stages -----------------------------------------------------------------
 
 func (r *run) jobs(ctx context.Context, item plan.Item) error {
 	for _, name := range item.Components() {
@@ -273,7 +259,7 @@ func (r *run) finish(ctx context.Context, j core.JobRun) error {
 		return err
 	}
 	if len(missing) > 0 {
-		return r.m.closeRun(ctx, j, JobFailed, j.Component+" did not finish")
+		return r.m.closeRun(ctx, j, core.JobFailed, j.Component+" did not finish")
 	}
 	if then.out, err = r.m.render(ctx, r.e, then.rev, digests); err != nil {
 		return &failure{plan.Render, core.StepRender, err}
@@ -302,11 +288,9 @@ func (r *run) finish(ctx context.Context, j core.JobRun) error {
 	return nil
 }
 
-// ---- on demand --------------------------------------------------------------
-
 var paramRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,60}$`)
 
-func requestKey(run string) string { return "job/" + run }
+func requestKey(run string) string { return core.KVJobRun + run }
 
 // RunJob starts an on-demand job on what the environment runs now, and returns
 // as soon as the run is stored.
@@ -333,17 +317,13 @@ func (m *Manager) RunJob(ctx context.Context, id core.EnvID, req core.RunJobRequ
 	if len(missing) > 0 {
 		return core.JobRun{}, core.Errorf(core.ReasonConflict, "the image %s is not in the registry", missing[0])
 	}
-	raw, err := json.Marshal(req)
-	if err != nil {
-		return core.JobRun{}, err
-	}
-	run, begin := w.holdForJob(m)
+	run, begin := w.holdForJob()
 	if !begin {
 		return core.JobRun{}, core.Errorf(core.ReasonConflict, "the environment is being updated; wait until it is ready and repeat the request")
 	}
 	j, err := m.openRun(ctx, e, rev, req.Component, digests[req.Component], by)
 	if err == nil {
-		err = m.Store.SetKV(ctx, requestKey(j.ID), raw)
+		err = core.SaveKV(ctx, m.Store, requestKey(j.ID), req)
 	}
 	if err != nil {
 		w.jobEnded(run.key)
@@ -418,24 +398,33 @@ func (m *Manager) finishOnDemand(ctx context.Context, j core.JobRun, req core.Ru
 		}
 	}
 	if err != nil {
-		return errors.Join(err, m.closeRun(ctx, j, JobFailed, j.Component+" could not run"))
+		return errors.Join(err, m.closeRun(ctx, j, core.JobFailed, j.Component+" could not run"))
 	}
 	timeout := rev.Descriptors[j.Component].Timeout
-	deadline := j.StartedAt.Add(cmpDuration(timeout.D(), defaultJobTimeout) + jobGrace)
+	deadline := j.StartedAt.Add(timeout.D() + jobGrace)
 	for {
 		err := m.attach(ctx, e, out, timeout, j)
-		if !core.IsReason(err, core.ReasonRunnerUnavailable) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if run, rerr := m.Store.JobRun(ctx, j.ID); rerr == nil && run.State != core.JobRunning {
+			if err != nil && !core.IsReason(err, core.ReasonJobTimeout) && !core.IsReason(err, core.ReasonJobExitNonzero) {
+				m.log(e).Warn("an on-demand job ended with an error", "job", j.ID, "component", j.Component, "error", err)
+			}
 			break
 		}
+		// The host is away, or the store did not take the result, which the host still has.
+		why := "its host cannot be reached"
+		if !core.IsReason(err, core.ReasonRunnerUnavailable) {
+			why = "its result could not be stored"
+			m.log(e).Error("store the result of a job", "job", j.ID, "error", err)
+		}
 		if time.Now().After(deadline) {
-			return m.closeRun(ctx, j, JobFailed, j.Component+" did not finish: its host cannot be reached")
+			return m.closeRun(ctx, j, core.JobFailed, j.Component+" did not finish: "+why)
 		}
 		if err := rest(ctx, hostsEvery, nil, nil); err != nil {
 			return err
 		}
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
 	}
 	if err := m.Store.SetKV(ctx, requestKey(j.ID), nil); err != nil {
 		return err
@@ -445,13 +434,6 @@ func (m *Manager) finishOnDemand(ctx context.Context, j core.JobRun, req core.Ru
 		return nil, nil, nil
 	})
 	return err
-}
-
-func cmpDuration(d, fallback time.Duration) time.Duration {
-	if d <= 0 {
-		return fallback
-	}
-	return d
 }
 
 // resumeJobs picks up the on-demand jobs a former process started. It runs
@@ -467,16 +449,18 @@ func (m *Manager) resumeJobs(ctx context.Context, e core.Environment) {
 			continue
 		}
 		req := core.RunJobRequest{Component: j.Component, Commit: j.Commit}
-		if raw, ok, err := m.Store.KV(ctx, requestKey(j.ID)); err == nil && ok && len(raw) > 0 {
-			if err := json.Unmarshal(raw, &req); err != nil {
-				m.log(e).Error("read the job request", "job", j.ID, "error", err)
-			}
+		raw, _, err := m.Store.KV(ctx, requestKey(j.ID))
+		if err == nil && len(raw) > 0 {
+			err = json.Unmarshal(raw, &req)
+		}
+		if err != nil {
+			m.log(e).Error("read the job request; the run goes on without its parameters", "job", j.ID, "error", err)
 		}
 		w := m.worker(e.ID)
 		if w == nil {
 			return
 		}
-		run, ok := w.holdForJob(m)
+		run, ok := w.holdForJob()
 		if !ok {
 			return // the process stops again
 		}
@@ -484,8 +468,6 @@ func (m *Manager) resumeJobs(ctx context.Context, e core.Environment) {
 		m.follow(run.ctx, w, j, req)
 	}
 }
-
-// ---- jobs against changes ----------------------------------------------------
 
 // jobHold keeps updates away for a job whose run is not stored yet.
 type jobHold struct {
@@ -495,10 +477,10 @@ type jobHold struct {
 }
 
 // holdForJob keeps updates away, unless one is in progress.
-func (w *worker) holdForJob(m *Manager) (jobHold, bool) {
-	m.mu.Lock()
-	ctx := m.ctx
-	m.mu.Unlock()
+func (w *worker) holdForJob() (jobHold, bool) {
+	w.m.mu.Lock()
+	ctx := w.m.ctx
+	w.m.mu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if ctx == nil || w.changing {
@@ -553,11 +535,11 @@ func (w *worker) endChange() {
 	w.changing = false
 }
 
-// SkipJobWait lets the next change go on although an on-demand job runs.
-func (m *Manager) SkipJobWait(id core.EnvID) {
+// SkipJobWait says whether the next change goes on although an on-demand job runs.
+func (m *Manager) SkipJobWait(id core.EnvID, skip bool) {
 	if w := m.worker(id); w != nil {
 		w.mu.Lock()
-		w.skipJobWait = true
+		w.skipJobWait = skip
 		w.mu.Unlock()
 	}
 }

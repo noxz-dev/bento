@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -147,8 +147,9 @@ func TestLoaderErrors(t *testing.T) {
 		"twice":   {".bento/api.yaml": "image: x", ".bento/api.yml": "image: x"},
 		"noconf":  {},
 		"schema":  {".env.schema": "???", "conf/nginx.conf": ""},
+		"folder":  {"conf/nginx.conf/a.conf": "a;", "conf/nginx.conf/b.conf": "b;"},
 	})
-	for commit, mentions := range map[core.Commit]string{"broken": "imag", "foreign": "elsewhere", "twice": ".yml", "noconf": "conf/nginx.conf", "schema": ".env.schema"} {
+	for commit, mentions := range map[core.Commit]string{"folder": "does not exist", "broken": "imag", "foreign": "elsewhere", "twice": ".yml", "noconf": "conf/nginx.conf", "schema": ".env.schema"} {
 		if _, err := l.Load(t.Context(), "shop", commit, commit); !core.IsReason(err, core.ReasonCatalogInvalid) || !strings.Contains(err.Error(), mentions) {
 			t.Errorf("%s: got %v", commit, err)
 		}
@@ -254,7 +255,7 @@ func TestExpandTemplate(t *testing.T) {
 		"{{ dsn }}&{{ secret.k }}": {V: "u=s&s", Sensitive: true, Pieces: []string{"s", "u=s"}},
 		"{{  a.url  }}":            {V: "x{{y}}"},
 	} {
-		if got, err := catalog.ExpandTemplate(in, lookup); err != nil || !reflect.DeepEqual(got, want) {
+		if got, err := catalog.ExpandTemplate(in, lookup); err != nil || got.V != want.V || got.Sensitive != want.Sensitive || !slices.Equal(got.Pieces, want.Pieces) {
 			t.Errorf("%q: got %q %v %q, %v", in, got.V, got.Sensitive, got.Pieces, err)
 		}
 	}

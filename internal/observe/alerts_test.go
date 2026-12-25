@@ -1,10 +1,13 @@
 package observe_test
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/hygiene"
 	"bento/internal/observe"
@@ -31,7 +34,7 @@ func state(s core.State) func(*core.Environment) {
 
 func table() map[string]row {
 	var id core.EnvID
-	become := func(s core.State) func(f *fixture) { return func(f *fixture) { f.edit(id, state(s)) } }
+	become := func(s core.State) func(f *fixture) { return func(f *fixture) { f.Edit(id, state(s)) } }
 	create := func(f *fixture) { id = f.env("demo", func(*core.Environment) {}) }
 	return map[string]row{
 		"runner-silent": {after: 3 * time.Minute, subject: "Host h1 is silent",
@@ -55,8 +58,8 @@ func table() map[string]row {
 			end:   func(f *fixture) { f.host.Reserved = 87 << 30 }},
 		"queue-long": {after: 30 * time.Minute, subject: "demo waits for memory",
 			edge:  create,
-			begin: func(f *fixture) { f.edit(id, func(e *core.Environment) { now := time.Now(); e.QueuedAt = &now }) },
-			end:   func(f *fixture) { f.edit(id, func(e *core.Environment) { e.QueuedAt = nil }) }},
+			begin: func(f *fixture) { f.Edit(id, func(e *core.Environment) { now := time.Now(); e.QueuedAt = &now }) },
+			end:   func(f *fixture) { f.Edit(id, func(e *core.Environment) { e.QueuedAt = nil }) }},
 		"environment-failed": {subject: "demo failed", body: []string{"the image of api is gone", string(core.ReasonApplyFailed)},
 			edge: create, begin: become(core.StateFailed), end: become(core.StateReady)},
 		"environment-degraded": {after: 15 * time.Minute, subject: "demo is degraded", body: []string{"the image of api is gone"},
@@ -68,6 +71,10 @@ func table() map[string]row {
 			edge:  func(f *fixture) { f.Config.Git.TokenExpires = time.Now().Add(16 * day).Format(time.DateOnly) },
 			begin: func(f *fixture) { f.Config.Git.TokenExpires = time.Now().Add(14 * day).Format(time.DateOnly) },
 			end:   func(f *fixture) { f.Config.Git.TokenExpires = time.Now().Add(300 * day).Format(time.DateOnly) }},
+		"certificate-expiring": {subject: "certificate expires", body: []string{"without a restart"},
+			edge:  func(f *fixture) { f.certEnds = time.Now().Add(15 * day) },
+			begin: func(f *fixture) { f.certEnds = time.Now().Add(14 * day) },
+			end:   func(f *fixture) { f.certEnds = time.Now().Add(90 * day) }},
 		"disk-low": {subject: "disk of host h1", body: []string{"14% is free"},
 			edge:  func(f *fixture) { f.host.DiskFree = 15 << 30 },
 			begin: func(f *fixture) { f.host.DiskFree = 14 << 30 },
@@ -110,8 +117,8 @@ func TestEveryAlert(t *testing.T) {
 				raised := sent[0]
 				contains(t, raised.Subject, c.subject)
 				contains(t, raised.Body, c.body...)
-				wantAudience, wantTo := "operators", []string(nil)
-				if rule.Audience == observe.Owners {
+				wantAudience, wantTo := "", []string(nil)
+				if rule.Audience == observe.People {
 					wantAudience, wantTo = "demo", []string{"ann@test", "ben@test"}
 				}
 				if raised.Audience != wantAudience || !slices.Equal(raised.To, wantTo) {
@@ -163,6 +170,88 @@ func TestNothingKnownYetEndsNoAlert(t *testing.T) {
 	})
 }
 
+// Without a channel an alert is only on the System page. It is sent as soon as
+// there is one, unless it is over by then.
+func TestAlertsWaitForAChannel(t *testing.T) {
+	empty := filepath.Join(t.TempDir(), "hook")
+	if err := os.WriteFile(empty, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, alerts := range map[string]config.Alerts{
+		"none":                      {},
+		"an empty file":             {WebhookFile: empty},
+		"a relay without operators": {SMTP: "relay.test:25"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bubble(t, func(t *testing.T, f *fixture) {
+				delivered := func(want ...bool) {
+					t.Helper()
+					var got []bool
+					open, err := f.o.Open(t.Context())
+					for _, a := range open {
+						got = append(got, a.Delivered)
+					}
+					if err != nil || !slices.Equal(got, want) {
+						t.Errorf("delivered %v, %v, want %v", got, err, want)
+					}
+				}
+				f.Config.Alerts, f.notifier = alerts, notifier(t, alerts)
+				f.restart()
+				f.host.DiskFree, f.sweep.Halted = 1<<30, true
+				f.env("demo", func(e *core.Environment) {
+					state(core.StateFailed)(e)
+					e.Creator, e.Layers.Members = core.Identity{}, nil
+				})
+				f.snapshot = time.Now()
+				f.pass(time.Hour)
+				delivered(false, false, false, false)
+
+				f.notifier, f.sweep.Halted, f.down = nil, false, true
+				f.restart()
+				f.quiet(time.Hour, "while the chat is down")
+				delivered(false, false, false)
+				f.down = false
+				if sent := f.pass(time.Hour); len(sent) != 3 || slices.ContainsFunc(sent, func(n core.Notification) bool { return n.Resolved }) {
+					t.Errorf("sent %+v, want the three alerts that are still out", sent)
+				}
+				delivered(true, true, true)
+			})
+		})
+	}
+}
+
+// Older versions stored the word operators as the audience.
+func TestAlertsFromBeforeAnUpdateReachTheOperators(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		f.host.DiskFree = 1 << 30
+		known := `{"disk-low/h1":{"since":"2000-01-01T00:00:00Z","audience":"operators","subject":"The disk"},
+			"sweep-halted/":{"since":"2000-01-01T00:00:00Z","raised":true,"audience":"operators","subject":"The sweep"}}`
+		if err := f.Store.SetKV(t.Context(), "alerts", []byte(known)); err != nil {
+			t.Fatal(err)
+		}
+		if sent := f.pass(0); len(sent) != 2 || sent[0].Audience != "" || sent[1].Audience != "" || sent[0].Resolved == sent[1].Resolved {
+			t.Errorf("sent %+v, want an alert and the end of one, both to the operators", sent)
+		}
+	})
+}
+
+func TestARejectedTokenDoesNotResolveTheOutage(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		f.polled = time.Now()
+		if sent := f.pass(11 * time.Minute); len(sent) != 1 {
+			t.Fatalf("sent %+v, want the outage", sent)
+		}
+		f.git.TokenRejected = true
+		if sent := f.pass(time.Hour); len(sent) != 1 || sent[0].Resolved {
+			t.Errorf("sent %+v, want the alert about the token only", sent)
+		}
+		f.git.TokenRejected, f.polled = false, time.Time{}
+		if sent := f.pass(0); len(sent) != 2 || !sent[0].Resolved || !sent[1].Resolved {
+			t.Errorf("sent %+v, want the end of both", sent)
+		}
+	})
+}
+
 func TestNeverTakenSnapshot(t *testing.T) {
 	bubble(t, func(t *testing.T, f *fixture) {
 		f.never = true
@@ -195,10 +284,10 @@ func TestShortProblemsAreNoAlerts(t *testing.T) {
 	bubble(t, func(t *testing.T, f *fixture) {
 		id := f.env("demo", func(*core.Environment) {})
 		for range 4 {
-			f.edit(id, state(core.StateDegraded))
+			f.Edit(id, state(core.StateDegraded))
 			f.Registry.SetDown(true)
 			f.quiet(8*time.Minute, "while it lasts")
-			f.edit(id, state(core.StateReady))
+			f.Edit(id, state(core.StateReady))
 			f.Registry.SetDown(false)
 			f.quiet(time.Minute, "in between")
 		}
@@ -212,13 +301,13 @@ func TestRetryKeepsTheAlert(t *testing.T) {
 		if sent := f.pass(0); len(sent) != 1 {
 			t.Fatalf("sent %+v", sent)
 		}
-		f.edit(id, state(core.StateStarting))
+		f.Edit(id, state(core.StateStarting))
 		f.quiet(10*time.Minute, "during the retry")
-		f.edit(id, state(core.StateFailed))
+		f.Edit(id, state(core.StateFailed))
 		f.quiet(10*time.Minute, "after the retry failed")
-		f.edit(id, state(core.StateStarting))
+		f.Edit(id, state(core.StateStarting))
 		f.quiet(time.Minute, "during the next retry")
-		f.edit(id, state(core.StateReady))
+		f.Edit(id, state(core.StateReady))
 		if sent := f.pass(0); len(sent) != 1 || !sent[0].Resolved {
 			t.Fatalf("sent %+v, want the end", sent)
 		}
@@ -231,9 +320,9 @@ func TestDestroyedEnvironmentEndsInSilence(t *testing.T) {
 		if sent := f.pass(0); len(sent) != 1 {
 			t.Fatalf("sent %+v", sent)
 		}
-		f.edit(id, func(e *core.Environment) { e.Goal, e.State = core.GoalDestroyed, core.StateDestroying })
+		f.Edit(id, func(e *core.Environment) { e.Goal, e.State = core.GoalDestroyed, core.StateDestroying })
 		f.quiet(time.Minute, "during the removal")
-		f.edit(id, func(e *core.Environment) { now := time.Now(); e.State, e.DestroyedAt = core.StateDestroyed, &now })
+		f.Edit(id, func(e *core.Environment) { now := time.Now(); e.State, e.DestroyedAt = core.StateDestroyed, &now })
 		f.quiet(time.Hour, "afterwards")
 	})
 }

@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"bento/internal/core"
 )
 
 // FromEnv reads the configuration the runner put into the container.
@@ -26,7 +28,7 @@ func FromEnv() (Config, error) {
 	var c Config
 	raw := os.Getenv(ConfigEnv)
 	if raw == "" {
-		return c, fmt.Errorf("%s is not set", ConfigEnv)
+		return c, fmt.Errorf("%s is not set; a runner starts the gate and passes it", ConfigEnv)
 	}
 	if err := json.Unmarshal([]byte(raw), &c); err != nil {
 		return c, fmt.Errorf("%s: %w", ConfigEnv, err)
@@ -113,7 +115,7 @@ func (g *gate) forward(ctx context.Context, f Forward, host string, port int) (n
 	if f.Tunnel {
 		return g.tunnel.dial(ctx, f.Name, f.Port)
 	}
-	return g.dialer.connect(ctx, host, port, outside(f.Private))
+	return g.dialer.connect(ctx, host, port, outside(f.Private), "a public address")
 }
 
 func (g *gate) run(ctx context.Context) error {
@@ -157,14 +159,19 @@ func (g *gate) accept(handle func(ctx context.Context, c net.Conn)) func(context
 		defer stop()
 		var wg sync.WaitGroup
 		defer wg.Wait()
+		var delay time.Duration
 		for {
 			c, err := l.Accept()
-			if err != nil {
-				if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
-					continue
-				}
+			if errors.Is(err, net.ErrClosed) {
 				return err
 			}
+			if err != nil { // such as too many open files, which passes
+				delay = min(max(5*time.Millisecond, 2*delay), time.Second)
+				slog.Warn("accept failed", "addr", l.Addr(), "error", err)
+				time.Sleep(delay)
+				continue
+			}
+			delay = 0
 			wg.Go(func() {
 				defer c.Close()
 				stop := context.AfterFunc(ctx, func() { c.Close() })
@@ -270,7 +277,7 @@ func (g *gate) target(ctx context.Context, f []string) (net.Conn, error) {
 	}
 	for _, t := range g.cfg.Ingress {
 		if t.Service == f[1] && t.Port == port {
-			return g.dialer.connect(ctx, t.Service, t.Port, g.inside)
+			return g.dialer.connect(ctx, t.Service, t.Port, g.inside, "on a network of this environment")
 		}
 	}
 	return nil, fmt.Errorf("%s:%d is not exposed", f[1], port)
@@ -299,7 +306,7 @@ func (g *gate) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	connect := func(ctx context.Context) (net.Conn, error) {
-		return g.dialer.connect(ctx, host, port, outside(allow.Private))
+		return g.dialer.connect(ctx, host, port, outside(allow.Private), "a public address")
 	}
 	if r.Method == http.MethodConnect {
 		up, err := connect(r.Context())
@@ -376,8 +383,6 @@ func splitTarget(target string, defaultPort int) (string, int, error) {
 	return normalHost(host), int(port), nil
 }
 
-const envHeader = "X-Bento-Environment"
-
 func (g *gate) shared(s Shared, upstream *url.URL) http.Handler {
 	dial := (&net.Dialer{Timeout: dialTimeout}).DialContext
 	if s.Tunnel {
@@ -396,7 +401,7 @@ func (g *gate) shared(s Shared, upstream *url.URL) http.Handler {
 				// Some frameworks read X_Bento_Environment as the same header, and
 				// some take the path from the other two.
 				switch strings.ToLower(strings.ReplaceAll(name, "_", "-")) {
-				case strings.ToLower(envHeader), "x-original-url", "x-rewrite-url":
+				case strings.ToLower(core.EnvHeader), "x-original-url", "x-rewrite-url":
 					delete(p.Out.Header, name)
 				}
 			}
@@ -413,7 +418,7 @@ func (g *gate) shared(s Shared, upstream *url.URL) http.Handler {
 					p.Out.Header[name] = v
 				}
 			}
-			p.Out.Header.Set(envHeader, g.cfg.Env)
+			p.Out.Header.Set(core.EnvHeader, g.cfg.Env)
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			slog.Warn("shared service failed", "upstream", upstream.Host, "error", err)

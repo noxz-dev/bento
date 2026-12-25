@@ -38,27 +38,21 @@ var serverVariables = fieldSet(`POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB PGDA
 	CLICKHOUSE_USER CLICKHOUSE_PASSWORD CLICKHOUSE_DB CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT RABBITMQ_DEFAULT_USER RABBITMQ_DEFAULT_PASS TZ`)
 
 func knownEngine(image string) (core.Engine, bool) {
-	e, ok := engineImages[path.Base(untagged(image))]
+	e, ok := engineImages[path.Base(core.ImageRepository(image))]
 	return e, ok
-}
-
-func untagged(image string) string {
-	image, _, _ = strings.Cut(image, "@")
-	if i := strings.LastIndexByte(image, ':'); i > strings.LastIndexByte(image, '/') {
-		return image[:i]
-	}
-	return image
 }
 
 // How a Compose field is treated when no code below reads it.
 var (
 	harmless = fieldSet(`attach container_name domainname expose hostname init platform pull_policy read_only restart
-		scale stdin_open stop_signal tty networks annotations logging`)
+		stdin_open stop_signal tty networks annotations logging`)
 	forbidden = fieldSet(`cap_drop cgroup cgroup_parent device_cgroup_rules devices dns dns_opt dns_search external_links
 		extra_hosts gpus group_add ipc links network_mode oom_kill_disable pid post_start pre_stop privileged runtime
 		security_opt shm_size sysctls ulimits use_api_socket userns_mode uts volumes_from`)
 	read = fieldSet(`image build command entrypoint working_dir user stop_grace_period environment env_file healthcheck ports
-		depends_on mem_limit mem_reservation cpus pids_limit deploy volumes tmpfs cap_add profiles`)
+		depends_on mem_limit mem_reservation cpus pids_limit deploy scale volumes tmpfs cap_add profiles`)
+	readForServer = fieldSet(`image command environment env_file healthcheck ports depends_on mem_limit cpus pids_limit deploy
+		scale volumes`)
 )
 
 func fieldSet(s string) map[string]bool {
@@ -104,14 +98,14 @@ func (im *importer) dependency(name string, engine core.Engine) {
 		}
 	}
 
-	if image != untagged(image) || strings.Contains(image, "@") {
+	if image != core.ImageRepository(image) {
 		if _, unresolved := im.expand(svc["image"].Value); len(unresolved) > 0 {
 			im.ask(name, "The image %q has a version from a variable. Which version should run?", svc["image"].Value)
 		}
 	} else {
 		im.ask(name, "The image %s has no version. Which one should run?", image)
 	}
-	if base := path.Base(untagged(image)); engine == core.EnginePostgres && base != "postgres" && base != "postgresql" {
+	if base := path.Base(core.ImageRepository(image)); engine == core.EnginePostgres && base != "postgres" && base != "postgresql" {
 		im.ask(name, "%s comes with extensions. List the ones the platform uses under extensions; bento creates them, because an environment's login may not.", image)
 	}
 	dep.Command = im.words(name, "command", svc["command"])
@@ -125,12 +119,15 @@ func (im *importer) dependency(name string, engine core.Engine) {
 			im.ask(name, "%s is mounted at %s. Mounts are not carried over; which settings of it matter?", v.source, v.target)
 		}
 	}
-	if l := im.limits(name, svc); l.Memory != 0 {
-		if size, err := l.Memory.MarshalYAML(); err == nil {
-			dep.Memory = fmt.Sprint(size)
-		}
+	l := im.limits(name, svc)
+	if l.Memory != 0 {
+		size, _ := l.Memory.MarshalYAML()
+		dep.Memory = fmt.Sprint(size)
 	}
-	im.leftovers(name, svc)
+	if l.CPUs != 0 || l.PIDs != 0 {
+		im.draft.Limits[name] = config.LimitEntry{CPUs: l.CPUs, PIDs: l.PIDs}
+	}
+	im.leftovers(name, svc, readForServer)
 	im.draft.Catalog.Dependencies[name] = dep
 }
 
@@ -198,20 +195,20 @@ func (im *importer) component(name string) {
 	if p := list(svc["profiles"]); len(p) > 0 {
 		im.ask(name, "The service only starts with the Compose profile %s. Does every environment need it? Remove the entry if not.", strings.Join(p, ", "))
 	}
-	im.leftovers(name, svc)
+	im.leftovers(name, svc, read)
 	im.draft.Catalog.Components[name] = catalog.WithDefaults(d)
 }
 
 func (im *importer) setImage(d *core.Descriptor, svc fields) {
 	raw := svc["image"].Value
 	image, _ := im.expand(raw)
-	image = untagged(image)
+	image = core.ImageRepository(image)
 	registry := strings.TrimSuffix(im.in.Registry, "/")
 	switch {
 	case raw == "":
 		d.Image = path.Join(registry, d.Component)
 		im.ask(d.Component, "The service is built from source and names no image. The draft assumes %s. What does the pipeline push?", d.Image)
-	case registry == "" || strings.HasPrefix(image, registry+"/"):
+	case strings.HasPrefix(image, registry+"/"):
 		d.Image = image
 	default:
 		d.Image = path.Join(registry, path.Base(image))
@@ -243,9 +240,7 @@ func (im *importer) setKind(d *core.Descriptor, svc fields) {
 }
 
 func (im *importer) words(name, field string, n yaml.Node) []string {
-	if n.Kind == yaml.AliasNode {
-		n = *n.Alias
-	}
+	n = deref(n)
 	var words []string
 	if n.Kind == yaml.ScalarNode && n.Tag != "!!null" {
 		split, err := catalog.SplitCommand(n.Value)
@@ -270,11 +265,7 @@ func (im *importer) words(name, field string, n yaml.Node) []string {
 }
 
 func (im *importer) setPorts(name string, svc fields) {
-	n := svc["ports"]
-	if n.Kind == yaml.AliasNode {
-		n = *n.Alias
-	}
-	for _, item := range n.Content {
+	for _, item := range deref(svc["ports"]).Content {
 		var host, container string
 		if item.Kind == yaml.ScalarNode {
 			v, _ := im.expand(item.Value)
@@ -321,7 +312,8 @@ func (im *importer) listensOn(name string, svc fields) int {
 
 var secretWord = regexp.MustCompile(`(?i)pass|secret|token|key`)
 
-var localURLRE = regexp.MustCompile(`https?://(?:[a-z0-9.-]*\.?localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::(\d+))?(/[^\s"'|;&)]*)?`)
+// scheme, port, path
+var localURLRE = regexp.MustCompile(`(https?)://(?:[a-z0-9.-]*\.?localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::([^\s"'|;&)/?]*))?(/[^\s"'|;&)]*)?`)
 
 func (im *importer) setHealth(d *core.Descriptor, svc fields) {
 	if d.Kind == core.KindJob {
@@ -331,13 +323,24 @@ func (im *importer) setHealth(d *core.Descriptor, svc fields) {
 	check := mapping(svc["healthcheck"])
 	testNode := check["test"]
 	test := strings.Join(append(list(testNode), testNode.Value), " ")
-	test, _ = im.expand(test)
-	if m := localURLRE.FindStringSubmatch(test); m != nil {
-		h := &core.Health{HTTP: cmp.Or(m[2], "/"), Port: 80}
-		if m[1] != "" {
-			h.Port, _ = strconv.Atoi(m[1])
+	test = im.mark(test)
+	// A variable or a command in the path cannot be known, one for the port can.
+	if m := localURLRE.FindStringSubmatch(test); m != nil && !strings.Contains(m[2], "(") && !strings.ContainsAny(m[3], "$\x00") {
+		h := &core.Health{HTTP: cmp.Or(m[3], "/"), Port: 80, Timeout: core.Duration(max(time.Minute, patience(check)))}
+		if m[1] == "https" {
+			h.Port = 443
+			im.ask(d.Component, "The health check uses HTTPS, but bento asks over HTTP. Which port answers HTTP?")
 		}
-		h.Timeout = core.Duration(max(time.Minute, patience(check)))
+		if m[2] != "" {
+			var err error
+			if h.Port, err = strconv.Atoi(m[2]); err != nil {
+				h.Port = port
+			}
+		}
+		if h.Port == 0 {
+			im.ask(d.Component, "The health check asks for %s on a port that comes from a variable. Which port is it?", h.HTTP)
+			return
+		}
 		d.Health = h
 		return
 	}
@@ -375,11 +378,8 @@ type mount struct {
 }
 
 func (im *importer) mounts(n yaml.Node) []mount {
-	if n.Kind == yaml.AliasNode {
-		n = *n.Alias
-	}
 	var out []mount
-	for _, item := range n.Content {
+	for _, item := range deref(n).Content {
 		if item.Kind != yaml.ScalarNode {
 			f := mapping(*item)
 			kind, source, target := f["type"], f["source"], f["target"]
@@ -444,28 +444,36 @@ func (im *importer) limits(name string, svc fields) config.LimitEntry {
 	}
 	size(&l.Memory, limits["memory"], svc["mem_limit"])
 	size(&l.Reserve, reservations["memory"], svc["mem_reservation"])
-	for _, n := range []yaml.Node{limits["cpus"], svc["cpus"]} {
-		if v, err := strconv.ParseFloat(n.Value, 64); err == nil && l.CPUs == 0 {
-			l.CPUs = v
+	number := func(what string, nodes ...yaml.Node) float64 {
+		for _, n := range nodes {
+			v, unresolved := im.expand(n.Value)
+			if v == "" && len(unresolved) == 0 {
+				continue
+			}
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				im.ask(name, "The %s limit %q cannot be read. How much should the service get?", what, n.Value)
+				continue
+			}
+			return f
 		}
+		return 0
 	}
-	for _, n := range []yaml.Node{limits["pids"], svc["pids_limit"]} {
-		if v, err := strconv.Atoi(n.Value); err == nil && v > 0 && l.PIDs == 0 {
-			l.PIDs = v
+	l.CPUs = number("CPU", limits["cpus"], svc["cpus"])
+	l.PIDs = max(0, int(number("process", limits["pids"], svc["pids_limit"]))) // -1 is no limit
+	for _, n := range []yaml.Node{mapping(svc["deploy"])["replicas"], svc["scale"]} {
+		if n.Value != "" && n.Value != "1" {
+			im.ask(name, "The service runs %s times. An environment starts it once; is that enough?", n.Value)
 		}
-	}
-	replicas := mapping(svc["deploy"])["replicas"]
-	if replicas.Value != "" && replicas.Value != "1" {
-		im.ask(name, "The service runs %s times. An environment starts it once; is that enough?", replicas.Value)
 	}
 	return l
 }
 
 // leftovers asks about every field that was not used.
-func (im *importer) leftovers(name string, svc fields) {
+func (im *importer) leftovers(name string, svc fields, used map[string]bool) {
 	for _, key := range slices.Sorted(maps.Keys(svc)) {
 		switch {
-		case read[key] || strings.HasPrefix(key, "x-"):
+		case used[key] || strings.HasPrefix(key, "x-"):
 		case forbidden[key]:
 			im.ask(name, "The service sets %s, which the sandbox does not allow. Can it run without?", key)
 		case !harmless[key]:
@@ -487,8 +495,6 @@ func (im *importer) leftovers(name string, svc fields) {
 	}
 }
 
-// ---- reading YAML -----------------------------------------------------------
-
 // mapping reads a mapping and applies its merge keys. Anything else is empty.
 func mapping(n yaml.Node) fields {
 	var f fields
@@ -500,11 +506,17 @@ func mapping(n yaml.Node) fields {
 	return f
 }
 
+// deref returns what an alias points at, or n itself.
+func deref(n yaml.Node) yaml.Node {
+	if n.Kind == yaml.AliasNode {
+		return *n.Alias
+	}
+	return n
+}
+
 // list reads the scalars of a sequence. Anything else is empty.
 func list(n yaml.Node) []string {
-	if n.Kind == yaml.AliasNode {
-		n = *n.Alias
-	}
+	n = deref(n)
 	var out []string
 	if n.Kind == yaml.SequenceNode {
 		for _, item := range n.Content {
@@ -535,7 +547,7 @@ func (im *importer) environment(svc fields) map[string]string {
 	return out
 }
 
-var interpolationRE = regexp.MustCompile(`\$(?:\$|([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^{}]*))?\})`)
+var interpolationRE = regexp.MustCompile(`\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^{}]*))?\})`)
 
 // expand applies the defaults of ${NAME:-default}. unresolved names the
 // variables that only the machine knows; they are empty in the result.
@@ -559,17 +571,21 @@ func marked(s string) []string {
 // mark is expand, but keeps an unresolved variable recognisable. Two settings
 // that take the same variable therefore still have the same value.
 func (im *importer) mark(s string) string {
-	return interpolationRE.ReplaceAllStringFunc(s, func(m string) string {
-		if m == "$$" {
-			return "$"
-		}
-		g := interpolationRE.FindStringSubmatch(m)
-		if strings.HasSuffix(g[3], "-") {
-			return g[4]
-		}
-		if strings.HasSuffix(g[3], "+") {
-			return ""
-		}
-		return "\x00" + cmp.Or(g[1], g[2]) + "\x00"
-	})
+	const dollar = "\x01"
+	s = strings.ReplaceAll(s, "$$", dollar)
+	for interpolationRE.MatchString(s) { // a default may hold another variable
+		s = interpolationRE.ReplaceAllStringFunc(s, interpolate)
+	}
+	return strings.ReplaceAll(s, dollar, "$")
+}
+
+func interpolate(m string) string {
+	g := interpolationRE.FindStringSubmatch(m)
+	if strings.HasSuffix(g[3], "-") {
+		return g[4]
+	}
+	if strings.HasSuffix(g[3], "+") {
+		return ""
+	}
+	return "\x00" + cmp.Or(g[1], g[2]) + "\x00"
 }

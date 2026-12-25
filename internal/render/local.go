@@ -13,6 +13,7 @@ import (
 	"bento/internal/catalog"
 	"bento/internal/config"
 	"bento/internal/core"
+	"bento/internal/urls"
 )
 
 // StandIn is the container of a local project that answers under the names of
@@ -35,11 +36,6 @@ type Local struct {
 }
 
 const standInCA = "/run/bento-ca.pem"
-
-// loopback says whether a name means the machine it is used on.
-func loopback(host string) bool {
-	return host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasPrefix(host, "127.") || host == "::1"
-}
 
 func published(ports ...int) []string {
 	var out []string
@@ -108,7 +104,7 @@ func (r *renderer) standIn() error {
 		ds, _ := catalog.ParseNginx(d.NginxConf)
 		for _, u := range catalog.NginxUpstreams(ds) {
 			_, left := missing[u.Host]
-			if _, shared := forwards[u.Host]; u.Port != 0 && (left || shared) {
+			if _, shared := forwards[u.Host]; left || shared {
 				ports[u.Port] = true
 			}
 		}
@@ -138,7 +134,7 @@ func (r *renderer) standIn() error {
 	if r.in.Local.CA != "" {
 		c.values["BENTO_CA"] = core.Value{V: r.in.Local.CA}
 	}
-	entry := core.ProjectEntry{Service: StandIn, Kind: core.KindService, Health: &core.Health{Port: commonPorts[0]}}
+	entry := core.ProjectEntry{Service: StandIn, Health: &core.Health{Port: commonPorts[0]}}
 	r.p.nginx(&c, &entry, core.Descriptor{NginxConf: conf})
 	entry.Precheck, entry.ReloadAfter, entry.Reload = nil, nil, nil
 	if r.in.Local.CA != "" {
@@ -152,9 +148,9 @@ func (r *renderer) standIn() error {
 func (r *renderer) standInConf(ports []int, missing map[string]core.Descriptor, forwards map[string]string) (string, error) {
 	var b strings.Builder
 	line := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
-	listen := func(suffix string) {
+	listen := func() {
 		for _, p := range ports {
-			line("  listen %d%s;", p, suffix)
+			line("  listen %d;", p)
 		}
 	}
 	line("worker_processes 1;\npid %s/nginx.pid;\nevents {}\nhttp {", nginxDir)
@@ -171,7 +167,7 @@ func (r *renderer) standInConf(ports []int, missing map[string]core.Descriptor, 
 	}
 	for _, name := range slices.Sorted(maps.Keys(missing)) {
 		line("server {")
-		listen("")
+		listen()
 		line("  server_name %s;", name)
 		refuse(name, r.missingText(name, missing[name]))
 		line("}")
@@ -181,15 +177,15 @@ func (r *renderer) standInConf(ports []int, missing map[string]core.Descriptor, 
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || strings.ContainsAny(u.String(), " ;{}'\"$\\") {
 			return "", invalid(name, "the address %q of the shared service is not a URL", forwards[name])
 		}
-		host := u.Host
-		if loopback(u.Hostname()) {
+		host, here := u.Host, urls.OwnMachine(u.Hostname())
+		if here {
 			host = config.HostAlias
 			if u.Port() != "" {
 				host += ":" + u.Port()
 			}
 		}
 		line("server {")
-		listen("")
+		listen()
 		line("  server_name %s;", name)
 		for _, p := range controlOnly(r.in.Catalog.Components[name].Shared) {
 			line("  location ~* \"^%s([/.;]|$)\" { return 403 'bento: only the control service may call this path\\n'; }", regexp.QuoteMeta(p))
@@ -199,7 +195,7 @@ func (r *renderer) standInConf(ports []int, missing map[string]core.Descriptor, 
 			line("    proxy_ssl_server_name on; proxy_ssl_name %s; proxy_ssl_verify on; proxy_ssl_verify_depth 5;", u.Hostname())
 			line("    proxy_ssl_trusted_certificate %s;", cmp.Or(map[bool]string{true: standInCA}[r.in.Local.CA != ""], "/etc/ssl/certs/ca-certificates.crt"))
 		}
-		if loopback(u.Hostname()) {
+		if here {
 			// This name comes from /etc/hosts, which only the lookup at start reads.
 			path := u.Path
 			if path != "" {
@@ -211,7 +207,7 @@ func (r *renderer) standInConf(ports []int, missing map[string]core.Descriptor, 
 		}
 		line("    proxy_http_version 1.1; proxy_buffering off; proxy_request_buffering off; proxy_read_timeout 1h;")
 		line("    proxy_set_header Host %s; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection $connection_upgrade;", u.Host)
-		line("    proxy_set_header X-Bento-Environment %s;", r.in.Env.Name)
+		line("    proxy_set_header %s %s;", core.EnvHeader, r.in.Env.Name)
 		line("  }\n}")
 	}
 
@@ -232,8 +228,19 @@ func (r *renderer) standInConf(ports []int, missing map[string]core.Descriptor, 
 		case 1:
 			refuse(candidates[0], r.missingText(candidates[0], missing[candidates[0]]))
 		default:
-			refuse(strings.Join(candidates, ","), "One of these services was left out of this local environment: "+strings.Join(candidates, ", ")+
-				". Start what you need with: bento local up NAME")
+			var texts, left []string
+			for _, name := range candidates {
+				if missing[name].Scope == core.ScopeShared {
+					texts = append(texts, r.missingText(name, missing[name]))
+				} else {
+					left = append(left, name)
+				}
+			}
+			if len(left) > 0 {
+				texts = append(texts, "Left out of this local environment: "+strings.Join(left, ", ")+
+					". Start what you need with: bento local up NAME")
+			}
+			refuse(strings.Join(candidates, ","), strings.Join(texts, " "))
 		}
 		line("}")
 	}
@@ -255,9 +262,6 @@ func (in Input) platform() map[string]core.Descriptor {
 		return in.Revision.Descriptors
 	}
 	all := maps.Clone(in.Local.LeftOut)
-	if all == nil {
-		all = map[string]core.Descriptor{}
-	}
 	maps.Copy(all, in.Revision.Descriptors)
 	return all
 }

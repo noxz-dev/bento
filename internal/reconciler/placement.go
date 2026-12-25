@@ -3,6 +3,7 @@ package reconciler
 import (
 	"cmp"
 	"context"
+	"math"
 	"slices"
 	"strconv"
 	"time"
@@ -30,6 +31,7 @@ type load struct {
 	capacity        int64
 	limitCapacity   int64
 	reserved, limit int64
+	hot             bool // short of memory or CPU, whatever is reserved
 }
 
 func (l load) fits(d demand) bool {
@@ -45,6 +47,12 @@ func choose(hosts []load, d demand) (core.HostID, bool) {
 		return "", false
 	}
 	best := slices.MinFunc(fitting, func(a, b load) int {
+		if a.hot != b.hot { // a busy host only gets what no other one takes
+			if a.hot {
+				return 1
+			}
+			return -1
+		}
 		return cmp.Or(cmp.Compare(b.capacity-b.reserved, a.capacity-a.reserved), cmp.Compare(a.id, b.id))
 	})
 	return best.id, true
@@ -70,7 +78,7 @@ func (m *Manager) usable() []load {
 			continue
 		}
 		c := m.capacity(h.HostInfo)
-		out = append(out, load{id: id, capacity: c, limitCapacity: int64(float64(c) * overcommit)})
+		out = append(out, load{id: id, capacity: c, limitCapacity: int64(float64(c) * overcommit), hot: !h.hotSince.IsZero()})
 	}
 	slices.SortFunc(out, func(a, b load) int { return cmp.Compare(a.id, b.id) })
 	return out
@@ -109,13 +117,13 @@ func (m *Manager) maxRunning() int {
 	if n, err := strconv.Atoi(m.Config().Capacity.Max); err == nil {
 		return n
 	}
-	return int(^uint(0) >> 1)
+	return math.MaxInt
 }
 
 // reserve finds room for e. The room is held in memory until store or drop is
 // called, so that credentials can be replaced before the placement is stored.
-func (m *Manager) reserve(ctx context.Context, e core.Environment, d demand, move bool) (*reservation, error) {
-	release, err := hold(ctx, m.placing)
+func (m *Manager) reserve(ctx context.Context, e core.Environment, d demand, l leaving) (*reservation, error) {
+	release, err := core.Hold(ctx, m.placing)
 	if err != nil {
 		return nil, err
 	}
@@ -126,23 +134,20 @@ func (m *Manager) reserve(ctx context.Context, e core.Environment, d demand, mov
 	}
 	hosts, running := m.loads(envs, e.ID)
 	usable := len(hosts)
-	stays := e.Reserved > 0 && !move
-	pinned := plan.Pinned(e) && !plan.ResetPending(e) && e.Host != ""
+	pinned := holdsData(e) && !m.canCarry(e)
 
-	id, ok := e.Host, false
-	if !m.ahead(envs, hosts, e) && running < m.maxRunning() {
-		if stays || pinned {
-			ok = slices.ContainsFunc(hosts, func(l load) bool { return l.id == e.Host && l.fits(d) })
-		}
-		if !ok && !pinned {
-			if move {
-				hosts = slices.DeleteFunc(hosts, func(l load) bool { return l.id == e.Host })
-			}
-			id, ok = choose(hosts, d)
-		}
+	id, ok := l.to, false
+	if l.to != "" {
+		// It has its room already, so it passes nobody in the queue.
+		ok = slices.ContainsFunc(hosts, func(h load) bool { return h.id == id && h.fits(d) })
+	} else {
+		id, ok = m.find(envs, hosts, running, e, d, l.now)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !ok && l.to != "" {
+		return nil, core.Errorf(core.ReasonNoCapacity, "host %s has no room for it or takes no environments", l.to)
+	}
 	if !ok {
 		d.queued = true
 		m.queue[e.ID] = d
@@ -150,13 +155,30 @@ func (m *Manager) reserve(ctx context.Context, e core.Environment, d demand, mov
 		case pinned && m.hosts[e.Host] == nil:
 			return nil, core.Errorf(core.ReasonNoCapacity, "the environment keeps data on host %s, which was removed; reset the data to move it", e.Host)
 		case pinned:
-			return nil, core.Errorf(core.ReasonNoCapacity, "the environment keeps data on host %s, which has no room or takes no environments; reset the data to move it", e.Host)
+			return nil, core.Errorf(core.ReasonNoCapacity, "the environment keeps data on host %s, which cannot be reached or did not hand the data over; reset the data to start on another host", e.Host)
 		}
 		return nil, m.noRoom(usable, d)
 	}
 	delete(m.queue, e.ID)
 	m.granted[e.ID] = grant{id, d}
 	return &reservation{m: m, env: e.ID, grant: grant{id, d}}, nil
+}
+
+// find looks for a host that takes e now. leaves: its present one does not count.
+func (m *Manager) find(envs []core.Environment, hosts []load, running int, e core.Environment, d demand, leaves bool) (core.HostID, bool) {
+	if running >= m.maxRunning() || m.ahead(envs, hosts, e) {
+		return "", false
+	}
+	if (e.Reserved > 0 || holdsData(e)) && !leaves && slices.ContainsFunc(hosts, func(l load) bool { return l.id == e.Host && l.fits(d) }) {
+		return e.Host, true
+	}
+	if holdsData(e) && !m.canCarry(e) {
+		return "", false
+	}
+	if leaves {
+		hosts = slices.DeleteFunc(hosts, func(l load) bool { return l.id == e.Host })
+	}
+	return choose(hosts, d)
 }
 
 // noRoom says why nothing was found: no host takes environments, or all are full.
@@ -184,7 +206,7 @@ func (m *Manager) ahead(envs []core.Environment, hosts []load, self core.Environ
 			continue
 		}
 		d, asked := m.queue[o.ID]
-		if !asked && time.Since(m.started) < checkEvery {
+		if !asked && (m.started.IsZero() || time.Since(m.started) < checkEvery) {
 			return true // after a restart, the queue forms again before anyone passes it
 		}
 		if d.queued && slices.ContainsFunc(hosts, func(l load) bool { return l.empty().fits(d) }) {
@@ -214,7 +236,7 @@ func (r *reservation) drop() {
 
 // store writes the placement. Room for containers that still run stays reserved.
 func (r *reservation) store(ctx context.Context, run *run) error {
-	release, err := hold(ctx, r.m.placing)
+	release, err := core.Hold(ctx, r.m.placing)
 	if err != nil {
 		return err
 	}
@@ -227,9 +249,17 @@ func (r *reservation) store(ctx context.Context, run *run) error {
 			e.Reserved, e.Limits = r.reserve, r.limit
 		}
 		moved := e.Host != r.host
+		from := e.Host
 		e.Host, e.QueuedAt = r.host, nil
 		if !moved {
 			return nil
+		}
+		if from != "" && run.move {
+			now := time.Now()
+			e.MoveTo, e.MovedAt = "", &now
+		}
+		if from != "" {
+			return []core.Event{{Type: "move", Actor: actor, State: e.State, Step: core.StepPlace, Message: "Moved from host " + string(from) + " to " + string(r.host)}}
 		}
 		return []core.Event{{Type: "state", Actor: actor, State: e.State, Step: core.StepPlace, Message: "Placed on host " + string(r.host)}}
 	})
@@ -239,11 +269,7 @@ func (r *reservation) store(ctx context.Context, run *run) error {
 func (m *Manager) unqueue(id core.EnvID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if d, ok := m.queue[id]; ok && d.queued {
-		m.queue[id] = demand{}
-	} else if !ok {
-		m.queue[id] = demand{}
-	}
+	m.queue[id] = demand{}
 }
 
 // capacityChanged lets the queue try again.
@@ -252,9 +278,10 @@ func (m *Manager) capacityChanged() {
 }
 
 // makeRoom stops idle environments, the longest unused first, when that gives
-// the environment at the head of the queue a place.
+// the environment at the head of the queue a place. When it does not, moving one
+// that is not idle may.
 func (m *Manager) makeRoom(ctx context.Context, self core.Environment, d demand) error {
-	release, err := hold(ctx, m.placing)
+	release, err := core.Hold(ctx, m.placing)
 	if err != nil {
 		return err
 	}
@@ -269,7 +296,7 @@ func (m *Manager) makeRoom(ctx context.Context, self core.Environment, d demand)
 	}
 	var victims []core.Environment
 	for _, h := range hosts {
-		var chosen []core.Environment
+		chosen := []core.Environment{}
 		left := running
 		free := func(e core.Environment) {
 			if e.Host == h.id {
@@ -300,8 +327,11 @@ func (m *Manager) makeRoom(ctx context.Context, self core.Environment, d demand)
 			}
 		}
 		if fits() && (victims == nil || len(chosen) < len(victims)) {
-			victims = append([]core.Environment{}, chosen...)
+			victims = chosen
 		}
+	}
+	if victims == nil && running < m.maxRunning() {
+		return m.shift(ctx, envs, hosts, self, d)
 	}
 	for _, v := range victims {
 		_, err := m.Store.UpdateEnvironment(ctx, v.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
@@ -323,10 +353,11 @@ func (m *Manager) makeRoom(ctx context.Context, self core.Environment, d demand)
 func (m *Manager) idle(e core.Environment) bool {
 	limit := e.Layers.Policy.IdleStopAfter.D()
 	return e.Name != core.MainEnvName && e.State.Settled() && limit > 0 && time.Since(e.LastUsed) >= limit &&
-		!plan.ResetPending(e) && !m.jobsRunning(e.ID)
+		!plan.ResetPending(e) && !m.JobRunning(e.ID)
 }
 
-func (m *Manager) jobsRunning(id core.EnvID) bool {
+// JobRunning reports whether an on-demand job runs in the environment.
+func (m *Manager) JobRunning(id core.EnvID) bool {
 	m.mu.Lock()
 	w := m.workers[id]
 	m.mu.Unlock()
@@ -338,9 +369,6 @@ func (m *Manager) jobsRunning(id core.EnvID) bool {
 	return len(w.jobs) > 0
 }
 
-// JobRunning reports whether an on-demand job runs in the environment.
-func (m *Manager) JobRunning(id core.EnvID) bool { return m.jobsRunning(id) }
-
 // WouldQueue gives the reason why an environment of this size would have to wait
 // now, or none.
 func (m *Manager) WouldQueue(ctx context.Context, e core.Environment, reserve, limit int64) (core.Reason, error) {
@@ -349,28 +377,74 @@ func (m *Manager) WouldQueue(ctx context.Context, e core.Environment, reserve, l
 		return "", err
 	}
 	hosts, running := m.loads(envs, e.ID)
-	_, ok := choose(hosts, demand{reserve: reserve, limit: limit})
-	switch {
-	case len(hosts) == 0:
+	if len(hosts) == 0 {
 		return core.ReasonNoHost, nil
-	case !ok || running >= m.maxRunning() || m.ahead(envs, hosts, e):
+	}
+	if _, ok := m.find(envs, hosts, running, e, demand{reserve: reserve, limit: limit}, false); !ok {
 		return core.ReasonNoCapacity, nil
 	}
 	return "", nil
 }
 
-// mustLeave decides whether an environment has to go to another host: its host
-// is lost, or an admin drains it. One environment at a time leaves draining hosts.
-func (m *Manager) mustLeave(ctx context.Context, e core.Environment) (bool, error) {
-	if e.Host == "" || e.Reserved == 0 || (plan.Pinned(e) && !plan.ResetPending(e)) {
-		return false, nil
+// Destination checks the host that somebody chose for an environment that runs,
+// or picks the one with the most room.
+func (m *Manager) Destination(ctx context.Context, e core.Environment, to core.HostID) (core.HostID, error) {
+	envs, err := m.Store.Environments(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	all, _ := m.loads(envs, e.ID)
+	d := demand{reserve: e.Reserved, limit: e.Limits}
+	others := slices.DeleteFunc(all, func(l load) bool { return l.id == e.Host })
+	m.mu.Lock()
+	_, known := m.hosts[to]
+	m.mu.Unlock()
+	at := slices.IndexFunc(others, func(l load) bool { return l.id == to })
+	switch {
+	case to == "" && len(others) == 0:
+		return "", core.Errorf(core.ReasonNoHost, "no other host takes environments")
+	case to == "":
+		id, ok := choose(others, d)
+		if !ok {
+			return "", core.Errorf(core.ReasonNoCapacity, "no other host has %d MiB free", d.reserve>>20)
+		}
+		return id, nil
+	case !known:
+		return "", core.Errorf(core.ReasonNotFound, "host %s does not exist", to)
+	case to == e.Host:
+		return "", core.Errorf(core.ReasonConflict, "%s is on host %s already", e.Name, to)
+	case at < 0:
+		return "", core.Errorf(core.ReasonNoHost, "host %s takes no environments now", to)
+	case !others[at].fits(d):
+		return "", core.Errorf(core.ReasonNoCapacity, "host %s does not have %d MiB free", to, d.reserve>>20)
+	}
+	return to, nil
+}
+
+// leaving is whether an environment goes to another host now, and to which: ""
+// for any that has room.
+type leaving struct {
+	now bool
+	to  core.HostID
+}
+
+// mustLeave decides whether an environment goes to another host: its host is
+// lost, it was asked to move, or an admin drains its host. One environment at a
+// time leaves draining hosts.
+func (m *Manager) mustLeave(ctx context.Context, e core.Environment) (leaving, error) {
+	stay := leaving{}
+	if e.Host == "" || e.Reserved == 0 {
+		return stay, nil
 	}
 	others := slices.DeleteFunc(m.usable(), func(l load) bool { return l.id == e.Host })
+	if e.MoveTo != "" && !m.lost(e.Host) {
+		return m.asked(ctx, e, others)
+	}
 	if len(others) == 0 {
-		return false, nil // it waits until its host returns
+		return stay, nil // it waits until its host returns
 	}
 	if m.lost(e.Host) {
-		return true, nil
+		return leaving{now: !holdsData(e)}, nil // its data may come back with the host
 	}
 	m.mu.Lock()
 	h := m.hosts[e.Host]
@@ -380,19 +454,56 @@ func (m *Manager) mustLeave(ctx context.Context, e core.Environment) (bool, erro
 	}
 	m.mu.Unlock()
 	if !turn {
-		return false, nil
+		return stay, nil
 	}
 	envs, err := m.Store.Environments(ctx, false)
 	if err != nil {
-		return false, err
+		return stay, err
 	}
-	hosts, _ := m.loads(envs, e.ID)
-	hosts = slices.DeleteFunc(hosts, func(l load) bool { return l.id == e.Host })
-	_, room := choose(hosts, demand{reserve: e.Reserved, limit: e.Limits})
+	hosts, running := m.loads(envs, e.ID)
+	// The same question as in reserve: one that leaves only to be refused there
+	// gives the turn to the next one, which does the same, without end.
+	_, room := m.find(envs, hosts, running, e, demand{reserve: e.Reserved, limit: e.Limits}, true)
 	if !room {
 		m.leftDraining(e.ID)
 	}
-	return room, nil
+	return leaving{now: room}, nil
+}
+
+// asked decides about an environment with MoveTo. Without a chance the wish is
+// dropped at once, so that nothing about the environment changes.
+func (m *Manager) asked(ctx context.Context, e core.Environment, others []load) (leaving, error) {
+	envs, err := m.Store.Environments(ctx, false)
+	if err != nil {
+		return leaving{}, err
+	}
+	hosts, _ := m.loads(envs, e.ID)
+	var why string
+	switch at := slices.IndexFunc(hosts, func(l load) bool { return l.id == e.MoveTo }); {
+	case e.MoveTo == e.Host:
+		why = "it is there already"
+	case !slices.ContainsFunc(others, func(l load) bool { return l.id == e.MoveTo }) || at < 0:
+		why = "host " + string(e.MoveTo) + " takes no environments now"
+	case !hosts[at].fits(demand{reserve: e.Reserved, limit: e.Limits}):
+		why = "host " + string(e.MoveTo) + " has no room any more"
+	default:
+		// With the host away for a moment, the worker looks again when it is back.
+		_, connected := m.Pool.Runner(e.Host)
+		return leaving{now: connected, to: e.MoveTo}, nil
+	}
+	return leaving{}, m.dropMove(ctx, e.ID, e.MoveTo, why)
+}
+
+// dropMove forgets a wish to move. The event says why.
+func (m *Manager) dropMove(ctx context.Context, id core.EnvID, to core.HostID, why string) error {
+	_, err := m.Store.UpdateEnvironment(ctx, id, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+		if e.MoveTo != to {
+			return nil, nil, core.ErrNoChange
+		}
+		e.MoveTo = ""
+		return nil, []core.Event{{Type: "move", Actor: actor, State: e.State, Step: core.StepPlace, Message: "Stays on host " + string(e.Host) + ": " + why}}, nil
+	})
+	return err
 }
 
 // leftDraining gives the turn back and reports whether e had it.

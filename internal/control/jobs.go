@@ -24,14 +24,14 @@ func (s *Service) RunJob(ctx context.Context, actor core.Identity, env string, r
 		return core.JobRun{}, invalid("name the job to run")
 	}
 	req.Commit = core.Commit(strings.ToLower(string(req.Commit)))
-	if req.Commit != "" && !commitRE.MatchString(string(req.Commit)) {
+	if req.Commit != "" && !req.Commit.Full() {
 		return core.JobRun{}, invalid("the commit must be the full hash")
 	}
 	e, err := s.find(ctx, actor, env)
 	if err != nil {
 		return core.JobRun{}, err
 	}
-	if err := need(e, actor, core.RoleMember); err != nil {
+	if err := need(e, actor); err != nil {
 		return core.JobRun{}, err
 	}
 	return s.Manager.RunJob(ctx, e.ID, req, actor.String())
@@ -86,8 +86,6 @@ func (s *Service) JobReport(ctx context.Context, actor core.Identity, env, id st
 	}
 	return path.Base(run.ReportRef), content, nil
 }
-
-// ---- logs ---------------------------------------------------------------------
 
 func (s *Service) LogInstances(ctx context.Context, actor core.Identity, env, component string) ([]core.LogInstance, error) {
 	if err := caller(actor); err != nil {
@@ -170,7 +168,7 @@ func (s *Service) Logs(ctx context.Context, actor core.Identity, env string, q c
 	switch {
 	case err == nil && (liveErr != nil || len(archived.Lines) > 0):
 		return archived, nil
-	case liveErr == nil:
+	case liveErr == nil && (err == nil || core.IsReason(err, core.ReasonNotFound)):
 		return page, nil // it has not written anything
 	case core.IsReason(err, core.ReasonNotFound):
 		return core.LogPage{}, liveErr

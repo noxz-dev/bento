@@ -48,10 +48,6 @@ func TestRedact(t *testing.T) {
 			t.Errorf("%s:\n got %s\nwant %s", tt.name, got, tt.want)
 		}
 	}
-	var none *secret.Redactor
-	if none.Redact("text") != "text" {
-		t.Error("a nil redactor changes text")
-	}
 }
 
 // After redaction the Base64 text must not reveal any byte of the value, at any

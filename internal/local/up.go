@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"bento/internal/core"
-	"bento/internal/local/bundle"
 	"bento/internal/provider/checkout"
 )
 
@@ -94,8 +93,14 @@ func (m *machine) up(ctx context.Context, req Request) (Outcome, error) {
 			}
 		}
 	}()
-	if err := m.versions(ctx, req, &s, exists); err != nil {
+	if err := m.versions(ctx, req, here, &s, exists); err != nil {
 		return out, err
+	}
+	if err := certificates(ctx, &s); err != nil {
+		return out, err
+	}
+	for _, service := range s.Unchecked {
+		out.warn("The shared service %s at %s does not answer. When calls to it fail later because of its certificate, run bento local up again.", service, s.Bundle.Shared[service])
 	}
 	copies, added, err := m.checkouts(ctx, req, here, &s, &out)
 	if err != nil {
@@ -112,7 +117,7 @@ func (m *machine) up(ctx context.Context, req Request) (Outcome, error) {
 		if try == builds {
 			return out, core.Errorf(core.ReasonConflict, "the files of the checkout kept changing during the build; repeat the command")
 		}
-		fmt.Fprintln(m.progress, "Files changed during the build. Building again.")
+		fmt.Fprintln(m.app.Err, "Files changed during the build. Building again.")
 	}
 	out.Spec = s
 	if out.Result, err = m.put(ctx, s); err != nil {
@@ -131,7 +136,7 @@ func (m *machine) alone(ctx context.Context, name string) (release func(), err e
 	if !errors.Is(err, syscall.EWOULDBLOCK) {
 		return release, err
 	}
-	fmt.Fprintf(m.progress, "Another command works on %s. Waiting until it is done.\n", name)
+	fmt.Fprintf(m.app.Err, "Another command works on %s. Waiting until it is done.\n", name)
 	if m.patience > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, m.patience)
@@ -219,36 +224,39 @@ func ofCheckout(specs []Spec, dir string) (Spec, bool) {
 }
 
 // versions gets the bundle, unless the environment has one already.
-func (m *machine) versions(ctx context.Context, req Request, s *Spec, exists bool) error {
-	from := cmp.Or(req.From, s.Bundle.From)
+func (m *machine) versions(ctx context.Context, req Request, here checkout.Checkout, s *Spec, exists bool) error {
+	from := req.From
+	if from == "" && req.Catalog == "" { // a catalog file has only main
+		from = s.Bundle.From
+	}
 	if from == core.MainEnvName {
 		from = ""
 	}
-	if exists && !req.Refresh && req.Catalog == "" && from == s.Bundle.From {
-		return nil
-	}
-	if req.Catalog != "" {
-		file, err := filepath.Abs(filepath.Join(m.app.Dir, req.Catalog))
-		if filepath.IsAbs(req.Catalog) {
-			file, err = req.Catalog, nil
-		}
+	other := false
+	if req.Server != "" {
+		address, _, err := m.app.Server(req.Server)
 		if err != nil {
 			return err
 		}
-		s.Catalog, s.Server = file, ""
+		other = address != s.Server
+	}
+	if exists && !req.Refresh && req.Catalog == "" && !other && from == s.Bundle.From {
+		return nil
+	}
+	if req.Catalog != "" {
+		s.Catalog, s.Server = req.Catalog, ""
+		if !filepath.IsAbs(s.Catalog) {
+			s.Catalog = filepath.Join(m.app.Dir, s.Catalog)
+		}
 	} else if req.Server != "" {
 		s.Catalog = ""
 	}
-	var err error
 	if s.Catalog != "" {
 		if from != "" {
 			return core.Errorf(core.ReasonInvalidRequest, "--from needs a Bento server, and this environment uses the catalog file %s", s.Catalog)
 		}
-		here, err := checkout.Open(ctx, req.Dir)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(m.progress, "Reading the newest main versions with the catalog "+s.Catalog)
+		fmt.Fprintln(m.app.Err, "Reading the newest main versions with the catalog "+s.Catalog)
+		var err error
 		if s.Bundle, err = m.fromCatalog(ctx, s.Catalog, here.Remote); err != nil {
 			return err
 		}
@@ -260,17 +268,18 @@ func (m *machine) versions(ctx context.Context, req Request, s *Spec, exists boo
 			}
 			return err
 		}
-		fmt.Fprintf(m.progress, "Getting the versions of %s from %s\n", cmp.Or(from, "main"), address)
+		fmt.Fprintf(m.app.Err, "Getting the versions of %s from %s\n", cmp.Or(from, "main"), address)
 		if s.Bundle, err = server.Bundle(ctx, from); err != nil {
 			return err
 		}
 		s.Server = address
 	}
-	s.CA, err = certificates(ctx, s.Bundle.Shared)
-	return err
+	s.CA, s.Unchecked = "", slices.Sorted(maps.Keys(s.Bundle.Shared))
+	return nil
 }
 
-// copies are the working copies in use, with the ones named by this request.
+// checkouts returns the working copies in use, with the ones named by this
+// request. added are the repositories of --with.
 func (m *machine) checkouts(ctx context.Context, req Request, here checkout.Checkout, s *Spec, out *Outcome) (all []checkout.Checkout, added []core.RepoName, err error) {
 	wanted := []checkout.Checkout{here}
 	for _, dir := range req.With {
@@ -286,7 +295,7 @@ func (m *machine) checkouts(ctx context.Context, req Request, here checkout.Chec
 	byRepo := map[core.RepoName]checkout.Checkout{}
 	for i := range wanted {
 		c := &wanted[i]
-		repo, known := knownRepository(s.Bundle, c.Repo)
+		repo, known := s.Bundle.Catalog.Repository(c.Repo)
 		if !known {
 			return nil, nil, core.Errorf(core.ReasonInvalidRequest, "the repository %q of %s is not in the catalog of the platform", c.Repo, c.Dir)
 		}
@@ -330,16 +339,6 @@ func (m *machine) checkouts(ctx context.Context, req Request, here checkout.Chec
 	return all, added, nil
 }
 
-// knownRepository finds the catalog's spelling; Git hosts ignore case.
-func knownRepository(b bundle.Bundle, name core.RepoName) (core.RepoName, bool) {
-	for repo := range b.Catalog.Repositories() {
-		if strings.EqualFold(string(repo), string(name)) {
-			return repo, true
-		}
-	}
-	return "", false
-}
-
 // taken is a working copy as it was read.
 type taken struct {
 	state checkout.State
@@ -350,11 +349,11 @@ type taken struct {
 // assemble works out what runs, builds it, and completes the description. moved
 // says that a working copy changed on the way, so the images may not fit it.
 func (m *machine) assemble(ctx context.Context, req Request, old Spec, exists bool, s *Spec, copies []checkout.Checkout, added []core.RepoName, out *Outcome) (moved bool, err error) {
-	all, err := platform(ctx, s.Bundle, checkout.New(s.Bundle.Snapshots...), nil)
+	base := checkout.New(s.Bundle.Snapshots...)
+	all, err := platform(ctx, s.Bundle, base, nil)
 	if err != nil {
 		return false, err
 	}
-	base := checkout.New(s.Bundle.Snapshots...)
 	read := map[core.RepoName]taken{}
 	local := map[string]core.RepoName{} // component -> the checkout it comes from
 	for _, c := range copies {
@@ -402,7 +401,7 @@ func (m *machine) assemble(ctx context.Context, req Request, old Spec, exists bo
 			return false, core.Errorf(core.ReasonInvalidRequest, "%s has no image of main yet; add its checkout with --with, or leave it out", name)
 		}
 	}
-	if s.Components, err = selection(all, s.Asked); err != nil {
+	if s.Components, err = selection(all, unready, s.Asked); err != nil {
 		return false, err
 	}
 	if err := m.needSecrets(ctx, all, s.Components); err != nil {
@@ -423,12 +422,7 @@ func (m *machine) assemble(ctx context.Context, req Request, old Spec, exists bo
 		}
 	}
 
-	before := map[string]core.Descriptor{}
-	if exists {
-		if before, err = old.platform(ctx); err != nil {
-			before = map[string]core.Descriptor{} // then everything local counts as changed
-		}
-	}
+	before, _ := old.platform(ctx) // after an error everything local counts as changed
 	s.Built, s.Snapshots = map[string]Built{}, nil
 	keep := map[string]checkout.Snapshot{}
 	for _, name := range s.Components {
@@ -547,10 +541,10 @@ func (m *machine) buildAll(ctx context.Context, s Spec, all map[string]core.Desc
 		key := dir + "\n" + string(raw)
 		id, ok := done[key]
 		if !ok {
-			fmt.Fprintf(m.progress, "Building %s from %s\n", name, dir)
+			fmt.Fprintf(m.app.Err, "Building %s from %s\n", name, dir)
 			tag := tagPrefix(s.Name) + strings.ToLower(name)
-			if id, err = build(ctx, m.app.Docker, m.progress, s.Host, dir, tag, *how); err != nil {
-				if e, is := errors.AsType[*core.Error](err); is && e.Component == "" {
+			if id, err = build(ctx, m.app.Docker, m.app.Err, s.Host, dir, tag, *how); err != nil {
+				if e, is := errors.AsType[*core.Error](err); is {
 					e.Component = name
 				}
 				return nil, err

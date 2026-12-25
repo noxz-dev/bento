@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/lab/labtest"
 )
 
 var nobody core.Identity // the token says who the caller is
@@ -196,7 +197,7 @@ func (s *stack) request(t *testing.T, method, address, token, body string) (answ
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	web := browser(nil)
+	web := labtest.Browser(nil)
 	web.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	res, err := web.Do(req)
 	if err != nil {
@@ -225,16 +226,12 @@ func (s *stack) call(t *testing.T, st core.Status, method, path, body string) st
 	return a.body
 }
 
-type order struct {
-	ID     any     `json:"id"`
-	Status string  `json:"status"`
-	Cents  float64 `json:"cents"`
-}
-
 // placeOrder orders a teapot and returns the order's address below the app's.
 func (s *stack) placeOrder(t *testing.T, st core.Status) string {
 	t.Helper()
-	var o order
+	var o struct {
+		ID any `json:"id"`
+	}
 	raw := s.call(t, st, http.MethodPost, "/api/orders", `{"product":"teapot","quantity":1}`)
 	if err := json.Unmarshal([]byte(raw), &o); err != nil || o.ID == nil {
 		t.Fatalf("no order: %v\n%s", err, raw)
@@ -242,7 +239,7 @@ func (s *stack) placeOrder(t *testing.T, st core.Status) string {
 	return fmt.Sprintf("/api/orders/%v", o.ID)
 }
 
-// version is the version that the running API reports.
+// apiVersion is the version that the running API reports.
 func (s *stack) apiVersion(t *testing.T, st core.Status) string {
 	t.Helper()
 	var v struct {

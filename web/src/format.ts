@@ -1,4 +1,4 @@
-import type { Identity, JobRun, Revision, State, Status, Step } from './api.ts'
+import type { ChangeResult, Identity, JobRun, Revision, State, Status, Step } from './api.ts'
 
 const units = ['B', 'KB', 'MB', 'GB', 'TB']
 /** A number and its unit stay on one line. */
@@ -74,6 +74,8 @@ export function goDuration(d: string | undefined): number {
   return ms
 }
 
+/** One value of the address of a page, which can also hold none or several. */
+export const queryText = (v: unknown) => (typeof v === 'string' ? v : '')
 export const short = (commit: string | undefined) => (commit ?? '').slice(0, 7)
 export const isFullCommit = (s: string) => /^[0-9a-f]{40}$/i.test(s)
 export const person = (i: Identity) => i.name || i.id
@@ -88,15 +90,14 @@ export function jobDuration(j: JobRun, now: number): string {
   return duration((time(j.finished_at) ?? now) - (time(j.started_at) ?? now))
 }
 
-export const stateLabel: Record<State, string> = {
-  requested: 'Requested', resolving: 'Resolving', provisioning: 'Provisioning', migrating: 'Migrating',
-  starting: 'Starting', ready: 'Ready', degraded: 'Degraded', stopped: 'Stopped', failed: 'Failed',
-  destroying: 'Destroying', destroyed: 'Destroyed',
+export const stepNames: Record<Step, string> = {
+  resolve: 'Resolve', place: 'Place', provision: 'Provision', render: 'Render', migrate: 'Migrate',
+  bootstrap: 'Bootstrap', start: 'Start', seed: 'Seed', expose: 'Expose', report: 'Report', teardown: 'Tear down',
 }
 
-export const lifecycleSteps = [
+export const lifecycleSteps: Step[] = [
   'resolve', 'place', 'provision', 'render', 'migrate', 'bootstrap', 'start', 'seed', 'expose', 'report',
-] as const satisfies Step[]
+]
 export type StepMark = 'done' | 'current' | 'failed' | 'waiting'
 
 const firstStep: Partial<Record<State, Step>> = {
@@ -110,11 +111,11 @@ export function lifecycle(env: Pick<Status, 'state' | 'step' | 'problem'>): { st
   if (state === 'ready' || state === 'degraded') {
     // A refused update leaves the previous revision running; the step that refused it is the news.
     const at = env.problem?.step && env.problem.reason !== 'service_unhealthy' && env.problem.reason !== 'gate_down'
-      ? lifecycleSteps.indexOf(env.problem.step as never) : -1
+      ? lifecycleSteps.indexOf(env.problem.step) : -1
     return lifecycleSteps.map((step, i) => ({ step, mark: at < 0 || i < at ? 'done' : i === at ? 'failed' : 'waiting' }))
   }
   const step = env.step ?? env.problem?.step ?? firstStep[state] ?? 'resolve'
-  const at = lifecycleSteps.indexOf(step as never)
+  const at = lifecycleSteps.indexOf(step)
   return lifecycleSteps.map((s, i) => ({
     step: s, mark: i < at ? 'done' : i > at ? 'waiting' : state === 'failed' ? 'failed' : 'current',
   }))
@@ -142,17 +143,21 @@ export function revisionChanges(rev: Revision, previous: Revision | undefined): 
     if (from !== to) out.push({ what: d, from, to, detail: 'mode' })
   }
   for (const k of ['auto_update', 'idle_stop_after', 'on_schema_conflict', 'seed'] as const) {
-    const [a, b] = [previous.policy?.[k], rev.policy?.[k]]
+    const [a, b] = [previous.policy[k], rev.policy[k]]
     if (a !== b) out.push({ what: k.replaceAll('_', ' '), from: String(a), to: String(b), detail: 'policy' })
   }
   return out
 }
 
+export const changesNothing = (r: ChangeResult) => !r.changed && !r.plan.actions.length
+
+export const closeToLimit = (used: number, limit: number) => used > limit * 0.9
+
 /** How the measured use of a component compares with what it reserves and may use. */
 export function sizing(u: { containers: number; reserve_bytes: number; memory_bytes: number; used_max_bytes: number; used_avg_bytes: number }):
   { level: 'warn' | 'info' | 'ok' | 'none'; text: string } {
   if (!u.containers || !u.used_max_bytes) return { level: 'none', text: 'Not measured yet' }
-  if (u.used_max_bytes > u.memory_bytes * 0.9) return { level: 'warn', text: 'Close to its limit' }
+  if (closeToLimit(u.used_max_bytes, u.memory_bytes)) return { level: 'warn', text: 'Close to its limit' }
   if (u.used_avg_bytes > u.reserve_bytes) return { level: 'warn', text: 'Uses more than it reserves' }
   if (u.used_max_bytes < u.reserve_bytes * 0.5) return { level: 'info', text: 'Reserves more than it needs' }
   return { level: 'ok', text: 'Fits' }

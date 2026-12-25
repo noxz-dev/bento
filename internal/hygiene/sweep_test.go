@@ -11,10 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/hygiene"
-	"bento/internal/reconciler"
 	"bento/internal/reconciler/reconcilertest"
 	"bento/internal/store"
 )
@@ -88,12 +86,7 @@ func old(t *testing.T, test func(t *testing.T, y *yard)) {
 
 func (y *yard) start(s core.Store) {
 	y.Store = s
-	cfg := func() *config.Config { return y.Config }
-	y.h = hygiene.New(hygiene.Deps{
-		Store: s, Pool: y, Control: control{y.fixture}, Reconciler: quiet{}, Resolver: y.Resolver,
-		Drivers: &reconciler.Drivers{Factory: y.Servers, Config: cfg, Secrets: y.Secrets},
-		Blobs:   y.Blobs, Notifier: mailbox{y.fixture}, Config: cfg, Central: y.Central, Rand: y.Rand,
-	})
+	y.build(y, quiet{})
 }
 
 func (y *yard) join(id core.HostID) *docker {
@@ -108,8 +101,7 @@ func (y *yard) join(id core.HostID) *docker {
 // database gives an ID a database and a user on the shared PostgreSQL.
 func (y *yard) database(id core.EnvID) {
 	y.t.Helper()
-	cfg := func() *config.Config { return y.Config }
-	d, err := (&reconciler.Drivers{Factory: y.Servers, Config: cfg, Secrets: y.Secrets}).Shared(y.t.Context(), y.Cat.Dependencies["postgres"])
+	d, err := y.Drivers().Shared(y.t.Context(), y.Cat.Dependencies["postgres"])
 	if err == nil {
 		err = d.Create(y.t.Context(), core.Tenant{Env: id, Databases: []string{"app"}, Password: "secret-password"})
 	}
@@ -126,7 +118,7 @@ func (y *yard) hasDatabase(id core.EnvID) bool {
 // destroyed is the ID of an environment that the store knows as destroyed.
 func (y *yard) destroyed(name string) core.EnvID {
 	id := y.Create(name)
-	y.edit(id, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
+	y.Edit(id, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
 	y.settle(id)
 	return id
 }
@@ -167,7 +159,7 @@ func TestSweepRemovesOrphansAfterAnHour(t *testing.T) {
 			t.Errorf("removed after 59 minutes: %+v", r)
 		}
 		time.Sleep(time.Minute)
-		if r := y.sweep(); len(r.Removed) != 5 || !strings.Contains(r.Removed[0], "k3f9q2") && !strings.Contains(strings.Join(r.Removed, " "), "k3f9q2") {
+		if r := y.sweep(); len(r.Removed) != 5 || !strings.Contains(strings.Join(r.Removed, " "), "k3f9q2") {
 			t.Errorf("third sweep %+v", r)
 		}
 		if got := y.h1.names(); !slices.Equal(got, []string{"env-shop-" + string(alive)}) || y.hasDatabase(id) || y.hasDatabase("k3f9q2") || !y.hasDatabase(alive) {
@@ -208,7 +200,7 @@ func TestSweepKeepsWhatIsBeingDestroyed(t *testing.T) {
 	old(t, func(t *testing.T, y *yard) {
 		id := y.Create("shop")
 		y.h1.run(id, "running")
-		y.edit(id, func(e *core.Environment) { e.Goal, e.State = core.GoalDestroyed, core.StateDestroying })
+		y.Edit(id, func(e *core.Environment) { e.Goal, e.State = core.GoalDestroyed, core.StateDestroying })
 		y.sweep()
 		time.Sleep(2 * time.Hour)
 		if r := y.sweep(); len(r.Orphans) != 0 {
@@ -285,6 +277,40 @@ func TestSweepConfirmCoversOnlyWhatWasListed(t *testing.T) {
 	})
 }
 
+// The confirmed environment has a database that the sweep sees only now. It
+// waits for its hour like everything else, and so does the environment.
+func TestSweepStaysHaltedForWhatIsNotDueYet(t *testing.T) {
+	old(t, func(t *testing.T, y *yard) {
+		const id core.EnvID = "aaaaa1"
+		y.h1.run(id, "running")
+		y.database(id)
+		y.Servers.Server("postgres").SetDown(true)
+		for range 2 {
+			if _, err := y.h.Sweep(t.Context()); err == nil {
+				t.Fatal("the outage is not reported")
+			}
+			time.Sleep(time.Hour)
+		}
+		if r, err := y.h.LastSweep(t.Context()); err != nil || !r.Halted {
+			t.Fatalf("report %+v, %v", r, err)
+		}
+		y.Servers.Server("postgres").SetDown(false)
+		if r := y.sweep(); !r.Halted {
+			t.Errorf("once the server is back %+v", r)
+		}
+		if r := y.confirm(); !r.Halted || len(r.Removed) != 0 {
+			t.Errorf("confirmed %+v", r)
+		}
+		if events, err := y.Store.RecentEvents(t.Context(), core.EventFilter{Type: "sweep"}); err != nil || len(events) != 1 {
+			t.Errorf("events %+v, %v", events, err)
+		}
+		time.Sleep(time.Hour)
+		if r := y.confirm(); r.Halted || len(y.h1.names()) != 0 || y.hasDatabase(id) {
+			t.Errorf("confirmed again %+v", r)
+		}
+	})
+}
+
 func TestSweepRemovesThree(t *testing.T) {
 	old(t, func(t *testing.T, y *yard) {
 		for i := range 3 {
@@ -303,7 +329,7 @@ func TestSweepOnlyReportsAfterARestore(t *testing.T) {
 		id := y.destroyed("shop")
 		y.h1.run(id, "exited")
 		y.sweep()
-		if err := hygiene.MarkRestored(t.Context(), y.Store); err != nil {
+		if err := hygiene.MarkRestored(t.Context(), y.Store, y.Blobs); err != nil {
 			t.Fatal(err)
 		}
 		y.start(y.Store)
@@ -333,7 +359,7 @@ func (y *yard) empty() {
 func TestSweepNeverRemovesARunningEnvironmentOfALostStore(t *testing.T) {
 	for name, lose := range map[string]func(*yard){
 		"empty":    func(y *yard) { y.empty() },
-		"outdated": func(y *yard) { y.must(hygiene.MarkRestored(y.t.Context(), y.Store)) },
+		"outdated": func(y *yard) { y.must(hygiene.MarkRestored(y.t.Context(), y.Store, y.Blobs)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			old(t, func(t *testing.T, y *yard) {
@@ -345,7 +371,6 @@ func TestSweepNeverRemovesARunningEnvironmentOfALostStore(t *testing.T) {
 				y.database(running)
 				y.database(remote)
 				// A host that was cut off comes back days later.
-				h2.off = true
 				for hour := range 24 * 5 {
 					h2.off = hour < 24*3
 					if r := y.sweep(); len(r.Removed) != 0 {
@@ -368,7 +393,7 @@ func TestSweepNeverRemovesARunningEnvironmentOfALostStore(t *testing.T) {
 func TestSweepKeepsDatabasesOlderThanTheStore(t *testing.T) {
 	for name, lose := range map[string]func(*yard){
 		"empty":    func(y *yard) { y.empty() },
-		"outdated": func(y *yard) { y.must(hygiene.MarkRestored(y.t.Context(), y.Store)) },
+		"outdated": func(y *yard) { y.must(hygiene.MarkRestored(y.t.Context(), y.Store, y.Blobs)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			old(t, func(t *testing.T, y *yard) {

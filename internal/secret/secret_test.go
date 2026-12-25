@@ -2,6 +2,7 @@ package secret_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"bento/internal/core"
 	"bento/internal/secret"
@@ -29,7 +31,7 @@ func openStore(t *testing.T) *store.Store {
 	return s
 }
 
-func newSource(t *testing.T, s core.Store) *secret.Source {
+func newSource(s core.Store) *secret.Source {
 	return secret.New(s, bytes.Repeat([]byte{7}, 32), seeded(1))
 }
 
@@ -104,7 +106,7 @@ func TestLoadKeyRefusesDamagedFile(t *testing.T) {
 
 func TestGenerated(t *testing.T) {
 	st, ctx := openStore(t), t.Context()
-	src := newSource(t, st)
+	src := newSource(st)
 	a, err := src.Generated(ctx, "aaaaaa", "db")
 	must(t, err)
 	if !regexp.MustCompile(`^[A-Za-z0-9_-]{32,}$`).MatchString(a) {
@@ -137,7 +139,7 @@ func TestGenerated(t *testing.T) {
 func TestGeneratedFollowsTheRandomSource(t *testing.T) {
 	var got [2]string
 	for i := range got {
-		v, err := newSource(t, openStore(t)).Generated(t.Context(), "aaaaaa", "db")
+		v, err := newSource(openStore(t)).Generated(t.Context(), "aaaaaa", "db")
 		must(t, err)
 		got[i] = v
 	}
@@ -151,7 +153,7 @@ func TestGeneratedFollowsTheRandomSource(t *testing.T) {
 }
 
 func TestGeneratedIsCreatedOnce(t *testing.T) {
-	src := newSource(t, openStore(t))
+	src := newSource(openStore(t))
 	const n = 32
 	values := make([]string, n)
 	var wg sync.WaitGroup
@@ -170,7 +172,7 @@ func TestGeneratedIsCreatedOnce(t *testing.T) {
 }
 
 func TestNamed(t *testing.T) {
-	src, ctx := newSource(t, openStore(t)), t.Context()
+	src, ctx := newSource(openStore(t)), t.Context()
 	_, err := src.Named(ctx, "STRIPE_KEY", "api")
 	wantReason(t, err, core.ReasonSecretMissing)
 
@@ -201,8 +203,41 @@ func TestNamed(t *testing.T) {
 	wantReason(t, err, core.ReasonSecretMissing)
 }
 
+// slowStore deletes a secret while somebody holds what they read of it.
+type slowStore struct {
+	core.Store
+	meanwhile func()
+}
+
+func (s *slowStore) GetSecret(ctx context.Context, scope, name string) ([]byte, []byte, error) {
+	sealed, meta, err := s.Store.GetSecret(ctx, scope, name)
+	if s.meanwhile != nil {
+		go s.meanwhile()
+		synctest.Wait()
+	}
+	return sealed, meta, err
+}
+
+func TestADeletedSecretStaysDeleted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, ctx := &slowStore{Store: openStore(t)}, t.Context()
+		src := newSource(st)
+		must(t, src.SetNamed(ctx, "KEY", "value-one", nil, "a"))
+		st.meanwhile = func() {
+			if err := src.DeleteNamed(ctx, "KEY"); err != nil {
+				t.Error(err)
+			}
+		}
+		must(t, src.GrantNamed(ctx, "KEY", []string{"api"}, "b"))
+		synctest.Wait()
+		if left, err := src.ListNamed(ctx); err != nil || len(left) != 0 {
+			t.Errorf("a change of the grants brought it back: %+v, %v", left, err)
+		}
+	})
+}
+
 func TestNamedVersion(t *testing.T) {
-	src, ctx := newSource(t, openStore(t)), t.Context()
+	src, ctx := newSource(openStore(t)), t.Context()
 	version := func() string {
 		t.Helper()
 		v, err := src.NamedVersion(ctx, "KEY")
@@ -225,7 +260,7 @@ func TestNamedVersion(t *testing.T) {
 }
 
 func TestSetNamedRefuses(t *testing.T) {
-	src, ctx := newSource(t, openStore(t)), t.Context()
+	src, ctx := newSource(openStore(t)), t.Context()
 	wantReason(t, src.SetNamed(ctx, "KEY", "seven77", nil, "a"), core.ReasonInvalidRequest)
 	wantReason(t, src.SetNamed(ctx, "KEY", "üüüü", nil, "a"), core.ReasonInvalidRequest) // 8 bytes, 4 characters
 	for _, name := range []string{"", "a b", "../x", "1X", "K\x00"} {
@@ -236,7 +271,7 @@ func TestSetNamedRefuses(t *testing.T) {
 
 func TestStoredFormIsBoundToKeyScopeAndName(t *testing.T) {
 	st, ctx := openStore(t), t.Context()
-	src := newSource(t, st)
+	src := newSource(st)
 	value, err := src.Generated(ctx, "aaaaaa", "db")
 	must(t, err)
 	must(t, src.SetNamed(ctx, "KEY", "named-value", []string{"api"}, "a"))

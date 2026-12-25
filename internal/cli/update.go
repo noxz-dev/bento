@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"debug/elf"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -27,8 +29,6 @@ import (
 const (
 	backupDir   = "/var/backups/bento"
 	keptBackups = 5
-	// settle is how long a service has to stay up after its start.
-	settle = 5 * time.Second
 )
 
 // service is an installed unit of Bento on this server.
@@ -76,8 +76,8 @@ func (c *call) update() error {
 		return advise("Name the server: bento update <ssh-host>. A runner on this machine: replace the program and start it again.",
 			core.Errorf(core.ReasonInvalidRequest, "bento update works on a Linux server with systemd"))
 	}
-	if !*dryRun && c.Euid != 0 {
-		return advise("Run it with sudo, or with --dry-run to see what it would do.", core.Errorf(core.ReasonInvalidRequest, "bento update changes system files"))
+	if c.Euid != 0 {
+		return advise("Run it with sudo. With --dry-run it only checks.", core.Errorf(core.ReasonInvalidRequest, "bento update works on files that only root can read"))
 	}
 	services, err := c.services()
 	if err != nil {
@@ -89,9 +89,18 @@ func (c *call) update() error {
 	return c.updateHere(services, *dryRun)
 }
 
+// control picks the control service out of those that are installed.
+func control(services []service) (service, bool) {
+	i := slices.IndexFunc(services, func(s service) bool { return s.name == controlService })
+	if i < 0 {
+		return service{}, false
+	}
+	return services[i], true
+}
+
 func (c *call) services() ([]service, error) {
 	var out []service
-	for _, s := range []service{{name: "bento.service", source: controlUnit}, {name: "bento-runner.service", source: runnerUnit}} {
+	for _, s := range []service{{name: controlService, source: controlUnit}, {name: runnerService, source: runnerUnit}} {
 		raw, err := os.ReadFile(c.path(filepath.Join(unitDir, s.name)))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -153,7 +162,7 @@ func (c *call) updateHere(services []service, dryRun bool) error {
 	var steps []string
 	for _, s := range services {
 		b.Units = append(b.Units, s.name)
-		if s.name != "bento.service" {
+		if s.name != controlService {
 			continue
 		}
 		cfg, err := config.Load(s.unit.Config)
@@ -169,7 +178,7 @@ func (c *call) updateHere(services []service, dryRun bool) error {
 		if err != nil {
 			return advise("Correct the catalog. Nothing was changed.", core.Wrap(core.ReasonInvalidRequest, err, "bento %s does not accept %s", Version, cfg.Catalog))
 		}
-		b.Database, b.Key = databaseOf(cfg), keyOf(cfg)
+		b.Database, b.Key = cfg.Database(), keyOf(cfg)
 		switch b.Schema, err = store.SchemaVersion(b.Database); {
 		case errors.Is(err, fs.ErrNotExist):
 			b.Database = ""
@@ -216,9 +225,12 @@ func (c *call) updateHere(services []service, dryRun bool) error {
 		return err
 	}
 	defer os.Remove(fresh)
+	if err := c.uninterrupted(); err != nil {
+		return err
+	}
 	if b.Database != "" {
-		if err := c.system("systemctl", "stop", "bento.service"); err != nil {
-			return err
+		if err := c.system("systemctl", "stop", controlService); err != nil {
+			return errors.Join(err, c.startServices(services))
 		}
 	}
 	if err := c.keep(&b, target, services); err != nil {
@@ -248,7 +260,17 @@ func (c *call) updateHere(services []service, dryRun bool) error {
 	return nil
 }
 
-func databaseOf(cfg *config.Config) string { return filepath.Join(cfg.DataDir, "bento.db") }
+// uninterrupted comes before the first change. From here on neither an interrupt
+// nor a lost connection may break the change or the way back. A terminal sends
+// Ctrl-C to systemctl too, which inherits that the signals are ignored.
+func (c *call) uninterrupted() error {
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	signal.Ignore(os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
+	c.ctx = context.WithoutCancel(c.ctx)
+	return nil
+}
 
 func (c *call) versionOf(program string) string {
 	out, err := c.Exec(c.ctx, c.Root, program, "version", "--json")
@@ -267,25 +289,15 @@ func (c *call) startServices(services []service) error {
 			return fmt.Errorf("%s does not start: %w", s.name, err)
 		}
 	}
-	select {
-	case <-time.After(c.grace()):
-	case <-c.ctx.Done():
-	}
+	time.Sleep(c.Settle)
 	for _, s := range services {
 		if out, err := c.Exec(c.ctx, c.Root, "systemctl", "show", "--property=ActiveState,NRestarts", s.name); err != nil {
 			return err
-		} else if strings.Contains(out, "ActiveState=") && !strings.Contains(out, "ActiveState=active") || strings.Contains(out, "NRestarts=") && !strings.Contains(out, "NRestarts=0") {
+		} else if !strings.Contains(out, "ActiveState=active") || strings.Contains(out, "NRestarts=") && !strings.Contains(out, "NRestarts=0") {
 			return fmt.Errorf("%s does not stay up", s.name)
 		}
 	}
 	return nil
-}
-
-func (c *call) grace() time.Duration {
-	if c.Root != "/" {
-		return 0 // a test
-	}
-	return settle
 }
 
 var databaseFiles = []string{"", "-wal", "-shm"}
@@ -326,7 +338,10 @@ func (c *call) keep(b *backup, target string, services []service) error {
 // restore puts back the program and the units, and the database when asked to.
 func (c *call) restore(b backup, database bool) error {
 	for _, name := range b.Units {
-		_ = c.system("systemctl", "stop", name) // it may have failed to start
+		// A control service that still runs would go on writing to the database that is replaced.
+		if err := c.system("systemctl", "stop", name); err != nil && name == controlService && !c.stopped(name) {
+			return fmt.Errorf("%s does not stop: %w", name, err)
+		}
 	}
 	target := c.path(b.Binary)
 	if err := copyFile(filepath.Join(b.dir, "bento"), target+".new"); err != nil {
@@ -357,6 +372,11 @@ func (c *call) restore(b backup, database bool) error {
 		return err
 	}
 	return c.startServices(services)
+}
+
+func (c *call) stopped(unit string) bool {
+	out, _ := c.Exec(c.ctx, c.Root, "systemctl", "show", "--property=ActiveState", unit)
+	return out == "ActiveState=inactive" || out == "ActiveState=failed"
 }
 
 func (c *call) backups() ([]backup, error) {
@@ -417,14 +437,17 @@ func (c *call) rollbackUpdate(services []service, dryRun bool) error {
 	if err := c.confirm("Return to bento " + b.From + "?"); err != nil {
 		return err
 	}
+	if err := c.uninterrupted(); err != nil {
+		return err
+	}
 	if b.Database != "" { // what is there now, in case this was a mistake
-		if err := c.system("systemctl", "stop", "bento.service"); err != nil {
-			return err
+		if err := c.system("systemctl", "stop", controlService); err != nil {
+			return errors.Join(err, c.startServices(services))
 		}
 	}
 	now := backup{From: c.versionOf(c.path(b.Binary)), To: b.From, Binary: b.Binary, Units: b.Units, Database: b.Database, SchemaTo: b.Schema}
-	if i := slices.IndexFunc(services, func(s service) bool { return s.name == "bento.service" }); i >= 0 {
-		if cfg, err := config.Load(services[i].unit.Config); err == nil {
+	if s, ok := control(services); ok {
+		if cfg, err := config.Load(s.unit.Config); err == nil {
 			now.Key = keyOf(cfg)
 		}
 	}
@@ -468,8 +491,6 @@ func copyFile(from, to string) error {
 	return nil
 }
 
-// ---- over SSH -------------------------------------------------------------------
-
 // updateRemote copies a program to a server and runs its bento update there.
 func (c *call) updateRemote(host, file string, dryRun, back bool) error {
 	if file == "" {
@@ -503,7 +524,11 @@ func (c *call) updateRemote(host, file string, dryRun, back bool) error {
 	if !strings.HasPrefix(dir, "/tmp/bento-update.") || strings.ContainsAny(dir, " '\n") {
 		return core.Errorf(core.ReasonInternal, "%s answered %q instead of the name of a directory", host, dir)
 	}
-	defer c.Exec(c.ctx, c.Dir, "ssh", "--", host, "rm -rf -- "+dir)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), 10*time.Second)
+		defer cancel()
+		_, _ = c.Exec(ctx, c.Dir, "ssh", "--", host, "rm -rf -- "+dir)
+	}()
 	if _, err := c.Exec(c.ctx, c.Dir, "scp", "-q", "--", file, host+":"+dir+"/bento"); err != nil {
 		return core.Wrap(core.ReasonInternal, err, "copy the program to %s", host)
 	}

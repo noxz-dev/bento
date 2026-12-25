@@ -106,10 +106,3 @@ func TestNotBuilt(t *testing.T) {
 		}
 	}
 }
-
-// Whether or not the dashboard was built before this test, the embedded copy answers.
-func TestEmbedded(t *testing.T) {
-	if w := get(Handler(""), "GET", "/"); w.Code != 200 && w.Code != 503 {
-		t.Errorf("status = %d", w.Code)
-	}
-}

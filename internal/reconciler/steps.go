@@ -6,14 +6,13 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"bento/internal/core"
 	"bento/internal/reconciler/plan"
 )
-
-// ---- running ----------------------------------------------------------------
 
 // resolve ends the run while images are missing, and before containers change
 // while an on-demand job runs.
@@ -46,7 +45,7 @@ func (r *run) waitForImages() error {
 		w.imageWait.since = time.Time{}
 		e := core.Errorf(core.ReasonImageTimeout, "no image after %s: %s", cfg.ImageTimeout.D(), missing)
 		for name, d := range r.rev.Descriptors {
-			if d.Image+":"+string(r.rev.Components[name].Commit) == r.plan.Waiting[0] {
+			if core.ImageRef(d.Image, r.rev.Components[name].Commit) == r.plan.Waiting[0] {
 				e.Component = name
 			}
 		}
@@ -56,17 +55,56 @@ func (r *run) waitForImages() error {
 }
 
 func (r *run) place(ctx context.Context, _ plan.Item) error {
-	room, err := r.m.reserve(ctx, r.e, r.demand(), r.move)
+	room, err := r.m.reserve(ctx, r.e, r.demand(), leaving{r.move, r.to})
 	if err != nil {
+		if r.to != "" && ctx.Err() == nil {
+			return r.stay(ctx, r.to, err)
+		}
 		return err
 	}
+	from := r.e.Host
+	if from != "" && room.host != from {
+		defer r.m.capacityChanged() // after the drop, whatever came of it
+	}
 	defer room.drop()
-	if room.host != r.e.Host && r.e.Host != "" {
+	if room.host == from || from == "" {
+		return room.store(ctx, r)
+	}
+	carries := holdsData(r.e)
+	if carries || r.move && !r.m.lost(from) {
+		err := r.prefetch(ctx, room.host)
+		switch {
+		case err == nil:
+		case ctx.Err() != nil || errors.Is(err, errSuperseded):
+			return err
+		case carries || r.to != "":
+			return r.stay(ctx, room.host, err)
+		default: // it has to leave in any case, and the images are asked for again later
+			r.m.log(r.e).Warn("fetch the images on the next host", "host", room.host, "error", err)
+		}
+	}
+	if !carries {
 		if err := r.leave(ctx); err != nil {
 			return err
 		}
+		return room.store(ctx, r)
 	}
-	return room.store(ctx, r)
+	if err := r.carry(ctx, room.host); err != nil {
+		if ctx.Err() != nil || errors.Is(err, errSuperseded) {
+			return err
+		}
+		return r.stay(ctx, room.host, err)
+	}
+	if err := room.store(ctx, r); err != nil {
+		return err
+	}
+	// Only now, because until the placement is stored the old copy is the one that counts.
+	if source, err := r.m.runner(from); err == nil {
+		if err := source.Remove(ctx, r.m.project(r.e)); err != nil && ctx.Err() == nil {
+			r.m.log(r.e).Warn("remove the copy that was left", "host", from, "error", err) // removeStrays tries again
+		}
+	}
+	return nil
 }
 
 // leave makes sure that no copy on the present host can work any more: it is
@@ -106,7 +144,8 @@ func (r *run) rotate(ctx context.Context) error {
 	return nil
 }
 
-// sharedTenants is what the environment has on shared servers now.
+// sharedTenants is what the environment has on shared servers now. A server that
+// the catalog does not share any more is left out, because it does not run.
 func (r *run) sharedTenants() []plan.Tenant {
 	var out []plan.Tenant
 	known := plan.Tenants(r.rev, r.m.Central(), r.e.Applied.Provisioned)
@@ -116,8 +155,8 @@ func (r *run) sharedTenants() []plan.Tenant {
 			continue
 		}
 		dep, ok := r.m.Central().Dependencies[base]
-		if !ok {
-			continue // removed from the catalog, so its server is not known any more
+		if !ok || !plan.Shares(dep) {
+			continue
 		}
 		t := plan.Tenant{Name: base, Dependency: dep, Mode: core.ModeShared}
 		for _, k := range known {
@@ -132,7 +171,7 @@ func (r *run) sharedTenants() []plan.Tenant {
 
 func (r *run) tenant(ctx context.Context, t plan.Tenant) (core.Tenant, error) {
 	password, err := r.m.credentials.Tenant(ctx, r.e.ID, t.Name)
-	return core.Tenant{Env: r.e.ID, Databases: t.Databases, Password: password}, err
+	return core.Tenant{Env: t.Names(r.e), Databases: t.Databases, Password: password}, err
 }
 
 func (r *run) onShared(ctx context.Context, t plan.Tenant, do func(core.Driver, context.Context, core.Tenant) error) error {
@@ -152,7 +191,8 @@ func removeTenant(d core.Driver, ctx context.Context, t core.Tenant) error {
 	return d.Remove(ctx, t.Env)
 }
 
-func (r *run) resetData(ctx context.Context, _ plan.Item) error {
+// quiesce stops everything that uses the databases.
+func (r *run) quiesce(ctx context.Context, why string) error {
 	runner, err := r.m.runner(r.e.Host)
 	if err != nil {
 		return err
@@ -163,10 +203,23 @@ func (r *run) resetData(ctx context.Context, _ plan.Item) error {
 	if err := runner.Stop(ctx, r.m.project(r.e)); err != nil {
 		return err
 	}
-	r.w.cancelJobs("the data was reset")
-	if err := r.m.closeRuns(ctx, r.e.ID, "the data was reset"); err != nil {
+	r.w.cancelJobs(why)
+	return r.m.closeRuns(ctx, r.e.ID, why)
+}
+
+func (r *run) resetData(ctx context.Context, _ plan.Item) error {
+	note := strconv.Itoa(r.reset)
+	if err := r.m.Blobs.Put(ctx, plan.ResetKey(r.e.ID), strings.NewReader(note), int64(len(note))); err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+		// It only matters when the store is lost within the next minutes as well.
+		r.m.log(r.e).Warn("note the reset", "error", err)
+	}
+	if err := r.quiesce(ctx, "the data was reset"); err != nil {
 		return err
 	}
+	saved, names := r.plan.Saved, plan.NamesAfterReset(r.plan.Saved, r.plan.Tenants)
 	if err := r.m.credentials.Rotate(ctx, r.e.ID); err != nil {
 		return err
 	}
@@ -176,36 +229,148 @@ func (r *run) resetData(ctx context.Context, _ plan.Item) error {
 			provisioned[name] = fp
 		}
 	}
-	needed := map[string]bool{}
 	for _, t := range r.plan.Tenants {
 		if t.Mode == core.ModeDedicated {
 			if plan.ModeOf(r.e.Applied.Provisioned[t.Name]) == core.ModeShared {
 				provisioned[t.Name+plan.Abandoned] = r.e.Applied.Provisioned[t.Name]
 			}
+			if saved.Holds(t.Name, t.Mode) {
+				if err := r.loadVolume(ctx, saved, t); err != nil {
+					return err
+				}
+				provisioned[t.Name] = plan.Loaded(saved.Volumes[t.Name])
+				continue
+			}
+			if err := r.dropVolume(ctx, t); err != nil {
+				return err
+			}
 			// Its server starts later; the mark makes it drop what the volume holds.
 			provisioned[t.Name] = "reset|"
 			continue
 		}
-		needed[t.Name] = true
-		if err := r.onShared(ctx, t, core.Driver.Reset); err != nil {
+		fill := core.Driver.Reset
+		if saved.Holds(t.Name, t.Mode) {
+			fill = copyFrom(saved.ID)
+		}
+		if err := r.onShared(ctx, t, fill); err != nil {
 			return err
 		}
 		provisioned[t.Name] = t.Fingerprint()
 		delete(provisioned, t.Name+plan.Abandoned)
 	}
 	for _, t := range r.sharedTenants() {
-		if _, dedicated := provisioned[t.Name]; !needed[t.Name] && !dedicated { // left from an older revision
+		if _, used := provisioned[t.Name]; !used { // left from an older revision
 			if err := r.onShared(ctx, t, removeTenant); err != nil {
 				return err
 			}
 		}
 	}
+	message := "The data was dropped and recreated empty"
+	if saved != nil {
+		if err := r.m.credentials.Adopt(ctx, saved.ID, r.e.ID, r.reset); err != nil {
+			return err
+		}
+		message = "The data was loaded from " + saved.Name
+	}
 	return r.record(ctx, func(e *core.Environment) []core.Event {
 		a := &e.Applied
-		a.Provisioned, a.Migrations, a.MigratorPin, a.JobDigests = provisioned, nil, "", nil
-		a.DataEpoch = r.reset
-		return []core.Event{{Type: "action", Actor: actor, Revision: r.rev.Number, Step: core.StepProvision, Message: "The data was dropped and recreated empty"}}
+		a.Provisioned, a.Names, a.Migrations, a.MigratorPin, a.JobDigests = provisioned, names, nil, "", nil
+		if saved != nil {
+			a.Migrations, a.MigratorPin = saved.Migrations, saved.MigratorPin
+		}
+		a.DataEpoch, a.Resetting = r.reset, true
+		return []core.Event{{Type: "action", Actor: actor, Revision: r.rev.Number, Step: core.StepProvision, Message: message}}
 	})
+}
+
+func copyFrom(id core.EnvID) func(core.Driver, context.Context, core.Tenant) error {
+	return func(d core.Driver, ctx context.Context, to core.Tenant) error {
+		c, ok := d.(core.Copier)
+		if !ok {
+			return core.ErrNoCopy
+		}
+		return c.Copy(ctx, id, to)
+	}
+}
+
+// saveData copies the databases while nothing writes to them. The services start
+// again with the rest of the plan. A copy that fails is given up, because the
+// environment matters more than the copy.
+func (r *run) saveData(ctx context.Context, _ plan.Item) error {
+	id := r.e.Saving
+	saved, err := r.m.Store.SavedData(ctx, id)
+	if core.IsReason(err, core.ReasonNotFound) {
+		return r.record(ctx, func(e *core.Environment) []core.Event { e.Saving = ""; return nil }) // deleted meanwhile
+	}
+	if err != nil {
+		return err
+	}
+	if err := r.quiesce(ctx, "the data was saved"); err != nil {
+		return err
+	}
+	message := "The data was saved as " + saved.Name
+	if err := r.copyTo(ctx, &saved); err != nil {
+		if ctx.Err() != nil || retries[core.ReasonOf(err)] == retryAlways {
+			return err
+		}
+		r.m.log(r.e).Warn("save the data", "error", err)
+		message = "The data could not be saved as " + saved.Name + ": " + plan.Message(err)
+		saved.Ready, saved.Problem = false, plan.Message(err)
+	}
+	if err := r.m.Store.SaveSavedData(ctx, saved); err != nil {
+		return err
+	}
+	return r.record(ctx, func(e *core.Environment) []core.Event {
+		if e.Saving == id {
+			e.Saving = ""
+		}
+		return []core.Event{{Type: "action", Actor: actor, Revision: r.rev.Number, Step: core.StepProvision, Message: message}}
+	})
+}
+
+func (r *run) copyTo(ctx context.Context, saved *core.SavedData) error {
+	saved.Databases, saved.Volumes, saved.Left, saved.SizeBytes = map[string][]string{}, nil, nil, 0
+	for _, t := range r.plan.Tenants {
+		if !t.Copies() || !t.Ready {
+			saved.Left = append(saved.Left, t.Name)
+			continue
+		}
+		if t.Mode == core.ModeDedicated {
+			if err := r.saveVolume(ctx, saved, t); err != nil {
+				return err
+			}
+			continue
+		}
+		password, err := r.m.credentials.Tenant(ctx, saved.ID, t.Name)
+		if err != nil {
+			return err
+		}
+		err = r.onShared(ctx, t, func(d core.Driver, ctx context.Context, from core.Tenant) error {
+			if err := copyFrom(from.Env)(d, ctx, core.Tenant{Env: saved.ID, Databases: t.Databases, Password: password}); err != nil {
+				return err
+			}
+			found, err := d.List(ctx)
+			for _, f := range found {
+				if f.Env == saved.ID {
+					saved.SizeBytes += f.SizeBytes
+				}
+			}
+			return err
+		})
+		if errors.Is(err, core.ErrNoCopy) {
+			saved.Left = append(saved.Left, t.Name)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		saved.Databases[t.Name] = t.Databases
+	}
+	if len(saved.Databases)+len(saved.Volumes) == 0 {
+		return core.Errorf(core.ReasonProvisionFailed, "none of its databases can be copied")
+	}
+	saved.Migrations, saved.MigratorPin, saved.Ready = r.e.Applied.Migrations, r.e.Applied.MigratorPin, true
+	return r.m.credentials.Keep(ctx, r.e, saved.ID)
 }
 
 func (r *run) provision(ctx context.Context, _ plan.Item) error {
@@ -252,7 +417,7 @@ func (r *run) bring(t plan.Tenant, lost *bool) func(core.Driver, context.Context
 			if err != nil {
 				return err
 			}
-			if r.missing(t.Dependency, plan.DatabasesOf(had), found) {
+			if r.missing(t.Dependency, tenant.Env, plan.DatabasesOf(had), found) {
 				err := r.record(ctx, func(e *core.Environment) []core.Event {
 					e.Applied.JobDigests, e.Applied.Migrations, e.Applied.MigratorPin = nil, nil, ""
 					return []core.Event{{Type: "action", Actor: actor, Revision: r.rev.Number, Step: core.StepProvision,
@@ -270,12 +435,12 @@ func (r *run) bring(t plan.Tenant, lost *bool) func(core.Driver, context.Context
 
 // missing reports whether the server lacks the user or one of the databases
 // that the environment had.
-func (r *run) missing(dep core.Dependency, databases []string, found []core.Tenancy) bool {
+func (r *run) missing(dep core.Dependency, env core.EnvID, databases []string, found []core.Tenancy) bool {
 	naming := r.m.Config().Naming()
-	wanted := []string{naming.User(r.e.ID)}
+	wanted := []string{naming.User(env)}
 	if dep.Engine != core.EngineMongoDB { // it creates a database with the first write
 		for _, db := range databases {
-			wanted = append(wanted, naming.Database(r.e.ID, db))
+			wanted = append(wanted, naming.Database(env, db))
 		}
 	}
 	return slices.ContainsFunc(wanted, func(name string) bool {
@@ -320,11 +485,7 @@ func (r *run) hook(ctx context.Context, event string) error {
 	cat := r.m.Central()
 	n := HookNotice{Event: event, Name: r.e.Name, ID: r.e.ID, Hostnames: plan.Hostnames(r.rev, r.e.Name, r.m.Config().BaseDomain)}
 	for _, name := range plan.Hooks(r.rev, cat) {
-		d := cat.Components[name]
-		if d.Component == "" {
-			d.Component = name
-		}
-		if err := r.m.Hook.Call(ctx, d, n); err != nil {
+		if err := r.m.Hook.Call(ctx, cat.Components[name], n); err != nil {
 			reason := core.ReasonSharedHookFailed
 			// A teardown gives up on a service after some attempts, a start waits for its return.
 			if event == HookCreated && r.m.serviceDown(name) {
@@ -473,12 +634,7 @@ func (r *run) expose(ctx context.Context, _ plan.Item) error {
 	exposes := plan.Exposes(r.rev)
 	for _, name := range slices.Sorted(maps.Keys(exposes)) {
 		if err := r.m.Prober.Probe(ctx, r.e, name, exposes[name]); err != nil {
-			if e, ok := errors.AsType[*core.Error](err); ok && e.Reason != core.ReasonInternal {
-				return err
-			}
-			e := core.Wrap(core.ReasonRouteFailed, err, "%s does not answer at %s", name, core.Hostname(exposes[name].Name, r.e.Name, r.m.Config().BaseDomain))
-			e.Component = name
-			return e
+			return err
 		}
 	}
 	return nil
@@ -486,13 +642,16 @@ func (r *run) expose(ctx context.Context, _ plan.Item) error {
 
 // cleanup removes tenants on shared servers that a dedicated server replaced.
 func (r *run) cleanup(ctx context.Context, _ plan.Item) error {
-	for _, t := range r.sharedTenants() {
-		key := t.Name + plan.Abandoned
-		if _, ok := r.e.Applied.Provisioned[key]; !ok {
+	shared := r.sharedTenants()
+	for _, key := range slices.Sorted(maps.Keys(r.e.Applied.Provisioned)) {
+		name, abandoned := strings.CutSuffix(key, plan.Abandoned)
+		if !abandoned {
 			continue
 		}
-		if err := r.onShared(ctx, t, removeTenant); err != nil {
-			return err
+		if i := slices.IndexFunc(shared, func(t plan.Tenant) bool { return t.Name == name }); i >= 0 {
+			if err := r.onShared(ctx, shared[i], removeTenant); err != nil {
+				return err
+			}
 		}
 		if err := r.record(ctx, func(e *core.Environment) []core.Event { delete(e.Applied.Provisioned, key); return nil }); err != nil {
 			return err
@@ -505,11 +664,27 @@ func (r *run) report(ctx context.Context, _ plan.Item) error {
 	// Before anybody can read "ready", so that a job asked for on that word is
 	// not refused because this run has yet to return.
 	r.w.endChange()
+	filled := false
+	switch {
+	case !r.e.Applied.Resetting:
+	case len(r.e.Applied.Names) > 0:
+		// The note stays. The volume has another administrator than the one that a
+		// store from before the reset knows, so nobody could use the data any more.
+		filled = true
+	default:
+		err := r.m.Blobs.Delete(ctx, plan.ResetKey(r.e.ID))
+		if filled = err == nil || errors.Is(err, core.ErrBlobNotFound); !filled {
+			r.m.log(r.e).Warn("delete the note about the reset", "error", err)
+		}
+	}
 	return r.transition(ctx, func(e *core.Environment) ([]core.Event, error) {
 		if e.Applied.Revision != r.rev.Number && r.rev.Number == e.Revision {
 			e.LastUsed = time.Now() // a deployment counts as use
 		}
 		e.QueuedAt, e.StoppedAt, e.Applied.Revision = nil, nil, r.rev.Number
+		if filled {
+			e.Applied.Resetting = false
+		}
 		if r.rev.Number == e.Revision {
 			e.Problem = nil
 		}
@@ -521,8 +696,6 @@ func (r *run) report(ctx context.Context, _ plan.Item) error {
 			Message: fmt.Sprintf("Revision %d is ready", r.rev.Number)}}, nil
 	})
 }
-
-// ---- stopping ---------------------------------------------------------------
 
 // onHost calls the runner of the environment's host. A lost host is left out:
 // what still runs there is stopped or removed when the host returns.
@@ -552,14 +725,12 @@ func (r *run) stop(ctx context.Context, _ plan.Item) error {
 	err := r.transition(ctx, func(e *core.Environment) ([]core.Event, error) {
 		now := time.Now()
 		e.State, e.StoppedAt, e.QueuedAt, e.Problem = core.StateStopped, &now, nil, nil
-		e.Reserved, e.Limits = 0, 0
+		e.Reserved, e.Limits, e.MoveTo = 0, 0, ""
 		return []core.Event{{Type: "state", Actor: actor, State: core.StateStopped, Step: core.StepTeardown, Revision: e.Revision, Message: "All containers are stopped"}}, nil
 	})
 	r.m.capacityChanged()
 	return err
 }
-
-// ---- teardown ---------------------------------------------------------------
 
 func (r *run) unhook(ctx context.Context, _ plan.Item) error {
 	if err := r.hook(ctx, HookDestroyed); err != nil {
@@ -582,9 +753,8 @@ func (r *run) remove(ctx context.Context, _ plan.Item) error {
 
 func (r *run) drop(ctx context.Context, _ plan.Item) error {
 	for _, t := range r.plan.Tenants {
-		_, abandoned := r.e.Applied.Provisioned[t.Name+plan.Abandoned]
-		if t.Mode == core.ModeDedicated && !abandoned && plan.ModeOf(r.e.Applied.Provisioned[t.Name]) != core.ModeShared {
-			continue // it went with the volume
+		if t.Mode == core.ModeDedicated || !plan.Shares(t.Dependency) {
+			continue // it went with the volume, or with the shared server
 		}
 		if err := r.onShared(ctx, t, removeTenant); err != nil {
 			return err

@@ -8,13 +8,14 @@ import (
 	"net/url"
 	"strings"
 	"unicode/utf8"
+
+	"bento/internal/core"
 )
 
 const (
-	mask = "[redacted]" // what core.Value prints for a sensitive value
-
-	// Every pattern is at least this long, so its first bytes fill one uint64
-	// and a text is searched for all patterns with one lookup per byte.
+	// Every pattern is at least this long, because MinLength is. So its first
+	// bytes fill one uint64, and a text is searched for all patterns with one
+	// lookup per byte.
 	prefixLen = 8
 )
 
@@ -41,7 +42,7 @@ func NewRedactor(values []string) *Redactor {
 	r := &Redactor{byPrefix: map[uint64][]pattern{}}
 	seen := map[pattern]bool{}
 	add := func(p pattern) {
-		if len(p.text) < prefixLen || seen[p] {
+		if seen[p] {
 			return
 		}
 		seen[p] = true
@@ -121,9 +122,7 @@ func jsonForm(v string, escapeHTML bool) string {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(escapeHTML)
-	if enc.Encode(v) != nil {
-		return ""
-	}
+	_ = enc.Encode(v) // a string always encodes
 	return strings.TrimSuffix(strings.TrimPrefix(b.String(), `"`), "\"\n")
 }
 
@@ -159,7 +158,7 @@ func base64Forms(v string) []pattern {
 }
 
 func (r *Redactor) Redact(s string) string {
-	if r == nil || len(r.byPrefix) == 0 || len(s) < prefixLen {
+	if len(r.byPrefix) == 0 || len(s) < prefixLen {
 		return s
 	}
 	var out strings.Builder
@@ -167,7 +166,7 @@ func (r *Redactor) Redact(s string) string {
 	start, end := -1, -1 // the match being extended
 	flush := func() {
 		out.WriteString(s[copied:start])
-		out.WriteString(mask)
+		out.WriteString(core.Redacted)
 		copied = end
 	}
 	var window uint64

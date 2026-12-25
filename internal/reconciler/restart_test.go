@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/reconciler/plan"
 	"bento/internal/reconciler/reconcilertest"
@@ -156,7 +158,6 @@ func TestRestartDuringMove(t *testing.T) {
 		func(t *testing.T, w *reconcilertest.World) core.EnvID {
 			id := ready(t, w, "shop")
 			w.AddHost("h2", 16*gib)
-			w.Hosts["h2"].SetConnected(true)
 			return id
 		},
 		func(w *reconcilertest.World, id core.EnvID) { w.Hosts["h1"].SetConnected(false) },
@@ -173,8 +174,6 @@ func TestRestartDuringMove(t *testing.T) {
 			}
 		})
 }
-
-// ---- hosts ------------------------------------------------------------------
 
 func TestHostLossAndReturn(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
@@ -249,12 +248,7 @@ func TestAHostThatStaysAwayDoesNotFillTheHistory(t *testing.T) {
 		w.Start()
 		id := ready(t, w, "shop")
 		w.Hosts["h1"].SetConnected(false)
-		if _, err := w.Store.UpdateEnvironment(t.Context(), id, func(e *core.Environment) (*core.Revision, []core.Event, error) {
-			e.Applied.StartedRev = 0
-			return nil, nil, nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+		w.Edit(id, func(e *core.Environment) { e.Applied.StartedRev = 0 })
 		time.Sleep(5 * time.Minute)
 		count := func() int {
 			events, err := w.Store.Events(t.Context(), id, 0, 10000)
@@ -363,17 +357,41 @@ func TestDrainMovesOneAfterTheOther(t *testing.T) {
 		if id := ready(t, w, "four"); w.Env(id).Host != "h2" {
 			t.Error("placed on a draining host")
 		}
-		if err := m.SetDraining(t.Context(), "h9", true); core.ReasonOf(err) != core.ReasonNotFound {
-			t.Errorf("unknown host: %v", err)
+	})
+}
+
+// Two environments that could move, but for one that queued before them, once
+// woke each other without end, and simulated time stood still.
+func TestDrainWaitsBehindTheQueue(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		tight(w, 2)
+		m := w.Start()
+		one, two := ready(t, w, "one"), ready(t, w, "two")
+		third := w.Create("third")
+		queued(t, w, third)
+		w.AddHost("h2", 16*gib)
+		if err := m.SetDraining(t.Context(), "h1", true); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Minute)
+		for _, id := range []core.EnvID{one, two} {
+			if e := w.Env(id); e.State != core.StateReady || e.Host != "h1" {
+				t.Errorf("%s did not keep running where it is: %s on %s", e.Name, e.State, e.Host)
+			}
+		}
+		// Room for the third lets everyone go on.
+		w.Change(one, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
+		time.Sleep(20 * time.Minute)
+		for _, id := range []core.EnvID{two, third} {
+			if e := w.Env(id); e.State != core.StateReady || e.Host != "h2" {
+				t.Errorf("%s is %s on %s", e.Name, e.State, e.Host)
+			}
 		}
 	})
 }
 
-// ---- capacity ---------------------------------------------------------------
-
 // tight leaves room for n environments.
-func tight(t *testing.T, w *reconcilertest.World, n int) {
-	t.Helper()
+func tight(w *reconcilertest.World, n int) {
 	w.Config.Capacity.Max = fmt.Sprint(n)
 }
 
@@ -388,14 +406,13 @@ func queued(t *testing.T, w *reconcilertest.World, id core.EnvID) {
 func TestWithoutAHostTheProblemSaysSo(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
 		w.Start()
-		host, _ := w.Runner("h1")
-		host.(*reconcilertest.Host).SetConnected(false)
+		w.Hosts["h1"].SetConnected(false)
 		id := w.Create("shop")
 		queued(t, w, id)
 		if e := w.Env(id); e.Problem == nil || e.Problem.Reason != core.ReasonNoHost {
 			t.Errorf("without a connected host: %+v", e.Problem)
 		}
-		host.(*reconcilertest.Host).SetConnected(true)
+		w.Hosts["h1"].SetConnected(true)
 		if e := w.Await(id, time.Minute, core.StateReady); e.QueuedAt != nil || e.Problem != nil {
 			t.Errorf("after the host came: queued %v, problem %+v", e.QueuedAt, e.Problem)
 		}
@@ -405,7 +422,7 @@ func TestWithoutAHostTheProblemSaysSo(t *testing.T) {
 func TestQueueKeepsItsOrder(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
 		m := w.Start()
-		tight(t, w, 1)
+		tight(w, 1)
 		first := ready(t, w, "first")
 		second := w.Create("second")
 		queued(t, w, second)
@@ -434,6 +451,38 @@ func TestQueueKeepsItsOrder(t *testing.T) {
 	})
 }
 
+// The API answers before Run has read the store, and jumping the queue is no
+// more possible then than right after it.
+func TestTheQueueCountsBeforeTheManagerRuns(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		w.Create("first", func(e *core.Environment) { e.QueuedAt = new(time.Now()) })
+		m := w.NewManager()
+		m.HostConnected(w.Hosts["h1"].Info)
+		if reason, err := m.WouldQueue(t.Context(), core.Environment{ID: "second"}, gib, gib); err != nil || reason != core.ReasonNoCapacity {
+			t.Errorf("reason %q, %v", reason, err)
+		}
+	})
+}
+
+func TestADryRunKnowsWhereTheDataIs(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		m := w.Start()
+		id := ready(t, w, "shop", own)
+		w.AddHost("h2", 16*gib)
+		w.Change(id, func(e *core.Environment) { e.Goal = core.GoalStopped })
+		e := w.Await(id, time.Minute, core.StateStopped)
+		if reason, err := m.WouldQueue(t.Context(), e, gib, gib); err != nil || reason != "" {
+			t.Errorf("with its host: %q, %v", reason, err)
+		}
+		w.Hosts["h1"].SetConnected(false)
+		if reason, err := m.WouldQueue(t.Context(), e, gib, gib); err != nil || reason != core.ReasonNoCapacity {
+			t.Errorf("without its host: %q, %v", reason, err)
+		}
+		w.Change(id, func(e *core.Environment) { e.Goal = core.GoalRunning })
+		queued(t, w, id)
+	})
+}
+
 func TestMemoryLimitsPlacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := reconcilertest.New(t)
@@ -456,7 +505,7 @@ func TestMemoryLimitsPlacement(t *testing.T) {
 func TestIdleEnvironmentsMakeRoom(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
 		w.Start()
-		tight(t, w, 3)
+		tight(w, 3)
 		oldest := ready(t, w, "oldest")
 		time.Sleep(time.Hour)
 		older := ready(t, w, "older")
@@ -479,8 +528,6 @@ func TestIdleEnvironmentsMakeRoom(t *testing.T) {
 		}
 	})
 }
-
-// ---- plans ------------------------------------------------------------------
 
 // A dry run has to list exactly what the manager does then.
 func TestPlanEqualsExecutedSteps(t *testing.T) {
@@ -535,6 +582,34 @@ func TestPlanEqualsExecutedSteps(t *testing.T) {
 			w.Await(id, 5*time.Minute, core.StateReady)
 			sameSteps(t, w, p)
 		})
+	})
+}
+
+func TestThePlanNamesWhatRises(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		m := w.Start()
+		id := ready(t, w, "shop")
+		e := w.Env(id)
+		rev, err := w.Store.Revision(t.Context(), id, e.Revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Redeploy = map[string]int{"api": 1}
+		w.Stop() // it reads the config that changes below
+		api := w.Config.Limit("api")
+		for want, limit := range map[string]config.LimitEntry{
+			"Raise the memory limit from": {Memory: config.Bytes(api.Memory + gib)},
+			"Raise the reservation from":  {Memory: config.Bytes(api.Memory + gib), Reserve: config.Bytes(api.Reserve + gib)},
+		} {
+			w.Config.Limits.Components = map[string]config.LimitEntry{"api": limit}
+			p, err := m.Planner().Plan(t.Context(), e, rev, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(p.View().Actions, func(a core.PlanAction) bool { return strings.HasPrefix(a.Description, want) }) {
+				t.Errorf("no action %q in %+v", want, p.View().Actions)
+			}
+		}
 	})
 }
 

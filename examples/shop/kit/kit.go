@@ -3,6 +3,7 @@
 package kit
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,7 +26,7 @@ func Main(name, version string, fn func(ctx context.Context) error) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level})).With("service", name))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	slog.Info("starting", "version", version)
+	slog.Info("starting", "version", strings.TrimSpace(version))
 	if err := fn(ctx); err != nil {
 		slog.Error("stopped", "error", err)
 		os.Exit(1)
@@ -41,13 +42,6 @@ func Env(name string) string {
 		os.Exit(1)
 	}
 	return v
-}
-
-func EnvOr(name, def string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
-	}
-	return def
 }
 
 // Retry repeats fn until it works. Databases may start after the services.
@@ -73,7 +67,7 @@ func Retry(ctx context.Context, what string, fn func(ctx context.Context) error)
 
 // Serve answers on port 8080, or PORT, until ctx ends or a value arrives on broken.
 func Serve(ctx context.Context, h http.Handler, broken <-chan error) error {
-	srv := &http.Server{Addr: ":" + EnvOr("PORT", "8080"), Handler: logged(h), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: ":" + cmp.Or(os.Getenv("PORT"), "8080"), Handler: logged(h), ReadHeaderTimeout: 10 * time.Second}
 	failed := make(chan error, 1)
 	go func() { failed <- srv.ListenAndServe() }()
 	slog.Info("listening", "address", srv.Addr)

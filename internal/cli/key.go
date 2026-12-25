@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"time"
 
 	"bento/internal/blob"
@@ -38,11 +37,11 @@ func (c *call) secretRotateKey() error {
 	if err != nil {
 		return err
 	}
-	services = slices.DeleteFunc(services, func(s service) bool { return s.name != "bento.service" })
-	if len(services) == 0 {
+	server, ok := control(services)
+	if !ok {
 		return core.Errorf(core.ReasonNotFound, "the control service is not installed on this machine")
 	}
-	cfg, err := config.Load(services[0].unit.Config)
+	cfg, err := config.Load(server.unit.Config)
 	if err != nil {
 		return err
 	}
@@ -50,11 +49,11 @@ func (c *call) secretRotateKey() error {
 	if err != nil {
 		return err
 	}
-	db := databaseOf(cfg)
+	db := cfg.Database()
 	if schema, err := store.SchemaVersion(db); err != nil {
 		return fmt.Errorf("read the database: %w", err)
 	} else if schema != store.LatestSchema() {
-		return core.Errorf(core.ReasonConflict, "this program is not the bento that is installed; run %s secret rotate-key", services[0].unit.Binary)
+		return core.Errorf(core.ReasonConflict, "this program is not the bento that is installed; run %s secret rotate-key", server.unit.Binary)
 	}
 
 	unfinished := len(keys) > 1
@@ -69,11 +68,14 @@ The dashboard is away for some seconds. Snapshots from before need the old key, 
 	if err := c.confirm("Change the key?"); err != nil {
 		return err
 	}
-	if err := c.system("systemctl", "stop", "bento.service"); err != nil {
+	if err := c.uninterrupted(); err != nil {
 		return err
 	}
+	if err := c.system("systemctl", "stop", controlService); err != nil {
+		return errors.Join(err, c.startServices([]service{server}))
+	}
 	count, err := reseal(c, cfg, keys, old)
-	if err := errors.Join(err, c.startServices(services)); err != nil {
+	if err := errors.Join(err, c.startServices([]service{server})); err != nil {
 		return err
 	}
 	c.say("%s encrypted with the new key, and Bento runs again. Back up %s now: without it nobody can read the secrets in a snapshot.", secretsAre(count), cfg.KeyFile)
@@ -92,21 +94,17 @@ func secretsAre(n int) string {
 }
 
 func reseal(c *call, cfg *config.Config, keys [][]byte, old string) (count int, err error) {
-	st, err := store.Open(databaseOf(cfg))
+	st, err := store.Open(cfg.Database())
 	if err != nil {
 		return 0, err
 	}
 	defer func() { err = errors.Join(err, st.Close()) }()
 	before := keys
 	if len(keys) == 1 {
-		fresh, err := secret.NewKey()
-		if err != nil {
-			return 0, err
-		}
 		if err := secret.SaveKeys(old, keys...); err != nil {
 			return 0, fmt.Errorf("keep the old key: %w", err)
 		}
-		keys = [][]byte{fresh, keys[0]}
+		keys = [][]byte{secret.NewKey(), keys[0]}
 		if err := secret.WriteKeys(cfg.KeyFile, keys...); err != nil {
 			return 0, errors.Join(err, os.Remove(old))
 		}
@@ -139,11 +137,11 @@ func keyOf(cfg *config.Config) string {
 
 // checkKey refuses to bring back a database that the present key cannot read.
 func (c *call) checkKey(b backup, services []service) error {
-	i := slices.IndexFunc(services, func(s service) bool { return s.name == "bento.service" })
-	if b.Key == "" || i < 0 {
+	server, ok := control(services)
+	if b.Key == "" || !ok {
 		return nil
 	}
-	cfg, err := config.Load(services[i].unit.Config)
+	cfg, err := config.Load(server.unit.Config)
 	if err != nil {
 		return err
 	}

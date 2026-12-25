@@ -36,6 +36,7 @@ type fixture struct {
 	host    *reconcilertest.Host
 	p       *platform.Platform
 	probed  map[string]error // by component
+	asked   string           // the health path and the address of the last probe
 	file    string           // the Compose file that runs
 	applies int
 }
@@ -92,9 +93,12 @@ func (f *fixture) connect(t *testing.T, id core.HostID) {
 func (f *fixture) start() *platform.Platform {
 	cfg := func() *config.Config { return f.Config }
 	return platform.New(platform.Deps{
-		Store: f.Store, Pool: f, Resolver: f.Resolver, Loader: f.Loader, Secrets: f.Secrets, Config: cfg, Central: f.Central,
+		Store: f.Store, Pool: f, Resolver: f.Resolver, Loader: f.Loader, Secrets: f.Secrets, Config: cfg, Central: f.Central, Log: f.Logger(),
 		Drivers: &reconciler.Drivers{Factory: f.Servers, Config: cfg, Secrets: f.Secrets},
-		Probe:   func(_ context.Context, d core.Descriptor, _ string) error { return f.probed[d.Component] },
+		Probe: func(_ context.Context, d core.Descriptor, address string) error {
+			f.asked = d.Health.HTTP + " at " + address
+			return f.probed[d.Component]
+		},
 	})
 }
 
@@ -105,7 +109,7 @@ func (f *fixture) withLogin(t *testing.T) core.Commit {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.Cat.Components["login"] = extra.Components["login"]
+	f.SetComponent("login", extra.Components["login"])
 	return f.Push("login", "main", nil)
 }
 
@@ -232,7 +236,7 @@ func TestAppliesAgainAfterAChange(t *testing.T) {
 
 		pg := f.Cat.Dependencies["postgres"]
 		pg.Command = []string{"postgres", "-c", "max_connections=500"}
-		f.Cat.Dependencies["postgres"] = pg
+		f.SetDependency("postgres", pg)
 		f.once(t)
 		f.wantLog(t, "apply postgres")
 
@@ -266,7 +270,7 @@ func TestDoesNotWaitForAServiceWithoutAnImage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f.Cat.Components["login"] = extra.Components["login"]
+		f.SetComponent("login", extra.Components["login"])
 		f.setKey(t, "a-long-enough-key")
 		f.probed = map[string]error{"login": errors.New("connection refused")}
 		began := time.Now()
@@ -314,6 +318,73 @@ func TestSharedServiceFollowsTheVerifiedBaseline(t *testing.T) {
 		f.setKey(t, "another-long-key")
 		f.once(t)
 		f.wantLog(t, "apply login")
+	})
+}
+
+// A .bento folder replaces the central entry, also what it says about the health check.
+func TestSharedServiceIsProbedAsItRuns(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		f.withLogin(t)
+		f.setKey(t, "a-long-enough-key")
+		folder := func(port string) map[string]string {
+			return map[string]string{".bento/login.yaml": "kind: service\nimage: reg.test/p/login\nscope: shared\nhealth: { http: /healthz, port: " + port + " }\nshared: { port: " + port + " }\n"}
+		}
+		running := f.Push("login", "main", folder("8090"))
+		f.once(t)
+		if want := "/healthz at http://" + f.Config.Shared.BindAddress() + ":8090"; f.asked != want {
+			t.Errorf("asked for %s, want %s", f.asked, want)
+		}
+		f.p = f.start()
+		f.Git.SetDown(true)
+		_ = f.p.Once(t.Context())
+		if !strings.HasPrefix(f.asked, "/healthz ") {
+			t.Errorf("asked for %s while the Git host is down", f.asked)
+		}
+		f.Git.SetDown(false)
+
+		// Environments and the edge reach it at the port of the central catalog.
+		f.verify(t, "login", f.Push("login", "main", folder("9000")))
+		if err := f.p.Once(t.Context()); err == nil || !strings.Contains(err.Error(), "shared.port") {
+			t.Errorf("error %v", err)
+		}
+		if !f.runsLogin(t, running) {
+			t.Error("a version that nobody can reach replaced the running one")
+		}
+	})
+}
+
+// flaky is a store that cannot write the versions of the shared services.
+type flaky struct {
+	core.Store
+	down bool
+}
+
+func (s *flaky) SetKV(ctx context.Context, key string, value []byte) error {
+	if s.down && key == platform.Key {
+		return errors.New("disk full")
+	}
+	return s.Store.SetKV(ctx, key, value)
+}
+
+func TestVersionsAreStoredAfterAFailedWrite(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		first := f.withLogin(t)
+		f.setKey(t, "a-long-enough-key")
+		st := &flaky{Store: f.Store, down: true}
+		f.Store = st
+		f.p = f.start()
+		if err := f.p.Once(t.Context()); err == nil {
+			t.Error("the failed write is not reported")
+		}
+		st.down = false
+		f.once(t)
+		f.verify(t, "login", f.Git.Commit("login", "main", nil)) // no image
+		if err := f.p.Once(t.Context()); err == nil {
+			t.Error("the missing image is not reported")
+		}
+		if !f.runsLogin(t, first) {
+			t.Error("the running service is gone")
+		}
 	})
 }
 
@@ -372,12 +443,12 @@ func TestExternalServersAreOnlyChecked(t *testing.T) {
 	bubble(t, func(t *testing.T, f *fixture) {
 		for name, dep := range f.Cat.Dependencies {
 			dep.Server = &core.SharedServer{Host: "db.test", AdminUser: "root", AdminFile: "/does/not/exist"}
-			f.Cat.Dependencies[name] = dep
+			f.SetDependency(name, dep)
 		}
 		f.withLogin(t)
 		login := f.Cat.Components["login"]
 		login.Shared = &core.SharedSpec{URL: "https://login.test"}
-		f.Cat.Components["login"] = login
+		f.SetComponent("login", login)
 		f.host.SetConnected(false)
 		_ = f.p.Once(t.Context())
 		f.wantLog(t)
@@ -401,7 +472,7 @@ func TestProbeOverHTTP(t *testing.T) {
 		Component: "login", Scope: core.ScopeShared, Health: &core.Health{HTTP: "/health"}, Shared: &core.SharedSpec{URL: srv.URL + "/base/"},
 	}}}
 	p := platform.New(platform.Deps{Store: w.Store, Pool: w, Resolver: w.Resolver, Loader: w.Loader, Secrets: w.Secrets,
-		Config: func() *config.Config { return w.Config }, Central: w.Central})
+		Config: func() *config.Config { return w.Config }, Central: w.Central, Log: w.Logger()})
 	_ = p.Once(t.Context())
 	if h := p.Health()["login"]; !h.OK {
 		t.Errorf("health %+v", h)

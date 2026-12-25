@@ -7,7 +7,6 @@ package hygiene
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -67,27 +66,24 @@ type Deps struct {
 	Config     func() *config.Config
 	Central    func() core.Catalog
 	Rand       io.Reader
-	Log        *slog.Logger // nil: the default logger
+	Log        *slog.Logger
 }
 
 type Hygiene struct {
 	Deps
-	sweeping  chan struct{} // capacity 1: held during a sweep
-	verifying chan struct{} // capacity 1: held during a baseline check
-	checks    chan struct{} // capacity 1: held while the record of the check changes
-	wake      chan struct{} // capacity 1: a baseline check was requested
+	sweeping chan struct{} // capacity 1: held during a sweep
+	checks   chan struct{} // capacity 1: held while the record of the check changes
+	wake     chan struct{} // capacity 1: a baseline check was requested
 
-	mu     sync.Mutex
-	unsent map[core.EnvID]core.Notification // warnings that could not be delivered yet
-	last   time.Time
+	unsent map[core.EnvID]core.Notification // warnings that could not be delivered yet; only Lifetimes uses it
+
+	mu   sync.Mutex
+	last time.Time
 }
 
 func New(d Deps) *Hygiene {
-	if d.Log == nil {
-		d.Log = slog.Default()
-	}
 	return &Hygiene{
-		Deps: d, sweeping: make(chan struct{}, 1), verifying: make(chan struct{}, 1), checks: make(chan struct{}, 1), wake: make(chan struct{}, 1),
+		Deps: d, sweeping: make(chan struct{}, 1), checks: make(chan struct{}, 1), wake: make(chan struct{}, 1),
 		unsent: map[core.EnvID]core.Notification{},
 	}
 }
@@ -162,45 +158,13 @@ func (h *Hygiene) untilNext(ctx context.Context, last func(context.Context) (tim
 	return min(max(time.Until(at.Add(every)), startDelay), every)
 }
 
-// ---- records ------------------------------------------------------------------
-
-type keyValue interface {
-	KV(ctx context.Context, key string) ([]byte, bool, error)
-}
-
-// load reads a JSON record. ok is false when there is none.
-func load[T any](ctx context.Context, s keyValue, key string) (v T, ok bool, err error) {
-	raw, ok, err := s.KV(ctx, key)
-	if err != nil || !ok || len(raw) == 0 {
-		return v, false, err
-	}
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return v, false, core.Wrap(core.ReasonInternal, err, "read the record %s", key)
-	}
-	return v, true, nil
-}
-
-func save(ctx context.Context, s core.Store, key string, v any) error {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return core.Wrap(core.ReasonInternal, err, "write the record %s", key)
-	}
-	return s.SetKV(ctx, key, raw)
-}
-
-// Recipients are the e-mail addresses of an environment's owners. For an agent
-// that is the person behind it.
+// Recipients are the e-mail addresses of the people whose work is in an
+// environment. For an agent that is the person behind it.
 func Recipients(e core.Environment) []string {
 	var out []string
-	seen := map[string]bool{}
-	for _, o := range e.Owners {
-		address := o.ID
-		if o.Kind == core.IdentityAgent {
-			address = o.Responsible
-		}
-		if strings.Contains(address, "@") && !seen[address] {
-			seen[address] = true
-			out = append(out, address)
+	for _, id := range e.People() {
+		if strings.Contains(id.ID, "@") {
+			out = append(out, id.ID)
 		}
 	}
 	return out

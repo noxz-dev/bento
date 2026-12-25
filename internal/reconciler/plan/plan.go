@@ -19,6 +19,7 @@ type Key string
 const (
 	Resolve   Key = "resolve"
 	Place     Key = "place"
+	Save      Key = "save"
 	Reset     Key = "reset"
 	Provision Key = "provision"
 	Render    Key = "render"
@@ -57,13 +58,15 @@ type Plan struct {
 
 	// ResetData: the databases are dropped first. AutoReset: because the policy says so.
 	ResetData, AutoReset bool
-	Tenants              []Tenant
-	Hooks                bool // tell the shared services about the environment
-	Recreates            []string
-	Force                []string // recreate even without a difference
-	Fingerprints         map[string]string
-	Reserve, Limit       int64
-	Notes                []string
+	// Saved is what a reset loads; nil means that the databases start empty.
+	Saved          *core.SavedData
+	Tenants        []Tenant
+	Hooks          bool // tell the shared services about the environment
+	Recreates      []string
+	Force          []string // recreate even without a difference
+	Fingerprints   map[string]string
+	Reserve, Limit int64
+	Notes          []string
 }
 
 func (p Plan) Empty() bool { return len(p.Items) == 0 }
@@ -93,6 +96,7 @@ func (p Plan) View() core.Plan {
 		}
 	}
 	out.DataEffect = p.dataEffect()
+	out.Destructive = out.Destructive || out.DataEffect != ""
 	return out
 }
 
@@ -102,7 +106,7 @@ func (p Plan) dataEffect() string {
 	}
 	var lost []string
 	for _, t := range p.Tenants {
-		if p.ResetData || t.Fresh {
+		if p.ResetData && t.Had || t.Fresh {
 			lost = append(lost, describeTenant(t))
 		}
 	}
@@ -146,7 +150,7 @@ func Settled(e core.Environment, revision int) bool {
 		}
 	}
 	return e.Applied.Revision == revision && e.Applied.StartedRev == revision && len(e.Redeploy) == 0 &&
-		!ResetPending(e) && e.Host != "" && e.Reserved > 0 && e.QueuedAt == nil
+		!ResetPending(e) && e.Saving == "" && e.Host != "" && e.Reserved > 0 && e.QueuedAt == nil
 }
 
 type rule struct {
@@ -160,6 +164,7 @@ var programs = map[core.Goal][]rule{
 	core.GoalRunning: {
 		{Resolve, core.StepResolve, resolveWork},
 		{Place, core.StepPlace, placeWork},
+		{Save, core.StepProvision, saveWork},
 		{Reset, core.StepProvision, resetWork},
 		{Provision, core.StepProvision, provisionWork},
 		{Render, core.StepRender, always("Render the Compose project")},
@@ -218,11 +223,23 @@ func resolveWork(f *facts) []core.PlanAction {
 func placeWork(f *facts) []core.PlanAction {
 	switch {
 	case f.move:
-		return []core.PlanAction{say("Move from host %s to another host", f.env.Host)}
+		to := "another host"
+		if f.env.MoveTo != "" {
+			to = string(f.env.MoveTo)
+		}
+		out := []core.PlanAction{say("Fetch the images on the next host while the environment runs"), say("Move from host %s to %s; the services pause for that time", f.env.Host, to)}
+		for _, t := range f.Tenants {
+			if t.Mode == core.ModeDedicated && t.Had && !f.ResetData {
+				out = append(out, say("Copy the data of %s", describeTenant(t)))
+			}
+		}
+		return out
 	case f.env.Host == "" || f.env.Reserved == 0:
 		return []core.PlanAction{say("Reserve %s on a host", megabytes(f.Reserve))}
-	case f.Reserve > f.env.Reserved || f.Limit > f.env.Limits:
+	case f.Reserve > f.env.Reserved:
 		return []core.PlanAction{say("Raise the reservation from %s to %s", megabytes(f.env.Reserved), megabytes(f.Reserve))}
+	case f.Limit > f.env.Limits:
+		return []core.PlanAction{say("Raise the memory limit from %s to %s", megabytes(f.env.Limits), megabytes(f.Limit))}
 	}
 	return nil
 }
@@ -235,7 +252,29 @@ func resetWork(f *facts) []core.PlanAction {
 	}
 	out := []core.PlanAction{say("Stop all services")}
 	for _, t := range f.Tenants {
-		out = append(out, core.PlanAction{Description: "Drop and recreate the data in " + describeTenant(t), Destructive: true})
+		switch {
+		case f.Saved.Holds(t.Name, t.Mode):
+			out = append(out, core.PlanAction{Description: "Load " + f.Saved.Name + " into " + describeTenant(t), Destructive: t.Had})
+		case t.Had:
+			out = append(out, core.PlanAction{Description: "Drop and recreate the data in " + describeTenant(t), Destructive: true})
+		default:
+			out = append(out, say("Create %s empty", describeTenant(t)))
+		}
+	}
+	return out
+}
+
+func saveWork(f *facts) []core.PlanAction {
+	if f.env.Saving == "" {
+		return nil
+	}
+	out := []core.PlanAction{say("Stop all services until their data is copied")}
+	for _, t := range f.Tenants {
+		if t.Copies() {
+			out = append(out, say("Copy %s", describeTenant(t)))
+		} else {
+			out = append(out, say("Leave out %s, which cannot be copied", describeTenant(t)))
+		}
 	}
 	return out
 }
@@ -288,7 +327,7 @@ func listed(prefix string, names []string) string {
 func migrateWork(f *facts) []core.PlanAction {
 	var out []core.PlanAction
 	for _, name := range Jobs(f.Revision, core.StageMigrate) {
-		again := f.Revision.Descriptors[name].Rerun == "always" && f.env.Applied.StartedRev != f.Revision.Number
+		again := f.Revision.Descriptors[name].Rerun == core.RerunAlways && f.env.Applied.StartedRev != f.Revision.Number
 		digest, done := f.env.Applied.JobDigests[name]
 		if !done || digest != f.Digests[name] || again || f.newData() || f.env.Redeploy[name] > 0 {
 			out = append(out, jobAction(f, name))

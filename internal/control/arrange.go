@@ -21,7 +21,7 @@ func (s *Service) Arrange(ctx context.Context, actor core.Identity, name string,
 			return core.ChangeResult{}, err
 		}
 		if e != nil {
-			_, res, err := s.change(ctx, e.ID, change{
+			return s.change(ctx, e.ID, change{
 				actor: actor, cause: core.Cause{Actor: actor.String(), Intent: "up"}, say: "Brought up", again: again,
 				prepare: always(func(e *core.Environment) {
 					set(e)
@@ -30,10 +30,9 @@ func (s *Service) Arrange(ctx context.Context, actor core.Identity, name string,
 					}
 				}),
 			})
-			return res, err
 		}
 		res, err := s.create(ctx, newborn{
-			name: name, owner: actor, cause: core.Cause{Actor: actor.String(), Intent: "create"}, say: "Created",
+			name: name, creator: actor, cause: core.Cause{Actor: actor.String(), Intent: "create"}, say: "Created",
 			layers: func(_ context.Context, empty core.Environment) (core.Layers, error) {
 				set(&empty)
 				return empty.Layers, nil
@@ -44,5 +43,5 @@ func (s *Service) Arrange(ctx context.Context, actor core.Identity, name string,
 			return res, err
 		}
 	}
-	return core.ChangeResult{}, core.Errorf(core.ReasonConflict, "the environment changes too often; repeat the request")
+	return core.ChangeResult{}, errBusy
 }

@@ -3,7 +3,7 @@ import type { BentoEvent, Summary } from '../src/api.ts'
 import { applyToList, follow, SseParser } from '../src/live.ts'
 
 const env = (id: string, over: Partial<Summary> = {}): Summary => ({
-  id, name: `env-${id}`, state: 'ready', owner: { kind: 'user', id: 'a@x' }, role: 'owner', reserved_bytes: 0, revision: 1,
+  id, name: `env-${id}`, state: 'ready', creator: { kind: 'user', id: 'a@x' }, role: 'editor', mine: true, reserved_bytes: 0, revision: 1,
   branches: {}, urls: {}, behind: [], old_catalog: [], created_at: '', last_used: '', ...over,
 })
 const event = (over: Partial<BentoEvent>): BentoEvent => ({ seq: 1, at: '2026-01-01T00:00:00Z', type: 'state', actor: 'system:bento', message: 'm', ...over })
@@ -11,7 +11,7 @@ const event = (over: Partial<BentoEvent>): BentoEvent => ({ seq: 1, at: '2026-01
 describe('SseParser', () => {
   it('returns the same messages however the stream is cut', () => {
     const stream = ': connected\n\nid: 7\ndata: {"a":1}\n\nid: 8\r\ndata: one\r\ndata: two\r\n\r\n: ping\n\n'
-    const whole = [{ id: '7', data: '{"a":1}' }, { id: '8', data: 'one\ntwo' }]
+    const whole = ['{"a":1}', 'one\ntwo']
     for (let size = 1; size <= stream.length; size++) {
       const parser = new SseParser()
       const got = []
@@ -22,7 +22,7 @@ describe('SseParser', () => {
   it('holds a message back until it is complete', () => {
     const parser = new SseParser()
     expect(parser.push('data: x\n')).toEqual([])
-    expect(parser.push('\n')).toEqual([{ id: '', data: 'x' }])
+    expect(parser.push('\n')).toEqual(['x'])
   })
 })
 

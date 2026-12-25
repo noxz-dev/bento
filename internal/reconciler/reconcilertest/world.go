@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
@@ -93,9 +94,11 @@ type World struct {
 	OnStep func(reconciler.StepResult) // called inside the run, set before Start; may be nil
 	Hooks                              // set before Start
 
-	T        testing.TB
-	Config   *config.Config
+	T      testing.TB
+	Config *config.Config
+	// Cat is read by a running control process: change it with SetComponent and SetDependency.
 	Cat      core.Catalog
+	catalog  sync.Mutex
 	Git      *Git
 	Provider core.Provider // what the control process reads; Git unless Options say otherwise
 	Registry *Registry
@@ -111,24 +114,24 @@ type World struct {
 	life sync.WaitGroup // hosts and their jobs
 	end  chan struct{}
 
-	mu      sync.Mutex
-	manager *reconciler.Manager
-	cancel  context.CancelFunc
-	stopped chan struct{}
-	broken  map[string]bool
-	took    map[string]time.Duration
-	log     []string
-	steps   []string
-	calls   int
-	crashAt int
-	Notices []reconciler.HookNotice
+	mu           sync.Mutex
+	manager      *reconciler.Manager
+	cancel       context.CancelFunc
+	stopped      chan struct{}
+	broken       map[string]bool
+	took         map[string]time.Duration
+	log          []string
+	steps        []string
+	calls        int
+	crashAt      int
+	breakVolumes int
 	// down holds the shared services that fail their check.
 	down map[string]bool
 
 	opts     Options
 	file     *crashing
 	failJobs map[string]int
-	marks    map[string]map[string]string // by database incarnation
+	marks    map[string]map[string]map[string]string // by server and incarnation of a database
 }
 
 func New(t testing.TB) *World { return NewWith(t, Options{}) }
@@ -138,7 +141,7 @@ func NewWith(t testing.TB, o Options) *World {
 	w := &World{
 		T: t, Git: newGit(), Registry: &Registry{have: map[string]bool{}}, Hosts: map[core.HostID]*Host{},
 		end: make(chan struct{}), broken: map[string]bool{}, down: map[string]bool{}, took: map[string]time.Duration{},
-		opts: o, failJobs: map[string]int{}, marks: map[string]map[string]string{},
+		opts: o, failJobs: map[string]int{}, marks: map[string]map[string]map[string]string{},
 	}
 	w.Provider = w.Git
 	if o.Provider != nil {
@@ -196,7 +199,39 @@ func (r *random) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-func (w *World) Central() core.Catalog { return w.Cat }
+func (w *World) Central() core.Catalog {
+	w.catalog.Lock()
+	defer w.catalog.Unlock()
+	return w.Cat
+}
+
+// SetComponent changes the central catalog as an edit of its file does: whoever
+// holds the previous one keeps it unchanged.
+func (w *World) SetComponent(name string, d core.Descriptor) {
+	w.catalog.Lock()
+	defer w.catalog.Unlock()
+	w.Cat.Components = maps.Clone(w.Cat.Components)
+	w.Cat.Components[name] = d
+}
+
+// NeedAccounts adds the shared service accounts, which api needs.
+func (w *World) NeedAccounts(spec core.SharedSpec) {
+	api := w.Cat.Components["api"]
+	w.SetComponent("accounts", core.Descriptor{
+		Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Origin: core.OriginCentral,
+		Repository: api.Repository, Image: api.Image, Shared: &spec,
+	})
+	api.Needs.Shared = []string{"accounts"}
+	w.SetComponent("api", api)
+}
+
+// SetDependency is SetComponent for a dependency.
+func (w *World) SetDependency(name string, d core.Dependency) {
+	w.catalog.Lock()
+	defer w.catalog.Unlock()
+	w.Cat.Dependencies = maps.Clone(w.Cat.Dependencies)
+	w.Cat.Dependencies[name] = d
+}
 
 // SetDown makes a shared service fail its check.
 func (w *World) SetDown(service string, down bool) {
@@ -209,7 +244,7 @@ func (w *World) services() map[string]core.SharedHealth {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	out := map[string]core.SharedHealth{}
-	for name := range w.Cat.Shared() {
+	for name := range w.Central().Shared() {
 		out[name] = core.SharedHealth{OK: !w.down[name], At: time.Now()}
 	}
 	return out
@@ -288,7 +323,7 @@ func (w *World) Runner(id core.HostID) (core.Runner, bool) {
 
 func (w *World) Observed(id core.HostID, env core.EnvID) (core.ProjectState, bool) {
 	if h := w.host(id); h != nil {
-		for _, p := range h.report().Projects {
+		for _, p := range h.Report().Projects {
 			if p.Env == env {
 				return p, true
 			}
@@ -297,7 +332,8 @@ func (w *World) Observed(id core.HostID, env core.EnvID) (core.ProjectState, boo
 	return core.ProjectState{}, false
 }
 
-func (w *World) current() *reconciler.Manager {
+// Manager is the one that runs now.
+func (w *World) Manager() *reconciler.Manager {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.manager
@@ -307,7 +343,7 @@ func (w *World) current() *reconciler.Manager {
 func (w *World) NewManager() *reconciler.Manager {
 	return reconciler.New(reconciler.Deps{
 		Store: w.Store, Pool: w, Resolver: w.Resolver, Render: render.Render, GateImage: "bento-gate:dev",
-		Drivers: &reconciler.Drivers{Factory: counted{w}, Config: func() *config.Config { return w.Config }, Secrets: w.Secrets},
+		Drivers: w.Drivers(),
 		Secrets: w.Secrets, Prober: prober{w}, Hook: hook{w}, Blobs: w.Blobs,
 		Config: func() *config.Config { return w.Config }, Central: w.Central, Rand: w.Rand, SharedServices: w.services,
 		Log: w.Logger(),
@@ -348,15 +384,12 @@ func (w *World) Start() *reconciler.Manager {
 		close(stopped)
 	}()
 	w.mu.Lock()
-	hosts := make([]*Host, 0, len(w.Hosts))
-	for _, h := range w.Hosts {
-		hosts = append(hosts, h)
-	}
+	hosts := slices.Collect(maps.Values(w.Hosts))
 	w.mu.Unlock()
 	for _, h := range hosts {
 		if !h.remote && h.available(ctx) == nil {
-			m.HostConnected(h.Info)
-			m.StateReported(h.report())
+			m.HostConnected(h.info())
+			m.StateReported(h.Report())
 		}
 	}
 	return m
@@ -373,8 +406,6 @@ func (w *World) Stop() {
 		<-stopped
 	}
 }
-
-// ---- crashes ----------------------------------------------------------------
 
 // CrashAt makes the control process die at the n-th change it makes to
 // anything outside of it, before or after the change takes effect.
@@ -444,13 +475,12 @@ type counted struct{ w *World }
 
 func (c counted) Open(ctx context.Context, dep core.Dependency, target core.ServerTarget) (core.Driver, error) {
 	d, err := c.w.Servers.Open(ctx, dep, target)
-	return countedDriver{d, c.w, serverName(dep, target)}, err
+	return countedDriver{d, c.w}, err
 }
 
 type countedDriver struct {
 	core.Driver
-	w      *World
-	server string
+	w *World
 }
 
 func (d countedDriver) count(ctx context.Context, op string, env core.EnvID, do func() error) error {
@@ -458,7 +488,7 @@ func (d countedDriver) count(ctx context.Context, op string, env core.EnvID, do 
 	if err != nil {
 		return err
 	}
-	c := Call{Op: op, Env: env, Server: d.server}
+	c := Call{Op: op, Env: env}
 	if d.w.before(&c) {
 		return done()
 	}
@@ -466,7 +496,7 @@ func (d countedDriver) count(ctx context.Context, op string, env core.EnvID, do 
 		d.w.after(c)
 		return c.Err
 	}
-	d.w.note(op, env)
+	d.w.note(op)
 	d.w.after(c)
 	return done()
 }
@@ -479,6 +509,9 @@ func (d countedDriver) Reset(ctx context.Context, t core.Tenant) error {
 }
 func (d countedDriver) Rotate(ctx context.Context, t core.Tenant) error {
 	return d.count(ctx, "rotate", t.Env, func() error { return d.Driver.Rotate(ctx, t) })
+}
+func (d countedDriver) Copy(ctx context.Context, from core.EnvID, to core.Tenant) error {
+	return d.count(ctx, "copy", to.Env, func() error { return d.Driver.(core.Copier).Copy(ctx, from, to) })
 }
 func (d countedDriver) Remove(ctx context.Context, env core.EnvID) error {
 	return d.count(ctx, "drop", env, func() error { return d.Driver.Remove(ctx, env) })
@@ -504,14 +537,9 @@ func (h hook) Call(ctx context.Context, d core.Descriptor, n reconciler.HookNoti
 	if h.w.isBroken(d.Component, "") {
 		return core.Errorf(core.ReasonSharedHookFailed, "refused")
 	}
-	h.w.mu.Lock()
-	h.w.Notices = append(h.w.Notices, n)
-	h.w.mu.Unlock()
 	h.w.after(Call{Op: "hook " + n.Event, Env: n.ID})
 	return done()
 }
-
-// ---- servers ----------------------------------------------------------------
 
 // serverName tells the dedicated server of an environment from the shared one.
 func serverName(dep core.Dependency, target core.ServerTarget) string {
@@ -524,30 +552,36 @@ func serverName(dep core.Dependency, target core.ServerTarget) string {
 	}
 	defer conn.Close()
 	if direct, ok := conn.(stream); ok {
-		return string(direct.env) + "/" + dep.Name
+		return dedicatedServer(direct.env, dep.Name, direct.host)
 	}
 	conn.SetReadDeadline(time.Now().Add(time.Minute))
-	env, err := io.ReadAll(conn)
-	if err != nil || len(env) == 0 {
+	at, err := io.ReadAll(conn)
+	env, host, ok := strings.Cut(string(at), " ")
+	if err != nil || !ok {
 		return "unreachable"
 	}
-	return string(env) + "/" + dep.Name
+	return dedicatedServer(core.EnvID(env), dep.Name, core.HostID(host))
+}
+
+// dedicatedServer names the server, and so the volume, that an environment has
+// on one host. A copy on another host is another server.
+func dedicatedServer(env core.EnvID, dep string, host core.HostID) string {
+	return string(env) + "/" + dep + "@" + string(host)
+}
+
+// Dedicated is the server of an environment on a host.
+func (w *World) Dedicated(env core.EnvID, dep string, host core.HostID) *fake.Server {
+	return w.Servers.Server(dedicatedServer(env, dep, host))
 }
 
 func (w *World) server(env core.EnvID, dep string, p *project) *fake.Server {
-	if p.containers[dep] != nil {
-		return w.Servers.Server(string(env) + "/" + dep)
-	}
-	return w.Servers.Server(dep)
+	return w.Servers.Server(w.serverOf(env, dep, p))
 }
 
-// ---- what happened ----------------------------------------------------------
-
-func (w *World) note(op string, env core.EnvID, what ...string) {
+func (w *World) note(op string, what ...string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.log = append(w.log, strings.TrimSpace(op+" "+strings.Join(what, " ")))
-	_ = env
 }
 
 // Log returns what was done to the outside since the last call.
@@ -570,8 +604,6 @@ func (w *World) Steps() []string {
 	return out
 }
 
-// ---- intents without a control service --------------------------------------
-
 // Baseline returns the newest main commit of every component.
 func (w *World) Baseline() core.Baseline {
 	b := core.Baseline{Ref: "main", PinnedAt: time.Now().UTC(), Commits: map[string]core.Commit{}}
@@ -591,9 +623,9 @@ func (w *World) Create(name string, change ...func(*core.Environment)) core.EnvI
 	}
 	now := time.Now()
 	e := core.Environment{
-		ID: id, Name: name, Owners: []core.Identity{{Kind: core.IdentityUser, ID: "anna@test"}}, Goal: core.GoalRunning, State: core.StateRequested,
+		ID: id, Name: name, Creator: core.Identity{Kind: core.IdentityUser, ID: "anna@test"}, Goal: core.GoalRunning, State: core.StateRequested,
 		CreatedAt: now, LastUsed: now,
-		Layers: core.Layers{Baseline: w.Baseline(), Policy: core.Policy{AutoUpdate: true, IdleStopAfter: core.Duration(4 * time.Hour), OnSchemaConflict: "ask", SeedSet: "none"}},
+		Layers: core.Layers{Baseline: w.Baseline(), Policy: core.Policy{AutoUpdate: true, IdleStopAfter: core.Duration(4 * time.Hour), OnSchemaConflict: "ask", SeedSet: core.NoSeed}},
 	}
 	for _, c := range change {
 		c(&e)
@@ -615,7 +647,7 @@ func (w *World) compose(e core.Environment) core.Revision {
 }
 
 func (w *World) notify(id core.EnvID) {
-	if m := w.current(); m != nil {
+	if m := w.Manager(); m != nil {
 		m.Notify(id)
 	}
 }
@@ -647,13 +679,24 @@ func (w *World) Change(id core.EnvID, change func(*core.Environment)) {
 	w.notify(id)
 }
 
+// Edit changes only the record of an environment: it makes no revision and tells
+// nobody.
+func (w *World) Edit(id core.EnvID, change func(*core.Environment)) {
+	w.T.Helper()
+	_, err := w.Store.UpdateEnvironment(Outside(), id, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+		change(e)
+		return nil, nil, nil
+	})
+	if err != nil {
+		w.T.Fatal(err)
+	}
+}
+
 // Override points a component at a commit.
 func Override(component string, c core.Commit) func(*core.Environment) {
 	return func(e *core.Environment) {
 		overrides := map[string]core.Override{}
-		for k, v := range e.Layers.Overrides {
-			overrides[k] = v
-		}
+		maps.Copy(overrides, e.Layers.Overrides)
 		overrides[component] = core.Override{Ref: "feature", Commit: c, Source: "user:anna@test"}
 		e.Layers.Overrides = overrides
 	}
@@ -686,7 +729,7 @@ func (w *World) Await(id core.EnvID, within time.Duration, states ...core.State)
 }
 
 func (w *World) activity(id core.EnvID) reconciler.Activity {
-	if m := w.current(); m != nil {
+	if m := w.Manager(); m != nil {
 		return m.Activity(id)
 	}
 	return reconciler.Activity{}

@@ -28,15 +28,9 @@ type Store interface {
 const (
 	// invitedOnlyKey holds "true" when a sign-in provider's people need an invitation.
 	invitedOnlyKey = "invited-only"
-	adoptedKey     = "users-adopted"
 
 	seenEvery = 10 * time.Minute // how exact "last seen" is
 )
-
-type kv interface {
-	KV(ctx context.Context, key string) ([]byte, bool, error)
-	SetKV(ctx context.Context, key string, v []byte) error
-}
 
 // InvitedOnly says whether people need a record before they can sign in through a
 // provider. Without a provider they always do.
@@ -47,7 +41,9 @@ func InvitedOnly(ctx context.Context, store interface {
 	return ok && string(raw) == "true", err
 }
 
-func SetInvitedOnly(ctx context.Context, store kv, on bool) error {
+func SetInvitedOnly(ctx context.Context, store interface {
+	SetKV(ctx context.Context, key string, v []byte) error
+}, on bool) error {
 	raw, _ := json.Marshal(on)
 	return store.SetKV(ctx, invitedOnlyKey, raw)
 }
@@ -57,43 +53,15 @@ func FixedAdmin(cfg *config.Config, id string) bool {
 	return slices.ContainsFunc(cfg.Auth.Admins, func(a string) bool { return strings.EqualFold(strings.TrimSpace(a), id) })
 }
 
-// AdoptPeople makes a record for everybody who holds a session or login from a
-// version of Bento that kept no records. It does so once.
-func AdoptPeople(ctx context.Context, cfg *config.Config, store core.Store) error {
-	if _, done, err := store.KV(ctx, adoptedKey); err != nil || done {
-		return err
-	}
-	tokens, err := store.Tokens(ctx)
-	if err != nil {
-		return err
-	}
-	for _, t := range tokens {
-		if t.Identity.Kind != core.IdentityUser || !slices.Contains([]string{PurposeSession, PurposeLogin}, t.Purpose) || expired(t, time.Now()) {
-			continue
-		}
-		_, err := store.UpdateUser(ctx, strings.ToLower(t.Identity.ID), func(u *core.User, exists bool) error {
-			if !exists {
-				*u = core.User{Name: t.Identity.Name, Role: core.RoleUser, CreatedAt: t.CreatedAt, CreatedBy: "sign-in"}
-			}
-			if t.Identity.Admin && provided(cfg) {
-				u.ProviderAdmin = true
-			} else if t.Identity.Admin {
-				u.Role = core.RoleAdmin
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-	return store.SetKV(ctx, adoptedKey, []byte("true"))
+// IsAdmin counts the role of the record, the config, and what the provider said
+// while one signs people in.
+func IsAdmin(cfg *config.Config, u core.User) bool {
+	return u.Role == core.RoleAdmin || FixedAdmin(cfg, u.ID) || cfg.Auth.Provided() && u.ProviderAdmin
 }
-
-func provided(cfg *config.Config) bool { return cfg.Auth.Kind == "oidc" || cfg.Auth.Kind == "shared" }
 
 // present turns the identity a token was issued for into what the person may do
 // now. ok is false for somebody who was removed or blocked meanwhile, and for the
-// agents such a person answers for.
+// agents of a blocked person. Removing a person deletes the tokens of the agents.
 func (s *Service) present(ctx context.Context, id core.Identity) (core.Identity, bool, error) {
 	switch id.Kind {
 	case core.IdentityAgent:
@@ -117,8 +85,7 @@ func (s *Service) present(ctx context.Context, id core.Identity) (core.Identity,
 	if err != nil {
 		return core.Identity{}, false, err
 	}
-	fixed := FixedAdmin(s.cfg, id.ID)
-	if u.Blocked && !fixed {
+	if u.Blocked && !FixedAdmin(s.cfg, id.ID) {
 		return core.Identity{}, false, nil
 	}
 	if now := time.Now(); now.Sub(u.LastSeen) > seenEvery {
@@ -126,7 +93,7 @@ func (s *Service) present(ctx context.Context, id core.Identity) (core.Identity,
 			s.log.WarnContext(ctx, "note that a person was here", "error", err)
 		}
 	}
-	id.Name, id.Admin = cmp.Or(u.Name, id.Name), fixed || u.Admin()
+	id.Name, id.Admin = cmp.Or(u.Name, id.Name), IsAdmin(s.cfg, u)
 	return id, true, nil
 }
 
@@ -185,6 +152,6 @@ func (s *Service) allowed(ctx context.Context, id core.Identity) (core.Identity,
 	if err != nil {
 		return id, false, err
 	}
-	id.Admin = id.Admin || u.Admin()
+	id.Admin = id.Admin || IsAdmin(s.cfg, u)
 	return id, !u.Blocked || FixedAdmin(s.cfg, id.ID), nil
 }

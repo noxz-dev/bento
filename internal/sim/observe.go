@@ -3,6 +3,8 @@ package sim
 import (
 	"context"
 	"fmt"
+	"io"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/hygiene"
+	"bento/internal/reconciler/plan"
 	"bento/internal/reconciler/reconcilertest"
 )
 
@@ -52,22 +56,20 @@ type observer struct {
 
 	mu      sync.Mutex
 	secrets map[core.EnvID]map[string]bool    // sensitive values each environment was given
+	heirs   map[core.EnvID]map[string]bool    // those that came to it with saved data
 	work    map[core.EnvID]map[int]string     // calls of a reconcile in flight, seen in the control process
 	demand  map[core.EnvID]int                // on-demand jobs in flight
 	jobs    map[string]map[string]core.HostID // "env component" -> run -> host it runs on
 	next    int
 	confirm bool // an admin confirms the sweep right now
-	planted map[core.EnvID]string
 }
 
 func newObserver(s *Sim) *observer {
 	return &observer{
-		s: s, secrets: map[core.EnvID]map[string]bool{}, work: map[core.EnvID]map[int]string{}, demand: map[core.EnvID]int{},
-		jobs: map[string]map[string]core.HostID{}, planted: map[core.EnvID]string{},
+		s: s, secrets: map[core.EnvID]map[string]bool{}, heirs: map[core.EnvID]map[string]bool{}, work: map[core.EnvID]map[int]string{}, demand: map[core.EnvID]int{},
+		jobs: map[string]map[string]core.HostID{},
 	}
 }
-
-// ---- sensitive values ----------------------------------------------------------
 
 // minSecret keeps short values such as "none" from matching everywhere.
 const minSecret = 8
@@ -91,7 +93,7 @@ func (o *observer) learn(env core.EnvID, values ...string) {
 	}
 }
 
-// leak finds a sensitive value in a text. With only set it looks for the
+// leak finds a sensitive value in a text. With own set it looks for the
 // values of that environment alone, else for those of every other one.
 func (o *observer) leak(text string, env core.EnvID, own bool) (core.EnvID, bool) {
 	o.mu.Lock()
@@ -111,18 +113,46 @@ func (o *observer) leak(text string, env core.EnvID, own bool) (core.EnvID, bool
 
 // anyLeak finds a sensitive value of any environment.
 func (o *observer) anyLeak(text string) (core.EnvID, bool) {
-	if id, ok := o.leak(text, "", false); ok {
-		return id, true
+	return o.leak(text, "", false)
+}
+
+// inherited is the login of the data an environment loaded. It belongs to the
+// data, so the environment it was saved from has the same one. The catalog of
+// the simulator asks for no generated values, which would travel as well.
+func (o *observer) inherited(env core.EnvID) map[string]bool {
+	var found []string
+	if e, err := o.s.w.Store.Environment(outside(), env); err == nil && e.Data != "" {
+		if login, err := (plan.Credentials{Secrets: o.s.w.Secrets}).Login(outside(), e); err == nil {
+			found = append(found, login.Password)
+		}
+		// So is the administrator of its server, which is written in the volume.
+		if d, err := o.s.w.Store.SavedData(outside(), e.Data); err == nil && d.Volumes["postgres"].Image != "" {
+			if admin, err := (plan.Credentials{Secrets: o.s.w.Secrets}).Admin(outside(), e.Data, "postgres"); err == nil {
+				found = append(found, admin)
+			}
+		}
 	}
-	return "", false
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.heirs[env] == nil {
+		o.heirs[env] = map[string]bool{}
+	}
+	for _, v := range found {
+		o.heirs[env][v] = true
+	}
+	return maps.Clone(o.heirs[env])
 }
 
 // given checks what one environment is handed: nothing of another one, and
 // nothing sensitive in the Compose file.
 func (o *observer) given(env core.EnvID, p core.Project, values core.Values) {
 	var mine, all []string
+	inherited := o.inherited(env)
 	for _, service := range values {
 		for _, v := range service {
+			if inherited[v.V] {
+				continue
+			}
 			all = append(all, v.V)
 			if v.Sensitive {
 				mine = append(mine, v.V)
@@ -142,21 +172,15 @@ func (o *observer) given(env core.EnvID, p core.Project, values core.Values) {
 
 func (o *observer) before(c *reconcilertest.Call) (skip bool) {
 	o.s.probe()
-	bad := o.s.bad
+	if bad := o.s.bad; bad.before != nil && bad.before(o.s, c) {
+		return true
+	}
 	switch c.Op {
 	case "apply":
-		if bad.before != nil && bad.before(o.s, c) {
-			return true
-		}
 		o.given(c.Env, c.Apply.Project, c.Apply.Values)
 	case "job":
-		if bad.before != nil && bad.before(o.s, c) {
-			return true
-		}
 		o.given(c.Env, c.Job.Project, c.Job.Values)
 		o.jobStarts(c)
-	default:
-		return bad.before != nil && bad.before(o.s, c)
 	}
 	return false
 }
@@ -164,10 +188,7 @@ func (o *observer) before(c *reconcilertest.Call) (skip bool) {
 func (o *observer) jobStarts(c *reconcilertest.Call) {
 	key := string(c.Env) + " " + c.Job.Component
 	o.mu.Lock()
-	var other core.HostID
-	for _, host := range o.jobs[key] {
-		other = host
-	}
+	others := slices.Sorted(maps.Values(o.jobs[key]))
 	if o.jobs[key] == nil {
 		o.jobs[key] = map[string]core.HostID{}
 	}
@@ -175,8 +196,10 @@ func (o *observer) jobStarts(c *reconcilertest.Call) {
 	o.mu.Unlock()
 	// A run on a host that is cut off cannot be stopped by anybody. Its
 	// credentials are replaced before the next one starts, which "One copy at work" checks.
-	if l := o.s.link(other); other != "" && l != nil && (other == c.Host || l.reachable()) {
-		o.s.violate("One job of a name", "%s runs %s twice at once, on %s and %s", o.s.nameOf(c.Env), c.Job.Component, other, c.Host)
+	for _, other := range others {
+		if o.s.link(other).reachable() {
+			o.s.violate("One job of a name", "%s runs %s twice at once, on %s and %s", o.s.nameOf(c.Env), c.Job.Component, other, c.Host)
+		}
 	}
 }
 
@@ -189,7 +212,7 @@ func (o *observer) changed(c reconcilertest.Call) {
 		}
 		l.wake()
 		if c.Op == "apply" {
-			l.wakeIn(l.host.Startup() + time.Millisecond)
+			o.s.later(l.host.Startup()+time.Millisecond, l.wake)
 		}
 	}
 }
@@ -221,21 +244,8 @@ func (o *observer) hostGone(id core.HostID) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, runs := range o.jobs {
-		for run, host := range runs {
-			if host == id {
-				delete(runs, run)
-			}
-		}
+		maps.DeleteFunc(runs, func(_ string, host core.HostID) bool { return host == id })
 	}
-}
-
-func commitOf(p core.Project, service string) core.Commit {
-	for _, e := range p.Services {
-		if e.Service == service {
-			return e.Commit
-		}
-	}
-	return ""
 }
 
 // started checks the order of a plan when services got new containers.
@@ -252,7 +262,7 @@ func (o *observer) started(c reconcilertest.Call) {
 	}
 	marks, p := o.s.w.Marks(c.Env), c.Apply.Project
 	for name, d := range cat.Components {
-		switch at := commitOf(p, name); {
+		switch at := reconcilertest.CommitOf(p, name); {
 		case d.Stage == core.StageMigrate:
 			for path, hash := range o.s.migrations(name, at) {
 				if _, ok := marks[reconcilertest.MarkMigration+path+"@"+hash]; !ok {
@@ -270,7 +280,7 @@ func (o *observer) started(c reconcilertest.Call) {
 
 // migrated checks that a migrator knows everything its database already has.
 func (o *observer) migrated(c reconcilertest.Call) {
-	files := o.s.migrations(c.Job.Component, commitOf(c.Job.Project, c.Job.Component))
+	files := o.s.migrations(c.Job.Component, reconcilertest.CommitOf(c.Job.Project, c.Job.Component))
 	for mark := range o.s.w.Marks(c.Env) {
 		rest, ok := strings.CutPrefix(mark, reconcilertest.MarkMigration)
 		if !ok {
@@ -308,14 +318,14 @@ type watchedRunner struct {
 }
 
 func (r watchedRunner) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyResult, error) {
-	defer r.p.seen.begin(req.Project.Env, "apply", r.p.sweep)()
+	defer r.p.seen.begin(req.Project.Env, "apply")()
 	return r.Runner.Apply(ctx, req)
 }
 
 func (r watchedRunner) RunJob(ctx context.Context, req core.JobRequest) (core.JobResult, error) {
 	o := r.p.seen
 	if o.s.w.Cat.Components[req.Component].Stage != core.StageOnDemand {
-		defer o.begin(req.Project.Env, "job "+req.Component, r.p.sweep)()
+		defer o.begin(req.Project.Env, "job "+req.Component)()
 		return r.Runner.RunJob(ctx, req)
 	}
 	o.mu.Lock()
@@ -330,7 +340,7 @@ func (r watchedRunner) RunJob(ctx context.Context, req core.JobRequest) (core.Jo
 }
 
 func (r watchedRunner) Stop(ctx context.Context, project string) error {
-	defer r.p.seen.begin(r.p.seen.s.envOf(project), "stop", r.p.sweep)()
+	defer r.p.seen.begin(r.p.seen.s.envOf(project), "stop")()
 	return r.Runner.Stop(ctx, project)
 }
 
@@ -340,14 +350,24 @@ func (r watchedRunner) Remove(ctx context.Context, project string) error {
 		r.p.seen.swept(env, project+" on "+string(r.host))
 		return r.Runner.Remove(ctx, project)
 	}
-	defer r.p.seen.begin(env, "remove", false)()
+	defer r.p.seen.begin(env, "remove")()
 	return r.Runner.Remove(ctx, project)
+}
+
+func (r watchedRunner) WriteVolume(ctx context.Context, project, volume string, archive io.Reader) error {
+	defer r.p.seen.begin(r.p.seen.s.envOf(project), "write volume")()
+	return r.Runner.WriteVolume(ctx, project, volume, archive)
+}
+
+func (r watchedRunner) RemoveVolume(ctx context.Context, project, volume string) error {
+	defer r.p.seen.begin(r.p.seen.s.envOf(project), "remove volume")()
+	return r.Runner.RemoveVolume(ctx, project, volume)
 }
 
 // begin notes a call that changes an environment. Two of them at once are two
 // reconciles, because one reconcile does one thing after the other.
-func (o *observer) begin(env core.EnvID, op string, sweep bool) (end func()) {
-	if sweep || env == "" {
+func (o *observer) begin(env core.EnvID, op string) (end func()) {
+	if env == "" {
 		return func() {}
 	}
 	o.mu.Lock()
@@ -404,30 +424,23 @@ func (o *observer) swept(env core.EnvID, what string) {
 	switch {
 	case err == nil && e.State != core.StateDestroyed:
 		o.s.violate("The sweep is harmless", "the sweep removes %s of %s, which is %s", what, e.Name, e.State)
-	case err != nil && core.IsReason(err, core.ReasonNotFound) && !confirmed:
+	case core.IsReason(err, core.ReasonNotFound) && !confirmed:
 		o.s.violate("The sweep is harmless", "the sweep removes %s, which the store does not know, and no admin confirmed it", what)
 	}
 }
 
 // sweepDrivers is how the orphan sweep reaches the servers.
 type sweepDrivers struct {
-	inner interface {
-		Shared(ctx context.Context, dep core.Dependency) (core.Driver, error)
-		Dedicated(ctx context.Context, env core.EnvID, dep core.Dependency, r core.Runner) (core.Driver, error)
-	}
+	hygiene.Drivers
 	seen *observer
 }
 
 func (d sweepDrivers) Shared(ctx context.Context, dep core.Dependency) (core.Driver, error) {
-	inner, err := d.inner.Shared(ctx, dep)
+	inner, err := d.Drivers.Shared(ctx, dep)
 	if err != nil {
 		return nil, err
 	}
 	return sweepDriver{inner, d.seen, dep.Name}, nil
-}
-
-func (d sweepDrivers) Dedicated(ctx context.Context, env core.EnvID, dep core.Dependency, r core.Runner) (core.Driver, error) {
-	return d.inner.Dedicated(ctx, env, dep, r)
 }
 
 type sweepDriver struct {

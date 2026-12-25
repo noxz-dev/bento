@@ -15,11 +15,6 @@ import (
 	"bento/internal/urls"
 )
 
-// passwordSignIn: no provider signs people in, so Bento has to.
-func (s *Service) passwordSignIn() bool {
-	return !slices.Contains([]string{"oidc", "shared"}, s.Config().Auth.Kind)
-}
-
 func (s *Service) Users(ctx context.Context, actor core.Identity) (core.UsersView, error) {
 	if err := admin(actor); err != nil {
 		return core.UsersView{}, err
@@ -35,8 +30,8 @@ func (s *Service) Users(ctx context.Context, actor core.Identity) (core.UsersVie
 		}
 	}
 	out := core.UsersView{Users: []core.UserInfo{}, SignIn: s.Config().Auth.Kind}
-	if s.passwordSignIn() {
-		out.SignIn, out.InvitedOnly = "admin-link", true
+	if !s.Config().Auth.Provided() {
+		out.InvitedOnly = true
 	} else if out.InvitedOnly, err = auth.InvitedOnly(ctx, s.Store); err != nil {
 		return core.UsersView{}, err
 	}
@@ -56,15 +51,14 @@ func (s *Service) Users(ctx context.Context, actor core.Identity) (core.UsersVie
 }
 
 func (s *Service) userInfo(u core.User, tokens []core.Token, envs []core.Environment) core.UserInfo {
-	fixed := auth.FixedAdmin(s.Config(), u.ID)
-	info := core.UserInfo{User: u, Fixed: fixed, Admin: fixed || u.Admin(), HasPassword: u.Password != ""}
+	info := core.UserInfo{User: u, Fixed: auth.FixedAdmin(s.Config(), u.ID), Admin: auth.IsAdmin(s.Config(), u), HasPassword: u.Password != ""}
 	if !u.LastSeen.IsZero() {
 		info.LastSeen = &u.LastSeen
 	}
 	now, id := time.Now(), person(u.ID)
 	agents := map[string]bool{}
 	for _, t := range tokens {
-		if t.ExpiresAt != nil && !t.ExpiresAt.After(now) {
+		if t.Expired(now) {
 			continue
 		}
 		switch {
@@ -76,7 +70,7 @@ func (s *Service) userInfo(u core.User, tokens []core.Token, envs []core.Environ
 	}
 	info.Agents = len(agents)
 	for _, e := range envs {
-		if alive(e) && slices.ContainsFunc(e.Owners, id.Same) {
+		if e.Alive() && e.Creator.Same(id) {
 			info.Environments++
 		}
 	}
@@ -140,7 +134,7 @@ func (s *Service) UserLink(ctx context.Context, actor core.Identity, id string) 
 	if err := s.adminWork(actor); err != nil {
 		return core.Invitation{}, err
 	}
-	if !s.passwordSignIn() {
+	if s.Config().Auth.Provided() {
 		return core.Invitation{}, invalid("people sign in through %s here, so Bento has no passwords", s.Config().Auth.Kind)
 	}
 	id = strings.ToLower(id)
@@ -167,8 +161,8 @@ func (s *Service) UserLink(ctx context.Context, actor core.Identity, id string) 
 
 func (s *Service) invitation(ctx context.Context, actor core.Identity, id string) (core.Invitation, error) {
 	var out core.Invitation
-	if s.passwordSignIn() {
-		if err := s.dropTokens(ctx, func(t core.Token) bool { return t.Purpose == auth.PurposeInvite && t.Identity.Same(person(id)) }); err != nil {
+	if !s.Config().Auth.Provided() {
+		if err := core.DeleteTokens(ctx, s.Store, func(t core.Token) bool { return t.Purpose == auth.PurposeInvite && t.Identity.Same(person(id)) }); err != nil {
 			return out, err
 		}
 		secret, err := auth.NewSecret(s.Rand)
@@ -181,8 +175,8 @@ func (s *Service) invitation(ctx context.Context, actor core.Identity, id string
 		}
 		now := time.Now()
 		end := now.Add(auth.InviteTTL)
-		err = s.Store.SaveToken(ctx, core.Token{ID: hex.EncodeToString(key[:]), Hash: auth.HashToken(secret), Identity: person(id),
-			Purpose: auth.PurposeInvite, OneTime: true, CreatedAt: now, ExpiresAt: &end})
+		err = s.Store.SaveToken(ctx, core.Token{ID: hex.EncodeToString(key[:]), Hash: core.HashToken(secret), Identity: person(id),
+			Purpose: auth.PurposeInvite, CreatedAt: now, ExpiresAt: &end})
 		if err != nil {
 			return out, err
 		}
@@ -191,21 +185,6 @@ func (s *Service) invitation(ctx context.Context, actor core.Identity, id string
 	var err error
 	out.User, err = s.describeUser(ctx, actor, id)
 	return out, err
-}
-
-func (s *Service) dropTokens(ctx context.Context, match func(core.Token) bool) error {
-	all, err := s.Store.Tokens(ctx)
-	if err != nil {
-		return err
-	}
-	for _, t := range all {
-		if match(t) {
-			if err := s.Store.DeleteToken(ctx, t.ID); err != nil && !core.IsReason(err, core.ReasonNotFound) {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 // touchable refuses what would lock the caller out, and what the config undoes.
@@ -245,7 +224,9 @@ func (s *Service) ChangeUser(ctx context.Context, actor core.Identity, id string
 		if !exists {
 			return core.Errorf(core.ReasonNotFound, "there is no user %s", id)
 		}
-		did = nil
+		if patch.Role != nil && *patch.Role != core.RoleAdmin && u.ProviderAdmin {
+			return core.Errorf(core.ReasonConflict, "the sign-in provider makes %s an admin; take the role away there, or block the account", id)
+		}
 		if patch.Role != nil && *patch.Role != u.Role {
 			u.Role = *patch.Role
 			did = append(did, "Made "+id+" "+map[core.UserRole]string{core.RoleAdmin: "an admin", core.RoleUser: "a member"}[u.Role])
@@ -275,7 +256,7 @@ func (s *Service) ChangeUser(ctx context.Context, actor core.Identity, id string
 }
 
 // RemoveUser deletes the record, every session and the tokens of the person's
-// agents. Environments stay, and other owners or an admin decide about them.
+// agents. Environments stay, and the others decide about them.
 func (s *Service) RemoveUser(ctx context.Context, actor core.Identity, id string) error {
 	if err := s.adminWork(actor); err != nil {
 		return err
@@ -284,11 +265,23 @@ func (s *Service) RemoveUser(ctx context.Context, actor core.Identity, id string
 	if err := s.touchable(actor, id, "remove"); err != nil {
 		return err
 	}
-	if err := s.Store.DeleteUser(ctx, id); err != nil {
+	// The tokens go last, so that nobody makes a new one in between. When an earlier
+	// removal got no further than the record, this one does the rest.
+	gone := s.Store.DeleteUser(ctx, id)
+	if gone != nil && !core.IsReason(gone, core.ReasonNotFound) {
+		return gone
+	}
+	dropped := false
+	err := core.DeleteTokens(ctx, s.Store, func(t core.Token) bool {
+		own := ownToken(t, person(id))
+		dropped = dropped || own
+		return own
+	})
+	if err != nil {
 		return err
 	}
-	if err := s.dropTokens(ctx, func(t core.Token) bool { return auth.SignsIn(t, person(id)) || ownToken(t, person(id)) }); err != nil {
-		return err
+	if gone != nil && !dropped {
+		return gone
 	}
 	return s.note(ctx, actor, "Removed %s", id)
 }
@@ -305,7 +298,7 @@ func (s *Service) SignOutUser(ctx context.Context, actor core.Identity, id strin
 			return err
 		}
 	}
-	if err := s.dropTokens(ctx, func(t core.Token) bool { return t.Purpose != auth.PurposeInvite && auth.SignsIn(t, person(id)) }); err != nil {
+	if err := core.DeleteTokens(ctx, s.Store, func(t core.Token) bool { return t.Purpose != auth.PurposeInvite && auth.SignsIn(t, person(id)) }); err != nil {
 		return err
 	}
 	return s.note(ctx, actor, "Ended the sessions of %s", id)
@@ -315,7 +308,7 @@ func (s *Service) SetAccess(ctx context.Context, actor core.Identity, req core.A
 	if err := s.adminWork(actor); err != nil {
 		return err
 	}
-	if s.passwordSignIn() {
+	if !s.Config().Auth.Provided() {
 		return invalid("without a sign-in provider, only invited people can sign in")
 	}
 	if err := auth.SetInvitedOnly(ctx, s.Store, req.InvitedOnly); err != nil {

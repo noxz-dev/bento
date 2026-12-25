@@ -10,26 +10,26 @@ import (
 // same invariant. keep are the indexes of the steps that stay.
 func Shrink(t *testing.T, failed Result, bad Sabotage, budget time.Duration) (keep []int, small Result) {
 	want, brief := failed.Violations[0].Invariant, !failed.Violations[0].Late
-	keep = make([]int, len(failed.Steps))
-	for i := range keep {
-		keep[i] = i
-	}
 	small = failed
-	// Nothing after the step that broke it matters.
-	if last := failed.Violations[0].Step; last >= 0 && last+1 < len(keep) {
-		keep = keep[:last+1]
-	}
-	keep = Minimize(keep, time.Now().Add(budget), func(candidate []int) bool {
+	fails := func(candidate []int) bool {
 		res := run(t, failed.Seed, pickSteps(failed.Steps, candidate), bad, brief)
 		if !res.Failed() || res.Violations[0].Invariant != want {
 			return false
 		}
 		small = res
 		return true
-	})
-	if len(small.Steps) != len(keep) { // only the cut at the end was made
-		small = Run(t, failed.Seed, pickSteps(failed.Steps, keep), bad)
 	}
+	keep = make([]int, len(failed.Steps))
+	for i := range keep {
+		keep[i] = i
+	}
+	deadline := time.Now().Add(budget)
+	// What comes after the step that broke it rarely matters. It does when the
+	// fault has to last through the gap before the next step.
+	if last := failed.Violations[0].Step; last >= 0 && last+1 < len(keep) && fails(keep[:last+1]) {
+		keep = keep[:last+1]
+	}
+	keep = Minimize(keep, deadline, fails)
 	return keep, small
 }
 
@@ -62,9 +62,7 @@ func Minimize(keep []int, deadline time.Time, fails func([]int) bool) []int {
 func pickSteps(all []Step, keep []int) []Step {
 	out := make([]Step, 0, len(keep))
 	for _, i := range keep {
-		if i >= 0 && i < len(all) {
-			out = append(out, all[i])
-		}
+		out = append(out, all[i])
 	}
 	return out
 }

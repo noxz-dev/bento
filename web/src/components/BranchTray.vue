@@ -22,8 +22,8 @@ const groups = computed(() => {
   <div class="min-w-0 space-y-1">
     <div v-if="cells.length" class="flex flex-wrap gap-[3px]" aria-hidden="true"><i v-for="c in cells" :key="c.name" class="size-2.5 rounded-[3px]" :class="c.name in branches ? 'bg-accent-500 dark:bg-accent-400' : 'bg-zinc-200 dark:bg-zinc-700'" :title="`${c.name}: ${branches[c.name] ?? 'baseline'}`" /></div>
     <ul>
-      <li v-for="[ref, components] in groups" :key="ref" class="truncate" :title="`${ref || 'Pinned commit'}: ${components.join(', ')}`">
-        {{ ref || 'Pinned commit' }} <span class="quiet text-xs">{{ components.join(', ') }}</span>
+      <li v-for="[ref, components] in groups" :key="ref" class="truncate" :title="`${ref}: ${components.join(', ')}`">
+        {{ ref }} <span class="quiet text-xs">{{ components.join(', ') }}</span>
       </li>
       <li v-if="!groups.length" class="quiet">Baseline only</li>
     </ul>

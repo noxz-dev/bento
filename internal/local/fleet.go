@@ -1,6 +1,7 @@
 package local
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"maps"
@@ -65,22 +66,13 @@ func (f *fleet) get(name string) *engine {
 func (f *fleet) all() []*engine {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return slices.SortedFunc(maps.Values(f.engines), func(a, b *engine) int {
-		if a.name < b.name {
-			return -1
-		}
-		return 1
-	})
+	return slices.SortedFunc(maps.Values(f.engines), func(a, b *engine) int { return cmp.Compare(a.name, b.name) })
 }
 
 // begin runs with changing held, or before anybody else can call.
 func (f *fleet) begin(s Spec) (*engine, error) {
 	e := &engine{home: f.home, name: s.Name, person: f.person, docker: f.docker, log: f.log}
 	if err := start(f.life, e, s, f.own, f.settings, f.port, f.retire); err != nil {
-		if e.stop != nil {
-			e.stop()
-			<-e.ended
-		}
 		return nil, err
 	}
 	f.mu.Lock()
@@ -95,22 +87,22 @@ func (f *fleet) put(ctx context.Context, s Spec) (core.ChangeResult, error) {
 	defer f.changing.Unlock()
 	e := f.get(s.Name)
 	if e != nil {
-		if now, err := e.store.EnvironmentByName(ctx, s.Name); err == nil && now.Goal == core.GoalDestroyed {
+		envs, err := e.store.Environments(ctx, true)
+		if e.closing.Load() || err == nil && len(envs) > 0 && envs[0].Goal == core.GoalDestroyed {
 			return core.ChangeResult{}, core.Errorf(core.ReasonConflict, "%s is being removed; repeat the command in a moment", s.Name)
 		}
 	}
+	if err := f.home.save(s); err != nil {
+		return core.ChangeResult{}, err
+	}
 	if e != nil && e.fits(s) {
-		if err := f.home.save(s); err != nil {
-			return core.ChangeResult{}, err
-		}
 		return e.change(ctx, s)
 	}
 	if e != nil {
+		e.closing.Store(true)
 		e.stop()
 		<-e.ended
-	}
-	if err := f.home.save(s); err != nil {
-		return core.ChangeResult{}, err
+		f.drop(e) // the new one may not start
 	}
 	e, err := f.begin(s)
 	if err != nil {
@@ -122,7 +114,18 @@ func (f *fleet) put(ctx context.Context, s Spec) (core.ChangeResult, error) {
 const cleanupTime = 2 * time.Minute
 
 // retire forgets an environment whose teardown is complete.
-func (f *fleet) retire(e *engine) { e.retired.Do(func() { f.forget(e) }) }
+func (f *fleet) retire(e *engine) {
+	e.closing.Store(true)
+	e.retired.Do(func() { f.forget(e) })
+}
+
+// drop takes an engine that has ended out of the set. last says that it is empty now.
+func (f *fleet) drop(e *engine) (last bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.engines, e.name)
+	return len(f.engines) == 0
+}
 
 func (f *fleet) forget(e *engine) {
 	f.changing.Lock()
@@ -132,10 +135,7 @@ func (f *fleet) forget(e *engine) {
 	if err := e.remove(ctx); err != nil {
 		f.log.Error("something of an environment is left", "environment", e.name, "error", err)
 	}
-	f.mu.Lock()
-	delete(f.engines, e.name)
-	last := len(f.engines) == 0
-	f.mu.Unlock()
+	last := f.drop(e)
 	close(e.gone)
 	if last {
 		f.empty()
@@ -169,6 +169,9 @@ func (f *fleet) List(ctx context.Context, id core.Identity) ([]core.Summary, err
 	out := []core.Summary{}
 	for _, e := range f.all() {
 		some, err := e.system.Control.List(ctx, id)
+		if err != nil && e.closing.Load() {
+			continue // it is being removed, or starts again
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -188,7 +191,7 @@ func (f *fleet) List(ctx context.Context, id core.Identity) ([]core.Summary, err
 func (f *fleet) Destroy(ctx context.Context, id core.Identity, env string, req core.ConfirmRequest) (core.ChangeResult, error) {
 	if f.get(env) == nil && f.onDisk(env) {
 		if req.DryRun {
-			return changed{Name: env, Changed: true, DryRun: true}, nil
+			return core.ChangeResult{Name: env, Changed: true, DryRun: true}, nil
 		}
 		if err := f.salvage(ctx, env); err != nil {
 			return core.ChangeResult{}, err
@@ -200,7 +203,7 @@ func (f *fleet) Destroy(ctx context.Context, id core.Identity, env string, req c
 	}
 	res, err := ops.Destroy(ctx, id, env, req)
 	if core.IsReason(err, core.ReasonNotFound) { // its first up failed before there was anything
-		if res, err = (changed{Name: env, Changed: true, DryRun: req.DryRun}), nil; !req.DryRun {
+		if res, err = (core.ChangeResult{Name: env, Changed: true, DryRun: req.DryRun}), nil; !req.DryRun {
 			go f.retire(e)
 		}
 	}
@@ -245,8 +248,6 @@ func (f *fleet) salvage(ctx context.Context, name string) error {
 	_, err = f.begin(bare)
 	return err
 }
-
-// ---- the operations of one environment ----------------------------------------------
 
 func on[T any](f *fleet, env string, call func(core.Operations) (T, error)) (T, error) {
 	_, ops, err := f.find(env)
@@ -305,56 +306,82 @@ func (f *fleet) JobReport(ctx context.Context, id core.Identity, env, run string
 	return ops.JobReport(ctx, id, env, run)
 }
 
-type changed = core.ChangeResult
-
-func (f *fleet) Redeploy(ctx context.Context, id core.Identity, env string, req core.RedeployRequest) (changed, error) {
+func (f *fleet) Redeploy(ctx context.Context, id core.Identity, env string, req core.RedeployRequest) (core.ChangeResult, error) {
 	if req.RefreshBaseline {
-		return changed{}, core.Errorf(core.ReasonInvalidRequest, "a local environment gets the newest main with: bento local up --refresh")
+		return f.Refresh(ctx, id, env, req.DryRun)
 	}
-	return on(f, env, func(o core.Operations) (changed, error) { return o.Redeploy(ctx, id, env, req) })
+	return on(f, env, func(o core.Operations) (core.ChangeResult, error) { return o.Redeploy(ctx, id, env, req) })
 }
 
-func (f *fleet) Stop(ctx context.Context, id core.Identity, env string, dryRun bool) (changed, error) {
-	return on(f, env, func(o core.Operations) (changed, error) { return o.Stop(ctx, id, env, dryRun) })
+func (f *fleet) Stop(ctx context.Context, id core.Identity, env string, dryRun bool) (core.ChangeResult, error) {
+	return on(f, env, func(o core.Operations) (core.ChangeResult, error) { return o.Stop(ctx, id, env, dryRun) })
 }
 
-func (f *fleet) Start(ctx context.Context, id core.Identity, env string, dryRun bool) (changed, error) {
-	return on(f, env, func(o core.Operations) (changed, error) { return o.Start(ctx, id, env, dryRun) })
+func (f *fleet) Start(ctx context.Context, id core.Identity, env string, dryRun bool) (core.ChangeResult, error) {
+	return on(f, env, func(o core.Operations) (core.ChangeResult, error) { return o.Start(ctx, id, env, dryRun) })
 }
 
-func (f *fleet) ResetData(ctx context.Context, id core.Identity, env string, req core.ConfirmRequest) (changed, error) {
-	return on(f, env, func(o core.Operations) (changed, error) { return o.ResetData(ctx, id, env, req) })
+func (f *fleet) ResetData(ctx context.Context, id core.Identity, env string, req core.ResetRequest) (core.ChangeResult, error) {
+	if req.Data != "" {
+		return refused[core.ChangeResult]()
+	}
+	return on(f, env, func(o core.Operations) (core.ChangeResult, error) { return o.ResetData(ctx, id, env, req) })
 }
 
 // ---- what one machine does not have ---------------------------------------------------
 
+func notHere() error {
+	return core.Errorf(core.ReasonInvalidRequest, "local mode does not have this; use the Bento server")
+}
+
 func refused[T any]() (T, error) {
 	var none T
-	return none, core.Errorf(core.ReasonInvalidRequest, "local mode does not have this; use the Bento server")
+	return none, notHere()
 }
 
-func only(_ any, err error) error { return err }
+func (f *fleet) Create(context.Context, core.Identity, core.CreateRequest) (core.ChangeResult, error) {
+	return core.ChangeResult{}, core.Errorf(core.ReasonInvalidRequest, "a local environment is created from a checkout; run bento local up in it")
+}
+func (f *fleet) Update(context.Context, core.Identity, string, core.UpdateRequest) (core.ChangeResult, error) {
+	return core.ChangeResult{}, core.Errorf(core.ReasonInvalidRequest, "a local environment is changed from a checkout; run bento local up in it")
+}
+func (f *fleet) Refresh(context.Context, core.Identity, string, bool) (core.ChangeResult, error) {
+	return core.ChangeResult{}, core.Errorf(core.ReasonInvalidRequest, "a local environment gets the newest main with: bento local up --refresh")
+}
+func (f *fleet) Rollback(context.Context, core.Identity, string, int, core.ConfirmRequest) (core.ChangeResult, error) {
+	return refused[core.ChangeResult]()
+}
+func (f *fleet) Extend(context.Context, core.Identity, string, core.Duration, bool) (core.ChangeResult, error) {
+	return core.ChangeResult{}, core.Errorf(core.ReasonInvalidRequest, "a local environment does not expire")
+}
+func (f *fleet) JoinPullRequest(context.Context, core.Identity, string, core.PRKey, bool) (core.ChangeResult, error) {
+	return refused[core.ChangeResult]()
+}
+func (f *fleet) LeavePullRequest(context.Context, core.Identity, string, core.PRKey, bool) (core.ChangeResult, error) {
+	return refused[core.ChangeResult]()
+}
+func (f *fleet) SaveData(context.Context, core.Identity, string, core.SaveDataRequest) (core.ChangeResult, error) {
+	return refused[core.ChangeResult]()
+}
 
-func (f *fleet) Create(context.Context, core.Identity, core.CreateRequest) (changed, error) {
-	return changed{}, core.Errorf(core.ReasonInvalidRequest, "a local environment is created from a checkout; run bento local up in it")
+func (f *fleet) Move(context.Context, core.Identity, string, core.MoveRequest) (core.ChangeResult, error) {
+	return refused[core.ChangeResult]()
 }
-func (f *fleet) Update(context.Context, core.Identity, string, core.UpdateRequest) (changed, error) {
-	return changed{}, core.Errorf(core.ReasonInvalidRequest, "a local environment is changed from a checkout; run bento local up in it")
+
+func (f *fleet) SavedData(context.Context, core.Identity) ([]core.SavedDataView, error) {
+	return refused[[]core.SavedDataView]()
 }
-func (f *fleet) Refresh(context.Context, core.Identity, string, bool) (changed, error) {
-	return changed{}, core.Errorf(core.ReasonInvalidRequest, "a local environment gets the newest main with: bento local up --refresh")
+
+func (f *fleet) DeleteSavedData(context.Context, core.Identity, string) error {
+	return notHere()
 }
-func (f *fleet) Rollback(context.Context, core.Identity, string, int, core.ConfirmRequest) (changed, error) {
-	return refused[changed]()
+
+func (f *fleet) CommentOnPreview(context.Context, core.Identity, string, core.PreviewComment) (core.PreviewCommentResult, error) {
+	return refused[core.PreviewCommentResult]()
 }
-func (f *fleet) Extend(context.Context, core.Identity, string, core.Duration, bool) (changed, error) {
-	return changed{}, core.Errorf(core.ReasonInvalidRequest, "a local environment does not expire")
-}
-func (f *fleet) SetOwners(context.Context, core.Identity, string, []core.Identity, bool) (changed, error) {
-	return refused[changed]()
-}
-func (f *fleet) JoinPullRequest(context.Context, core.Identity, string, core.PRKey, bool) (changed, error) {
-	return refused[changed]()
+
+func (f *fleet) PullRequests(context.Context, core.Identity) (core.PullRequestsView, error) {
+	return refused[core.PullRequestsView]()
 }
 func (f *fleet) Catalog(context.Context, core.Identity) (core.CatalogView, error) {
 	return refused[core.CatalogView]()
@@ -363,19 +390,19 @@ func (f *fleet) Capacity(context.Context, core.Identity) (core.CapacityView, err
 	return refused[core.CapacityView]()
 }
 func (f *fleet) DrainHost(context.Context, core.Identity, core.HostID, bool) error {
-	return only(refused[any]())
+	return notHere()
 }
 func (f *fleet) RemoveHost(context.Context, core.Identity, core.HostID) error {
-	return only(refused[any]())
+	return notHere()
 }
 func (f *fleet) SetSecret(context.Context, core.Identity, string, core.SecretRequest) error {
-	return only(refused[any]())
+	return notHere()
 }
 func (f *fleet) Secrets(context.Context, core.Identity) ([]core.SecretInfo, error) {
 	return refused[[]core.SecretInfo]()
 }
 func (f *fleet) DeleteSecret(context.Context, core.Identity, string) error {
-	return only(refused[any]())
+	return notHere()
 }
 func (f *fleet) Tokens(context.Context, core.Identity) ([]core.Token, error) {
 	return refused[[]core.Token]()
@@ -384,10 +411,10 @@ func (f *fleet) CreateToken(context.Context, core.Identity, core.TokenRequest) (
 	return refused[core.TokenResponse]()
 }
 func (f *fleet) DeleteToken(context.Context, core.Identity, string) error {
-	return only(refused[any]())
+	return notHere()
 }
 func (f *fleet) AllowEgress(context.Context, core.Identity, core.EgressRequest) error {
-	return only(refused[any]())
+	return notHere()
 }
 func (f *fleet) RefusedEgress(context.Context, core.Identity) ([]core.RefusedCall, error) {
 	return refused[[]core.RefusedCall]()
@@ -395,15 +422,15 @@ func (f *fleet) RefusedEgress(context.Context, core.Identity) ([]core.RefusedCal
 func (f *fleet) ConfirmSweep(context.Context, core.Identity) (core.SweepReport, error) {
 	return refused[core.SweepReport]()
 }
-func (f *fleet) VerifyBaseline(context.Context, core.Identity) error { return only(refused[any]()) }
+func (f *fleet) VerifyBaseline(context.Context, core.Identity) error { return notHere() }
 
 func (f *fleet) System(context.Context, core.Identity) (core.SystemView, error) {
 	return refused[core.SystemView]()
 }
 func (f *fleet) UpdateHost(context.Context, core.Identity, core.HostID) error {
-	return only(refused[any]())
+	return notHere()
 }
-func (f *fleet) Snapshot(context.Context, core.Identity) error { return only(refused[any]()) }
+func (f *fleet) Snapshot(context.Context, core.Identity) error { return notHere() }
 func (f *fleet) Users(context.Context, core.Identity) (core.UsersView, error) {
 	return refused[core.UsersView]()
 }
@@ -417,13 +444,13 @@ func (f *fleet) ChangeUser(context.Context, core.Identity, string, core.UserPatc
 	return refused[core.UserInfo]()
 }
 func (f *fleet) RemoveUser(context.Context, core.Identity, string) error {
-	return only(refused[any]())
+	return notHere()
 }
 func (f *fleet) SignOutUser(context.Context, core.Identity, string) error {
-	return only(refused[any]())
+	return notHere()
 }
 func (f *fleet) SetAccess(context.Context, core.Identity, core.AccessRequest) error {
-	return only(refused[any]())
+	return notHere()
 }
 
 var _ core.Operations = (*fleet)(nil)

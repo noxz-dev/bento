@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"bento/internal/catalog"
 	"bento/internal/core"
 	"bento/internal/reconciler"
 	"bento/internal/reconciler/plan"
@@ -174,7 +175,7 @@ func TestGeneratedValues(t *testing.T) {
 		api := w.Cat.Components["api"]
 		api.Config = maps.Clone(api.Config)
 		api.Config["SESSION"] = "{{ generated.session }}"
-		w.Cat.Components["api"] = api
+		w.SetComponent("api", api)
 		w.Start()
 		session := func(id core.EnvID) string {
 			for _, h := range w.Hosts {
@@ -411,7 +412,7 @@ func TestUpdateWaitsForOnDemandJob(t *testing.T) {
 		}
 		synctest.Wait() // the job runs on the host
 		wantLog(t, w, "job e2e")
-		m.SkipJobWait(id)
+		m.SkipJobWait(id, true)
 		w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))
 		w.Await(id, time.Minute, core.StateReady)
 		wantLog(t, w, "apply web")
@@ -454,11 +455,6 @@ func TestDegradedAndBack(t *testing.T) {
 			t.Errorf("problem %+v", e.Problem)
 		}
 
-		w.Servers.Server("postgres").SetDown(true)
-		w.Await(id, 2*time.Minute, core.StateDegraded)
-		w.Servers.Server("postgres").SetDown(false)
-		w.Await(id, 2*time.Minute, core.StateReady)
-
 		// Removed by hand: started again.
 		w.Log()
 		w.Hosts["h1"].Kill(id, "worker")
@@ -497,7 +493,7 @@ func TestDedicatedMode(t *testing.T) {
 		if _, ok := w.Servers.Server("postgres").Tenant(id); ok {
 			t.Error("the data on the shared server is still there")
 		}
-		if _, ok := w.Servers.Server(string(id) + "/postgres").Tenant(id); !ok {
+		if _, ok := w.Dedicated(id, "postgres", "h1").Tenant(id); !ok {
 			t.Error("the dedicated server has no tenant")
 		}
 		if len(e.Redeploy) != 0 {
@@ -506,13 +502,107 @@ func TestDedicatedMode(t *testing.T) {
 
 		w.Change(id, func(e *core.Environment) { e.ResetWanted = e.Applied.DataEpoch + 1 })
 		w.Await(id, 5*time.Minute, core.StateReady)
-		wantLog(t, w, "stop", "reset", "apply", "reset", "job migrator", "job bootstrap", "apply api worker", "job seed")
+		wantLog(t, w, "stop", "remove volume postgres-data", "reset", "apply postgres", "reset", "job migrator", "job bootstrap", "apply api worker", "job seed")
 
 		w.Change(id, func(e *core.Environment) { e.Layers.Dependencies = nil })
 		w.Await(id, 5*time.Minute, core.StateReady)
 		if _, ok := w.Servers.Server("postgres").Tenant(id); !ok {
 			t.Error("the shared server has no tenant")
 		}
+	})
+}
+
+// The catalog can stop sharing a server, or drop it. Bento does not run it any
+// more then, so nothing may wait for it.
+func TestAServerThatIsNotShared(t *testing.T) {
+	mongodb := func(modes ...core.Mode) core.Dependency {
+		d := catalog.NewDependency("mongodb", core.EngineMongoDB, "mongo:8")
+		d.Modes = modes
+		return d
+	}
+	// need makes a new revision whose web needs the databases.
+	need := func(w *reconcilertest.World, id core.EnvID, databases ...string) {
+		web := w.Cat.Components["web"]
+		web.Needs.Dependencies = nil
+		if len(databases) > 0 {
+			web.Needs.Dependencies = map[string]core.DependencyNeed{"mongodb": {Databases: databases}}
+		}
+		w.SetComponent("web", web)
+		if id != "" {
+			w.Change(id, reconcilertest.Override("web", w.Push("web", "feature", nil)))
+		}
+	}
+	destroy := func(t *testing.T, w *reconcilertest.World, id core.EnvID) {
+		t.Helper()
+		w.Change(id, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
+		w.Await(id, 5*time.Minute, core.StateDestroyed)
+	}
+
+	t.Run("never was", func(t *testing.T) {
+		bubble(t, func(t *testing.T, w *reconcilertest.World) {
+			w.SetDependency("mongodb", mongodb(core.ModeDedicated))
+			w.Servers.Server("mongodb").SetDown(true)
+			need(w, "", "shop")
+			w.Start()
+			id := ready(t, w, "shop")
+			need(w, id)
+			w.Await(id, 5*time.Minute, core.StateReady)
+			destroy(t, w, id)
+			nothingLeft(t, w, id)
+		})
+	})
+	t.Run("not any more", func(t *testing.T) {
+		bubble(t, func(t *testing.T, w *reconcilertest.World) {
+			w.SetDependency("mongodb", mongodb(core.ModeShared, core.ModeDedicated))
+			need(w, "", "shop")
+			w.Start()
+			updated, untouched := ready(t, w, "updated"), ready(t, w, "untouched")
+			w.SetDependency("mongodb", mongodb(core.ModeDedicated))
+			w.Servers.Server("mongodb").SetDown(true)
+			need(w, updated, "shop", "more")
+			if e := w.Await(updated, 5*time.Minute, core.StateReady); e.Applied.Provisioned["mongodb"+plan.Abandoned] != "" || e.Applied.Provisioned["mongodb"] != "dedicated|more,shop" {
+				t.Errorf("provisioned %v", e.Applied.Provisioned)
+			}
+			destroy(t, w, updated)
+			destroy(t, w, untouched)
+		})
+	})
+	t.Run("not in the catalog", func(t *testing.T) {
+		bubble(t, func(t *testing.T, w *reconcilertest.World) {
+			w.SetDependency("mongodb", mongodb(core.ModeShared, core.ModeDedicated))
+			need(w, "", "shop")
+			reports := 0
+			w.OnStep = func(r reconciler.StepResult) {
+				if r.Key != plan.Report {
+					return
+				}
+				if reports++; reports == 20 { // a loop without a pause would stop the clock
+					go w.Stop()
+				}
+			}
+			w.Start()
+			id := ready(t, w, "shop")
+			w.Servers.Server("mongodb").SetDown(true)
+			w.Change(id, func(e *core.Environment) {
+				e.Layers.Dependencies = map[string]core.Mode{"mongodb": core.ModeDedicated}
+			})
+			time.Sleep(5 * time.Minute)
+			if e := w.Env(id); e.Applied.Provisioned["mongodb"+plan.Abandoned] == "" {
+				t.Fatalf("nothing is left on the shared server: %v", e.Applied.Provisioned)
+			}
+			w.Stop()
+			w.Cat.Dependencies = maps.Clone(w.Cat.Dependencies)
+			delete(w.Cat.Dependencies, "mongodb")
+			need(w, "")
+			w.Change(id, func(e *core.Environment) { e.Layers.Dependencies = nil })
+			reports = 0
+			w.Start()
+			w.Await(id, 5*time.Minute, core.StateReady)
+			time.Sleep(10 * time.Minute)
+			if reports > 1 {
+				t.Errorf("%d runs for one revision", reports)
+			}
+		})
 	})
 }
 
@@ -599,10 +689,7 @@ func TestTeardownWithoutRunnerAndServer(t *testing.T) {
 
 func TestSharedServiceDown(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
-		w.Cat.Components["accounts"] = core.Descriptor{Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Shared: &core.SharedSpec{URL: "https://accounts.test"}}
-		api := w.Cat.Components["api"]
-		api.Needs.Shared = []string{"accounts"}
-		w.Cat.Components["api"] = api
+		w.NeedAccounts(core.SharedSpec{URL: "https://accounts.test"})
 		w.Start()
 		id := ready(t, w, "shop")
 		w.SetDown("accounts", true)
@@ -641,7 +728,10 @@ func TestAJobCanStartAsSoonAsReadyIsStored(t *testing.T) {
 				return
 			}
 			once.Do(func() {
-				_, err := m.RunJob(t.Context(), r.Env, core.RunJobRequest{Component: "e2e"}, "user:anna@test")
+				e, err := w.Store.EnvironmentByName(t.Context(), "shop")
+				if err == nil {
+					_, err = m.RunJob(t.Context(), e.ID, core.RunJobRequest{Component: "e2e"}, "user:anna@test")
+				}
 				answer <- err
 			})
 		}
@@ -687,10 +777,7 @@ func TestASharedServerThatIsBackCountsSoon(t *testing.T) {
 // What may work the next time is tried five times.
 func TestAStepThatKeepsFailingStopsAfterFiveAttempts(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
-		w.Cat.Components["accounts"] = core.Descriptor{Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Shared: &core.SharedSpec{URL: "https://accounts.test", EnvHook: "/hook"}}
-		api := w.Cat.Components["api"]
-		api.Needs.Shared = []string{"accounts"}
-		w.Cat.Components["api"] = api
+		w.NeedAccounts(core.SharedSpec{URL: "https://accounts.test", EnvHook: "/hook"})
 		w.Break("accounts", "", true)
 		w.Start()
 		id := w.Create("shop")

@@ -1,10 +1,10 @@
 import type {
   BentoEvent, CapacityView, CatalogView, ComponentState, ComponentStatus, Descriptor, Identity, JobRun, LogLine,
-  Member, NextAction, Pin, Problem, RefusedCall, Revision, SecretInfo, State, Status, Step, SystemView, Token, UserInfo, UsersView,
+  Member, NextAction, Pin, Problem, PullRequest, RefusedCall, Revision, SavedData, SecretInfo, State, Status, Step, SystemView, Token, UserInfo, UsersView,
 } from '../src/api.ts'
 
 const MB = 1024 * 1024
-const GB = 1024 * MB
+export const GB = 1024 * MB
 const start = Date.now()
 export const ago = (minutes: number) => new Date(start - minutes * 60_000).toISOString()
 const inMinutes = (m: number) => ago(-m)
@@ -26,8 +26,6 @@ export const people = {
   tomas: { kind: 'user', id: 'tomas.lindqvist@example.com', name: 'Tomás Lindqvist' },
   bot: { kind: 'agent', id: 'review-bot', responsible: 'anna.keller@example.com' },
 } satisfies Record<string, Identity>
-
-// ---- catalog ---------------------------------------------------------------
 
 type Row = [name: string, repo: string, reserve: number, limit: number, extra?: Partial<Descriptor>]
 const pg = (...databases: string[]) => ({ postgres: { databases } })
@@ -67,8 +65,6 @@ export const catalog: CatalogView = {
 }
 const services = rows.filter(([, , , , x]) => x?.scope !== 'shared')
 
-// ---- environments ----------------------------------------------------------
-
 const hints: Record<string, [hint: string, actions: NextAction[]]> = {
   job_exit_nonzero: ['Read the job log, fix the cause and push, or reset the data.', ['read-logs', 'redeploy', 'reset-data']],
   service_unhealthy: ['Read the log of the named service. The state clears when it recovers.', ['read-logs', 'redeploy']],
@@ -79,7 +75,7 @@ const hints: Record<string, [hint: string, actions: NextAction[]]> = {
 }
 
 interface Spec {
-  id: string; name: string; state: State; owner: Identity; age: number; revision: number; applied?: number
+  id: string; name: string; state: State; creator: Identity; age: number; revision: number; applied?: number
   host?: string; members?: Member[]; own?: Record<string, string>; pinned?: string[]; step?: Step
   problem?: Omit<Problem, 'since'> & { since?: number }; states?: Record<string, ComponentState>
   expires?: number; queue?: number; waiting?: string[]; behind?: string[]; dedicated?: string[]; used?: number
@@ -94,15 +90,15 @@ export function build(s: Spec): Status {
   for (const m of s.members ?? []) {
     for (const [c, repo] of services) if (repo === m.repo) overrides[c] = { ref: m.branch, commit: m.head, source: `pr:${m.repo}#${m.number}` }
   }
-  for (const [c, ref] of Object.entries(s.own ?? {})) overrides[c] = { ref, commit: sha(ref + c), source: `${s.owner.kind}:${s.owner.id}` }
+  for (const [c, ref] of Object.entries(s.own ?? {})) overrides[c] = { ref, commit: sha(ref + c), source: `${s.creator.kind}:${s.creator.id}` }
   const running = s.state === 'ready' || s.state === 'degraded' || ((s.applied ?? 0) > 0 && s.state !== 'stopped')
-  const components = Object.fromEntries(services.filter(([, , , , x]) => x?.stage !== 'on-demand').map(([c, , reserve, limit, x], i): [string, ComponentStatus] => {
+  const components = Object.fromEntries(services.map(([c, , reserve, limit, x], i): [string, ComponentStatus] => {
     const job = x?.kind === 'job'
     const o = overrides[c]
-    const state = s.states?.[c] ?? (s.state === 'stopped' ? (job ? 'succeeded' : 'stopped') : running ? (job ? 'succeeded' : 'healthy') : 'pending')
+    const state = s.states?.[c] ?? (x?.stage === 'on-demand' ? 'pending' : s.state === 'stopped' ? (job ? 'succeeded' : 'stopped') : running ? (job ? 'succeeded' : 'healthy') : 'pending')
     const uses = !job && (state === 'healthy' || state === 'unhealthy' || state === 'restarting')
     return [c, {
-      state, kind: job ? 'job' : 'service', commit: o?.commit ?? sha('main' + c), ref: o?.ref ?? 'main', source: o?.source ?? 'baseline', override: !!o,
+      state, kind: job ? 'job' : 'service', stage: x?.stage, commit: o?.commit ?? sha('main' + c), ref: o?.ref ?? 'main', source: o?.source ?? 'baseline', override: !!o,
       pinned: s.pinned?.includes(c), behind: o && i % 3 === 0 ? 4 : undefined, descriptor_origin: o && c === 'api' ? 'branch' : inOwnFolder.has(c) ? 'main' : 'central',
       exit_code: state === 'failed' ? 1 : state === 'succeeded' ? 0 : undefined, restarts: state === 'restarting' ? 6 : undefined,
       memory_bytes: uses ? Math.round((reserve * (0.55 + ((i * 37) % 60) / 100) + (c === 'search' ? limit * 0.42 : 0)) * MB) : undefined,
@@ -114,14 +110,14 @@ export function build(s: Spec): Status {
   const [hint, next_actions] = (problem && hints[problem.reason]) ?? [undefined, []]
   const live = running || s.state === 'stopped'
   return {
-    id: s.id, name: s.name, state: s.state, owner: s.owner, role: 'reader', host: s.host, reserved_bytes: reserved, revision: s.revision,
+    id: s.id, name: s.name, state: s.state, creator: s.creator, role: 'editor', mine: false, host: s.host, reserved_bytes: reserved, revision: s.revision,
     branches: Object.fromEntries(Object.entries(overrides).map(([c, o]) => [c, o.ref])),
     urls: live ? Object.fromEntries(['app', 'admin', 'api'].map((x) => [x, `https://${x}-${s.name}.envs.example.internal`])) : {},
     problem, behind: s.behind ?? [], old_catalog: s.name === 'checkout-v2' ? ['reports'] : [], created_at: ago(s.age), expires_at: s.expires ? inMinutes(s.expires) : undefined, last_used: ago(s.used ?? 6),
     step: s.step ?? problem?.step, reason: problem?.reason, message: problem?.message, hint, next_actions,
     components, dependencies: Object.fromEntries((s.dedicated ?? []).map((d) => [d, 'dedicated'])), applied_revision: s.applied ?? (running ? s.revision : 0),
-    queue_position: s.queue, waiting_for: s.waiting ?? [], members: s.members ?? [], owners: [s.owner],
-    policy: { auto_update: true, idle_stop_after: s.owner.kind === 'agent' ? '1h0m0s' : '4h0m0s', on_schema_conflict: s.owner.kind === 'agent' ? 'reset' : 'ask', seed: 'none' },
+    queue_position: s.queue, waiting_for: s.waiting ?? [], members: s.members ?? [],
+    policy: { auto_update: true, idle_stop_after: s.creator.kind === 'agent' ? '1h0m0s' : '4h0m0s', on_schema_conflict: s.creator.kind === 'agent' ? 'reset' : 'ask', seed: 'none' },
     baseline: { ref: 'main', pinned_at: ago(60 * 14), commits: Object.fromEntries(services.map(([c]) => [c, sha('main' + c)])) },
     logs: problem?.component && `/environments/${s.name}/logs?component=${problem.component}&tail=200`,
     previous_logs: problem?.component && (s.applied ?? 0) > 0 ? `/environments/${s.name}/logs?component=${problem.component}&instance=${sha(s.id + problem.component + 'old').slice(0, 12)}` : undefined,
@@ -133,7 +129,7 @@ export function build(s: Spec): Status {
 const { anna, jonas, priya, tomas, bot } = people
 export const environments: Status[] = [
   build({
-    id: 'k3f9ab', name: 'checkout-v2', state: 'failed', owner: anna, age: 60 * 53, revision: 7, applied: 6, host: 'host-1', step: 'migrate',
+    id: 'k3f9ab', name: 'checkout-v2', state: 'failed', creator: anna, age: 60 * 53, revision: 7, applied: 6, host: 'host-1', step: 'migrate',
     members: [
       pull('api', 412, 'New checkout flow with saved cards', 'feature/checkout-v2', anna, 'tag'),
       pull('web', 988, 'Checkout: saved cards', 'feature/checkout-v2', jonas, 'suggestion'),
@@ -142,30 +138,52 @@ export const environments: Status[] = [
     problem: { step: 'migrate', reason: 'job_exit_nonzero', message: 'migrator exited with code 1', output: 'applying 0144_totals.sql\nERROR: relation "totals" already exists', component: 'migrator', attempts: 1 },
     states: { migrator: 'failed' }, expires: 60 * 19,
   }),
-  build({ id: 'p7c2xd', name: 'saved-searches', state: 'ready', owner: priya, age: 60 * 27, revision: 4, host: 'host-1', members: [pull('search', 77, 'Saved searches', 'feature/saved-searches', priya, 'tag'), pull('api', 420, 'Endpoints for saved searches', 'feature/saved-searches', priya, 'tag')], used: 2 }),
-  build({ id: 'w4m8ze', name: 'invoice-pdf', state: 'degraded', owner: jonas, age: 60 * 80, revision: 12, host: 'host-2', members: [pull('billing', 208, 'Render invoices as PDF', 'jonas/invoice-pdf', jonas, 'comment')], problem: { step: 'start', reason: 'service_unhealthy', message: 'billing restarts again and again: 6 times in 10 minutes', component: 'billing', since: 22 }, states: { billing: 'restarting' } }),
-  build({ id: 'b1t6qn', name: 'review-bot-4f21c', state: 'starting', owner: bot, age: 6, revision: 1, host: 'host-2', step: 'start', own: { api: 'agent/fix-rounding', billing: 'agent/fix-rounding' }, states: { migrator: 'succeeded', bootstrap: 'succeeded', gateway: 'healthy', api: 'starting', billing: 'starting', web: 'healthy', worker: 'starting', search: 'healthy', catalogue: 'starting', reports: 'starting' }, expires: 60 * 7.5, used: 1 }),
-  build({ id: 'd9r5ty', name: 'sepa-refunds', state: 'ready', owner: anna, age: 60 * 24 * 6, revision: 19, applied: 18, host: 'host-1', dedicated: ['postgres'], members: [pull('billing', 199, 'SEPA refunds', 'feature/sepa-refunds', anna, 'tag'), pull('database', 126, 'refunds table', 'feature/sepa-refunds', tomas, 'cli')], problem: { step: 'resolve', reason: 'data_reset_required', message: 'This environment has applied 2 migrations that the new migrator does not have', component: 'migrator', missing: ['db/postgres/0142_refunds.sql', 'db/postgres/0143_refund_reasons.sql'], since: 95 } }),
-  build({ id: 'h2v7kl', name: 'admin-redesign', state: 'stopped', owner: tomas, age: 60 * 24 * 9, revision: 31, members: [pull('web', 951, 'Admin: new navigation', 'tomas/admin-redesign', tomas, 'tag')], used: 60 * 26 }),
-  build({ id: 'n8x3wc', name: 'warehouse-sync', state: 'requested', owner: jonas, age: 3, revision: 1, step: 'place', queue: 1, own: { worker: 'jonas/warehouse-sync' }, problem: { step: 'place', reason: 'no_capacity', message: 'No host has 4 GB free', since: 3 }, expires: 60 * 71 }),
-  build({ id: 'q5j1fs', name: 'faster-reports', state: 'resolving', owner: priya, age: 1, revision: 1, step: 'resolve', own: { reports: 'priya/faster-reports' }, waiting: ['reports'], states: { reports: 'waiting_image' }, expires: 60 * 72 }),
-  build({ id: 'z6g4hu', name: 'main-like-prod-with-long-nam', state: 'ready', owner: people.admin, age: 60 * 24 * 12, revision: 3, host: 'host-2', own: { api: 'release/2026-12' }, pinned: ['api'], behind: ['baseline'], expires: 60 * 40, used: 180 }),
-  build({ id: 'c0y2oe', name: 'old-promo', state: 'destroying', owner: tomas, age: 60 * 24 * 15, revision: 8, step: 'teardown', host: 'host-1', members: [pull('web', 902, 'Promo banner', 'tomas/promo', tomas, 'tag', { state: 'abandoned' })], states: Object.fromEntries(services.map(([c]) => [c, 'stopped'])) }),
+  build({ id: 'p7c2xd', name: 'saved-searches', state: 'ready', creator: priya, age: 60 * 27, revision: 4, host: 'host-1', members: [pull('search', 77, 'Saved searches', 'feature/saved-searches', priya, 'tag'), pull('api', 420, 'Endpoints for saved searches', 'feature/saved-searches', priya, 'tag')], used: 2 }),
+  build({ id: 'w4m8ze', name: 'invoice-pdf', state: 'degraded', creator: jonas, age: 60 * 80, revision: 12, host: 'host-2', members: [pull('billing', 208, 'Render invoices as PDF', 'jonas/invoice-pdf', jonas, 'comment')], problem: { step: 'start', reason: 'service_unhealthy', message: 'billing restarts again and again: 6 times in 10 minutes', component: 'billing', since: 22 }, states: { billing: 'restarting' } }),
+  build({ id: 'b1t6qn', name: 'review-bot-4f21c', state: 'starting', creator: bot, age: 6, revision: 1, host: 'host-2', step: 'start', own: { api: 'agent/fix-rounding', billing: 'agent/fix-rounding' }, states: { migrator: 'succeeded', bootstrap: 'succeeded', gateway: 'healthy', api: 'starting', billing: 'starting', web: 'healthy', worker: 'starting', search: 'healthy', catalogue: 'starting', reports: 'starting' }, expires: 60 * 7.5, used: 1 }),
+  build({ id: 'd9r5ty', name: 'sepa-refunds', state: 'ready', creator: anna, age: 60 * 24 * 6, revision: 19, applied: 18, host: 'host-1', dedicated: ['postgres'], members: [pull('billing', 199, 'SEPA refunds', 'feature/sepa-refunds', anna, 'tag'), pull('database', 126, 'refunds table', 'feature/sepa-refunds', tomas, 'cli')], problem: { step: 'resolve', reason: 'data_reset_required', message: 'This environment has applied 2 migrations that the new migrator does not have', component: 'migrator', missing: ['db/postgres/0142_refunds.sql', 'db/postgres/0143_refund_reasons.sql'], since: 95 } }),
+  { ...build({ id: 'h2v7kl', name: 'admin-redesign', state: 'stopped', creator: tomas, age: 60 * 24 * 9, revision: 31, members: [pull('web', 951, 'Admin: new navigation', 'tomas/admin-redesign', tomas, 'tag')], used: 60 * 26 }), asleep: true },
+  build({ id: 'n8x3wc', name: 'warehouse-sync', state: 'requested', creator: jonas, age: 3, revision: 1, step: 'place', queue: 1, own: { worker: 'jonas/warehouse-sync' }, problem: { step: 'place', reason: 'no_capacity', message: 'No host has 4 GB free', since: 3 }, expires: 60 * 71 }),
+  build({ id: 'q5j1fs', name: 'faster-reports', state: 'resolving', creator: priya, age: 1, revision: 1, step: 'resolve', own: { reports: 'priya/faster-reports' }, waiting: ['reports'], states: { reports: 'waiting_image' }, expires: 60 * 72 }),
+  build({ id: 'z6g4hu', name: 'main-like-prod-with-long-nam', state: 'ready', creator: people.admin, age: 60 * 24 * 12, revision: 3, host: 'host-2', own: { api: 'release/2026-12' }, pinned: ['api'], behind: ['baseline'], expires: 60 * 40, used: 180 }),
+  build({ id: 'c0y2oe', name: 'old-promo', state: 'destroying', creator: tomas, age: 60 * 24 * 15, revision: 8, step: 'teardown', host: 'host-1', members: [pull('web', 902, 'Promo banner', 'tomas/promo', tomas, 'tag', { state: 'abandoned' })], states: Object.fromEntries(services.map(([c]) => [c, 'stopped'])) }),
+  build({ id: 'm0a1in', name: 'main', state: 'stopped', creator: { kind: 'system', id: 'bento' }, age: 60 * 24 * 90, revision: 88, used: 60 * 9 }),
 ]
 
-// ---- history ---------------------------------------------------------------
+/** What is open on the Git host. The members of the environments above are open as well. */
+const free = (minutes: number, m: Member, extra: Partial<PullRequest> = {}) => ({ ...asOpen(m, minutes), ...extra })
+const asOpen = (m: Member, minutes: number): PullRequest => ({
+  repo: m.repo, number: m.number, title: m.title, branch: m.branch, target: 'main', head: m.head, author: m.author, mine: false, url: m.url,
+  created_at: ago(minutes), components: services.filter(([, repo]) => repo === m.repo).map(([c]) => c).sort(),
+})
+export const savedData: SavedData[] = [
+  { name: 'demo-shop', state: 'ready', from: 'checkout-v2', created_by: anna, created_at: ago(60 * 24 * 3), size_bytes: 412 * MB, dependencies: ['postgres'], left_out: ['clickhouse', 'mongodb', 'rabbitmq'], environments: ['saved-searches'], role: 'editor' },
+  { name: 'ten-thousand-orders', state: 'ready', from: 'invoice-pdf', created_by: jonas, created_at: ago(60 * 5), size_bytes: 2300 * MB, dependencies: ['postgres'], left_out: ['mongodb'], environments: [], role: 'editor' },
+  { name: 'refunds', state: 'failed', problem: 'postgres: the disk of the server is full', from: 'sepa-refunds', created_by: tomas, created_at: ago(60 * 26), dependencies: [], left_out: [], environments: [], role: 'editor' },
+]
+environments.find((e) => e.name === 'saved-searches')!.data = 'demo-shop'
+
+export const pullRequests: PullRequest[] = [
+  free(14, pull('web', 1003, 'Gift cards at the till', 'feature/gift-cards', anna, 'tag')),
+  free(21, pull('api', 431, 'Gift cards: balance and redemption', 'feature/gift-cards', anna, 'tag'), { build: 'ready' }),
+  free(47, pull('billing', 214, 'Book gift cards as liabilities', 'feature/gift-cards', jonas, 'tag'), { build: 'failed' }),
+  free(180, pull('search', 81, 'Typo tolerance for product names, brands and categories in every language of the shop', 'priya/typo-tolerance', priya, 'tag'), { draft: true }),
+  free(60 * 26, pull('api', 409, '[env] Rate limits per customer', 'tomas/rate-limits', tomas, 'tag'), { asks: 'rate-limits', dismissed: true }),
+  free(60 * 50, pull('media', 58, 'WebP and AVIF thumbnails', 'tomas/thumbnails', tomas, 'tag')),
+  ...environments.flatMap((e, i) => e.members.filter((m) => m.state === 'open').map((m, k) => asOpen(m, 60 * (30 + 9 * i + k)))),
+].sort((a, b) => b.created_at.localeCompare(a.created_at))
 
 export function revisionsOf(e: Status): Revision[] {
   const own = Object.entries(e.components)
   const causes: [string, string][] = [
     [`user:${anna.id}`, 'new commit on database #131'], [`user:${jonas.id}`, 'joined web #988'], ['system:bento', 'baseline refresh'],
-    [`user:${anna.id}`, 'changed postgres to dedicated'], [`user:${e.owner.id}`, 'new commit on api #412'], [`user:${e.owner.id}`, 'created'],
+    [`user:${anna.id}`, 'changed postgres to dedicated'], [`user:${e.creator.id}`, 'new commit on api #412'], [`user:${e.creator.id}`, 'created'],
   ]
   return Array.from({ length: Math.min(e.revision, 6) }, (_, i): Revision => {
     const number = e.revision - i
-    const [actor, intent] = number === 1 ? [`${e.owner.kind}:${e.owner.id}`, 'created'] : causes[i]!
+    const [actor, intent] = number === 1 ? [`${e.creator.kind}:${e.creator.id}`, 'created'] : causes[i]!
     return {
-      env: e.id, revision: number, descriptors: {}, created_at: ago(8 + i * 190), cause: { actor, intent }, baseline: e.baseline, policy: e.policy,
+      env: e.id, revision: number, created_at: ago(8 + i * 190), cause: { actor, intent }, baseline: e.baseline, policy: e.policy,
       dependencies: i > 3 ? {} : e.dependencies,
       components: Object.fromEntries(own.map(([c, s], n): [string, Pin] => {
         const moved = (s.override && (n + i) % 3 === 0) || (i > 2 && n % 4 === 0)
@@ -183,7 +201,7 @@ export function record(ev: Omit<BentoEvent, 'seq' | 'at'> & { at?: string }): Be
   events.unshift(full)
   return full
 }
-const on = (e: Status) => ({ env: e.id, env_name: e.name })
+export const on = (e: Status) => ({ env: e.id, env_name: e.name })
 const [checkout, searches, invoice, agentEnv, sepa, redesign, warehouse, reports] = environments as [Status, Status, Status, Status, Status, Status, Status, Status]
 for (let i = 60; i > 0; i--) record({ at: ago(300 + i * 47), ...on([searches, checkout, sepa, invoice][i % 4]!), type: i % 3 ? 'revision' : 'job', actor: i % 5 ? `user:${jonas.id}` : 'system:bento', revision: 60 - i, message: i % 3 ? `Revision ${60 - i}: new commit on api #4${10 + (i % 9)}` : 'Job migrator succeeded in 14 s' })
 record({ at: ago(290), type: 'sweep', actor: 'system:bento', message: 'The orphan sweep stopped itself: it would remove 5 environments’ resources' })
@@ -191,6 +209,9 @@ record({ at: ago(240), type: 'admin', actor: `user:${people.admin.id}`, message:
 record({ at: ago(200), type: 'admin', actor: `user:${people.admin.id}`, message: 'Set the secret STRIPE_KEY for billing, worker' })
 record({ at: ago(95), ...on(sepa), type: 'state', actor: 'system:bento', state: 'ready', step: 'resolve', reason: 'data_reset_required', revision: 19, message: 'Revision 19 is held back. Revision 18 keeps running' })
 record({ at: ago(60 * 1.5), ...on(redesign), type: 'action', actor: 'system:bento', message: 'Stopped after 4 hours without use' })
+record({ at: ago(60 * 26), ...on(sepa), type: 'move', actor: 'system:bento', step: 'place', message: 'Stays on host host-1, because the move to host-2 failed: the data is larger than 50 GiB' })
+record({ at: ago(64), ...on(searches), type: 'move', actor: 'system:bento', step: 'place', message: 'Moves to host host-1, because the memory of host-2 has been short for 6 minutes, and this environment uses 12 % of it' })
+record({ at: ago(62), ...on(searches), type: 'move', actor: 'system:bento', step: 'place', message: 'Moved from host host-2 to host-1' })
 record({ at: ago(22), ...on(invoice), type: 'state', actor: 'system:bento', state: 'degraded', reason: 'service_unhealthy', revision: 12, message: 'billing restarts again and again' })
 record({ at: ago(9), ...on(checkout), type: 'revision', actor: `user:${anna.id}`, revision: 7, message: 'Revision 7: new commit on database #131' })
 record({ at: ago(8.6), ...on(checkout), type: 'state', actor: 'system:bento', state: 'migrating', step: 'migrate', revision: 7, message: 'Running migrator' })
@@ -226,8 +247,6 @@ export const report = `<?xml version="1.0" encoding="UTF-8"?>
 </testsuites>
 `
 
-// ---- logs ------------------------------------------------------------------
-
 const chatter = [
   'GET /v1/cart 200 11ms', 'GET /v1/customers/8812/cards 200 7ms', 'POST /v1/checkout 201 86ms', 'consumer ready queue=orders.created prefetch=20',
   'cache refreshed keys=214', 'GET /healthz 200 0ms', 'slow query 412ms: select id, total from orders where customer_id = $1 order by created_at desc limit 50', 'published order.paid id=01HZX3',
@@ -247,21 +266,19 @@ export const migrationFailure = (at: number): LogLine[] => [
   'ERROR: column "fingerprint" contains null values', '  in 0142_backfill_cards.sql, line 14:', '  alter table payment_methods alter column fingerprint set not null;', 'migration stopped, 1 applied, 1 failed',
 ].map((text, i) => ({ at: new Date(at + i).toISOString(), stream: 'stderr', text }))
 
-// ---- capacity and admin ----------------------------------------------------
-
-export function capacity(): CapacityView {
+export function capacity(): Omit<CapacityView, 'queue'> {
   const host = (id: string, total: number, limits: number, more: object) => {
     const on = environments.filter((e) => e.host === id)
     return {
-      id, version: '1.4.0', docker_version: '28.1.1', memory_total: total * GB, memory_used: Math.round(total * 0.61 * GB), disk_total: 960 * GB, disk_free: 402 * GB, platform: false,
-      started_at: ago(60 * 24 * 21), draining: false, connected: true, last_heartbeat: new Date(Date.now() - 4000).toISOString(), joined_at: ago(60 * 24 * 90), capacity_bytes: (total - 4) * GB,
+      id, version: '1.4.0', docker_version: '28.1.1', memory_total: total * GB, memory_used: Math.round(total * 0.61 * GB), cpus: 16, cpu_used: 0.34, disk_total: 960 * GB, disk_free: 402 * GB, platform: false,
+      started_at: ago(60 * 24 * 21), draining: false, connected: true, last_heartbeat: new Date(Date.now() - 4000).toISOString(), capacity_bytes: (total - 4) * GB,
       reserved_bytes: on.reduce((n, e) => n + e.reserved_bytes, 0), limit_bytes: limits * GB, environments: on.map((e) => e.name), ...more, ...hostChanges[id],
     }
   }
   const containers = environments.filter((e) => e.host).length
   return {
-    hosts: [host('host-1', 48, 27.5, { platform: true, capacity_bytes: 18 * GB }), host('host-2', 32, 31, { disk_free: 120 * GB }), host('host-3', 32, 0, { connected: false, memory_used: 0, last_heartbeat: ago(47) })],
-    queue: environments.filter((e) => e.queue_position), max_environments: 14, last_snapshot: ago(3),
+    hosts: [host('host-1', 48, 27.5, { platform: true, capacity_bytes: 18 * GB }), host('host-2', 32, 31, { disk_free: 120 * GB, memory_used: 29.6 * GB, cpu_used: 0.71, hot_since: ago(7) }), host('host-4', 32, 0, { memory_used: 2.1 * GB, cpu_used: 0.02 }), host('host-3', 32, 0, { connected: false, memory_used: 0, cpu_used: 0, last_heartbeat: ago(47) })],
+    max_environments: 14, last_snapshot: ago(3), balances: true, moves: events.filter((e) => e.type === 'move').slice(0, 20),
     components: Object.fromEntries(services.map(([c, , reserve, limit], i) => {
       const f = [0.45, 0.8, 0.35, 1.18, 0.7, 0.3, 1.02, 1.6, 0.9, 0.75, 0.4, 0.66][i] ?? 0
       return [c, { ...catalog.limits[c]!, containers: f ? containers : 0, used_avg_bytes: Math.round(reserve * f * MB), used_max_bytes: Math.round(Math.min(limit * 0.97, reserve * f * 1.3) * MB) }]
@@ -275,12 +292,12 @@ export function capacity(): CapacityView {
 export const hostChanges: Record<string, { draining?: boolean }> = {}
 export const secrets: SecretInfo[] = [
   { name: 'oauth-client-secret', grants: [], missing: true, used_by: ['auth'], environments: [], updated_at: '0001-01-01T00:00:00Z', updated_by: '' },
-  { name: 'STRIPE_KEY', used_by: ['billing', 'worker'], environments: ['checkout-v2', 'invoice-pdf'], grants: ['billing', 'worker'], updated_at: ago(200), updated_by: 'mira.solberg@example.com' },
-  { name: 'MAILTRAP_PASSWORD', used_by: ['notifications', 'worker'], environments: ['checkout-v2'], grants: ['notifications'], updated_at: ago(60 * 24 * 33), updated_by: 'mira.solberg@example.com' },
-  { name: 'MAPS_KEY', used_by: [], environments: [], grants: [], updated_at: ago(60 * 24 * 2), updated_by: 'mira.solberg@example.com' },
+  { name: 'STRIPE_KEY', used_by: ['billing', 'worker'], environments: ['checkout-v2', 'invoice-pdf'], grants: ['billing', 'worker'], updated_at: ago(200), updated_by: `user:${people.admin.id}` },
+  { name: 'MAILTRAP_PASSWORD', used_by: ['notifications', 'worker'], environments: ['checkout-v2'], grants: ['notifications'], updated_at: ago(60 * 24 * 33), updated_by: `user:${people.admin.id}` },
+  { name: 'MAPS_KEY', used_by: [], environments: [], grants: [], updated_at: ago(60 * 24 * 2), updated_by: `user:${people.admin.id}` },
 ]
 const user = (p: { id: string; name: string }, more: Partial<UserInfo> = {}): UserInfo => ({
-  id: p.id, name: p.name, role: 'member', admin: more.role === 'admin', created_at: ago(60 * 24 * 60), has_password: true, last_seen: ago(12), environments: environments.filter((e) => e.owner.id === p.id).length, agents: 0, ...more,
+  id: p.id, name: p.name, role: 'member', admin: more.role === 'admin', created_at: ago(60 * 24 * 60), has_password: true, last_seen: ago(12), environments: environments.filter((e) => e.creator.id === p.id).length, agents: 0, ...more,
 })
 export const users: UsersView = {
   sign_in: 'admin-link', invited_only: false,
@@ -292,25 +309,25 @@ export const users: UsersView = {
 const build2 = sha('0.2.0') + sha('b').slice(0, 24)
 export const system: SystemView = {
   version: '0.2.0+61be516', build: build2, platform: 'linux/amd64', started_at: ago(50), last_snapshot: ago(3), snapshot_to: '/var/backups/bento', key_file: '/etc/bento/secret.key',
-  config_file: '/etc/bento/bento.yaml', catalog_file: '/etc/bento/catalog.yaml', certificate_ends: inMinutes(60 * 24 * 11), git_token_ends: inMinutes(60 * 24 * 120),
+  certificate_ends: inMinutes(60 * 24 * 11), git_token_ends: inMinutes(60 * 24 * 120),
   hosts: [
     { id: 'host-1', version: '0.2.0+61be516', build: build2, platform: 'linux/amd64', docker_version: '29.1.0', connected: true, started_at: ago(48), state: 'current', can_update: false },
     { id: 'host-2', version: '0.1.0+e15a9fb', build: sha('0.1.0'), platform: 'linux/amd64', docker_version: '28.1.1', connected: true, started_at: ago(60 * 24 * 21), state: 'outdated', can_update: true, problem: 'bento 0.2.0 did not reach the control service in 3 starts' },
-    { id: 'host-3', version: '0.1.0', docker_version: '28.1.1', connected: false, started_at: ago(60 * 24 * 40), state: 'unknown', can_update: false, manual: 'It is not connected. Start its runner first.' },
+    { id: 'host-3', version: '0.1.0', docker_version: '28.1.1', connected: false, started_at: ago(60 * 24 * 40), state: 'outdated', can_update: false, manual: 'It is not connected. Start its runner first.' },
     { id: 'host-4', version: '0.1.0+e15a9fb', build: sha('0.1.0'), platform: 'linux/amd64', docker_version: '29.1.0', connected: true, started_at: ago(60 * 24 * 21), state: 'outdated', can_update: true },
   ],
   alerts: [{ rule: 'host_silent', title: 'Host host-3 does not answer', text: 'The last heartbeat came 47 minutes ago.', since: ago(44), delivered: false }],
   notices: [
-    { kind: 'certificate', level: 'warning', title: 'The certificate expires soon', text: 'It ends on 2027-01-03. Replace /etc/bento/tls.crt and restart the control service.' },
+    { kind: 'certificate', level: 'warning', title: 'The certificate expires soon', text: 'It ends on 2027-01-03. Replace /etc/bento/tls.crt and its key. Bento takes them over within a minute.' },
     { kind: 'secret', level: 'warning', title: 'Secrets are missing', text: 'The catalog uses oauth-client-secret, and nobody has set a value. The components that need them cannot start.' },
     { kind: 'version', level: 'info', title: 'Runners differ from the control service', text: 'host-2, host-3, host-4: another build of bento than the control service, which is 0.2.0+61be516.' },
   ],
 }
 export const tokens: Token[] = [
-  { id: 't1', identity: { ...bot }, purpose: 'agent', created_at: ago(60 * 24 * 12), expires_at: inMinutes(60 * 24 * 78) },
+  { id: 't1', identity: bot, purpose: 'agent', created_at: ago(60 * 24 * 12), expires_at: inMinutes(60 * 24 * 78) },
   { id: 't2', identity: { kind: 'pipeline', id: 'api' }, purpose: 'pipeline', created_at: ago(60 * 24 * 40) },
   { id: 't3', identity: { kind: 'runner', id: 'host-1' }, purpose: 'runner', platform: true, created_at: ago(60 * 24 * 90) },
-  { id: 't4', identity: { ...anna }, purpose: 'login', created_at: ago(60 * 24 * 2), expires_at: inMinutes(60 * 24 * 28) },
+  { id: 't4', identity: anna, purpose: 'login', created_at: ago(60 * 24 * 2), expires_at: inMinutes(60 * 24 * 28) },
 ]
 export const refused: RefusedCall[] = [
   { env: 'checkout-v2', host: 'js.stripe.com', port: 443, count: 214, last: ago(2) },

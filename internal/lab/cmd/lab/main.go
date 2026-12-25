@@ -41,7 +41,7 @@ func main() {
 func run(ctx context.Context) error {
 	flags := flag.NewFlagSet("lab", flag.ExitOnError)
 	flags.Usage = func() { fmt.Fprint(os.Stderr, usage+lab.Usage) }
-	dir := flags.String("dir", filepath.Join(os.TempDir(), "bento-lab"), "")
+	dir := flags.String("dir", lab.DefaultDir(), "")
 	_ = flags.Parse(os.Args[1:])
 	args := flags.Args()
 	if len(args) == 0 {
@@ -93,9 +93,7 @@ func start(ctx context.Context, o lab.Options, compose bool) (err error) {
 	}
 	defer func() {
 		fmt.Fprintln(os.Stderr, "Removing the lab ...")
-		if e := l.Close(); err == nil {
-			err = e
-		}
+		err = errors.Join(err, l.Close())
 	}()
 	if !compose {
 		fmt.Print(l.Guide())
@@ -113,12 +111,12 @@ func start(ctx context.Context, o lab.Options, compose bool) (err error) {
 		fmt.Fprintln(os.Stderr, "All images are in the registry.")
 	}
 	if compose {
-		shop, err := l.StartShop(ctx)
+		shop, failed := l.StartShop(ctx)
 		if shop != nil {
-			defer shop.Stop()
+			defer func() { err = errors.Join(err, shop.Stop()) }()
 		}
-		if err != nil {
-			return err
+		if failed != nil {
+			return failed
 		}
 		fmt.Printf("\nThe shop runs without Bento at %s until Ctrl-C.\n", shop.URL)
 	}

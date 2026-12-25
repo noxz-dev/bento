@@ -3,54 +3,66 @@ package local
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/pem"
-	"fmt"
-	"maps"
 	"net"
 	"net/url"
-	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"bento/internal/core"
 )
 
-// certificates returns the authorities behind the https addresses, as this
-// machine trusts them. The company's own authority is installed here, but not in
-// the image that forwards to the shared services. An address that does not
-// answer now may do so later, so it is no error.
-func certificates(ctx context.Context, addresses map[string]string) (string, error) {
-	var out strings.Builder
-	seen := map[string]bool{}
-	for _, name := range slices.Sorted(maps.Keys(addresses)) {
-		u, err := url.Parse(addresses[name])
-		if err != nil || u.Scheme != "https" {
-			continue
+// certificates adds the authorities behind the https addresses of the services
+// in s.Unchecked to s.CA, as this machine trusts them. The company's own authority
+// is installed here, but not in the image that forwards to the shared services. A
+// service that does not answer stays in s.Unchecked, for the next up.
+func certificates(ctx context.Context, s *Spec) error {
+	chains, errs := make([][][]*x509.Certificate, len(s.Unchecked)), make([]error, len(s.Unchecked))
+	var wg sync.WaitGroup
+	for i, name := range s.Unchecked {
+		wg.Go(func() { chains[i], errs[i] = chainsOf(ctx, s.Bundle.Shared[name]) })
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var silent []string
+	for i, name := range s.Unchecked {
+		if bad, ok := errs[i].(*tls.CertificateVerificationError); ok {
+			return core.Wrap(core.ReasonInvalidRequest, bad.Err, "this machine does not trust the certificate of %s at %s", name, s.Bundle.Shared[name])
 		}
-		host := u.Host
-		if u.Port() == "" {
-			host = net.JoinHostPort(u.Hostname(), "443")
+		if errs[i] != nil {
+			silent = append(silent, name)
 		}
-		dial, cancel := context.WithTimeout(ctx, 5*time.Second)
-		conn, err := (&tls.Dialer{}).DialContext(dial, "tcp", host)
-		cancel()
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		if bad, ok := err.(*tls.CertificateVerificationError); ok {
-			return "", core.Wrap(core.ReasonInvalidRequest, bad.Err, "this machine does not trust the certificate of %s at %s", name, u.Host)
-		}
-		if err != nil {
-			continue
-		}
-		for _, chain := range conn.(*tls.Conn).ConnectionState().VerifiedChains {
-			root := chain[len(chain)-1]
-			if !seen[string(root.Raw)] {
-				seen[string(root.Raw)] = true
-				fmt.Fprintf(&out, "%s", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw}))
+		for _, chain := range chains[i] {
+			root := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: chain[len(chain)-1].Raw}))
+			if !strings.Contains(s.CA, root) {
+				s.CA += root
 			}
 		}
-		conn.Close()
 	}
-	return out.String(), nil
+	s.Unchecked = silent
+	return nil
+}
+
+// chainsOf asks an https address for its certificate. Any other address has none.
+func chainsOf(ctx context.Context, address string) ([][]*x509.Certificate, error) {
+	u, err := url.Parse(address)
+	if err != nil || u.Scheme != "https" {
+		return nil, nil
+	}
+	host := u.Host
+	if u.Port() == "" {
+		host = net.JoinHostPort(u.Hostname(), "443")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	conn, err := (&tls.Dialer{}).DialContext(ctx, "tcp", host)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return conn.(*tls.Conn).ConnectionState().VerifiedChains, nil
 }

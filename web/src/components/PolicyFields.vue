@@ -21,8 +21,8 @@ const seeds = computed(() => Object.values(catalog.components).some((d) => d.sta
   <fieldset class="min-w-0">
     <legend class="label mb-1.5">Updates and data</legend>
     <div class="card divided">
-      <ToggleSwitch v-model="follow" class="min-h-11 w-full flex-row-reverse justify-between gap-3 px-3.5"><span class="text-ui text-zinc-900 dark:text-zinc-100">Follow new commits on the branches</span></ToggleSwitch>
-      <ToggleSwitch v-model="reset" class="min-h-11 w-full flex-row-reverse justify-between gap-3 px-3.5 py-2"><span class="text-ui text-zinc-900 dark:text-zinc-100">Reset the data without asking when migrations no longer match</span></ToggleSwitch>
+      <ToggleSwitch v-model="follow" row>Follow new commits on the branches</ToggleSwitch>
+      <ToggleSwitch v-model="reset" row>Reset the data without asking when migrations no longer match</ToggleSwitch>
       <div class="flex min-h-11 items-center justify-between gap-3 py-1.5 pr-2 pl-3.5">
         <label for="idle" class="text-ui">Stop after idle hours <span id="idle-hint" class="hint block">0 keeps it running</span></label>
         <input id="idle" v-model.number="idle" class="field field-small w-20" type="number" min="0" step="0.5" inputmode="decimal" aria-describedby="idle-hint">

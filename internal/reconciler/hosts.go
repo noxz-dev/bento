@@ -22,7 +22,8 @@ type host struct {
 	// nobody listened does not count towards losing a host.
 	seen     time.Time
 	saved    time.Time
-	gone     bool // seen as lost by watchHosts
+	hotSince time.Time // when it became short of memory or CPU; zero when it is not
+	gone     bool      // seen as lost by watchHosts
 	reported time.Time
 	projects map[core.EnvID]core.ProjectState // of the newest state report
 }
@@ -47,8 +48,6 @@ func (m *Manager) runner(id core.HostID) (core.Runner, error) {
 	}
 	return r, nil
 }
-
-// ---- core.RunnerEvents ------------------------------------------------------
 
 func (m *Manager) HostConnected(i core.HostInfo) {
 	m.hostUpdate(i.ID, true, func(h *host) {
@@ -99,12 +98,10 @@ func (m *Manager) StateReported(r core.StateReport) {
 func sameContainers(a, b core.ProjectState) bool {
 	return slices.EqualFunc(a.Containers, b.Containers, func(x, y core.ContainerState) bool {
 		sameStart := x.StartedAt.Equal(y.StartedAt)
-		x.MemoryBytes, x.StartedAt = y.MemoryBytes, y.StartedAt
+		x.MemoryBytes, x.CPU, x.StartedAt = y.MemoryBytes, y.CPU, y.StartedAt
 		return sameStart && x == y
 	})
 }
-
-// ---- host records -----------------------------------------------------------
 
 // hostUpdate changes the record in memory and writes it. Heartbeats alone are
 // written now and then.
@@ -113,12 +110,13 @@ func (m *Manager) hostUpdate(id core.HostID, write bool, change func(*host)) {
 	ctx := m.ctx
 	h := m.hosts[id]
 	if h == nil {
-		h = &host{Host: core.Host{JoinedAt: time.Now()}, seen: time.Now()}
+		h = &host{seen: time.Now()}
 		h.ID = id
 		m.hosts[id] = h
 		write = true
 	}
 	change(h)
+	h.feel()
 	if h.gone && !h.lost() {
 		h.gone = false
 	}
@@ -134,7 +132,7 @@ func (m *Manager) hostUpdate(id core.HostID, write bool, change func(*host)) {
 
 // saveHost writes the newest record. The lock keeps an older one from landing later.
 func (m *Manager) saveHost(ctx context.Context, id core.HostID) error {
-	release, err := hold(ctx, m.saving)
+	release, err := core.Hold(ctx, m.saving)
 	if err != nil {
 		return err
 	}
@@ -175,7 +173,7 @@ func (m *Manager) SetDraining(ctx context.Context, id core.HostID, drain bool) e
 
 // ForgetHost removes a host. Its environments are treated like those of a lost host.
 func (m *Manager) ForgetHost(ctx context.Context, id core.HostID) error {
-	release, err := hold(ctx, m.saving)
+	release, err := core.Hold(ctx, m.saving)
 	if err != nil {
 		return err
 	}
@@ -240,7 +238,7 @@ func (m *Manager) strays(e core.Environment) []core.HostID {
 	defer m.mu.Unlock()
 	var out []core.HostID
 	for id, h := range m.hosts {
-		if _, seen := h.projects[e.ID]; seen && (id != e.Host || e.State == core.StateDestroyed) {
+		if _, seen := h.projects[e.ID]; seen && id != e.Host {
 			out = append(out, id)
 		}
 	}
@@ -273,6 +271,18 @@ func (m *Manager) whereabouts(e core.Environment) (at core.HostID, known bool) {
 	return e.Host, !silent
 }
 
+// outOfSight reports whether a host is lost, which may run anything.
+func (m *Manager) outOfSight() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, h := range m.hosts {
+		if h.lost() {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) removedStray(id core.HostID, env core.EnvID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -283,15 +293,14 @@ func (m *Manager) removedStray(id core.HostID, env core.EnvID) {
 
 // observed is the newest report about an environment from its host. known is
 // false when the host has not reported since the given time.
-func (m *Manager) observed(e core.Environment, since time.Time) (p core.ProjectState, present, known bool) {
+func (m *Manager) observed(e core.Environment, since time.Time) (p core.ProjectState, known bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	h := m.hosts[e.Host]
 	if h == nil || h.reported.IsZero() || !h.reported.After(since) {
-		return p, false, false
+		return p, false
 	}
-	p, present = h.projects[e.ID]
-	return p, present, true
+	return h.projects[e.ID], true
 }
 
 // saw replaces what the newest report said about one environment by a later
@@ -315,6 +324,9 @@ func (m *Manager) Hosts(ctx context.Context) ([]core.HostView, error) {
 	views := map[core.HostID]*core.HostView{}
 	for id, h := range m.hosts {
 		views[id] = &core.HostView{Host: h.Host, Capacity: m.capacity(h.HostInfo), Environments: []string{}}
+		if !h.hotSince.IsZero() && !h.lost() {
+			views[id].HotSince = new(h.hotSince)
+		}
 	}
 	m.mu.Unlock()
 	for _, e := range envs {

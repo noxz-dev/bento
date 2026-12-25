@@ -9,7 +9,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -29,7 +28,7 @@ type server struct {
 }
 
 func main() {
-	kit.Main("api", strings.TrimSpace(version), run)
+	kit.Main("api", version, run)
 }
 
 func run(ctx context.Context) error {
@@ -71,6 +70,10 @@ func (s *server) signedIn(next func(http.ResponseWriter, *http.Request, kit.Clai
 		c, err := s.auth.Verify(r.Context(), r.Header.Get("X-Internal-Token"))
 		if err != nil {
 			slog.Warn("request refused", "path", r.URL.Path, "error", err)
+			if errors.Is(err, kit.ErrNoKeys) {
+				kit.Fail(w, http.StatusServiceUnavailable, "the sign-in cannot be checked now")
+				return
+			}
 			kit.Fail(w, http.StatusUnauthorized, "no valid internal token")
 			return
 		}
@@ -95,16 +98,23 @@ func (s *server) listOrders(w http.ResponseWriter, r *http.Request, c kit.Claims
 }
 
 func (s *server) order(w http.ResponseWriter, r *http.Request, c kit.Claims) {
-	list, err := findOrders(r.Context(), s.db, "id::text = $1 AND customer = $2", r.PathValue("id"), c.Email)
-	if err == nil && len(list) == 0 {
-		kit.Fail(w, http.StatusNotFound, "no such order")
-		return
+	if o, ok := s.find(w, r, c); ok {
+		kit.JSON(w, http.StatusOK, o)
 	}
+}
+
+// find reads the order in the path. Without one it has answered the request.
+func (s *server) find(w http.ResponseWriter, r *http.Request, c kit.Claims) (order, bool) {
+	list, err := findOrders(r.Context(), s.db, "id::text = $1 AND customer = $2", r.PathValue("id"), c.Email)
 	if err != nil {
 		answer(w, nil, err)
-		return
+		return order{}, false
 	}
-	kit.JSON(w, http.StatusOK, list[0])
+	if len(list) == 0 {
+		kit.Fail(w, http.StatusNotFound, "no such order")
+		return order{}, false
+	}
+	return list[0], true
 }
 
 func (s *server) placeOrder(w http.ResponseWriter, r *http.Request, c kit.Claims) {
@@ -124,7 +134,7 @@ func (s *server) placeOrder(w http.ResponseWriter, r *http.Request, c kit.Claims
 		answer(w, nil, err)
 		return
 	}
-	o.Customer, o.Status, o.CreatedAt = c.Email, "pending", time.Now().UTC()
+	o.Customer, o.Cents, o.Status, o.CreatedAt = c.Email, 0, "pending", time.Now().UTC()
 	lines := append([]line{{name, cents * o.Quantity}}, o.extras()...)
 	for _, l := range lines {
 		o.Cents += l.Cents
@@ -133,8 +143,12 @@ func (s *server) placeOrder(w http.ResponseWriter, r *http.Request, c kit.Claims
 		answer(w, nil, err)
 		return
 	}
-	if err := s.queue.publish(r.Context(), job{ID: o.ID, Customer: o.Customer, Lines: lines}); err != nil {
-		answer(w, nil, err)
+	// The order is stored, so it goes on when the customer leaves.
+	ctx := context.WithoutCancel(r.Context())
+	sending, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.queue.publish(sending, job{ID: o.ID, Customer: o.Customer, Lines: lines}); err != nil {
+		answer(w, nil, errors.Join(err, s.failed(ctx, o.ID)))
 		return
 	}
 	slog.Info("order placed", "order", o.ID, "cents", o.Cents)
@@ -146,16 +160,22 @@ func (s *server) done(ctx context.Context, id string) error {
 	return err
 }
 
+// failed ends an order that did not reach the worker. If it did after all, done
+// comes first or corrects the status.
+func (s *server) failed(ctx context.Context, id string) error {
+	_, err := s.db.Exec(ctx, "UPDATE orders SET status = 'failed' WHERE id = $1 AND status = 'pending'", id)
+	return err
+}
+
 // fromWorker answers with what the worker wrote to its own stores.
 func (s *server) fromWorker(path string) func(http.ResponseWriter, *http.Request, kit.Claims) {
 	return func(w http.ResponseWriter, r *http.Request, c kit.Claims) {
-		id := r.PathValue("id")
-		if list, err := findOrders(r.Context(), s.db, "id::text = $1 AND customer = $2", id, c.Email); err != nil || len(list) == 0 {
-			kit.Fail(w, http.StatusNotFound, "no such order")
+		o, ok := s.find(w, r, c)
+		if !ok {
 			return
 		}
 		var out json.RawMessage
-		err := kit.GetJSON(r.Context(), s.worker+path+id, nil, &out)
+		err := kit.GetJSON(r.Context(), s.worker+path+o.ID, &out)
 		if status, ok := errors.AsType[*kit.StatusError](err); ok && status.Status == http.StatusNotFound {
 			kit.Fail(w, http.StatusNotFound, "not processed yet")
 			return

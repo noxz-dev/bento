@@ -69,7 +69,6 @@ type PullRequest struct {
 }
 
 type commit struct {
-	id      core.Commit
 	parents []core.Commit
 	files   map[string]string // path -> blob ID
 }
@@ -84,6 +83,7 @@ type repo struct {
 type pull struct {
 	PullRequest
 	threads int
+	files   map[string][]byte // attachments by name
 }
 
 // Host is safe for concurrent use. The zero value is not usable; call New.
@@ -97,6 +97,7 @@ type Host struct {
 	botUser  User
 	down     bool
 	rejected bool
+	readOnly bool // the token may not write code, and so not attach files
 	requests []string
 }
 
@@ -120,6 +121,20 @@ func (h *Host) SetDown(down bool) { h.mu.Lock(); h.down = down; h.mu.Unlock() }
 
 // RejectToken makes every REST call answer like an expired token does: 203 with the sign-in page.
 func (h *Host) RejectToken(reject bool) { h.mu.Lock(); h.rejected = reject; h.mu.Unlock() }
+
+// RefuseFiles makes the token one that may not attach files.
+func (h *Host) RefuseFiles(refuse bool) { h.mu.Lock(); h.readOnly = refuse; h.mu.Unlock() }
+
+// Attachment is a file of a pull request, or nil.
+func (h *Host) Attachment(repo core.RepoName, number int, name string) []byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, p, err := h.pull(repo, number)
+	if err != nil {
+		return nil
+	}
+	return p.files[name]
+}
 
 // SetToken replaces the accepted token.
 func (h *Host) SetToken(token string) { h.mu.Lock(); h.token = token; h.mu.Unlock() }
@@ -397,7 +412,7 @@ func (h *Host) add(r *repo, parents []core.Commit, files map[string]string) core
 	h.seq++
 	sum := sha1.Sum(fmt.Appendf(nil, "commit %d %s %v", h.seq, r.name, parents))
 	id := core.Commit(hex.EncodeToString(sum[:]))
-	r.commits[id] = &commit{id: id, parents: parents, files: files}
+	r.commits[id] = &commit{parents: parents, files: files}
 	return id
 }
 

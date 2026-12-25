@@ -14,45 +14,46 @@
 
 ## Packages
 
-| Package | Exposes | Owner |
-| --- | --- | --- |
-| `core`, `config` | types, interfaces, config | lead |
-| `catalog` | `Parse`, `Load`, `Validate`, `Loader`, `Lint`, env-schema parser | A |
-| `importer` | `bento init` drafts from Compose and nginx | A |
-| `render` | `Render(Input) (Output, error)`, `Platform(...)`, template evaluation | A |
-| `store` | `Open(path) (*Store, error)` implements `core.Store` | B |
-| `secret` | `New(store, key, rand)` implements `core.SecretSource`; `Redactor` | B |
-| `blob` | `NewDir`, `NewS3` implement `core.BlobStore`; `Snapshotter`, `Restore` | B |
-| `driver` | `Factory` implements `core.DriverFactory`; sub-packages `postgres`, `mongodb`, `clickhouse`, `rabbitmq`; `drivertest.Contract` | C |
-| `protocol` | runner wire protocol, both ends | D |
-| `pool` | control side: `Pool` implements `core.RunnerPool`, HTTP upgrade handlers | D |
-| `runner` | runner process, Docker and Compose calls, log capture | D |
-| `gate` | the environment gate and its config type | D |
-| `provider/azuredevops`, `registry` | `core.Provider`, `core.Registry` | E |
-| `resolver` | composition of revisions, images, schema comparison | E |
-| `intake` | polling, tags, comments, suggestions, reports | E |
-| `control` | `Service` implements `core.Operations`; quotas, roles, plans | F |
-| `reconciler` | loop, steps, placement, teardown | F |
-| `api`, `client` | HTTP handlers; `client.Client` implements `core.Operations` | G |
-| `mcp` | MCP server over any `core.Operations` | G |
-| `auth` | admin link, passwords, OIDC, shared service, people, sessions, tokens | G |
-| `selfupdate`, `build` | the runner's downloaded program and its way back; version and checksum of the running program | lead |
-| `proxy` | edge proxy | G |
-| `cli` | every command except the bodies of `serve`, `runner`, `gate` | G |
-| `web` | embedded dashboard, source in `/web` | H |
-| `hygiene`, `observe`, `platform` | lifetimes, sweep, baseline; health, metrics, alerts; shared servers | second wave |
-| `lab`, `/examples` | stand-ins for Git host, pipelines and registry; example repositories | second wave |
-| `serve`, `cmd/bento` | wiring of the control process and the runner | lead |
-| `local`, `provider/checkout` | local mode | third wave |
-| `sim`, `e2e` | simulation; end-to-end tests on real Docker | third wave |
-
-An agent edits only its own packages. It does not edit `go.mod`, `internal/core`, `internal/config`, or another agent's package. If a contract is wrong, it works around it locally and reports the exact change it wants.
+| Package | Exposes |
+| --- | --- |
+| `core`, `config` | types, interfaces, config |
+| `catalog` | `ParseCentral`, `LoadCentral`, `Validate`, `Loader`, `Lint`, `ParseEnvSchema` |
+| `importer` | `bento init` drafts from Compose and nginx |
+| `render` | `Render(Input) (Output, error)`, `Platform(...)`, template evaluation |
+| `store` | `Open(path) (*Store, error)` implements `core.Store` |
+| `secret` | `New(store, key, rand)` implements `core.SecretSource`; `Redactor` |
+| `blob` | `NewDir`, `NewS3` implement `core.BlobStore`; `Snapshotter`, `Restore` |
+| `driver` | `Factory` implements `core.DriverFactory`; sub-packages `postgres`, `mongodb`, `clickhouse`, `rabbitmq`; `drivertest.Contract` |
+| `protocol` | runner wire protocol, both ends |
+| `pool` | control side: `Pool` implements `core.RunnerPool`, HTTP upgrade handlers |
+| `runner` | runner process, Docker and Compose calls, log capture |
+| `gate` | the environment gate and its config type |
+| `logs` | `Archive` keeps the output of containers in `core.BlobStore`; `Reader`; `Refused` counts refused outbound calls |
+| `provider/azuredevops`, `registry` | `core.Provider`, `core.Registry` |
+| `provider/fakehost` | a Git host in memory with the API of Azure DevOps, for `lab` and tests |
+| `resolver` | composition of revisions, images, schema comparison |
+| `intake` | polling, tags, comments, suggestions, reports |
+| `control` | `Service` implements `core.Operations`; rights, limits, plans |
+| `reconciler` | loop, steps, placement, teardown |
+| `api`, `client` | HTTP handlers; `client.Client` implements `core.Operations` |
+| `mcp` | MCP server over any `core.Operations` |
+| `auth` | `Service` implements `core.Authenticator`: admin link, passwords, OIDC, shared service, people, sessions, tokens |
+| `selfupdate`, `build` | the runner's downloaded program and its way back; version and checksum of the running program |
+| `proxy` | edge proxy |
+| `urls` | the public addresses of an installation, and a transport that reaches `.localhost` names |
+| `atomicfile` | `Write` replaces a file in one step |
+| `cli` | every command except the bodies of `serve`, `runner`, `gate`, `local` and `mcp --local` |
+| `web` | embedded dashboard, source in `/web` |
+| `hygiene`, `observe`, `platform` | lifetimes, sweep, baseline; health, metrics, alerts; shared servers |
+| `lab`, `/examples` | stand-ins for Git host, pipelines and registry; example repositories |
+| `serve`, `cmd/bento` | wiring of the control process and the runner |
+| `local`, `provider/checkout` | local mode |
+| `sim`, `e2e`, `lab/labtest` | simulation; end-to-end tests on real Docker, and what they share with those of local mode |
 
 ## Constructors other packages rely on
 
 ```go
 // catalog
-func ParseDescriptor(name string, raw []byte) (core.Descriptor, error)      // strict: unknown field -> catalog_invalid, forbidden compose field -> sandbox_violation
 func LoadCentral(path string) (core.Catalog, error)
 func MarshalCentral(core.Catalog) ([]byte, error)                           // round-trips through LoadCentral
 func Validate(components map[string]core.Descriptor, cat core.Catalog, registry, baseDomain string) []*core.Error
@@ -63,22 +64,7 @@ type Loader struct{ Provider core.Provider; Store core.Store; Central func() cor
 func (l *Loader) Load(ctx context.Context, repo core.RepoName, at, main core.Commit) (map[string]core.Descriptor, error)
 
 // render
-type Input struct {
-    Config *config.Config; Env core.Environment; Revision core.Revision; Catalog core.Catalog
-    Digests map[string]core.Digest       // component -> digest
-    GateImage string                     // image reference the runner tags its gate image with: core-independent constant render.GateImage
-    DriverOutputs map[string]map[string]core.Value // dependency -> outputs
-    Secrets func(name, component string) (string, error)
-    AdminLogin *core.Login               // nil when a shared authentication service exists
-    DependencyAdmin map[string]string    // dedicated dependency -> generated admin password
-    ExtraEgress []config.AdminEgress     // from config and AllowEgress
-}
-type Output struct {
-    Project core.Project; Values core.Values; Reserve, Limit int64
-    Notes []string; ValueHash map[string]string // service -> hash of its values, for plans
-    Gate gate.Config
-}
-func Render(in Input) (Output, error)
+func Render(in Input) (Output, error)                                        // the fields are documented in render.go
 func Platform(cfg *config.Config, cat core.Catalog, digests map[string]core.Digest, admin map[string]string, secrets func(name, component string) (string, error)) (core.Project, core.Values, error)
 
 // store, secret, blob
@@ -105,13 +91,13 @@ func gate.Run(ctx context.Context, cfg gate.Config) error
 // provider, registry, resolver, intake
 func azuredevops.New(cfg config.Git, token func() (string, error)) (*azuredevops.Provider, error)
 func registry.New(cfg config.Registry, token func() (string, error)) *registry.Client
-func resolver.New(d resolver.Deps) *resolver.Resolver   // Deps{Provider, Registry, Store, Loader *catalog.Loader, Central func() core.Catalog, Config *config.Config}
+func resolver.New(d resolver.Deps) *resolver.Resolver   // Deps{Provider, Registry, Store, Loader, Central func() core.Catalog, Config *config.Config}
 func (r *Resolver) Compose(ctx context.Context, e core.Environment, cause core.Cause) (core.Revision, error) // no Number; pure over layers + git at pinned commits
 func (r *Resolver) Images(ctx context.Context, rev core.Revision) (digests map[string]core.Digest, waiting []string, err error)
 func (r *Resolver) CheckSchema(ctx context.Context, e core.Environment, rev core.Revision) (migrations []core.FileHash, err error) // override_behind_baseline, data_reset_required
 func (r *Resolver) NewestMain(ctx context.Context) (core.Baseline, error)
 func (r *Resolver) Behind(ctx context.Context, rev core.Revision) (map[string]int, error)
-func intake.New(d intake.Deps) *intake.Intake           // Deps{Provider, Store, Resolver, Control intake.Control, Config, Central, Identity func(core.GitUser) (core.Identity, bool)}; Run(ctx); Poke(repo); PollOnce(ctx) error
+func intake.New(d intake.Deps) *intake.Intake           // Deps{Provider, Store, Resolver, Control intake.Control, Config, Central, Identity func(core.GitUser) (core.Identity, bool)}; Run(ctx); Poke(repo); PollOnce(ctx) error; Open() the open pull requests as last read, by repository, and which repositories fail
 
 // control, reconciler
 func control.New(d control.Deps) *control.Service
@@ -119,27 +105,14 @@ func (s *Service) Intake() intake.Control               // system-side intents, 
 func reconciler.New(d reconciler.Deps) *reconciler.Manager // Run(ctx); Notify(id core.EnvID); implements parts of core.RunnerEvents
 ```
 
-`intake.Control` is declared by `intake` and implemented by `control`:
-
-```go
-type Control interface {
-    // SyncMembers makes the environment's pull request layer equal to members. It creates the
-    // environment when name is unknown and members is not empty. Idempotent: equal members change nothing.
-    SyncMembers(ctx context.Context, name string, members []core.Member, cause core.Cause) (core.Environment, error)
-    SetConflict(ctx context.Context, id core.EnvID, message string) error // "" clears
-    MoveMerged(ctx context.Context, id core.EnvID, key core.PRKey, commit core.Commit) error // baseline of its components moves to commit, member is removed
-    FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Commit) error // API overrides with a ref
-    Redeploy(ctx context.Context, id core.EnvID, components []string, actor core.Identity) error
-    Status(ctx context.Context, id core.EnvID) (core.Status, error)
-}
-```
+`intake.Control`, the intents of the system, is declared by `intake` and implemented by `control`.
 
 ## Resolution decisions
 
 - A revision is composed when an intent changes the layers: commits come from the layers, descriptors from the Git host (cached by commit). If the Git host cannot be read, the change is refused with `git_unavailable` and nothing is stored. Intake retries on its next poll.
 - Image digests are resolved in the resolve step, not stored in the revision. They are cached in the image index.
 - Precedence per component: explicit override, then pull request member, then baseline. A repository's pull request covers every component the repository describes at that commit.
-- A component's newest `main` commit is the newest commit seen on the default branch that has an image. Intake records the head of main on each poll and checks remembered heads oldest to newest.
+- A component's newest `main` commit is the newest commit seen on the default branch that has an image. Intake records the head of main on each poll and checks remembered heads newest to oldest.
 - Migration comparison uses path plus hash. `applied - new` not empty means `data_reset_required`. `baseline - new` not empty means `override_behind_baseline`. The first is checked first only when an update of an environment with data; the baseline rule applies to overridden migrators only.
 - A blocked update keeps the running containers. State goes back to `ready` (if the previous revision is healthy) with `Problem` set for `data_reset_required` and `override_behind_baseline`; other failures set `failed`.
 
@@ -172,7 +145,7 @@ The platform project has two networks.
 - The rule: a database server is on `servers` only. A tenant's statement can make some servers open a connection (ClickHouse table functions, engines and dictionaries), and a server runs outside every gate. Without masquerading no answer comes back. `dns: ["127.0.0.1"]` leaves a server only the container names, which Docker answers itself. The published ports work as before, so gates and drivers notice nothing.
 - A shared service joins both, because Bento cannot see which of them use a database: their connection details come as a secret. Docker takes the default route from the first network by name, so `servers` must sort after `platform`.
 - The limits: this stops connections, not single packets. A server can still send a packet that needs no answer to the local network, and on Linux it reaches the host itself through the bridge address, so services on the host need their own firewall or sign-in. Shared services keep their way out. External servers are the operator's.
-- The drivers close the same door in the server. ClickHouse tenants get no `SOURCES` and no `CREATE DICTIONARY`, and only table engines that stay on the server. Engine grants count only when `access_control_improvements.table_engines_require_grant` is on. Bento starts its managed server with it; whoever runs an external one has to set it. Needs ClickHouse 24 or newer.
+- The drivers close the same door in the server. ClickHouse tenants get no `SOURCES` and no `CREATE DICTIONARY`, and only table engines that stay on the server. Engine grants count only when `access_control_improvements.table_engines_require_grant` is on. Bento starts its managed server with it; whoever runs an external one has to set it. Every creation replaces the rights of the login, so a right that an operator granted to it by hand goes. Needs a version newer than ClickHouse 24.3.
 - PostgreSQL: statements of the admin run with `search_path = pg_catalog, pg_temp`, sent as a startup parameter, because a tenant can put functions into `public` of its own database and set defaults for it.
 - A new PostgreSQL database belongs to the admin until it is finished: created with `ALLOW_CONNECTIONS false`, rights of `PUBLIC` revoked, extensions installed, and only then given to its tenant. An interrupted creation is recognised by the owner and continues. Extensions are installed in that window only. When the catalog adds one later, an existing database is refused with `data_reset_required`; a data reset installs it.
 - A managed PostgreSQL has 1000 connections, 10 of them for the admin, and a role gets 50. `command` in the catalog can change the first two. An external server needs about 50 connections for each environment that runs at the same time.
@@ -180,39 +153,27 @@ The platform project has two networks.
 
 ## Gate
 
-`gate.Config` is JSON in the environment variable `BENTO_GATE_CONFIG`. It is not secret, except for `tunnel_key`.
-
-```go
-type Config struct {
-    Env      string    `json:"env"`
-    Ingress  []Target  `json:"ingress"`   // services and ports a runner stream may reach: exposes, health ports, dedicated dependencies
-    Forwards []Forward `json:"forwards"`  // TCP by listen port; aliases are set in Compose
-    Shared   []Shared  `json:"shared"`    // HTTP by Host header; adds X-Bento-Environment and removes any the client sent
-    Egress   []Allow   `json:"egress"`    // HTTP proxy allowlist; host may start with "*."
-}
-type Target struct { Service string; Port int }
-type Forward struct { Name string; Port int; Upstream string; Private bool } // Upstream host:port; Private allows private addresses
-type Shared struct { Name string; Port int; Upstream string; Refuse []string } // Upstream is a URL; Refuse are paths for the control service only
-type Allow struct { Host string; Port int; Private bool }
-```
+`gate.Config` is JSON in the environment variable `BENTO_GATE_CONFIG`. It is not secret, except for `tunnel_key`. `internal/gate/config.go` documents the fields. A runner stream may reach exposes, health ports and dedicated dependencies. The names of the shared servers and shared services are network aliases of the gate, set in Compose.
 
 - Ingress listens on 19000. A stream starts with one line `CONNECT <service> <port>\n`, the gate answers `OK\n` or `ERR <message>\n`, then bytes are copied both ways with half-close.
-- The HTTP proxy listens on 3128: `CONNECT` and absolute-form requests. A refused call is logged to stdout as one JSON line `{"bento":"refused","host":"...","port":443}`; the runner's log capture makes them visible and the control service counts them.
+- The HTTP proxy listens on 3128: `CONNECT` and absolute-form requests. A refused call is logged to stdout as one JSON line `{"bento":"refused","host":"...","port":443}`; the runner's log capture makes them visible and the control service counts them, until the destination is allowed.
 - Two TCP forwards may not share a port in one environment; the renderer reports `catalog_invalid`. Shared HTTP services may share a port.
-- On a host without the shared servers, which is any runner that did not join with `--platform`, the gate has no way to them and the runner lends its own. The runner keeps four connections parked at the ingress port of each gate: `TUNNEL <key>\n`, answered with `OK\n`. When a service connects to a shared server, the gate takes one and writes `DIAL <name> <port>\n`; the runner opens `dial_shared` to the control service, answers `OK\n` or `ERR <message>\n`, and parks another. The key is a generated secret of the environment, because its services reach the same port. The renderer sets this up when `shared.address` is the default; an address of its own there, and external servers, are reached directly.
+- On a host without the shared servers, which is any runner that did not join with `--platform`, the gate has no way to them and the runner lends its own. The runner keeps four connections parked at the ingress port of each gate: `TUNNEL <key>\n`, answered with `OK\n`. When a service connects to a shared server, the gate takes one and writes `DIAL <name> <port>\n`; the runner opens `dial_shared` to the control service, answers `OK\n` or `ERR <message>\n`, and parks another. The key is a generated secret of the environment, because its services reach the same port. The renderer sets this up when `shared_servers.address` is the default; an address of its own there, and external servers, are reached directly.
 - Outbound names are resolved by the gate; it dials the address it checked, so a second lookup cannot change it. Loopback, link-local, private, CGNAT and unique-local addresses are refused unless allowed.
 
 ## Runner protocol
 
 - The runner dials `wss://<control>/runner/v1/connect?kind=control` and a second connection with `kind=data`, `Authorization: Bearer <host token>` and `X-Bento-Version`. Over each WebSocket runs yamux; the control process is the yamux client on both, the runner the server, and either side opens streams.
 - Every call is one yamux stream: a 4-byte big-endian length and a JSON frame `{"method": "...", "body": {...}}`, then a reply frame `{"body": {...}}` or `{"error": {core.Error}}`. `open_stream` answers and then turns into a raw byte pipe. Large replies stay within 8 MiB.
-- Control to runner on the control connection: `apply`, `run_job`, `stop`, `remove`, `projects`. On the data connection: `logs`, `open_stream`.
+- Control to runner on the control connection: `apply`, `run_job`, `stop`, `remove`, `projects`, `prepare`, `remove_volume`, `update`. On the data connection: `logs`, `open_stream`, `read_volume`, `write_volume`.
+- A volume travels as a tar stream after the frames, in pieces with a length, so that a connection that breaks is not taken for the end. A runner that does not know a method answers so, and `core.Unsupported` tells; moves with data and dedicated copies then fail with the advice to update the runner.
+- `update` names a version and a checksum. The runner downloads that program from `GET /runner/v1/program`.
 - Runner to control on the control connection: `hello`, `heartbeat` (every 10 s), `state` (on change, at most once a second, and every 30 s). On the data connection: `log_chunk`.
 - A runner without the shared servers keeps a third connection with `kind=tunnel`. On it the runner opens `dial_shared` streams with an environment, a name and a port. The control service connects only when that environment is placed on that host, its present or started revision uses that managed server or shared service, and the port is one of its ports. The address comes from the config, never from the runner. Raw streams have a limit of their own, 4096 for each connection.
 - If the control connection drops during `apply` or `run_job`, the runner finishes the work. The repeated call finds it done. Job results are kept on disk for 24 hours by run ID.
 - `bento runner join <server>` exchanges a one-time token at `POST /runner/v1/join` for a host token. The answer also has what the host shares with the server: its name, its role, `prefix`, `network_pool`, `sandbox_runtime` and the registry with a login. The flags of `runner join` replace single values.
 - The registry login is the one under `registry.runners` in the server's config, else the server's own. It is sent only over TLS, or when the request comes from the same machine and asks for a loopback name. Otherwise the join is refused before the token is spent, unless the host brings its own login with `--registry-token-file`. The runner keeps it in `registry-token` in its data directory, readable by its user only. A new login reaches a host when it joins again.
-- `POST /runner/v1/renew` with the host token returns a new one. Both work until the runner uses the new one for anything, which deletes the older ones of that host; the runner does so at once with `{"stored": true}`. The runner renews when its token file is a day old. A host token lasts 90 days (`core.HostTokenLife`), except for runners that do not say `renews` when they join.
+- `POST /runner/v1/renew` with the host token returns a new one. Both work until the runner uses the new one for anything, which deletes the older ones of that host; the runner does so at once with `{"stored": true}`. The runner renews when its token file is a day old. A host token lasts 90 days (`core.HostTokenLife`). One from before host tokens ended gets 90 days from the upgrade (migration `0006`). Revoking a host token, or removing the host, ends every token of that host and closes its connections; a connection that was being opened is refused at `hello`.
 - Whether a host may run the shared servers is decided by its join token (`bento token create runner <name> --platform`) and stored with the host token. The host takes the role from the answer; `bento runner join --platform` only refuses a token without it. A `hello` or heartbeat that claims another role is refused.
 - Every container gets all `bento.*` labels the runner reads from the renderer, empty when unused, because an image can bring labels of its own. Empty means absent.
 - What a program printed travels in `core.Error.Output`, apart from the message. Branch code controls it. It is redacted, `Error()` leaves it out, and every surface marks it as printed by a program: MCP puts it into a frame that says it is data, the CLI and the dashboard set it apart. MCP frames the messages of `catalog_invalid` and `sandbox_violation` as well, because they quote files of a branch.
@@ -221,11 +182,11 @@ type Allow struct { Host string; Port int; Private bool }
 
 ## HTTP API
 
-Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go`. Errors: status from `Reason.Info().HTTP` and body `{"error": {"reason","message","component","missing","hint","next_actions"}}`. Authentication: `Authorization: Bearer <token>` or the session cookie; cookie requests that change something need `X-Bento-CSRF: 1`.
+Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go`. Errors: status from `Reason.Info().HTTP` and body `{"error": {"reason","message","component","missing","output","hint","next_actions"}}`. Authentication: `Authorization: Bearer <token>` or the session cookie; cookie requests that change something need `X-Bento-CSRF: 1`.
 
 | Method and path | Operation |
 | --- | --- |
-| `GET /me` | `{identity, quota, environments, password, version}` |
+| `GET /me` | `{identity, quota, password, version}` |
 | `GET, POST /environments` | List, Create |
 | `GET, PATCH, DELETE /environments/{env}` | Describe, Update, Destroy (`?confirm=true&dry_run=true`) |
 | `POST /environments/{env}/wait` | Wait |
@@ -235,7 +196,11 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 | `GET /environments/{env}/logs` | Logs (`component, instance, revision, since, until, tail`) |
 | `GET /environments/{env}/logs/instances` | LogInstances (`component`) |
 | `GET, POST /environments/{env}/jobs`, `GET .../jobs/{id}`, `GET .../jobs/{id}/report` | JobRuns, RunJob, JobRun, JobReport |
-| `POST /environments/{env}/redeploy, refresh, rollback, stop, start, reset-data, extend, owners, join` | the operation; bodies `RedeployRequest`, `{dry_run}`, `{revision, confirm, dry_run}`, `{dry_run}`, `{dry_run}`, `ConfirmRequest`, `{by, dry_run}`, `{owners, dry_run}`, `PRKey` and `{dry_run}` |
+| `POST /environments/{env}/redeploy, refresh, rollback, stop, start, reset-data, extend, join, leave` | the operation; bodies `RedeployRequest`, `{dry_run}`, `{revision, confirm, dry_run}`, `{dry_run}`, `{dry_run}`, `ResetRequest`, `{by, dry_run}`, `PRKey` and `{dry_run}` (join and leave) |
+| `POST /environments/{env}/save-data` `{name, dry_run}`, `GET /saved-data`, `DELETE /saved-data/{name}` | SaveData, SavedData, DeleteSavedData. `POST /environments` takes `data`, a name |
+| `POST /environments/{env}/move` `{host, dry_run}` | Move. Without `host`, Bento chooses. People only |
+| `POST /environments/{env}/comments` `{repo, number, text, expose, path, element, width, height, screenshot}` | CommentOnPreview. `screenshot` is a PNG or JPEG in base64, at most 700 KB. Answers `{url, screenshot_problem}` |
+| `GET /pull-requests` | PullRequests: what the intake read last, joined with the store. `POST /environments` takes `pull_requests: [PRKey]` |
 | `GET /catalog`, `GET /capacity`, `GET /schema` | Catalog, Capacity, JSON schema of requests and descriptors |
 | `POST /hosts/{host}/drain` `{drain}`, `DELETE /hosts/{host}` | DrainHost, RemoveHost |
 | `GET /system`, `POST /hosts/{host}/update`, `POST /snapshot` | System, UpdateHost, Snapshot |
@@ -245,7 +210,7 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 | `GET, POST /egress` | RefusedEgress, AllowEgress |
 | `POST /sweep/confirm`, `POST /baseline/verify` | ConfirmSweep, VerifyBaseline |
 | `POST /images` `{repository, commit, branch, succeeded}` | pipeline hint, pipeline token of that repository only |
-| `POST /webhooks/git` | triggers a poll, carries no trusted data |
+| `POST /webhooks/git` | triggers a poll, carries no trusted data. With `git.webhook_secret_file` the secret has to come as the password of basic authentication or in `X-Bento-Webhook-Secret` |
 
 Outside the base path: `/healthz`, `/readyz`, `/metrics`, `/mcp`, `/auth/*`, `/runner/v1/*`, everything else is the dashboard. `/metrics` needs an administrator's token. For a scraper without one, `metrics_listen` in the config opens a second address that serves `/metrics` only, without sign-in; bind it to a private interface.
 
@@ -254,6 +219,7 @@ Outside the base path: `/healthz`, `/readyz`, `/metrics`, `/mcp`, `/auth/*`, `/r
 - Environments are sibling sites under one domain, so `SameSite` does not keep the page of one from sending requests to another with the visitor's cookies. A request that can change something, or that opens a WebSocket, needs an `Origin` of the same environment. Without `Origin`, `Sec-Fetch-Site` must be missing, `same-origin` or `none`. A bearer token replaces the check, because a page cannot send one to another site unasked. An environment therefore cannot accept a form or a WebSocket from a page of another site.
 - An environment that Bento stopped because nobody used it is `Asleep`. The next visit starts it: a top-level navigation, no prefetch, frame, script or program, by somebody signed in to Bento who may start it. Others are sent through the sign-in once a minute at most. One that a person stopped keeps the button.
 - While an environment starts from nothing, visitors get a page with the box of the logo, which fills with up to five pieces as the services become healthy (`internal/auth/progress.go`). It asks `/.bento/status` every second, closes into the logo when the environment is ready, and loads the address again. Names of services are for signed-in people only. Its script is allowed by its hash. Programs reach the services as soon as they answer.
+- The bar for reviewers is `internal/proxy/bar.go` and `bar.js`. `wantsBar` decides by the request, `addBar` by the answer: the script tag is appended after the last byte, so streaming stays, `Content-Length` grows, a strong `ETag` becomes weak, and `Accept-Encoding` is removed from the request of the page alone. `/.bento/bar` tells the script what it shows. The script opens `/comment` on the control hostname, whose `Cross-Origin-Opener-Policy` cuts the page off from that window. `preview_bar: false` switches it off.
 - The start button of a stopped environment accepts only a session or token of Bento itself. Every environment sees what its visitors send to the shared authentication service, and could use that on another environment.
 - Only WebSockets become tunnels. The proxy drops every other `Upgrade` header, and a service that answers 101 anyway gives a 502.
 
@@ -323,7 +289,7 @@ That holds only on the way over `needs.shared`. A descriptor in a repository may
 | `core.Store`, `BlobStore`, `SecretSource` | data directory | the same implementations below the person's config directory; named secrets come from `bento local secret set <name> <component>...`, and only the named components get them |
 | runner transport | WebSocket | `net.Pipe` with the same protocol |
 
-- **Bundle.** `GET /api/v1/local/bundle?from=<env>` returns the central catalog, the effective limits, the verified baseline with descriptors and digests (or the revision of `from`), the registry and nginx image, and the address of each shared service. `POST /api/v1/local/test-token` returns a token for the test identity, issued for `~local`. Without a server, `--catalog <file>` takes its place and the newest main images are used. The bundle is kept with the environment until `--refresh` or another `--from`. It holds a snapshot of every repository: the descriptors, the files they name, and the hashes of the migrations. The registry, limits and nginx image for `--catalog` come from a `bento.yaml` next to the file; without one, the registry is what the images have in common. The other repositories are found next to the checkout's `origin`.
+- **Bundle.** `GET /api/v1/local/bundle?from=<env>` returns the central catalog, the effective limits, the verified baseline with descriptors and digests (or the revision of `from`), the registry and nginx image, and the address of each shared service. `POST /api/v1/local/test-token` returns a token for the test identity, issued for `~local`. Without a server, `--catalog <file>` takes its place and the newest main images are used. The bundle is kept with the environment until `--refresh`, or until `--from`, `--server` or `--catalog` names another source. The certificate authorities of the shared services are kept with it; a service that does not answer is named, and the next `up` asks it again. It holds a snapshot of every repository: the descriptors, the files they name, and the hashes of the migrations. The registry, limits and nginx image for `--catalog` come from a `bento.yaml` next to the file; without one, the registry is what the images have in common. The other repositories are found next to the checkout's `origin`.
 - **Renderer.** `render.Input.Local` renders without the gate: the project network is a normal bridge, there are no proxy variables, every dependency is dedicated, and exposed ports, health ports and server ports are published on random loopback ports. Hardening stays the same. The runner opens a stream to a published port when a project has no gate.
 - **Up.** The command does everything that needs the person: it asks the server, reads the working copies, asks for missing secrets, and runs `docker build`. Then it hands a finished description to the background process, which calls `control.Service.Arrange`. A component whose image and description did not change keeps its commit, so nothing about it is replaced.
 - **Selection.** `up api` starts the component, the services and dependencies it needs (transitively), the job stages those dependencies need, and the shared services by address.
@@ -334,19 +300,30 @@ That holds only on the way over `needs.shared`. A descriptor in a repository may
 
 ## Reconciler
 
-One goroutine per environment. It loads the environment, plans, runs steps, and writes what each step made true to `Applied` before the next step. It holds one of four slots only while it works; it gives the slot back while it waits for an image, capacity or an owner.
+One goroutine per environment. It loads the environment, plans, runs steps, and writes what each step made true to `Applied` before the next step. It holds one of four slots only while it works; it gives the slot back while it waits for an image, capacity or an answer.
 
 Order of a run with goal `running`: resolve, place, provision, render, start gate and dedicated servers (`Apply` with `Services`), create tenants on dedicated servers, migrate, bootstrap, start, seed, expose, report. Shared servers are provisioned before the gate starts, because the drivers reach them directly. The gate must run before migrate because jobs reach the databases through it.
 
 - A reset runs when `Applied.DataEpoch < ResetWanted`: stop the project, `RotateGenerated`, `Driver.Reset`, clear `Applied.Migrations` and `JobDigests`, raise `DataEpoch`, continue with migrate.
-- A job stage runs when its digest differs from `Applied.JobDigests`, with these exceptions: bootstrap and seed run only when absent from `JobDigests` (once per data epoch).
-- A step that fails is retried with backoff 5 s doubling to 5 min, five attempts, then `failed` until a new revision or a redeploy. Failures that a retry cannot fix (`job_exit_nonzero`, `job_timeout`, `health_timeout`, `catalog_invalid`, `sandbox_violation`, `image_build_failed`, schema reasons) are not retried. Outages (`no_capacity`, `no_host` when no connected host takes environments, `runner_unavailable`, `shared_server_down`, `git_unavailable`, `registry_unavailable`) are retried without a limit, because they end without a change to the environment.
-- `Environment.Carrier` is the person or agent whose quota counts the environment. It is kept apart from the owners, so naming owners moves nobody's quota without consent.
+- Saved data is a `core.SavedData` with an `EnvID` of its own, so its databases carry names of this installation, and `List` and `Remove` of every driver work as for an environment. The sweep counts its ID as alive. `Environment.Data` names what a reset loads; a new environment starts with `ResetWanted = 1`. `Driver.Reset` is then `Copier.Copy`, and `Applied.Migrations` is what the copy holds, so that the migrator and the schema check see it.
+- Saving is `Environment.Saving`, with a record that is not `Ready` stored before it. The run stops the project, copies, stores the record as ready and clears `Saving`, in that order, so every step may run twice. A copy that fails is given up, except when the server is down.
+- `Copier` is optional for a driver; `Engine.Copies` says which engines have it. PostgreSQL copies with `CREATE DATABASE ... TEMPLATE` and then gives the new objects to the new owner.
+- `control.Service.naming` is held while saved data is chosen or deleted, so none is deleted between the check and the use. Deleting takes `Ready` away first; a deletion that fails leaves a record that can be deleted again.
+- A job stage runs when its digest differs from `Applied.JobDigests`, with these exceptions: bootstrap and seed run only when absent from `JobDigests` (once per data epoch), a migrator with `rerun: always` runs for each new revision, and a redeploy that names a job runs it again.
+- A step that fails is retried with backoff 5 s doubling to 5 min, five attempts, then `failed` until a new revision or a redeploy. Failures that a retry cannot fix (`job_exit_nonzero`, `job_timeout`, `health_timeout`, `catalog_invalid`, `sandbox_violation`, `image_build_failed`, `image_timeout`, `secret_missing`, `ref_not_found`, schema reasons) are not retried. Outages (`no_capacity`, `no_host` when no connected host takes environments, `runner_unavailable`, `shared_server_down`, `git_unavailable`, `registry_unavailable`) are retried without a limit, because they end without a change to the environment.
+- `Environment.RoleOf` alone decides who may change an environment. `Creator` gives rights to agents only; `People` is who hears about it and whom a confirmation names.
 - Re-placement of a lost host rotates credentials on every shared server before the new placement is stored.
+- A move is `Environment.MoveTo`, set by a person or the balancer (`balance.go`). `prefetch` calls `Runner.Prepare` on the target, `carry` stops the project and copies the volumes, then the placement is stored and the old project removed. `stay` undoes a move that failed and clears `MoveTo`; after that the balancer leaves the environment alone, and a drain tries again after an hour. `MoveTo` is a wish: a new intent ends the copy, and the next run decides again.
+- The balancer looks every 30 s. `host.feel` decides whether a host is hot, at 90 %, and it stays hot until it is below 80 %. Its thresholds are constants, because nobody could say which numbers to choose.
+- A dedicated server's data is the volume `core.DataVolume(dep)`. `volume.go` streams it through gzip and `secret.Seal` to `volumes/<saved ID>/<dep>` in the bucket and back. `Applied.Names` holds whose names the databases on a loaded volume carry. `Credentials.CarryAdmin` copies the administrator's password with it.
+- A volume is copied only after the server ended by itself. Its container has `KILL` for that, because `init` runs as root and the server does not, and `stop_grace_period` is a minute.
+- `resetData` writes a note `plan.ResetKey` to the bucket before it touches data and deletes it when the environment is ready. `hygiene.MarkRestored` compares it with `Applied.DataEpoch` of the restored store and resets again where they differ. After loading a volume the note stays, because an older store has the wrong administrator for it.
+- `DropSaved` writes a note `plan.DroppedKey` first. A store restored from before the deletion would list the copy as ready; `MarkRestored` reads the notes and marks it as deleted. The daily check removes a note when no snapshot is that old any more. `loadVolume` opens the copy before it removes the present volume.
+- After a restore every environment is marked with stale fingerprints (`plan.AnyStale`). `worker.adrift` then waits until every host has reported or is lost, and `disown` removes copies on other hosts, or rotates the credentials when a host is out of sight.
 
 ## Deviations from the design
 
-- Bento's managed shared servers speak plain TCP. External servers support TLS with a CA file. On another machine they are reached through the tunnel of the runner, which runs inside its TLS connection.
+- Bento's managed shared servers speak plain TCP. External servers support TLS with a CA file. With `tls: true` and no `ports` an entry has the engine's TLS ports: 8443 and 9440 for ClickHouse, 5671 for RabbitMQ. Its dedicated containers always have the plain ones. On another machine they are reached through the tunnel of the runner, which runs inside its TLS connection.
 - The runner assigns project subnets itself, so the installer does not have to enlarge Docker's address pools.
 - Health checks run from the runner through the gate, so images need no HTTP client.
 - Config values and secrets travel with the apply message instead of a separate message.

@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -81,15 +83,21 @@ type orphan struct {
 //   - Every living environment is applied once more, because its data may have
 //     been reset, moved or dropped since, and its passwords replaced. Data that
 //     exists is kept; see run.bring in package reconciler.
+//   - A reset that had dropped the data and not yet filled it again starts over.
+//   - Saved data that was deleted since is not offered any more.
 //   - Every report on a pull request is written once more, because the Git host
 //     may show a newer one that is wrong now.
-func MarkRestored(ctx context.Context, s core.Store) error {
-	st, _, err := load[sweepState](ctx, s, sweepKey)
+func MarkRestored(ctx context.Context, s core.Store, blobs core.BlobStore) error {
+	st, _, err := core.LoadKV[sweepState](ctx, s, sweepKey)
 	if err != nil {
 		return err
 	}
 	st.ReportUntil, st.Lost, st.Late = time.Now().Add(reportOnly), true, nil
-	if err := save(ctx, s, sweepKey, st); err != nil {
+	if err := core.SaveKV(ctx, s, sweepKey, st); err != nil {
+		return err
+	}
+	dropped, err := markDropped(ctx, s, blobs)
+	if err != nil {
 		return err
 	}
 	envs, err := s.Environments(ctx, false)
@@ -97,14 +105,24 @@ func MarkRestored(ctx context.Context, s core.Store) error {
 		return err
 	}
 	for _, e := range envs {
+		emptied, err := interruptedReset(ctx, blobs, e)
+		if err != nil {
+			return err
+		}
 		// Also what the shared services were told is not known any more.
 		if err := s.SetKV(ctx, plan.ContainersKey(e.ID), nil); err != nil {
 			return err
 		}
-		_, err := s.UpdateEnvironment(ctx, e.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+		_, err = s.UpdateEnvironment(ctx, e.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
 			e.Applied.StartedRev, e.Applied.Provisioned = 0, plan.Stale(e.Applied.Provisioned)
 			if e.Goal == core.GoalRunning {
 				e.State, e.Problem = core.StateRequested, nil // a failed one gets a new chance as well
+			}
+			if dropped[e.Data] {
+				e.Data = ""
+			}
+			if emptied {
+				e.ResetWanted = max(e.ResetWanted, e.Applied.DataEpoch+1)
 			}
 			return nil, []core.Event{{Type: "action", Actor: actor, State: e.State, Revision: e.Revision, Message: "The control service was restored from a snapshot; the environment is checked against it"}}, nil
 		})
@@ -120,11 +138,55 @@ func MarkRestored(ctx context.Context, s core.Store) error {
 		if r.LastReport == "" {
 			continue // bento never wrote there and stays silent
 		}
-		if _, err := s.UpdatePRRecord(ctx, r.PRKey, func(r *core.PRRecord) { r.LastReport = reportUnknown }); err != nil {
+		if err := s.UpdatePRRecord(ctx, r.PRKey, func(r *core.PRRecord) { r.LastReport = reportUnknown }); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// markDropped finds the saved data that was deleted after the snapshot. The
+// record stays, as after a deletion that was cut off, and can be deleted again.
+func markDropped(ctx context.Context, s core.Store, blobs core.BlobStore) (map[core.EnvID]bool, error) {
+	notes, err := blobs.List(ctx, plan.DroppedPrefix)
+	if err != nil {
+		return nil, err
+	}
+	saved, err := s.AllSavedData(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dropped := map[core.EnvID]bool{}
+	for _, d := range saved {
+		if !slices.ContainsFunc(notes, func(n core.BlobInfo) bool { return n.Key == plan.DroppedKey(d.ID) }) {
+			continue
+		}
+		dropped[d.ID] = true
+		d.Ready, d.Problem = false, "It was deleted after the snapshot that Bento was restored from"
+		if err := s.SaveSavedData(ctx, d); err != nil {
+			return nil, err
+		}
+	}
+	return dropped, nil
+}
+
+// interruptedReset reports whether the data was dropped after the snapshot and
+// has not been filled since. See plan.ResetPrefix.
+func interruptedReset(ctx context.Context, blobs core.BlobStore, e core.Environment) (bool, error) {
+	r, err := blobs.Get(ctx, plan.ResetKey(e.ID))
+	if errors.Is(err, core.ErrBlobNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer r.Close()
+	note, err := io.ReadAll(io.LimitReader(r, 32))
+	if err != nil {
+		return false, err
+	}
+	epoch, err := strconv.Atoi(string(note))
+	return err == nil && epoch > e.Applied.DataEpoch, nil
 }
 
 func (h *Hygiene) lastSweep(ctx context.Context) (time.Time, error) {
@@ -134,7 +196,7 @@ func (h *Hygiene) lastSweep(ctx context.Context) (time.Time, error) {
 
 // LastSweep is the report of the last sweep.
 func (h *Hygiene) LastSweep(ctx context.Context) (core.SweepReport, error) {
-	st, _, err := load[sweepState](ctx, h.Store, sweepKey)
+	st, _, err := core.LoadKV[sweepState](ctx, h.Store, sweepKey)
 	return st.Last, err
 }
 
@@ -148,20 +210,19 @@ func (h *Hygiene) ConfirmSweep(ctx context.Context, by core.Identity) (core.Swee
 }
 
 func (h *Hygiene) sweep(ctx context.Context, confirmedBy *core.Identity) (core.SweepReport, error) {
-	select {
-	case h.sweeping <- struct{}{}:
-		defer func() { <-h.sweeping }()
-	case <-ctx.Done():
-		return core.SweepReport{}, ctx.Err()
+	release, err := core.Hold(ctx, h.sweeping)
+	if err != nil {
+		return core.SweepReport{}, err
 	}
-	st, exists, err := load[sweepState](ctx, h.Store, sweepKey)
+	defer release()
+	st, exists, err := core.LoadKV[sweepState](ctx, h.Store, sweepKey)
 	if err != nil {
 		return core.SweepReport{}, err
 	}
 	now := time.Now()
 	if !exists {
 		st = sweepState{ReportUntil: now.Add(reportOnly), Lost: true}
-		if err := save(ctx, h.Store, sweepKey, st); err != nil {
+		if err := core.SaveKV(ctx, h.Store, sweepKey, st); err != nil {
 			return core.SweepReport{}, err
 		}
 	}
@@ -187,17 +248,18 @@ func (h *Hygiene) sweep(ctx context.Context, confirmedBy *core.Identity) (core.S
 
 	report := core.SweepReport{At: now, Orphans: []string{}, Removed: []string{}, ReportOnly: now.Before(st.ReportUntil)}
 	var due []orphan
+	var held []orphan // listed by a halt, but not due now: something new belongs to it, or a host is silent
 	doubts := map[core.EnvID]string{}
 	away := away(hosts, silent, now)
 	for _, o := range orphans {
 		for _, r := range o.resources {
 			report.Orphans = append(report.Orphans, r.String())
 		}
-		if now.Sub(o.newest) < orphanAge {
-			continue
-		}
 		wait, doubt := st.doubt(o, silent, away)
-		if wait {
+		if wait || now.Sub(o.newest) < orphanAge {
+			if slices.Contains(st.Halted, o.id) {
+				held = append(held, o)
+			}
 			continue
 		}
 		due = append(due, o)
@@ -217,39 +279,47 @@ func (h *Hygiene) sweep(ctx context.Context, confirmedBy *core.Identity) (core.S
 	case confirmedBy != nil && len(st.Halted) > 0:
 		confirmed := slices.DeleteFunc(due, func(o orphan) bool { return !slices.Contains(st.Halted, o.id) })
 		errs = h.removeOrphans(ctx, confirmed, confirmedBy.String(), &st, &report)
-		st.Halted = nil
+		st.Halted, report.Halted = ids(held), len(held) > 0
 	case len(st.Halted) > 0 || len(due) > sweepLimit || len(doubts) > 0:
 		report.Halted = true
 		if len(silent) == 0 || len(st.Halted) == 0 {
-			errs = append(errs, h.halt(ctx, &st, due, doubts))
+			errs = append(errs, h.halt(ctx, &st, append(due, held...), doubts))
 		}
 	default:
 		errs = h.removeOrphans(ctx, due, actor, &st, &report)
 	}
 	st.Last = report
-	errs = append(errs, listErr, save(ctx, h.Store, sweepKey, st))
+	errs = append(errs, listErr, core.SaveKV(ctx, h.Store, sweepKey, st))
 	return report, errors.Join(errs...)
 }
 
 // halt records what has to be confirmed. The event is written when that changes, not every hour.
-func (h *Hygiene) halt(ctx context.Context, st *sweepState, due []orphan, doubts map[core.EnvID]string) error {
-	var ids []core.EnvID
+func (h *Hygiene) halt(ctx context.Context, st *sweepState, stopped []orphan, doubts map[core.EnvID]string) error {
+	listed := ids(stopped)
+	if slices.Equal(listed, st.Halted) {
+		return nil
+	}
+	st.Halted = listed
 	var names []string
-	for _, o := range due {
-		ids = append(ids, o.id)
+	for _, o := range stopped {
 		text := o.resources[0].String()
 		if why := doubts[o.id]; why != "" {
 			text += " (" + why + ")"
 		}
 		names = append(names, text)
 	}
-	if slices.Equal(ids, st.Halted) {
-		return nil
-	}
-	st.Halted = ids
-	message := fmt.Sprintf("The orphan sweep stopped itself. It would remove %d environments: %s", len(due), strings.Join(names, ", "))
+	message := fmt.Sprintf("The orphan sweep stopped itself. It would remove %d environments: %s", len(stopped), strings.Join(names, ", "))
 	h.Log.Warn("the orphan sweep stopped itself", "environments", names)
 	return h.Store.AppendEvent(ctx, core.Event{Type: "sweep", Actor: actor, Message: message})
+}
+
+func ids(orphans []orphan) []core.EnvID {
+	var out []core.EnvID
+	for _, o := range orphans {
+		out = append(out, o.id)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (h *Hygiene) removeOrphans(ctx context.Context, due []orphan, by string, st *sweepState, report *core.SweepReport) []error {
@@ -368,6 +438,13 @@ func (h *Hygiene) orphans(ctx context.Context, found []resource) ([]orphan, erro
 	alive, recorded := map[core.EnvID]bool{}, map[core.EnvID]bool{}
 	for _, e := range envs {
 		alive[e.ID], recorded[e.ID] = e.State != core.StateDestroyed, true
+	}
+	saved, err := h.Store.AllSavedData(ctx) // named like the databases of an environment
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range saved {
+		alive[d.ID] = true
 	}
 	byID := map[core.EnvID][]resource{}
 	for _, r := range found {

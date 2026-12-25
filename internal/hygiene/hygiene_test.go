@@ -53,7 +53,7 @@ func still(t *testing.T, test func(t *testing.T, f *fixture)) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		f := &fixture{World: reconcilertest.New(t), t: t}
-		f.build(quiet{})
+		f.build(f, quiet{})
 		test(t, f)
 	})
 }
@@ -67,7 +67,7 @@ func (quiet) JobRunning(core.EnvID) bool              { return false }
 
 // settle does what the reconciler would.
 func (f *fixture) settle(id core.EnvID) {
-	f.edit(id, func(e *core.Environment) {
+	f.Edit(id, func(e *core.Environment) {
 		switch now := time.Now(); e.Goal {
 		case core.GoalRunning:
 			e.State, e.StoppedAt, e.LastUsed = core.StateReady, nil, now
@@ -95,16 +95,22 @@ func (f *fixture) goal(id core.EnvID, g core.Goal) {
 func (f *fixture) restart() {
 	f.Stop()
 	f.m = f.Start()
-	f.build(f.m)
+	f.build(f, f.m)
 }
 
-func (f *fixture) build(r hygiene.Reconciler) {
-	cfg := func() *config.Config { return f.Config }
+func (f *fixture) build(pool core.RunnerPool, r hygiene.Reconciler) {
 	f.h = hygiene.New(hygiene.Deps{
-		Store: f.Store, Pool: f.World, Control: control{f}, Reconciler: r, Resolver: f.Resolver,
-		Drivers: &reconciler.Drivers{Factory: f.Servers, Config: cfg, Secrets: f.Secrets},
-		Blobs:   f.Blobs, Notifier: mailbox{f}, Config: cfg, Central: f.Central, Rand: f.Rand,
+		Store: f.Store, Pool: pool, Control: control{f}, Reconciler: r, Resolver: f.Resolver,
+		Drivers: f.Drivers(), Blobs: f.Blobs, Notifier: mailbox{f}, Config: func() *config.Config { return f.Config }, Central: f.Central, Rand: f.Rand, Log: f.Logger(),
 	})
+}
+
+// run lets hygiene work in the background until stop is called.
+func (f *fixture) run() (stop func()) {
+	ctx, cancel := context.WithCancel(f.t.Context())
+	done := make(chan error)
+	go func() { done <- f.h.Run(ctx) }()
+	return func() { cancel(); <-done }
 }
 
 type mailbox struct{ f *fixture }
@@ -202,7 +208,7 @@ func (f *fixture) ready(name string, change ...func(*core.Environment)) core.Env
 	return id
 }
 
-func after(d time.Duration) *time.Time { t := time.Now().Add(d); return &t }
+func after(d time.Duration) *time.Time { return new(time.Now().Add(d)) }
 
 func expires(d time.Duration) func(*core.Environment) {
 	return func(e *core.Environment) { e.ExpiresAt = after(d) }
@@ -213,7 +219,7 @@ func idleAfter(d time.Duration) func(*core.Environment) {
 }
 
 func byAgent(e *core.Environment) {
-	e.Owners = []core.Identity{{Kind: core.IdentityAgent, ID: "bot", Responsible: "ben@test"}}
+	e.Creator = core.Identity{Kind: core.IdentityAgent, ID: "bot", Responsible: "ben@test"}
 }
 
 // member adds a pull request; "" removes it.
@@ -230,24 +236,7 @@ func member(state core.PRState) func(*core.Environment) {
 // setMember changes the pull request without a new revision, as the end of one does.
 func (f *fixture) setMember(id core.EnvID, state core.PRState) {
 	f.t.Helper()
-	_, err := f.Store.UpdateEnvironment(reconcilertest.Outside(), id, func(e *core.Environment) (*core.Revision, []core.Event, error) {
-		member(state)(e)
-		return nil, nil, nil
-	})
-	if err != nil {
-		f.t.Fatal(err)
-	}
-}
-
-func (f *fixture) edit(id core.EnvID, change func(*core.Environment)) {
-	f.t.Helper()
-	_, err := f.Store.UpdateEnvironment(reconcilertest.Outside(), id, func(e *core.Environment) (*core.Revision, []core.Event, error) {
-		change(e)
-		return nil, nil, nil
-	})
-	if err != nil {
-		f.t.Fatal(err)
-	}
+	f.Edit(id, member(state))
 }
 
 func text(ns []core.Notification) string {

@@ -3,27 +3,30 @@ import { computed, nextTick, onUnmounted, ref, shallowRef, useTemplateRef, watch
 import { useRoute, useRouter } from 'vue-router'
 import { api, type ApiError, type LogInstance } from '../api.ts'
 import { useEnv } from '../env.ts'
-import { ago, clockTime, exact } from '../format.ts'
+import { ago, clockTime, exact, queryText } from '../format.ts'
 import { appendPage, emptyLog, matches, prependPage, type LogRow } from '../logs.ts'
 import { asApiError, now, useResource, useTask } from '../ui.ts'
 import AppIcon from '../components/AppIcon.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
+import SearchBox from '../components/SearchBox.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 
 const { env } = useEnv()
 const route = useRoute()
 const router = useRouter()
-const text = (v: unknown) => (typeof v === 'string' ? v : '')
 
-const names = computed(() => Object.keys(env.value.components).sort())
+// Chosen once, so that the log does not change while it is read. A problem can also name a shared server.
+const broken = Object.keys(env.value.components).find((n) => n === env.value.problem?.component)
 const component = computed({
-  get: () => text(route.query.component) || env.value.problem?.component || (names.value.includes('api') ? 'api' : names.value[0] ?? ''),
+  get: () => queryText(route.query.component) || broken || ('api' in env.value.components ? 'api' : Object.keys(env.value.components).sort()[0] ?? ''),
   set: (component) => void router.replace({ query: { component } }),
 })
+/** With the gate, whose log only a link opens. */
+const names = computed(() => [...new Set([...Object.keys(env.value.components), component.value])].sort())
 /** Empty means the current instance, which can be followed. */
 const instance = computed({
-  get: () => text(route.query.instance),
+  get: () => queryText(route.query.instance),
   set: (instance) => void router.replace({ query: { component: component.value, instance: instance || undefined } }),
 })
 const instances = useResource(() => api.logInstances(env.value.name, component.value), { key: () => [env.value.id, component.value].join() })
@@ -61,14 +64,15 @@ async function read(mine: number) {
     loaded.value = true
     if (atEnd.value) void nextTick(toEnd)
   }
-  if (follow.value && (!instance.value || (chosen.value && !chosen.value.ended_at))) timer = setTimeout(() => void read(mine), 2000)
+  if (follow.value && (!instance.value || !log.value.instance?.ended_at)) timer = setTimeout(() => void read(mine), 2000)
 }
 const older = useTask()
 async function readOlder() {
   const first = log.value.rows[0]!
   const key = watched()
   const page = await older.run(() => api.logs(env.value.name, { component: component.value, instance: first.instance, until: first.at, tail: 1000 }))
-  if (!page || key !== watched()) return
+  if (key !== watched()) return void (older.error.value = undefined)
+  if (!page) return
   const p = pane.value!
   const fromEnd = p.scrollHeight - p.scrollTop
   log.value = prependPage(log.value, page)
@@ -82,11 +86,12 @@ function restart(clear: boolean) {
     log.value = emptyLog
     loaded.value = false
     atEnd.value = true
+    older.error.value = undefined
   }
   void read(++run)
 }
 watch(watched, () => restart(true), { immediate: true })
-watch(follow, (on) => { if (on) restart(false); else { run++; clearTimeout(timer) } })
+watch(follow, (on) => { if (on) restart(false); else clearTimeout(timer) })
 // A new container of the followed component belongs in the picker.
 watch(() => log.value.instance?.id, (id) => { if (id && instances.data.value && !instances.data.value.some((i) => i.id === id)) void instances.refresh() })
 onUnmounted(() => { run++; clearTimeout(timer) })
@@ -115,11 +120,7 @@ function download() {
         <option value="">Current container</option>
         <option v-for="i in instances.data.value" :key="i.id" :value="i.id">{{ label(i) }}</option>
       </select>
-      <div class="search-box w-full sm:w-64">
-        <AppIcon name="search" small />
-        <input v-model="filter" type="search" aria-label="Filter lines" autocomplete="off" spellcheck="false" placeholder="Filter lines">
-        <button v-if="filter" type="button" class="icon-button size-6" aria-label="Clear" title="Clear" @click="filter = ''"><AppIcon name="close" small /></button>
-      </div>
+      <SearchBox v-model="filter" class="w-full sm:w-64" label="Filter lines" placeholder="Filter lines" />
       <ToggleSwitch v-model="errorsOnly">Only stderr</ToggleSwitch>
       <ToggleSwitch v-model="follow" :disabled="!!chosen?.ended_at">Follow</ToggleSwitch>
       <button type="button" class="outline-button ml-auto" :disabled="!rows.length" @click="download"><AppIcon name="download" small />Download</button>

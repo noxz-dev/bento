@@ -279,3 +279,16 @@ func listen(t *testing.T, addr string) net.Listener {
 	}
 	return ln
 }
+
+func TestCallSaysWhyItCannotReadTheLab(t *testing.T) {
+	dir := t.TempDir()
+	if err := lab.Call(t.Context(), dir, []string{"features"}, io.Discard); err == nil || !strings.Contains(err.Error(), "lab up") {
+		t.Errorf("without a lab: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "lab.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := lab.Call(t.Context(), dir, []string{"features"}, io.Discard); err == nil || strings.Contains(err.Error(), "lab up") {
+		t.Errorf("with a damaged file: %v", err)
+	}
+}

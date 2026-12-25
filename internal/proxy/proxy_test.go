@@ -148,10 +148,10 @@ var users = map[string]core.Identity{
 func environment() (core.Environment, core.Revision) {
 	return core.Environment{ID: "k3f9q2", Name: "shop", Goal: core.GoalRunning, State: core.StateReady, Host: "host.a", Revision: 2, Applied: core.Applied{Revision: 1, StartedRev: 1}},
 		core.Revision{Env: "k3f9q2", Number: 1, Descriptors: map[string]core.Descriptor{
-			"gate_way": {Expose: &core.Expose{Name: "app", Port: 8080, Auth: core.AuthSelf}},
-			"admin":    {Expose: &core.Expose{Name: "admin", Port: 3000, PublicPaths: []string{"/hook", "/hooks/*"}}},
-			"auth":     {Scope: core.ScopeShared, Expose: &core.Expose{Name: "auth"}},
-			"api":      {},
+			"gate_way": {Kind: core.KindService, Expose: &core.Expose{Name: "app", Port: 8080, Auth: core.AuthSelf}},
+			"admin":    {Kind: core.KindService, Expose: &core.Expose{Name: "admin", Port: 3000, PublicPaths: []string{"/hook", "/hooks/*"}}},
+			"auth":     {Kind: core.KindService, Scope: core.ScopeShared, Expose: &core.Expose{Name: "auth"}},
+			"api":      {Kind: core.KindService},
 		}}
 }
 
@@ -181,7 +181,7 @@ func setup(t *testing.T, change ...func(*proxy.Deps)) *fixture {
 	return f
 }
 
-// get sends a request to a hostname; headers are name, value pairs.
+// do sends a request to a hostname; headers are name, value pairs.
 func (f *fixture) do(method, rawURL, body string, headers ...string) (*http.Response, string) {
 	f.t.Helper()
 	u, err := url.Parse(rawURL)
@@ -346,7 +346,7 @@ func TestCredentialsStayOutsideTheEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	const token = auth.TokenPrefix + "agent-token"
-	_ = tokens.SaveToken(t.Context(), core.Token{ID: "1", Hash: auth.HashToken(token), Purpose: "agent", Identity: users["bot"]})
+	_ = tokens.SaveToken(t.Context(), core.Token{ID: "1", Hash: core.HashToken(token), Purpose: "agent", Identity: users["bot"]})
 	f := setup(t, func(d *proxy.Deps) { d.Auth, d.Config = service, cfg })
 
 	var seen http.Header
@@ -518,14 +518,13 @@ func TestStartButton(t *testing.T) {
 	if res.Header.Get("Location") != "/" {
 		t.Errorf("redirect to %q", res.Header.Get("Location"))
 	}
-	f.startErr = core.Errorf(core.ReasonForbidden, "only owners and members may start it")
+	f.startErr = core.Errorf(core.ReasonForbidden, "an agent changes only environments it created")
 	if res := post("Cookie", "session=anna", "Origin", app); res.StatusCode != 403 {
 		t.Errorf("refused start: %d", res.StatusCode)
 	}
 }
 
-// asleep makes the environment one that Bento stopped because nobody used it,
-// and lets Start work as the real one does.
+// asleep makes the environment one that Bento stopped because nobody used it.
 func (f *fixture) asleep() (core.Environment, core.Revision) {
 	env, rev := environment()
 	env.Goal, env.State, env.Asleep, env.Applied.StartedRev, env.Revision = core.GoalStopped, core.StateStopped, true, 0, 1
@@ -570,8 +569,8 @@ func TestAVisitWakesAnEnvironment(t *testing.T) {
 		t.Errorf("signed out again: %d %s", res.StatusCode, body)
 	}
 
-	f.startErr = core.Errorf(core.ReasonForbidden, "only owners and members may start it")
-	if res, body := f.do("GET", app+"/", "", "Accept", html, "Cookie", "session=anna"); res.StatusCode != 403 || !strings.Contains(body, "only owners") || strings.Contains(body, "http-equiv") {
+	f.startErr = core.Errorf(core.ReasonForbidden, "an agent changes only environments it created")
+	if res, body := f.do("GET", app+"/", "", "Accept", html, "Cookie", "session=anna"); res.StatusCode != 403 || !strings.Contains(body, "an agent changes only") || strings.Contains(body, "http-equiv") {
 		t.Errorf("not a member: %d %s", res.StatusCode, body)
 	}
 	f.startErr = nil
@@ -714,6 +713,23 @@ func TestWebSocketAndStreaming(t *testing.T) {
 	close(release)
 }
 
+// A stopping server cancels its requests, but their browsers still listen.
+func TestAnInterruptedRequestIsNoSuccess(t *testing.T) {
+	f := setup(t)
+	requests, end := context.WithCancel(t.Context())
+	f.backend = func(_ http.ResponseWriter, r *http.Request) {
+		end()
+		<-r.Context().Done()
+	}
+	f.front = httptest.NewUnstartedServer(f.proxy)
+	f.front.Config.BaseContext = func(net.Listener) context.Context { return requests }
+	f.front.Start()
+	defer f.front.Close()
+	if res, body := f.do("GET", app+"/", ""); res.StatusCode != http.StatusBadGateway {
+		t.Errorf("%d %q", res.StatusCode, body)
+	}
+}
+
 func TestRoutesFollowTheStore(t *testing.T) {
 	f := setup(t)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -787,7 +803,7 @@ func TestLastUsed(t *testing.T) {
 		store.set(env, rev)
 		runner := host{addr: func(core.EnvID, string, int) (string, bool) { return "", false }}
 		p := proxy.New(proxy.Deps{Config: &config.Config{BaseDomain: "envs.example.test", ControlHost: "bento.envs.example.test"}, Store: store,
-			Pool: pool{"host.a": runner}, Auth: &apitest.Auth{Users: users}})
+			Pool: pool{"host.a": runner}, Auth: &apitest.Auth{Users: users}, Metrics: prometheus.NewRegistry()})
 		ctx, cancel := context.WithCancel(t.Context())
 		go func() { _ = p.Run(ctx) }()
 		start := time.Now()

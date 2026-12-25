@@ -16,7 +16,8 @@ type User struct {
 	Name string   `json:"name,omitempty"`
 	Role UserRole `json:"role"`
 	// ProviderAdmin is what the sign-in provider said at the last sign-in: the
-	// person has auth.admin_role there.
+	// person has auth.admin_role there. It counts only while a provider signs
+	// people in.
 	ProviderAdmin bool      `json:"provider_admin,omitempty"`
 	Blocked       bool      `json:"blocked,omitempty"`
 	CreatedAt     time.Time `json:"created_at"`
@@ -25,8 +26,6 @@ type User struct {
 	Password string    `json:"-"` // a hash with its parameters; empty for none
 	LastSeen time.Time `json:"-"`
 }
-
-func (u User) Admin() bool { return u.Role == RoleAdmin || u.ProviderAdmin }
 
 // UserInfo is a person as admins see one.
 type UserInfo struct {

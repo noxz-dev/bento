@@ -2,17 +2,18 @@ package intake_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"bento/internal/blob"
 	"bento/internal/config"
 	"bento/internal/core"
 	"bento/internal/hygiene"
@@ -35,16 +36,15 @@ func identity(u core.GitUser) (core.Identity, bool) {
 	if u.Email == "" {
 		return core.Identity{}, false
 	}
-	return core.Identity{Kind: core.IdentityUser, ID: strings.ToLower(u.Email), Name: u.Name, Admin: u.Email == "root@example.test"}, true
+	return core.Identity{Kind: core.IdentityUser, ID: strings.ToLower(u.Email), Name: u.Name}, true
 }
 
 // control is the control service as far as the intake can see it, on a real store.
 type control struct {
 	st        *store.Store
-	mu        sync.Mutex
 	next      int
-	quota     int // environments per owner; 0: no limit
-	refuse    error
+	refuse    error // the answer of SyncMembers
+	broken    error // the answer of Redeploy
 	syncs     []string
 	redeploys []string
 	followed  []string
@@ -52,8 +52,6 @@ type control struct {
 }
 
 func (c *control) SyncMembers(ctx context.Context, name string, members []core.Member, cause core.Cause) (core.Environment, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.refuse != nil {
 		return core.Environment{}, c.refuse
 	}
@@ -66,7 +64,6 @@ func (c *control) SyncMembers(ctx context.Context, name string, members []core.M
 	if err != nil {
 		return core.Environment{}, err
 	}
-	owned := 0
 	for _, e := range envs {
 		if e.Name == name && e.Goal != core.GoalDestroyed {
 			return c.update(ctx, e.ID, func(e *core.Environment) {
@@ -80,24 +77,18 @@ func (c *control) SyncMembers(ctx context.Context, name string, members []core.M
 				}
 			})
 		}
-		if len(members) > 0 && e.Owners[0].Same(members[0].Author) {
-			owned++
-		}
 	}
 	if len(members) == 0 {
 		return core.Environment{}, core.Errorf(core.ReasonNotFound, "no environment %s", name)
 	}
-	if c.quota > 0 && owned >= c.quota {
-		return core.Environment{}, core.Errorf(core.ReasonQuotaExceeded, "you own %d of %d environments", owned, c.quota)
-	}
 	return c.create(ctx, name, members[0].Author, core.Layers{Members: layer})
 }
 
-func (c *control) create(ctx context.Context, name string, owner core.Identity, l core.Layers) (core.Environment, error) {
+func (c *control) create(ctx context.Context, name string, creator core.Identity, l core.Layers) (core.Environment, error) {
 	c.next++
 	l.Policy.AutoUpdate = true
-	e := core.Environment{ID: core.EnvID(fmt.Sprintf("a%05d", c.next)), Name: name, Owners: []core.Identity{owner},
-		Goal: core.GoalRunning, State: core.StateReady, Layers: l}
+	e := core.Environment{ID: core.EnvID(fmt.Sprintf("a%05d", c.next)), Name: name, Creator: creator,
+		Goal: core.GoalRunning, State: core.StateReady, Layers: l, CreatedAt: time.Now()}
 	if err := c.st.CreateEnvironment(ctx, e, revision(e), core.Event{Type: "action"}); err != nil {
 		return core.Environment{}, err
 	}
@@ -138,11 +129,11 @@ func (c *control) MoveMerged(ctx context.Context, id core.EnvID, key core.PRKey,
 	return err
 }
 
-func (c *control) FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Commit) error {
+func (c *control) FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Override) error {
 	_, err := c.update(ctx, id, func(e *core.Environment) {
 		for component, head := range heads {
 			o := e.Layers.Overrides[component]
-			o.Commit = head
+			o.Commit = head.Commit
 			e.Layers.Overrides[component] = o
 			c.followed = append(c.followed, component)
 		}
@@ -155,6 +146,9 @@ func (c *control) Redeploy(ctx context.Context, id core.EnvID, components []stri
 		c.die()
 		return ctx.Err()
 	}
+	if c.broken != nil {
+		return c.broken
+	}
 	c.redeploys = append(c.redeploys, fmt.Sprintf("%s by %s", strings.Join(components, ","), actor.ID))
 	return nil
 }
@@ -165,8 +159,12 @@ func (c *control) Status(ctx context.Context, id core.EnvID) (core.Status, error
 		return core.Status{}, err
 	}
 	st := core.Status{Summary: core.Summary{ID: e.ID, Name: e.Name, State: e.State, URLs: map[string]string{"app": "https://app-" + e.Name + ".dev.test"}, Problem: e.Problem},
-		Members: slices.Collect(maps.Values(e.Layers.Members)), Login: &core.Login{Password: "never-in-a-comment"}}
+		Login: &core.Login{Password: "never-in-a-comment"}}
+	for _, key := range slices.Sorted(maps.Keys(e.Layers.Members)) {
+		st.Members = append(st.Members, e.Layers.Members[key])
+	}
 	if e.Problem != nil {
+		st.Hint = e.Problem.Reason.Info().Hint
 		st.Reason, st.Message, st.Step, st.Output = e.Problem.Reason, e.Problem.Message, e.Problem.Step, e.Problem.Output
 	}
 	return st, nil
@@ -388,8 +386,6 @@ func (w *world) state(n int) string {
 	return s[len(s)-1].State
 }
 
-// ---- grammar ----------------------------------------------------------------------
-
 func TestParseTag(t *testing.T) {
 	for title, want := range map[string]string{
 		"[env] Checkout":             "[env]",
@@ -449,20 +445,18 @@ func TestParseCommand(t *testing.T) {
 	}
 }
 
-// ---- the table of tag rules ---------------------------------------------------------
-
 func TestTagRules(t *testing.T) {
 	t.Run("first pull request creates, others join, commits move the override", func(t *testing.T) {
 		run(t, func(t *testing.T, w *world) {
-			api := w.open("api", "feature/a", "[env:checkout] API", anna)
+			w.open("api", "feature/a", "[env:checkout] API", anna)
 			w.poll()
 			w.want("checkout: api#1")
 			web := w.open("web", "other", "[env:checkout] Web", ben)
 			w.poll()
 			w.want("checkout: api#1 web#2")
 			e := w.env("checkout")
-			if !e.Owners[0].Same(core.Identity{Kind: core.IdentityUser, ID: anna.Name}) {
-				t.Errorf("owner = %v, want the author of the first pull request", e.Owners)
+			if !e.Creator.Same(core.Identity{Kind: core.IdentityUser, ID: anna.Name}) {
+				t.Errorf("creator = %v, want the author of the first pull request", e.Creator)
 			}
 			if m := e.Layers.Members["web#2"]; m.JoinedBy != core.JoinedByTag || m.Branch != "other" || m.Author.ID != ben.Name || m.Head != w.pr(web).Head {
 				t.Errorf("member = %+v", m)
@@ -479,17 +473,16 @@ func TestTagRules(t *testing.T) {
 			if len(w.ctl.syncs) != 3 {
 				t.Errorf("an unchanged world caused a sync: %q", w.ctl.syncs)
 			}
-			_ = api
 		})
 	})
-	t.Run("both pull requests in one poll: the older one owns", func(t *testing.T) {
+	t.Run("both pull requests in one poll: the older one creates", func(t *testing.T) {
 		run(t, func(t *testing.T, w *world) {
 			w.open("web", "b", "[env:x]", ben)
 			w.open("api", "a", "[env:x]", anna)
 			w.poll()
 			w.want("x: api#2 web#1")
-			if o := w.env("x").Owners[0].ID; o != ben.Name {
-				t.Errorf("owner = %s", o)
+			if o := w.env("x").Creator.ID; o != ben.Name {
+				t.Errorf("creator = %s", o)
 			}
 		})
 	})
@@ -607,6 +600,27 @@ func TestMergedPullRequestIsHeldUntilMainHasIt(t *testing.T) {
 	})
 }
 
+// An environment in conflict keeps its list of members, also of one that has
+// gone to another environment since. Its merge belongs there.
+func TestMergeAfterLeavingAConflict(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		n := w.open("api", "a", "[env:a]", anna)
+		w.open("web", "b", "[env:a]", ben)
+		w.poll()
+		w.open("web", "b2", "[env:a]", ben)
+		w.poll()
+		w.retitle(n, "[env:x]")
+		w.poll()
+		w.want("a: api#1 web#2; x: api#1")
+		_, err := w.git.Merge("api", n, false)
+		w.check(err)
+		w.poll()
+		if m, has := w.env("x").Layers.Members["api#1"]; !has || m.State != core.PRCompleted {
+			t.Errorf("the merged member of x: %+v", w.env("x").Layers.Members)
+		}
+	})
+}
+
 func TestNextPullRequestWhileTheMergedOneWaits(t *testing.T) {
 	run(t, func(t *testing.T, w *world) {
 		n := w.open("api", "a", "[env:x]", anna)
@@ -624,8 +638,6 @@ func TestNextPullRequestWhileTheMergedOneWaits(t *testing.T) {
 		w.want("x: api#2")
 	})
 }
-
-// ---- names --------------------------------------------------------------------------
 
 func TestDerivedNames(t *testing.T) {
 	suffixed := regexp.MustCompile(`^login-[0-9a-f]{5}$`)
@@ -716,12 +728,15 @@ func TestDerivedNames(t *testing.T) {
 }
 
 func TestInvalidNamesAreReported(t *testing.T) {
-	for title, suggestion := range map[string]string{"[env:Checkout_V2]": "[env:checkout-v2]", "[env:]": "", "[env:main]": "", "[env:-x-]": "[env:x]"} {
+	for title, suggestion := range map[string]string{"[env:Checkout_V2]": "[env:checkout-v2]", "[env:]": "", "[env:main]": "[env:main-0d6e4]", "[env:-x-]": "[env:x]"} {
 		run(t, func(t *testing.T, w *world) {
 			n := w.open("api", "a", title, anna)
 			w.poll()
 			w.want("")
 			w.says(title, w.report(n), "No environment", "Use lowercase letters", suggestion)
+			if suggests := strings.Contains(w.report(n), "would work"); suggests != (suggestion != "") {
+				t.Errorf("%s: %s", title, w.report(n))
+			}
 			if w.state(n) != "failed" {
 				t.Errorf("status = %s", w.state(n))
 			}
@@ -736,8 +751,6 @@ func TestInvalidNamesAreReported(t *testing.T) {
 		})
 	}
 }
-
-// ---- comment commands -----------------------------------------------------------------
 
 func TestCommentCommands(t *testing.T) {
 	t.Run("up, leave and up again", func(t *testing.T) {
@@ -868,7 +881,7 @@ func TestWhoMayCommand(t *testing.T) {
 		w.says("stranger", try(carl, "/bento up"), "Nothing happened")
 		w.want("x: api#1")
 		if r := try(anna, "/bento join x"); strings.Contains(r, "Nothing happened") {
-			t.Errorf("the owner of the environment was refused: %s", r)
+			t.Errorf("another person was refused: %s", r)
 		}
 		w.want("x: api#1 web#2")
 		w.says("stranger", try(carl, "/bento leave"), "Nothing happened")
@@ -879,13 +892,14 @@ func TestWhoMayCommand(t *testing.T) {
 		}
 		try(ben, "/bento leave")
 		w.want("x: api#1")
-		// An owner of another environment has no say in this one's pull request.
-		w.open("jobs", "c", "[env:y]", ben)
-		w.poll()
+		// Somebody without work in the environment may command as well.
 		m := w.open("jobs", "d", "mine", anna)
 		c := w.comment(m, ben, "/bento join x")
 		w.poll()
-		w.says("other owner", strings.Join(w.replies(m, c.Thread), ""), "Nothing happened")
+		if r := strings.Join(w.replies(m, c.Thread), ""); strings.Contains(r, "Nothing happened") {
+			t.Errorf("ben was refused: %s", r)
+		}
+		w.want("x: api#1 jobs#3")
 	})
 }
 
@@ -984,7 +998,7 @@ func TestACommandSurvivesTheEndOfTheProcess(t *testing.T) {
 	})
 }
 
-func TestAnOwnerCannotPullAPullRequestOutOfAnotherEnvironment(t *testing.T) {
+func TestAnotherPersonMovesAPullRequest(t *testing.T) {
 	run(t, func(t *testing.T, w *world) {
 		n := w.open("api", "a", "x", anna)
 		w.open("web", "b", "[env:mine]", ben)
@@ -996,10 +1010,14 @@ func TestAnOwnerCannotPullAPullRequestOutOfAnotherEnvironment(t *testing.T) {
 		c := w.comment(n, ben, "/bento join mine")
 		w.poll()
 		w.poll()
-		w.want("hers: api#1 jobs#3; mine: web#2")
-		if r := w.replies(n, c.Thread); len(r) != 1 || !strings.Contains(r[0], "Nothing happened") {
+		w.want("hers: jobs#3; mine: api#1 web#2")
+		if r := w.replies(n, c.Thread); len(r) != 1 || strings.Contains(r[0], "Nothing happened") {
 			t.Errorf("replies = %q", r)
 		}
+		w.comment(n, anna, "/bento join hers")
+		w.poll()
+		w.poll()
+		w.want("hers: api#1 jobs#3; mine: web#2")
 		w.comment(n, anna, "/bento join mine")
 		w.poll()
 		w.poll()
@@ -1150,6 +1168,57 @@ func TestAReplyThatFailedIsPostedLater(t *testing.T) {
 	})
 }
 
+func TestARedeployThatFailsIsTriedAgain(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		n := w.open("api", "a", "[env:x]", anna)
+		w.poll()
+		c := w.comment(n, anna, "/bento redeploy")
+		w.ctl.broken = errors.New("the disk is full")
+		if err := w.in.PollOnce(w.ctx); err == nil || !strings.Contains(err.Error(), "the disk is full") {
+			t.Errorf("the pass says %v", err)
+		}
+		if r := w.replies(n, c.Thread); len(r) != 0 {
+			t.Errorf("replies = %q", r)
+		}
+		w.ctl.broken = nil
+		w.poll()
+		if r := w.replies(n, c.Thread); len(w.ctl.redeploys) != 1 || len(r) != 1 || !strings.Contains(r[0], "Redeploying") {
+			t.Errorf("redeploys = %q, replies = %q", w.ctl.redeploys, r)
+		}
+	})
+}
+
+// unreported fails to write reports.
+type unreported struct{ core.Provider }
+
+func (unreported) Report(context.Context, core.PRKey, core.PRReport) error {
+	return errDown
+}
+
+// Nothing leads back to a merged pull request once it has left its environment.
+func TestTheLastReportIsPostedLater(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		n := w.open("api", "a", "[env:x]", anna)
+		w.open("web", "b", "[env:x]", ben)
+		w.poll()
+		merge, err := w.git.Merge("api", n, true)
+		w.check(err)
+		w.poll()
+		w.main.ready[merge] = merge
+		w.in.Provider, w.lenient = unreported{w.in.Provider}, true
+		w.poll()
+		w.want("x: web#2")
+		w.lenient = false
+		w.restart()
+		w.poll()
+		w.says("report", w.report(n), "is merged", "now runs `main` at "+code(merge))
+		before := len(w.pr(n).Statuses)
+		if w.poll(); len(w.pr(n).Statuses) != before {
+			t.Error("the last report was posted twice")
+		}
+	})
+}
+
 func TestMembershipIsRecomputedOnAnEmptyStore(t *testing.T) {
 	run(t, func(t *testing.T, w *world) {
 		w.open("api", "a", "[env:x]", anna)
@@ -1174,8 +1243,6 @@ func TestMembershipIsRecomputedOnAnEmptyStore(t *testing.T) {
 		}
 	})
 }
-
-// ---- dismissal ------------------------------------------------------------------------
 
 func TestDestroyedStaysDestroyed(t *testing.T) {
 	setup := func(t *testing.T, w *world) (tagged, commented int) {
@@ -1274,8 +1341,7 @@ func TestDestroyedStaysDestroyed(t *testing.T) {
 			rec, err := w.st.PRRecord(w.ctx, core.PRKey{Repo: "web", Number: commented})
 			w.check(err)
 			rec.Dismissed, rec.StoreJoin, rec.JoinedBy = false, w.env("x").ID, core.JoinedBySuggestion
-			_, err = w.st.UpdatePRRecord(w.ctx, rec.PRKey, func(r *core.PRRecord) { *r = rec })
-			w.check(err)
+			w.check(w.st.UpdatePRRecord(w.ctx, rec.PRKey, func(r *core.PRRecord) { *r = rec }))
 			w.poll()
 			w.want("x: jobs#3 web#2")
 		})
@@ -1304,10 +1370,8 @@ func TestDestroyedStaysDestroyed(t *testing.T) {
 	})
 }
 
-// ---- joins without a tag ------------------------------------------------------------------
-
 func TestSuggestedJoins(t *testing.T) {
-	t.Run("once, only to owners, and the reply joins", func(t *testing.T) {
+	t.Run("once, only to those with work in it, and the reply joins", func(t *testing.T) {
 		run(t, func(t *testing.T, w *world) {
 			w.open("api", "a", "[env:x]", anna)
 			w.poll()
@@ -1434,12 +1498,9 @@ func TestDeletedBranchKeepsItsLastCommit(t *testing.T) {
 	})
 }
 
-// ---- failures -------------------------------------------------------------------------------
-
 // flaky fails chosen repositories.
 type flaky struct {
 	core.Provider
-	mu   sync.Mutex
 	down map[core.RepoName]bool
 	get  bool // GetPullRequest fails
 }
@@ -1447,8 +1508,6 @@ type flaky struct {
 var errDown = core.Errorf(core.ReasonGitUnavailable, "down")
 
 func (f *flaky) ListPullRequests(ctx context.Context, repo core.RepoName) ([]core.PullRequest, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.down[repo] {
 		return nil, errDown
 	}
@@ -1512,6 +1571,20 @@ func TestAFailedPollChangesNothingForThatRepository(t *testing.T) {
 	})
 }
 
+func TestARepositoryThatLeftTheCatalogFailsNoMore(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		w.in.Provider = &flaky{Provider: w.in.Provider, down: map[core.RepoName]bool{"jobs": true}}
+		w.lenient = true
+		w.poll()
+		cat := w.in.Central()
+		delete(cat.Components, "jobs")
+		w.poll()
+		if h := w.in.Health(); len(h.Failing) != 0 || h.LastPoll.IsZero() {
+			t.Errorf("health = %+v", h)
+		}
+	})
+}
+
 func TestAConflictIsNotClearedOnMissingData(t *testing.T) {
 	run(t, func(t *testing.T, w *world) {
 		f := &flaky{Provider: w.in.Provider, down: map[core.RepoName]bool{}}
@@ -1529,22 +1602,18 @@ func TestAConflictIsNotClearedOnMissingData(t *testing.T) {
 	})
 }
 
-func TestQuotaNotice(t *testing.T) {
+func TestRefusedCreate(t *testing.T) {
 	run(t, func(t *testing.T, w *world) {
-		w.ctl.quota = 1
-		w.open("api", "a", "[env:x]", anna)
+		w.ctl.refuse = core.Errorf(core.ReasonCatalogInvalid, "api.yaml: unknown field ports")
+		n := w.open("api", "a", "[env:x]", anna)
 		w.poll()
-		n := w.open("api", "b", "[env:y]", anna)
-		w.poll()
+		w.says("report", w.report(n), "No environment yet", "unknown field ports", "Next step")
+		if w.state(n) != "failed" {
+			t.Errorf("status = %s", w.state(n))
+		}
+		w.ctl.refuse = nil
 		w.poll()
 		w.want("x: api#1")
-		w.says("notice", w.report(n), "you own 1 of 1", "Give up one", "`x`", "creates `y` by itself")
-		if s := w.pr(n).Statuses; len(s) != 1 || s[0].State != "pending" {
-			t.Errorf("statuses = %+v, want one", s)
-		}
-		w.destroy("x")
-		w.poll()
-		w.want("y: api#2")
 		w.says("report", w.report(n), "is **ready**")
 	})
 }
@@ -1577,8 +1646,6 @@ func TestRefusedChange(t *testing.T) {
 		}
 	})
 }
-
-// ---- reports --------------------------------------------------------------------------------
 
 func TestReports(t *testing.T) {
 	run(t, func(t *testing.T, w *world) {
@@ -1631,7 +1698,7 @@ func TestReportsAreWrittenAgainAfterARestore(t *testing.T) {
 		st, err := store.Open(copied)
 		w.check(err)
 		w.st, w.ctl = st, &control{st: st}
-		w.check(hygiene.MarkRestored(w.ctx, w.st))
+		w.check(hygiene.MarkRestored(w.ctx, w.st, blob.NewDir(t.TempDir())))
 		w.restart()
 		w.change("x", func(e *core.Environment) { e.State = core.StateReady })
 		if w.poll(); w.state(api) != "succeeded" {
@@ -1672,8 +1739,6 @@ func TestAReportIsTakenBackAfterTheStoreWasLost(t *testing.T) {
 		}
 	})
 }
-
-// ---- the loop ----------------------------------------------------------------------------------
 
 func TestLoop(t *testing.T) {
 	run(t, func(t *testing.T, w *world) {
@@ -1724,6 +1789,31 @@ func TestLoop(t *testing.T) {
 	})
 }
 
+// slow answers like a real Git host.
+type slow struct{ core.Provider }
+
+func (s slow) ListPullRequests(ctx context.Context, repo core.RepoName) ([]core.PullRequest, error) {
+	time.Sleep(time.Second)
+	return s.Provider.ListPullRequests(ctx, repo)
+}
+
+func TestCommentsAreReadEveryThreeMinutesOfASlowHost(t *testing.T) {
+	run(t, func(t *testing.T, w *world) {
+		w.in.Provider = slow{w.in.Provider}
+		w.open("api", "a", "[env:x]", anna)
+		n := w.open("web", "b", "Web", ben)
+		ctx, cancel := context.WithCancel(w.ctx)
+		done := make(chan error, 1)
+		go func() { done <- w.in.Run(ctx) }()
+		time.Sleep(2 * time.Minute)
+		w.comment(n, ben, "/bento join x")
+		time.Sleep(time.Minute + 5*time.Second)
+		w.want("x: api#1 web#2")
+		cancel()
+		<-done
+	})
+}
+
 func code(c core.Commit) string { return "`" + c.Short() + "`" }
 
 func TestWithoutAutoUpdateTheHeadStays(t *testing.T) {
@@ -1737,10 +1827,24 @@ func TestWithoutAutoUpdateTheHeadStays(t *testing.T) {
 		if c := w.env("x").Layers.Members["api#1"].Head; c != old {
 			t.Errorf("head moved to %s", c)
 		}
-		w.comment(n, anna, "/bento redeploy")
+		c := w.comment(n, anna, "/bento redeploy")
+		w.ctl.refuse, w.lenient = core.Errorf(core.ReasonGitUnavailable, "down"), true
 		w.poll()
-		if c := w.env("x").Layers.Members["api#1"].Head; c != head {
-			t.Errorf("head = %s after a redeploy, want %s", c, head)
+		if r := w.replies(n, c.Thread); len(w.ctl.redeploys) != 0 || len(r) != 0 {
+			t.Errorf("without the new commit: redeploys = %q, replies = %q", w.ctl.redeploys, r)
+		}
+		w.ctl.refuse, w.lenient = nil, false
+		w.poll()
+		if c := w.env("x").Layers.Members["api#1"].Head; c != head || len(w.ctl.redeploys) != 1 {
+			t.Errorf("head = %s after %d redeploys, want %s", c, len(w.ctl.redeploys), head)
+		}
+
+		w.push("api", "a")
+		c = w.comment(n, anna, "/bento redeploy")
+		w.ctl.refuse = core.Errorf(core.ReasonCatalogInvalid, "api.yaml: unknown field ports")
+		w.poll()
+		if r := w.replies(n, c.Thread); len(w.ctl.redeploys) != 1 || len(r) != 1 || !strings.Contains(r[0], "unknown field ports") {
+			t.Errorf("redeploys = %q, replies = %q", w.ctl.redeploys, r)
 		}
 	})
 }

@@ -14,6 +14,7 @@ import (
 
 	"bento/internal/core"
 	"bento/internal/provider/fakehost"
+	"bento/internal/reconciler/plan"
 	"bento/internal/reconciler/reconcilertest"
 )
 
@@ -28,27 +29,29 @@ type Invariant struct {
 // Invariants maps every invariant the simulator checks to its place in the design.
 var Invariants = []Invariant{
 	{"Convergence", "Simulation testing / Invariants", "settled",
-		"Every environment is ready, stopped, failed with a reason, or queued for memory with a reason. A destroyed one finished its teardown. Degraded does not count: all faults are over, so it has to clear by itself (Health after ready). Ending a drain is part of ending the faults, also a drain that a restore brought back."},
+		"Every environment is ready, stopped, failed with a reason, or queued for memory with a reason. A destroyed one finished its teardown. Degraded does not count: all faults are over, so it has to clear by itself (Health after ready). An environment that somebody or the balance of the hosts sent to another host has arrived or stays for good. One with a dedicated server on a host that is lost for good waits with a reason. Ending a drain is part of ending the faults, also a drain that a restore brought back."},
 	{"Spec equals reality", "Simulation testing / Invariants; Environment spec / Rules", "settled",
-		"The containers that really are on the host of a ready environment are those of its newest revision, at the commits it pins. The revision number on the host is not compared for equality: it is a counter against late arrivals (Host runners and placement, Runner contract) and may be ahead. An environment with the reason data_reset_required is compared with the revision before, which the design tells it to keep (Failure handling and cleanup, Failures: Schema no longer matches)."},
+		"The containers that really are on the host of a ready environment are those of its newest revision, at the commits it pins. The revision number on the host is not compared for equality: it is a counter against late arrivals (Host runners and placement, Runner contract) and may be ahead. An environment with the reason data_reset_required or override_behind_baseline is compared with the revision before, which the design tells it to keep (Failure handling and cleanup, Failures: Schema no longer matches)."},
 	{"Stop keeps data", "Reconciler / Stop and start", "settled",
 		"A stopped environment has no running container, holds no memory, and still has its databases."},
 	{"No orphans", "Simulation testing / Invariants; Failure handling and cleanup / Orphan sweep", "end",
 		"Every project, database user and database with an ID of this installation belongs to a living environment. The window is read as: one hour of age, the next hourly sweep, and an admin's confirmation where the design makes the sweep stop itself. After a restore or an empty start the day of reports only comes first: it is read as beginning with the first sweep of that store, which runs five minutes after the start."},
 	{"Destroy leaves nothing", "Failure handling and cleanup / Teardown order", "settled",
 		"A destroyed environment has nothing on the servers, and nothing on any host that could be reached during its teardown. This does not wait for the sweep."},
-	{"No crossing", "Simulation testing / Invariants; Identity, quotas and guardrails / Guardrails", "always",
-		"No request to a runner for one environment holds a sensitive value or a database password of another one."},
-	{"Secrets stay hidden", "Simulation testing / Invariants; Secrets and config delivery / Rules", "always",
-		"No sensitive value is in a Compose file, an answer of the API (but the login that owners and members get on purpose), the log of the control process, an event, a mail, a comment or status on a pull request, or readable in the store file or in an object of the bucket."},
+	{"No crossing", "Simulation testing / Invariants; Identity, rights and guardrails / Guardrails", "always",
+		"No request to a runner for one environment holds a sensitive value or a database password of another one. The login, the generated values and the administrator of a dedicated server belong to saved data: whoever loaded it has them too."},
+	{"Secrets stay hidden", "Simulation testing / Invariants; Secrets and config delivery / Rules", "always and end",
+		"No sensitive value is in a Compose file, an answer of the API (but the login that those who may change an environment get on purpose), the log of the control process, an event, a mail, a comment or status on a pull request, or readable in the store file or in an object of the bucket. The store file and the bucket are read at the end, and the whole log once more."},
 	{"No destruction on missing data", "Simulation testing / Invariants; Intake / Polling first, webhooks second", "always",
 		"While the Git host is down or refuses the token, no environment loses a member, changes a member's commit or is destroyed, unless a person asked through the API or its lifetime ended."},
 	{"Order", "Simulation testing / Invariants; Reconciler / Plan steps", "always",
 		"When a service gets a new container, the database of the environment has every migration of that revision's migrator, and bootstrap has succeeded on the present data. A new bootstrap commit alone runs nothing (Updates)."},
 	{"Databases move forward", "Data, messaging and migrations / Migrations; Environment spec / Comparing schemas", "always",
 		"No migrator succeeds on a database that has a migration this migrator does not contain."},
+	{"Data stays", "Simulation testing / Invariants; Host runners and placement / Moving and losing hosts", "always",
+		"Not a check of its own: a dedicated server that arrives without its data has no migration and no bootstrap on it, so Order fails when the services start."},
 	{"Schema fits", "Simulation testing / Invariants", "settled",
-		"The database of a running environment has no migration that the migrator of the revision it runs lacks. That is the newest revision, or the last good one while the environment waits for a data reset."},
+		"The database of a running environment has no migration that the migrator of the revision it runs lacks. That is the newest revision, or the last good one while the environment waits for a data reset or for its migrator branch to catch up."},
 	{"Merged features stay", "Simulation testing / Invariants; Intake / Tag rules", "always and settled",
 		"After a member is merged, no component of its repository follows a baseline commit without the merge. Once main has images with the merge, the component is on main. A rollback from before the merge may hold the component at the old commit in the name of the pull request, and that hold ends with the images too. Not checked where a person pinned the component, put a branch there or rolled back after the merge."},
 	{"Capacity", "Simulation testing / Invariants; Host runners and placement / Placement; Capacity and scaling / Limits in the control plane", "always",
@@ -64,9 +67,9 @@ var Invariants = []Invariant{
 	{"Recovery", "Simulation testing / Invariants", "settled",
 		"Not a check of its own: after a crash, a restart, a restore from a snapshot up to five minutes old and a lost store, all other checks have to hold again without anybody's help."},
 	{"Destroyed stays destroyed", "Simulation testing / Invariants; Intake / What re-reading must not repeat", "always",
-		"A pull request whose environment an owner destroyed, or whose environment expired, is in no environment until its tag changes, somebody comments a command or uses bento up. A comment written before the destroy is not new, also when it is read after it. A pull request that asked for that environment and never got in, as over a tag conflict, may be dismissed with it: the model then does not say where it belongs."},
+		"A pull request whose environment somebody destroyed, or whose environment expired, is in no environment until its tag changes, somebody comments a command or uses bento up. A comment written before the destroy is not new, also when it is read after it. A pull request that asked for that environment and never got in, as over a tag conflict, may be dismissed with it: the model then does not say where it belongs."},
 	{"No lost intent", "Intake / Tag rules; Intake / Automatic names; Intake / Comment commands", "settled",
-		"Every open pull request is a member of the environment its tag or last command asks for, at its newest commit, and of no other. Excused: two pull requests of one repository in one environment, an owner over the quota, a name that is not allowed, and every pull request that asks for an environment while it is conflicted, because that environment keeps its state until one tag is removed (Intake, Tag rules). For the same reason a member that took its tag away stays listed in a conflicted environment until the conflict ends, also while it is in the environment it asks for now. A join by comment is read as binding only when the environment it names lived when the comment was written and lives on: a join that names no environment is refused, and a refused command does nothing later."},
+		"Every open pull request is a member of the environment its tag or last command asks for, at its newest commit, and of no other. Excused: two pull requests of one repository in one environment, a name that is not allowed, and every pull request that asks for an environment while it is conflicted, because that environment keeps its state until one tag is removed (Intake, Tag rules). For the same reason a member that took its tag away stays listed in a conflicted environment until the conflict ends, also while it is in the environment it asks for now. A join by comment is read as binding only when the environment it names lived when the comment was written and lives on: a join that names no environment is refused, and a refused command does nothing later."},
 	{"Lifetime", "Failure handling and cleanup / Lifetime; Intake / Tag rules", "settled",
 		"No environment lives on after its last pull request closed, the grace period passed and its lifetime ended."},
 	{"One copy at work", "Simulation testing / Invariants; Host runners and placement / Moving and losing hosts", "always and settled",
@@ -74,15 +77,15 @@ var Invariants = []Invariant{
 	{"The sweep is harmless", "Simulation testing / Invariants; Failure handling and cleanup / Orphan sweep", "always",
 		"The sweep removes nothing of a living environment, nothing without an ID of this installation, and nothing the store does not know unless an admin confirmed it. The projects of other owners on the hosts stay."},
 	{"One environment per name", "Environment spec / Rules; Environment spec / Names and IDs", "always",
-		"Living environments have different names, each a valid one. Only bento itself owns main."},
+		"Living environments have different names, each a valid one. Only bento itself creates main."},
 	{"Revisions never change", "Environment spec / Rules", "always",
 		"A stored revision reads the same for ever, the numbers have no gap, every component is pinned to a commit, and each revision names an actor and an intent. History older than 30 days may be pruned, which no run reaches."},
-	{"Quotas", "Identity, quotas and guardrails / Quotas", "always",
-		"Nobody carries more environments than the quota allows, unless the owners of one were changed. Who carries one is who created it, or whose tag did."},
-	{"Rights", "Identity, quotas and guardrails / Roles in an environment", "always",
-		"A reader changes nothing. A member cannot reset data, destroy, extend, roll back or name owners."},
-	{"Guardrails", "Identity, quotas and guardrails / Guardrails", "always",
+	{"Rights", "Identity, rights and guardrails / Rights in an environment", "always",
+		"An agent changes only environments it created. Only an admin changes main."},
+	{"Guardrails", "Identity, rights and guardrails / Guardrails", "always",
 		"Destroy and reset data do nothing without the confirm flag."},
+	{"Saved data is there", "Data, messaging and migrations / Saved data", "settled",
+		"What counts as saved can be read and is complete, and no environment is still saving."},
 	{"Idempotent create", "API and agent interface / Properties that make it usable by agents; Intake / Automatic names", "always",
 		"Repeating a create call returns the same environment and changes nothing."},
 	{"Report agrees", "Intake / Comment commands; Intake / Provider adapter", "settled",
@@ -114,8 +117,6 @@ func (s *Sim) newest(e core.Environment) (core.Revision, bool) {
 	return rev, err == nil
 }
 
-// ---- always ---------------------------------------------------------------------
-
 // safe checks what has to hold at every moment.
 func (s *Sim) safe() {
 	envs := s.everything()
@@ -133,7 +134,6 @@ func (s *Sim) safe() {
 
 func (s *Sim) names(envs []core.Environment) {
 	seen := map[string]bool{}
-	owned := map[string]int{}
 	for _, e := range envs {
 		if !isAlive(e) {
 			continue
@@ -144,21 +144,11 @@ func (s *Sim) names(envs []core.Environment) {
 		seen[e.Name] = true
 		switch {
 		case e.Name == core.MainEnvName:
-			if len(e.Owners) == 0 || e.Owners[0].Kind != core.IdentitySystem {
-				s.violate("One environment per name", "main belongs to %v", e.Owners)
+			if e.Creator.Kind != core.IdentitySystem {
+				s.violate("One environment per name", "main was created by %v", e.Creator)
 			}
-			continue
 		case core.ValidateEnvName(e.Name) != nil:
 			s.violate("One environment per name", "%q is not a valid name", e.Name)
-		}
-		owned[e.CarriedBy().String()]++
-	}
-	if s.ownersMoved {
-		return
-	}
-	for n := range whoAdmin {
-		if who := actor(n); owned[who.String()] > s.quota(who) {
-			s.violate("Quotas", "%s owns %d environments", actorName(n), owned[who.String()])
 		}
 	}
 }
@@ -191,7 +181,7 @@ func (s *Sim) history(envs []core.Environment) {
 		if e.State == core.StateDestroyed {
 			continue
 		}
-		revs, err := s.w.Store.Revisions(outside(), e.ID, 10000)
+		revs, err := s.w.Store.Revisions(outside(), e.ID)
 		if err != nil {
 			s.t.Fatal(err)
 		}
@@ -297,10 +287,38 @@ func (s *Sim) tenant(server string, id core.EnvID) bool {
 	return ok
 }
 
+// owner splits the name of a database server inside an environment. Everything
+// on it belongs to that environment, also databases that kept the names of the
+// environment they were saved from.
+func owner(server string) (env core.EnvID, dep string, host core.HostID, ok bool) {
+	id, rest, ok := strings.Cut(server, "/")
+	dep, at, _ := strings.Cut(rest, "@")
+	return core.EnvID(id), dep, core.HostID(at), ok
+}
+
 // passwords returns the database and broker passwords of an environment that work now.
 func (s *Sim) passwords(id core.EnvID) []string {
 	var out []string
 	for _, name := range s.w.Servers.Servers() {
+		env, _, _, own := owner(name)
+		for _, t := range s.w.Servers.Server(name).Tenants() {
+			if (own && env == id || !own && t.Env == id) && len(t.Password) >= minSecret {
+				out = append(out, t.Password)
+			}
+		}
+	}
+	return out
+}
+
+// given are the passwords that bento made for this environment. A volume that was
+// just loaded still has those of the environment it was saved from, until
+// provisioning replaces them before any service starts.
+func (s *Sim) given(id core.EnvID) []string {
+	var out []string
+	for _, name := range s.w.Servers.Servers() {
+		if env, _, _, own := owner(name); own && env != id {
+			continue
+		}
 		if t, ok := s.w.Servers.Server(name).Tenant(id); ok && len(t.Password) >= minSecret {
 			out = append(out, t.Password)
 		}
@@ -323,7 +341,7 @@ func (s *Sim) oneCopy(envs []core.Environment, report reporter, settled bool) {
 				continue
 			}
 			c := copyOf{host: id}
-			s.seen.learn(p.Env, s.passwords(p.Env)...)
+			s.seen.learn(p.Env, s.given(p.Env)...)
 			for _, container := range p.Containers {
 				for _, v := range container.Values {
 					if !container.Stopped && slices.ContainsFunc(s.passwords(p.Env), func(pw string) bool { return strings.Contains(v.V, pw) }) {
@@ -378,7 +396,7 @@ func (s *Sim) missingData() {
 
 // ended finds the environments that ended without a step of the scenario:
 // their lifetime was over. Their open pull requests are dismissed like those
-// of one that an owner destroyed.
+// of one that somebody destroyed.
 func (s *Sim) ended(envs []core.Environment) {
 	for _, e := range envs {
 		before, known := s.model.living[e.ID]
@@ -444,8 +462,6 @@ func (s *Sim) readable() {
 	}
 }
 
-// ---- settled ----------------------------------------------------------------------
-
 // unsettled checks what has to hold once the faults are over.
 func (s *Sim) unsettled(report reporter) {
 	envs := s.everything()
@@ -458,6 +474,7 @@ func (s *Sim) unsettled(report reporter) {
 	s.reports(envs, report)
 	s.silent(envs, report)
 	s.nothingLeft(envs, report)
+	s.savedComplete(envs, report)
 }
 
 func (s *Sim) converged(envs []core.Environment, report reporter) {
@@ -466,7 +483,12 @@ func (s *Sim) converged(envs []core.Environment, report reporter) {
 		if e.Problem != nil {
 			reason = e.Problem.Reason
 		}
+		l := s.links[e.Host]
 		switch {
+		case l != nil && l.host.Lost() && plan.Pinned(e) && reason != "":
+			// Its data is on a host that is gone. It waits until somebody resets it.
+		case e.MoveTo != "" && e.Goal == core.GoalRunning:
+			report("Convergence", "%s is on %s and does not get to %s", e.Name, e.Host, e.MoveTo)
 		case e.Goal == core.GoalDestroyed:
 			if e.State != core.StateDestroyed {
 				report("Convergence", "the teardown of %s does not end: %s, %s", e.Name, e.State, reason)
@@ -495,11 +517,12 @@ func (s *Sim) projectsOf(id core.EnvID) map[core.HostID]reconcilertest.Project {
 	return out
 }
 
-// heldBack reports an environment whose newest revision lacks a migration its
-// databases have. By the design it keeps its last good revision and asks its
-// owner for a data reset.
+// heldBack reports an environment whose newest revision lacks a migration that
+// its databases or the baseline have. By the design it keeps its last good
+// revision until its person resets the data or updates the branch.
 func (s *Sim) heldBack(e core.Environment) bool {
-	return e.Problem != nil && e.Problem.Reason == core.ReasonDataResetRequired && e.Applied.Revision > 0 && e.Applied.Revision < e.Revision
+	return e.Problem != nil && (e.Problem.Reason == core.ReasonDataResetRequired || e.Problem.Reason == core.ReasonOverrideBehindBaseline) &&
+		e.Applied.Revision > 0 && e.Applied.Revision < e.Revision
 }
 
 func (s *Sim) reality(envs []core.Environment, report reporter) {
@@ -524,7 +547,7 @@ func (s *Sim) reality(envs []core.Environment, report reporter) {
 				report("Stop keeps data", "%s is stopped and holds %d MiB", e.Name, e.Reserved/mib)
 			}
 			for dep := range e.Applied.Provisioned {
-				if !s.tenant(dep, e.ID) && !s.tenant(string(e.ID)+"/"+dep, e.ID) {
+				if !s.tenant(dep, e.ID) && !s.w.Servers.Has(string(e.ID)+"/"+dep+"@"+string(e.Host)) {
 					report("Stop keeps data", "%s is stopped and has nothing on %s any more", e.Name, dep)
 				}
 			}
@@ -586,13 +609,11 @@ func (s *Sim) reality(envs []core.Environment, report reporter) {
 func (s *Sim) intent(envs []core.Environment, report reporter) {
 	in := map[core.PRKey][]core.Environment{}
 	byName := map[string]core.Environment{}
-	owned := map[string]int{}
 	for _, e := range envs {
 		if !isAlive(e) {
 			continue
 		}
 		byName[e.Name] = e
-		owned[e.CarriedBy().String()]++
 		for _, member := range e.Layers.Members {
 			if member.State == core.PROpen {
 				in[member.PRKey] = append(in[member.PRKey], e)
@@ -607,7 +628,6 @@ func (s *Sim) intent(envs []core.Environment, report reporter) {
 		slices.Sort(out)
 		return out
 	}
-	full := func(p *pull) bool { return owned[people[p.who].id.String()] >= s.quota(people[p.who].id) }
 	for _, p := range s.model.pulls {
 		here := in[p.PRKey]
 		if p.state != core.PROpen {
@@ -624,8 +644,7 @@ func (s *Sim) intent(envs []core.Environment, report reporter) {
 		if rest := slices.DeleteFunc(slices.Clone(here), stale); len(rest) > 0 || wish != wishSome {
 			here = rest
 		}
-		// Two pull requests of one repository cannot be in one environment, and
-		// an owner over the quota gets no new one.
+		// Two pull requests of one repository cannot be in one environment.
 		excused := false
 		for _, q := range s.model.pulls {
 			if q == p || q.state != core.PROpen {
@@ -636,11 +655,19 @@ func (s *Sim) intent(envs []core.Environment, report reporter) {
 			if q.Repo == p.Repo && wish == wishNamed && rival {
 				excused = true
 			}
-			if _, exists := byName[name]; !exists && qWish == wishNamed && qName == name && full(q) {
-				excused = true
-			}
 		}
 		target, exists := byName[name]
+		// While two of one repository ask for a name that nobody has, there is no
+		// environment for anybody.
+		asking := map[core.RepoName]int{}
+		for _, q := range s.model.pulls {
+			if qWish, qName := q.wants(); q.state == core.PROpen && qWish == wishNamed && qName == name {
+				asking[q.Repo]++
+			}
+		}
+		for _, n := range asking {
+			excused = excused || wish == wishNamed && !exists && n > 1
+		}
 		byCommand := p.tag == ""
 		if wish == wishNamed && byCommand && target.ID != p.joined {
 			wish = wishUnknown // the environment the join named is gone, so it may have been refused
@@ -657,7 +684,7 @@ func (s *Sim) intent(envs []core.Environment, report reporter) {
 			if member := here[0].Layers.Members[p.PRKey.String()]; member.Head != p.head() && here[0].Conflict == "" {
 				report("No lost intent", "%s is in %s at %s, and its newest commit is %s", p.PRKey, here[0].Name, s.describe(p.Repo, member.Head), s.describe(p.Repo, p.head()))
 			}
-		case excused, !exists && full(p), exists && target.Conflict != "":
+		case excused, exists && target.Conflict != "":
 		case len(here) == 1:
 			report("No lost intent", "%s asks for %s and is in %s", p.PRKey, name, here[0].Name)
 		case wish == wishSome:
@@ -678,7 +705,7 @@ func (s *Sim) lifetimes(envs []core.Environment, report reporter) {
 		open := slices.ContainsFunc(slices.Collect(maps.Values(e.Layers.Members)), func(m core.Member) bool { return m.State == core.PROpen })
 		expired := e.ExpiresAt == nil || now.Sub(*e.ExpiresAt) > 5*time.Minute
 		orphaned := e.OrphanedAt != nil && now.Sub(*e.OrphanedAt) > grace
-		if !open && expired && (orphaned || e.ExpiresAt != nil && len(e.Layers.Members) == 0) {
+		if !open && expired && (orphaned || e.OrphanedAt == nil && e.ExpiresAt != nil && len(e.Layers.Members) == 0) {
 			report("Lifetime", "%s has no open pull request and no lifetime left, and is still there", e.Name)
 		}
 	}
@@ -764,7 +791,13 @@ func (s *Sim) nothingLeft(envs []core.Environment, report reporter) {
 			continue
 		}
 		for _, name := range s.w.Servers.Servers() {
-			if _, ok := s.w.Servers.Server(name).Tenant(e.ID); ok || strings.HasPrefix(name, string(e.ID)+"/") {
+			env, _, host, own := owner(name)
+			if own && env == e.ID {
+				if l := s.links[host]; l.host.Lost() || !l.reachable() || l.wasAway(e.CreatedAt) {
+					continue // as for the projects below
+				}
+			}
+			if own && env == e.ID || !own && s.tenant(name, e.ID) {
 				report("Destroy leaves nothing", "%s is destroyed and still has something on the server %s", e.Name, strings.TrimPrefix(name, string(e.ID)+"/"))
 			}
 		}
@@ -777,7 +810,33 @@ func (s *Sim) nothingLeft(envs []core.Environment, report reporter) {
 	}
 }
 
-// ---- the end ----------------------------------------------------------------------
+// savedComplete: what counts as saved is there.
+func (s *Sim) savedComplete(envs []core.Environment, report reporter) {
+	all, err := s.w.Store.AllSavedData(outside())
+	if err != nil {
+		report("Saved data is there", "it cannot be read: %v", err)
+	}
+	for _, d := range all {
+		if !d.Ready {
+			continue
+		}
+		if _, own := d.Volumes["postgres"]; own {
+			blob, err := s.w.Blobs.Get(outside(), core.VolumeKey(d.ID, "postgres"))
+			if err != nil {
+				report("Saved data is there", "%s counts as saved and has no volume: %v", d.Name, err)
+				continue
+			}
+			blob.Close()
+		} else if !s.tenant("postgres", d.ID) {
+			report("Saved data is there", "%s counts as saved and has no databases", d.Name)
+		}
+	}
+	for _, e := range envs {
+		if isAlive(e) && e.Goal == core.GoalRunning && e.State == core.StateReady && e.Saving != "" {
+			report("Saved data is there", "%s is ready and still saves its data", e.Name)
+		}
+	}
+}
 
 // orphans looks for what belongs to no living environment.
 func (s *Sim) orphans(report reporter) {
@@ -786,6 +845,14 @@ func (s *Sim) orphans(report reporter) {
 		if isAlive(e) {
 			alive[e.ID] = e
 		}
+	}
+	saved := map[core.EnvID]bool{}
+	all, err := s.w.Store.AllSavedData(outside())
+	if err != nil {
+		report("No orphans", "the saved data cannot be read: %v", err)
+	}
+	for _, d := range all {
+		saved[d.ID] = true
 	}
 	naming := s.w.Config.Naming()
 	for host, l := range s.links {
@@ -807,22 +874,31 @@ func (s *Sim) orphans(report reporter) {
 		}
 	}
 	for _, name := range s.w.Servers.Servers() {
-		if id, _, dedicated := strings.Cut(name, "/"); dedicated {
-			if _, living := alive[core.EnvID(id)]; !living {
-				report("No orphans", "a dedicated %s of an environment that does not exist is left", strings.TrimPrefix(name, id+"/"))
+		if id, dep, host, own := owner(name); own {
+			switch e, living := alive[id]; {
+			case s.links[host].host.Lost():
+			case !living:
+				report("No orphans", "a dedicated %s of an environment that does not exist is left on %s", dep, host)
+			case e.Host != host:
+				report("No orphans", "a dedicated %s of %s is left on %s, and it lives on %q", dep, e.Name, host, e.Host)
 			}
 			continue
 		}
 		for _, t := range s.w.Servers.Server(name).Tenants() {
-			if _, living := alive[t.Env]; !living {
+			if _, living := alive[t.Env]; !living && !saved[t.Env] {
 				report("No orphans", "a tenant of an environment that does not exist is left on %s", name)
 			}
 		}
 	}
 }
 
-// storeFile looks for sensitive values in the store as it is on disk.
+// storeFile looks for sensitive values in the store as it is on disk. It also
+// reads the whole log again, for values that were logged before the observer
+// knew them.
 func (s *Sim) storeFile() {
+	if id, ok := s.seen.anyLeak(s.logs.String()); ok {
+		s.violate("Secrets stay hidden", "the log of the control process holds a sensitive value of %s", s.nameOf(id))
+	}
 	path := filepath.Join(s.t.TempDir(), "final.db")
 	if err := s.w.Store.Backup(outside(), path); err != nil {
 		s.t.Fatal(err)
@@ -842,10 +918,13 @@ func (s *Sim) storeFile() {
 	for _, b := range kept {
 		r, err := s.w.Blobs.Get(outside(), b.Key)
 		if err != nil {
-			continue
+			s.t.Fatal(err)
 		}
-		data, _ := io.ReadAll(r)
+		data, err := io.ReadAll(r)
 		r.Close()
+		if err != nil {
+			s.t.Fatal(err)
+		}
 		if id, ok := s.seen.anyLeak(string(data)); ok {
 			s.violate("Secrets stay hidden", "the object %s in the bucket holds a sensitive value of %s in plain text", b.Key, s.nameOf(id))
 		}

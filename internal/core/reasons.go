@@ -100,9 +100,9 @@ var reasons = map[Reason]ReasonInfo{
 	ReasonInvalidRequest:         {422, "Correct the named field and repeat the request.", []Action{ActionFixRequest}},
 	ReasonNotFound:               {404, "Check the name with bento ls.", []Action{ActionFixRequest}},
 	ReasonConflict:               {409, "Read the current state and repeat the request.", []Action{ActionFixRequest}},
-	ReasonForbidden:              {403, "Ask an owner of the environment or an admin.", []Action{ActionAskAdmin}},
+	ReasonForbidden:              {403, "Ask somebody who may do it, such as an admin.", []Action{ActionAskAdmin}},
 	ReasonUnauthorized:           {401, "Sign in with bento login, or send a valid token.", []Action{ActionSignIn}},
-	ReasonQuotaExceeded:          {429, "Destroy one of the environments you own, or ask an admin for a higher limit.", []Action{ActionDestroyOther, ActionAskAdmin}},
+	ReasonQuotaExceeded:          {429, "Ask for less, or ask an admin for a higher limit.", []Action{ActionAskAdmin}},
 	ReasonRateLimited:            {429, "Wait a moment and repeat the request.", []Action{ActionWait}},
 	ReasonConfirmNeeded:          {409, "This removes data. Repeat the request with confirm set to true.", []Action{ActionConfirm}},
 	ReasonSecretMissing:          {409, "An admin has to set the named secret and grant it to the component.", []Action{ActionAskAdmin}},
@@ -125,7 +125,7 @@ type Error struct {
 	Reason    Reason `json:"reason"`
 	Message   string `json:"message"`
 	Component string `json:"component,omitempty"`
-	// Missing lists migrations for the two schema reasons.
+	// Missing lists what the reason speaks of: migrations, or secrets without a value.
 	Missing []string `json:"missing,omitempty"`
 	// Output is what a program printed, without secrets. A branch controls it,
 	// so it is shown as program output and never as words of Bento.

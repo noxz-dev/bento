@@ -232,8 +232,13 @@ func (s *stack) loseData(t *testing.T) {
 			}
 		}
 	}
+	restores := func() int {
+		const text = "restored the newest snapshot"
+		return strings.Count(s.log("control", 1000, text), text)
+	}
+	before := restores()
 	s.startControl(t)
-	if log := s.log("control", 1, "restored the newest snapshot"); !strings.Contains(log, "restored") {
+	if restores() == before {
 		t.Error("control did not restore a snapshot")
 	}
 	s.connected(t)

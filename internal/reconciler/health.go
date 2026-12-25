@@ -22,7 +22,7 @@ func healthy(c core.ContainerState, probed bool) (bool, string) {
 	switch {
 	case c.State != "running":
 		return false, "is " + c.State
-	case c.Health == "healthy", c.Health == "" && !probed:
+	case c.Health == core.Healthy, c.Health == "" && !probed:
 		return true, ""
 	case c.Health == "":
 		return false, "has no health result yet"
@@ -35,7 +35,7 @@ func (r *run) probed(service string) bool {
 }
 
 func (r *run) healthTimeout(service string) time.Duration {
-	if h := r.rev.Descriptors[service].Health; h != nil && h.Timeout > 0 {
+	if h := r.rev.Descriptors[service].Health; h != nil {
 		return h.Timeout.D()
 	}
 	if _, ok := r.m.Central().Dependencies[service]; ok {
@@ -114,7 +114,7 @@ func (w *worker) observe(ctx context.Context, e core.Environment) time.Duration 
 
 // stayStopped stops containers that a host brought back after it was away.
 func (w *worker) stayStopped(ctx context.Context, e core.Environment) error {
-	p, _, known := w.m.observed(e, w.appliedAt)
+	p, known := w.m.observed(e, w.appliedAt)
 	if !known || !slices.ContainsFunc(p.Containers, func(c core.ContainerState) bool { return c.State == "running" }) {
 		return nil
 	}
@@ -136,7 +136,7 @@ func (w *worker) health(ctx context.Context, e core.Environment) (missing bool, 
 	if w.m.lost(e.Host) {
 		return false, w.degrade(ctx, e, core.Problem{Reason: core.ReasonRunnerUnavailable, Message: "host " + string(e.Host) + " does not answer"})
 	}
-	p, present, known := w.m.observed(e, w.appliedAt)
+	p, known := w.m.observed(e, w.appliedAt)
 	if !known {
 		return false, w.recovered(ctx, e, false)
 	}
@@ -146,7 +146,7 @@ func (w *worker) health(ctx context.Context, e core.Environment) (missing bool, 
 		states[c.Service] = c
 	}
 	for _, name := range append(expected, w.m.GateService) {
-		if _, ok := states[name]; ok && present {
+		if _, ok := states[name]; ok {
 			continue
 		}
 		w.m.log(e).Warn("a container is gone and is started again", "component", name)
@@ -195,9 +195,6 @@ func (m *Manager) firstServiceDown(rev core.Revision) string {
 
 // serviceDown reports whether a shared service fails its check.
 func (m *Manager) serviceDown(name string) bool {
-	if m.SharedServices == nil {
-		return false
-	}
 	h, checked := m.SharedServices()[name]
 	_, service := m.Central().Shared()[name]
 	return service && checked && !h.OK
@@ -247,8 +244,6 @@ func (w *worker) setHealth(ctx context.Context, e core.Environment, s core.State
 	return err
 }
 
-// ---- shared servers ---------------------------------------------------------
-
 const (
 	sharedCheckTimeout = 10 * time.Second
 	sharedRetry        = 5 * time.Second
@@ -276,11 +271,8 @@ func (m *Manager) checkShared(ctx context.Context) bool {
 	changed, all := false, true
 	for _, name := range slices.Sorted(maps.Keys(deps)) {
 		dep := deps[name]
-		if len(dep.Modes) > 0 && !slices.Contains(dep.Modes, core.ModeShared) {
+		if !slices.Contains(dep.Modes, core.ModeShared) {
 			continue
-		}
-		if dep.Name == "" {
-			dep.Name = name
 		}
 		err := m.checkServer(ctx, dep)
 		if ctx.Err() != nil {

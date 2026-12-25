@@ -20,13 +20,13 @@ var version string
 
 func main() {
 	name := strings.Join(os.Args[1:], " ")
-	kit.Main(name, strings.TrimSpace(version), func(ctx context.Context) error {
+	kit.Main(name, version, func(ctx context.Context) error {
 		switch name {
 		case "bootstrap":
 			return bootstrap(ctx)
 		case "seed":
 			// The shop needs no example data yet. The stage exists, so it can be filled later.
-			slog.Info("nothing to load", "set", kit.EnvOr("SEED", "none"))
+			slog.Info("nothing to load", "set", os.Getenv("SEED"))
 			return nil
 		}
 		return fmt.Errorf("want bootstrap or seed, not %q", name)

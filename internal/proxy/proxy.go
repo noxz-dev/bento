@@ -57,7 +57,7 @@ type Deps struct {
 	Control http.Handler
 	// Start is Operations.Start, for visits to a stopped environment.
 	Start   func(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error)
-	Metrics prometheus.Registerer // nil for none
+	Metrics prometheus.Registerer
 	Log     *slog.Logger
 }
 
@@ -79,9 +79,7 @@ func New(d Deps) *Proxy {
 	}
 	p := &Proxy{Deps: d, sites: auth.SitesOf(d.Config), table: newTable(d.Store), origin: http.NewCrossOriginProtection(), used: map[core.EnvID]time.Time{},
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "bento_proxy_requests_total", Help: "Requests to environments, by environment and status class."}, []string{"env", "class"})}
-	if d.Metrics != nil {
-		d.Metrics.MustRegister(p.requests)
-	}
+	d.Metrics.MustRegister(p.requests)
 	p.reverse = &httputil.ReverseProxy{
 		Rewrite: p.rewrite,
 		Transport: &http.Transport{
@@ -94,6 +92,9 @@ func New(d Deps) *Proxy {
 				return errors.New("the component switched protocols without being asked")
 			}
 			auth.StripSetCookies(res.Header)
+			if p.wantsBar(res.Request.Context().Value(targetKey{}).(target).in) {
+				addBar(res)
+			}
 			p.count(res.Request.Context().Value(targetKey{}).(target).env.Name, res.StatusCode)
 			return nil
 		},
@@ -219,6 +220,10 @@ func (p *Proxy) environment(w http.ResponseWriter, r *http.Request, expose, name
 			p.progress(w, r, s, rt)
 			return
 		}
+		if path == barScript || path == barFacts {
+			p.bar(w, r, s, expose)
+			return
+		}
 		p.Auth.Routes().ServeHTTP(w, r)
 		return
 	}
@@ -247,7 +252,7 @@ func (p *Proxy) environment(w http.ResponseWriter, r *http.Request, expose, name
 	out := http.NewResponseController(w)
 	_ = out.SetReadDeadline(time.Time{})
 	_ = out.SetWriteDeadline(time.Time{})
-	p.reverse.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, target{s, rt})))
+	p.reverse.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, target{s, rt, r})))
 }
 
 // identify answers the request itself unless it comes from a person or an agent.
@@ -304,6 +309,7 @@ type (
 	target    struct {
 		site
 		route
+		in *http.Request // as the browser sent it
 	}
 )
 
@@ -337,6 +343,9 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 	out.URL.Scheme, out.URL.Host = "http", t.address()
 	out.URL.RawQuery = pr.In.URL.RawQuery // exactly as sent; Bento bases no decision on it
 	out.Host = pr.In.Host                 // services build links and check origins with their public name
+	if p.wantsBar(pr.In) {
+		out.Header.Del("Accept-Encoding") // the bar is appended to plain text
+	}
 	auth.StripCredentials(out.Header)
 	maps.DeleteFunc(out.Header, func(k string, _ []string) bool { return strings.HasPrefix(k, "X-Bento-") || k == "X-Real-Ip" })
 	pr.SetXForwarded()
@@ -349,7 +358,9 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 // unreachable runs when no answer came back from the component.
 func (p *Proxy) unreachable(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
-		return // the browser is gone
+		// Without a status a browser that still listens, because Bento stops, would read success.
+		w.WriteHeader(http.StatusBadGateway)
+		return
 	}
 	t := r.Context().Value(targetKey{}).(target)
 	p.Log.DebugContext(r.Context(), "environment did not answer", "env", t.env.ID, "component", t.component, "error", err)

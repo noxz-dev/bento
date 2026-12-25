@@ -1,14 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { Status } from '../api.ts'
-import { lifecycle, type StepMark } from '../format.ts'
+import { lifecycle, stepNames, type StepMark } from '../format.ts'
 
 const { env } = defineProps<{ env: Status }>()
 const steps = computed(() => lifecycle(env))
-const names: Record<string, string> = {
-  resolve: 'Resolve', place: 'Place', provision: 'Provision', render: 'Render', migrate: 'Migrate',
-  bootstrap: 'Bootstrap', start: 'Start', seed: 'Seed', expose: 'Expose', report: 'Report',
-}
 const does: Record<string, string> = {
   resolve: 'Finds commits and images', place: 'Reserves memory on a host', provision: 'Creates databases and credentials',
   render: 'Builds the hardened project', migrate: 'Runs the migrations', bootstrap: 'Creates the first data',
@@ -33,7 +29,7 @@ const mark: Record<StepMark, string> = { done: 'text-ok', current: 'text-info', 
           <circle v-else-if="s.mark === 'current'" cx="7" cy="7" r="4" fill="currentColor" />
           <circle v-else cx="7" cy="7" r="4" />
         </svg>
-        <span class="truncate">{{ names[s.step] }}</span><span class="sr-only">, {{ said[s.mark] }}</span>
+        <span class="truncate">{{ stepNames[s.step] }}</span><span class="sr-only">, {{ said[s.mark] }}</span>
       </span>
     </li>
   </ol>

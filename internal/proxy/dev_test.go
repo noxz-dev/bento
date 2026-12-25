@@ -1,7 +1,6 @@
 package proxy_test
 
 import (
-	"crypto/rand"
 	"io"
 	"net"
 	"net/http"
@@ -75,7 +74,7 @@ func TestDevelopmentMode(t *testing.T) {
 	if at, body := get(admin + "/orders?page=2"); !strings.HasPrefix(at, control+"/auth/env?") || !strings.Contains(body, "one-time link") {
 		t.Fatalf("signed out, the browser ends at %s:\n%s", at, body)
 	}
-	link, err := auth.CreateAdminLink(cfg, rand.Reader)
+	link, err := auth.CreateAdminLink(cfg)
 	if err != nil || !strings.HasPrefix(link, control+"/auth/admin?token=") {
 		t.Fatalf("%s %v", link, err)
 	}

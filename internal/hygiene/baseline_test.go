@@ -1,7 +1,6 @@
 package hygiene_test
 
 import (
-	"context"
 	"strings"
 	"testing"
 	"time"
@@ -139,13 +138,7 @@ func TestBaselineRunsAtNightAndOnRequest(t *testing.T) {
 		f.ready("shop")
 		now := time.Now()
 		f.Config.Baseline.At = now.Add(2 * time.Hour).Format("15:04")
-		run := func() (stop func()) {
-			ctx, cancel := context.WithCancel(t.Context())
-			done := make(chan error)
-			go func() { done <- f.h.Run(ctx) }()
-			return func() { cancel(); <-done }
-		}
-		stop := run()
+		stop := f.run()
 		time.Sleep(time.Hour)
 		if b := f.verified(); len(b.Commits) != 0 {
 			t.Fatal("checked before its time")
@@ -158,7 +151,7 @@ func TestBaselineRunsAtNightAndOnRequest(t *testing.T) {
 		time.Sleep(10 * time.Second)
 		stop()
 		f.restart()
-		stop = run()
+		stop = f.run()
 		time.Sleep(10 * time.Minute)
 		first := f.verified()
 		if len(first.Commits) == 0 {
@@ -175,15 +168,30 @@ func TestBaselineRunsAtNightAndOnRequest(t *testing.T) {
 	})
 }
 
+func TestACheckOnRequestDoesNotReplaceTheNight(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		f.ready("shop")
+		f.Config.Baseline.TestJob = "e2e"
+		f.JobTakes("e2e", 10*time.Minute)
+		f.Config.Baseline.At = time.Now().Add(time.Hour).Format("15:04")
+		stop := f.run()
+		time.Sleep(55 * time.Minute)
+		if err := f.h.RequestBaselineCheck(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+		f.want("refresh shop")
+		stop()
+	})
+}
+
 // Images that arrive during a check are not part of it, so a request made then
 // needs a check of its own.
 func TestARequestDuringACheckIsNotForgotten(t *testing.T) {
 	bubble(t, func(t *testing.T, f *fixture) {
 		f.Config.Baseline.TestJob = "e2e"
 		f.JobTakes("e2e", 10*time.Minute)
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error)
-		go func() { done <- f.h.Run(ctx) }()
+		stop := f.run()
 		if err := f.h.RequestBaselineCheck(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -197,7 +205,6 @@ func TestARequestDuringACheckIsNotForgotten(t *testing.T) {
 		if got := f.verified().Commits["web"]; got != next {
 			t.Errorf("verified %q, want %q", got, next)
 		}
-		cancel()
-		<-done
+		stop()
 	})
 }

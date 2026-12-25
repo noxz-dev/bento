@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, ref } from 'vue'
 import { api, type CatalogView, type RefusedCall } from '../api.ts'
-import { closeDialog, notify, useTask } from '../ui.ts'
+import { closeDialog, focusMistake, notify, useTask } from '../ui.ts'
 import AppDialog from './AppDialog.vue'
 import ErrorNotice from './ErrorNotice.vue'
 import SegmentedControl from './SegmentedControl.vue'
@@ -19,8 +19,8 @@ const components = Object.entries(catalog?.components ?? {}).filter(([, d]) => d
 const wrong = ref('')
 const task = useTask()
 async function save() {
-  wrong.value = /^(\*\.)?[a-z0-9.-]+$/i.test(host.value) ? '' : 'Enter a host name, such as api.example.com or *.example.com.'
-  if (wrong.value) return void nextTick(() => document.getElementById('e-host')?.focus())
+  wrong.value = call || /^(\*\.)?[a-z0-9.:-]+$/i.test(host.value) ? '' : 'Enter a host name, such as api.example.com or *.example.com.'
+  if (wrong.value) return focusMistake()
   const remove = what.value === 'withdraw'
   await task.run(() => api.allowEgress({
     component: component.value, host: host.value, port: port.value || undefined,
@@ -47,7 +47,7 @@ async function save() {
       </template>
       <div class="space-y-1"><label for="e-comp" class="label">For</label>
         <select id="e-comp" v-model="component" class="select-field"><option value="*">Every component</option><option v-for="c in components" :key="c">{{ c }}</option></select></div>
-      <div v-if="what === 'allow'" class="card"><ToggleSwitch v-model="isPrivate" class="min-h-11 w-full flex-row-reverse justify-between gap-3 px-3.5 py-2"><span class="text-ui text-zinc-900 dark:text-zinc-100">Also when the name leads to a private address</span></ToggleSwitch></div>
+      <div v-if="what === 'allow'" class="card"><ToggleSwitch v-model="isPrivate" row>Also when the name leads to a private address</ToggleSwitch></div>
     </form>
     <ErrorNotice v-if="task.error.value" :error="task.error.value" />
     <template #footer>

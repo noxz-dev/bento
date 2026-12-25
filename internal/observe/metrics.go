@@ -70,7 +70,7 @@ type countingRegistry struct {
 
 func (c countingRegistry) Resolve(ctx context.Context, image, tag string) (core.Digest, bool, error) {
 	d, found, err := c.Registry.Resolve(ctx, image, tag)
-	if err != nil && ctx.Err() == nil {
+	if err != nil && !errors.Is(ctx.Err(), context.Canceled) {
 		c.failures.Inc()
 	}
 	return d, found, err

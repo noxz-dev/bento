@@ -19,6 +19,12 @@ Three rules follow:
 2. A surface is a border, not a shadow. Only what floats above the page has a shadow.
 3. Words carry the meaning. Colour and icons repeat it.
 
+## Logo (Bento)
+
+A lowercase b that is a box with one lime piece in it: the platform, and the part that comes from your branch. `BentoLogo` draws the word. Its b has walls as thick as the strokes of the other letters. The b alone is the icon, on a zinc-900 tile in `web/public/favicon.svg`, with thicker walls so it holds up in a browser tab. `docs/logo.svg` is for pages outside the dashboard.
+
+The box takes the text colour and the piece is always accent-500. The header shows it 16 px high; do not go smaller. The name in a sentence is "Bento", in the normal type.
+
 ## Colour
 
 ### Neutrals and accent (Docs)
@@ -30,13 +36,15 @@ Three rules follow:
 | Tinted surface: search box | zinc-50 | zinc-800 at 60% |
 | Selected, pressed, hovered icon button | zinc-100 | zinc-800 |
 | Hovered row | zinc-50 | zinc-800 at 60% |
-| Hairline: card, divider, field | zinc-200 | zinc-700 at 70% |
+| Hairline: card, divider | zinc-200 | zinc-700 at 70% |
+| Border of a field | zinc-200 | zinc-700 |
+| Border of a search box | zinc-200 | zinc-700 at 80% |
 | Header line | zinc-200 at 80% | zinc-800 |
 | Outline button border, hover | zinc-300, zinc-400 | zinc-600, zinc-500 |
 | Text | zinc-900 | zinc-100 |
 | Label of a field | zinc-600 | zinc-300 |
 | Quiet text and icons | zinc-500 | zinc-400 |
-| Placeholder | zinc-400 | zinc-500 |
+| Placeholder of a field | zinc-400 | zinc-500 |
 | Text selection | accent-500 at 25% | the same |
 
 The accent is lime, named `accent-50` to `accent-950`, so the hue can change in one place.
@@ -77,7 +85,7 @@ Colour is never the only sign. `StateMark` draws a different shape for each kind
 
 ### Contrast
 
-Text has at least 4.5:1 in both themes. Placeholders are fainter, as in the docs app, so they are examples only and never the label. Two changes from the docs app come from this: text that informs is zinc-500 on white where the docs app sometimes has zinc-400, and a switch that is off is zinc-400 instead of zinc-300.
+Text has at least 4.5:1 in both themes. The placeholder of a field is fainter, as in the docs app, so it is an example only and never the label. A search box has one in the quiet text colour that says what it searches. Two changes from the docs app come from this: text that informs is zinc-500 on white where the docs app sometimes has zinc-400, and a switch that is off is zinc-400 instead of zinc-300.
 
 ## Type (Docs)
 
@@ -93,7 +101,7 @@ System font: `ui-sans-serif, system-ui, -apple-system, sans-serif`. Code, commit
 | `text-xs` | 12/16 | hints, labels (medium), small buttons, table heads |
 | `text-tiny` | 11/16 | tags, names above values on a phone |
 
-Weights are 400, 500 and 600. Numbers in columns are tabular. Titles balance, sentences use `text-pretty`.
+Weights are 400, 500 and 600. Numbers in columns are tabular. The titles of dialogs and of the join and comment pages balance, sentences use `text-pretty`.
 
 ## Spacing and density (Docs)
 
@@ -143,7 +151,7 @@ A disabled control is at 50% (icon buttons 35%) and takes no pointer. The reason
 | `quiet-button` (Docs) | grey text, 28 px | zinc-100 | actions in rows and panel heads |
 | `icon-button` (Docs) | grey icon, 28 px | zinc-100 | actions with a well known icon; always has a name |
 | `link` (Docs) | accent text, underlined | full underline | a word that leads somewhere |
-| `field` (Docs) | hairline, 38 px | border zinc-400 on focus | text; rose border when invalid |
+| `field` (Docs) | 1 px border, 38 px | border zinc-400 on focus | text; rose border when invalid |
 | `select-field`, `field-small` (Bento) | like a field; 32 px | the same | choices; toolbars |
 | `search-box` (Docs) | tinted, icon, key hint | border on focus | search and filters |
 | `check` (Bento) | native checkbox in the accent | none | one of many in a list |
@@ -157,12 +165,12 @@ Components:
 
 ### Icons (Docs)
 
-One set of outlines, drawn in `AppIcon` with `currentColor`: 16 px with a 1.75 stroke, or `small`, 14 px with a stroke of 2. A close cross belongs to toasts and search boxes. Dialogs have a named button instead.
+One set of outlines, drawn in `AppIcon` with `currentColor`: 16 px with a 1.75 stroke, or `small`, 14 px with a stroke of 2. A close cross belongs to toasts, search boxes and rows that can be removed. Dialogs have a named button instead.
 
 ## Focus and keyboard
 
 - Focus is a 2 px ring in the accent, only for the keyboard (`focus-visible`). Buttons with a surface have a 2 px gap to the ring. A field shows focus with its border. In forced colours a system outline replaces the ring.
-- `/` moves to the search of the environments list. A key hint shows it (`.key`), and is hidden on touch.
+- `/` moves to the search of the environments and of the pull requests. A key hint shows it (`.key`), and is hidden on touch.
 - A dialog opens with focus on its title, so a screen reader starts there and Enter does nothing by accident. Escape closes it and focus returns to what opened it.
 - The first Tab stop is "Skip to content".
 - A finger gets 40 px (Bento). All sizes above are for a pointer, and `pointer-coarse` raises them. Fields are then 16 px, so a phone does not zoom in.
@@ -182,7 +190,7 @@ With reduced motion, only the opacity of the icon swap still changes. The dashbo
 
 ## Patterns
 
-**Header bar (Docs).** 44 px, one hairline below. Mark and name, then the sections, then the live indicator and the account. The current section is tinted like a pressed icon button. Bento's bar stays at the top while the page scrolls.
+**Header bar (Docs).** 44 px, one hairline below. The logo, then the sections, then the live indicator and the account. The current section is tinted like a pressed icon button. Bento's bar stays at the top while the page scrolls.
 
 **Panel (Docs, `AppPanel`).** A 13 px title with a hint beside it and actions at the end, above a card. Nothing nests a card in a card, except in a dialog.
 
@@ -208,11 +216,17 @@ With reduced motion, only the opacity of the icon swap still changes. The dashbo
 
 **Lifecycle.** Ten steps, each a 4 px bar with an icon and a name. The bar takes the status colour.
 
-**Meters.** 4 to 8 px, zinc track. The fill is zinc, and amber when something is wrong. A dark upright line marks a limit. Memory per environment is accent-200 with names inside, because full lime over that area would outshine the main button.
+**Meters.** 4 to 8 px, zinc track. The fill is zinc, and amber when something is wrong. A dark upright line marks what may be reserved, or the reserve of a component. A limit is an outlined bar. Memory per environment is accent-200 with names inside, because full lime over that area would outshine the main button.
 
 **Notices.** A tinted box with an icon: grey to inform, amber to warn, rose for a failure. `ProblemPanel` is one with the reason, the next steps and the buttons for them.
 
 **Tags.** 18 px, zinc-100, for a fact about a name: Job, Agent, Pinned.
+
+**Selection bar.** Choosing rows opens a floating bar at the bottom of the page, above the sections of a phone. It names what is chosen, holds the main button, and says in words why the choice cannot run. It is gone when nothing is chosen.
+
+**Bar in previews (`internal/proxy/bar.js`).** Floats over pages that are not ours, so it is dark in both themes, brings its own styles in a shadow root and has the one lime button. The picked element gets a 2 px accent outline with a dark line around it, which shows on any background.
+
+**Small window (`meta.bare`).** `/comment` opens beside a preview. The header keeps only the logo.
 
 **Toasts.** Say that an action has begun. They float at the bottom end, and are announced politely. Errors stay until dismissed.
 
@@ -224,4 +238,4 @@ The docs app is a window that never scrolls as a whole and whose text cannot be 
 
 ## Checks
 
-`pnpm dev:mock` serves every view against made-up data. `/__mock?as=reader&mode=empty&to=/capacity` chooses the role (`admin`, `owner`, `member`, `reader`), the state (`normal`, `empty`, `error`, `slow`, `signed-out`) and the page. Look at a change in light and dark, at 390 and 1440 px, and with the text size "Larger".
+`pnpm dev:mock` serves every view against made-up data. `/__mock?as=bystander&mode=empty&to=/capacity` chooses the role (`admin`, `creator`, `member`, `bystander`), the state (`normal`, `empty`, `error`, `slow`, `signed-out`) and the page. Look at a change in light and dark, at 390 and 1440 px, and with the text size "Larger".

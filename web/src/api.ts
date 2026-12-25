@@ -1,12 +1,12 @@
-// The HTTP API as the dashboard sees it. Types mirror internal/core (ops.go,
-// environment.go, catalog.go, ports.go); docs/ARCHITECTURE.md lists the paths.
+// The HTTP API as the dashboard sees it. The types follow internal/core, and Me
+// follows internal/api; docs/ARCHITECTURE.md lists the paths.
 // Go encodes an empty slice or map as null, so every answer is completed here
 // and the rest of the app never checks for it.
 
 export type Kind = 'service' | 'job'
 export type Stage = 'migrate' | 'bootstrap' | 'seed' | 'on-demand'
 export type Mode = 'shared' | 'dedicated'
-export type Role = 'owner' | 'member' | 'reader'
+export type Role = 'editor' | 'reader'
 export type State =
   | 'requested' | 'resolving' | 'provisioning' | 'migrating' | 'starting' | 'ready'
   | 'degraded' | 'stopped' | 'failed' | 'destroying' | 'destroyed'
@@ -33,16 +33,14 @@ export interface Identity {
 }
 
 export interface Quota {
-  environments?: number
   lifetime?: Duration
   max_lifetime?: Duration
-  idle_stop?: Duration
+  idle_stop: Duration
   changes_per_minute?: number
 }
 export interface Me {
   identity: Identity
   quota: Quota
-  environments: number
   /** The person signs in with a password of Bento's own. */
   password?: boolean
   /** Of the control service. */
@@ -65,9 +63,13 @@ export interface Summary {
   id: string
   name: string
   state: State
-  owner: Identity
+  creator: Identity
   role: Role
+  /** The caller created it or has work in it. */
+  mine: boolean
   host?: string
+  /** The host it is on its way to. */
+  move_to?: string
   reserved_bytes: number
   revision: number
   branches: Record<string, string>
@@ -86,6 +88,8 @@ export interface Summary {
 export interface ComponentStatus {
   state: ComponentState
   kind: Kind
+  /** Of a job. */
+  stage?: Stage
   commit: string
   ref?: string
   source: string
@@ -114,6 +118,37 @@ export interface Member {
   merge_commit?: string
 }
 
+export interface PullKey { repo: string; number: number }
+/** An open pull request, as Bento read it last. */
+export interface PullRequest extends PullKey {
+  title: string
+  branch: string
+  target: string
+  head: string
+  draft?: boolean
+  author: Identity
+  mine: boolean
+  url?: string
+  created_at: Time
+  /** Of its repository, by the central catalog. */
+  components: string[]
+  /** Missing when Bento does not know. */
+  build?: 'ready' | 'failed'
+  /** Where it is now. */
+  environment?: { name: string; state: State; role: Role; joined_by?: Member['joined_by'] }
+  /** The environment that its title asks for. */
+  asks?: string
+  /** Somebody took it out, or destroyed its environment. */
+  dismissed?: boolean
+}
+export interface PullRequestsView {
+  pull_requests: PullRequest[]
+  /** Missing before the first read. */
+  read_at?: Time
+  /** Repositories that could not be read, or not yet. */
+  unread: string[]
+}
+
 export interface Policy {
   auto_update: boolean
   idle_stop_after: Duration
@@ -136,14 +171,32 @@ export interface Status extends Summary {
   queue_position?: number
   waiting_for: string[]
   members: Member[]
-  owners: Identity[]
   policy: Policy
   baseline: Baseline
   logs?: string
   previous_logs?: string
   login?: Login
   data_bytes: Record<string, number>
+  /** Saved data that a reset loads. */
+  data?: string
 }
+
+export interface SavedData {
+  name: string
+  state: 'ready' | 'saving' | 'failed'
+  problem?: string
+  from: string
+  created_by: Identity
+  created_at: Time
+  size_bytes?: number
+  dependencies: string[]
+  /** These start empty. */
+  left_out: string[]
+  environments: string[]
+  role: Role
+}
+/** Without a choice the environment gets what it started with. */
+export interface ResetRequest { data?: string; empty?: boolean; confirm?: boolean; dry_run?: boolean }
 
 /** `source` is set by the server. */
 export interface Override { ref?: string; commit?: string; pinned?: boolean }
@@ -157,9 +210,13 @@ export interface CreateRequest {
   name?: string
   overrides: Record<string, Override>
   repositories?: Record<string, string>
+  /** At most one of each repository. The environment follows them. */
+  pull_requests?: PullKey[]
   dependencies?: Record<string, Mode>
   policy?: PolicyPatch
   lifetime?: Duration
+  /** Name of saved data that a new environment starts with. */
+  data?: string
   dry_run?: boolean
   /** Add to an environment of that name instead of requiring the same branches. */
   join?: boolean
@@ -197,6 +254,8 @@ export interface ChangeResult {
   changed: boolean
   dry_run?: boolean
   plan: Plan
+  /** The people besides the caller whose work is in the environment. */
+  others: Identity[]
 }
 
 export interface Pin { commit: string; ref: string; source: string; override: boolean; pinned?: boolean }
@@ -207,8 +266,6 @@ export interface Revision {
   created_at: Time
   baseline: Baseline
   components: Record<string, Pin>
-  /** As read at the pinned commits. */
-  descriptors: Record<string, Descriptor>
   dependencies: Record<string, Mode>
   policy: Policy
   rollback_of?: number
@@ -219,7 +276,7 @@ export interface BentoEvent {
   at: Time
   env?: string
   env_name?: string
-  type: 'state' | 'revision' | 'job' | 'action' | 'sweep' | 'admin'
+  type: 'state' | 'revision' | 'job' | 'action' | 'move' | 'admin' | 'sweep' | 'baseline'
   actor: string
   state?: State
   step?: Step
@@ -293,7 +350,7 @@ export interface Descriptor {
   shared?: { url?: string; port?: number; authorize?: string; sign_in?: string; test_token?: string; env_hook?: string }
   origin?: 'branch' | 'main' | 'central'
   nginx_conf?: string
-  schema_vars?: { name: string; required: boolean; sensitive: boolean; type?: string; default?: string }[]
+  schema_vars?: { name: string; required: boolean; sensitive: boolean; default?: string }[]
 }
 export interface Dependency {
   name: string
@@ -311,11 +368,30 @@ export interface Dependency {
   writable_root?: boolean
 }
 export interface Limit { reserve_bytes: number; memory_bytes: number; cpus: number }
+/** What a reviewer says about a page of an environment, for one of its pull requests. */
+export interface PreviewComment extends PullKey {
+  text: string
+  expose: string
+  path: string
+  element?: string
+  width?: number
+  height?: number
+  /** A PNG or JPEG in base64. */
+  screenshot?: string
+}
+export interface PreviewCommentResult {
+  url?: string
+  /** Why the comment went out without its screenshot. */
+  screenshot_problem?: string
+}
+
 export interface CatalogView {
   components: Record<string, Descriptor>
   dependencies: Record<string, Dependency>
   limits: Record<string, Limit>
   base_domain: string
+  /** Why components described in .bento folders are missing. */
+  incomplete?: string
 }
 
 export interface HostView {
@@ -324,6 +400,10 @@ export interface HostView {
   docker_version: string
   memory_total: number
   memory_used: number
+  /** Older runners send neither. */
+  cpus?: number
+  /** From 0 to 1, of all of them. */
+  cpu_used?: number
   disk_total: number
   disk_free: number
   platform: boolean
@@ -331,11 +411,12 @@ export interface HostView {
   draining: boolean
   connected: boolean
   last_heartbeat: Time
-  joined_at: Time
   capacity_bytes: number
   reserved_bytes: number
   limit_bytes: number
   environments: string[]
+  /** Since when it is short of memory or CPU. */
+  hot_since?: Time
 }
 export interface ComponentUse extends Limit { containers: number; used_max_bytes: number; used_avg_bytes: number }
 export interface SharedHealth { ok: boolean; message?: string; at: Time }
@@ -346,6 +427,10 @@ export interface CapacityView {
   shared: Record<string, SharedHealth>
   max_environments: number
   last_snapshot?: Time
+  /** Which environments changed their host and why, the newest first. */
+  moves: BentoEvent[]
+  /** Bento moves environments away from busy hosts. */
+  balances: boolean
 }
 
 export interface SecretInfo {
@@ -392,7 +477,7 @@ export interface HostVersion {
   docker_version: string
   connected: boolean
   started_at: Time
-  state: 'current' | 'outdated' | 'same_version' | 'unknown'
+  state: 'current' | 'outdated' | 'same_version'
   can_update: boolean
   /** What to do when Bento cannot update it from here. */
   manual?: string
@@ -411,8 +496,6 @@ export interface SystemView {
   last_snapshot?: Time
   snapshot_to: string
   key_file: string
-  config_file?: string
-  catalog_file: string
   certificate_ends?: Time
   git_token_ends?: Time
 }
@@ -421,7 +504,6 @@ export interface Token {
   identity: Identity
   purpose: string
   platform?: boolean
-  one_time?: boolean
   created_at: Time
   expires_at?: Time
 }
@@ -480,7 +562,7 @@ export async function send(method: string, path: string, body?: unknown, init: R
     })
   } catch (e) {
     if (init.signal?.aborted) throw e
-    throw new ApiError(0, 'unreachable', 'The Bento server does not answer.', 'Check your connection, then try again.')
+    throw new ApiError(0, 'unreachable', 'The Bento server does not answer', 'Check your connection, then try again.')
   }
   if (res.ok) return res
   if (res.status === 401) onSignedOut()
@@ -488,7 +570,7 @@ export async function send(method: string, path: string, body?: unknown, init: R
   throw new ApiError(
     res.status,
     err?.reason ?? 'internal',
-    err?.message ?? `The server answered with status ${res.status}.`,
+    err?.message ?? `The server answered with status ${res.status}`,
     err?.hint ?? 'Try again. If it fails again, ask an admin to read the control service log.',
     err?.missing ?? [],
     err?.component,
@@ -517,33 +599,32 @@ const status = (s: Status): Status => ({
   dependencies: map(s.dependencies),
   waiting_for: list(s.waiting_for),
   members: list(s.members),
-  owners: list(s.owners),
   data_bytes: map(s.data_bytes),
 })
 const change = (c: ChangeResult): ChangeResult => ({
   ...c,
+  others: list(c.others),
   plan: {
     ...c.plan,
-    actions: list(c.plan?.actions),
-    recreates: list(c.plan?.recreates),
-    notes: list(c.plan?.notes),
-    problems: list(c.plan?.problems),
-    destructive: c.plan?.destructive ?? false,
-    memory_bytes: c.plan?.memory_bytes ?? 0,
+    actions: list(c.plan.actions),
+    recreates: list(c.plan.recreates),
+    notes: list(c.plan.notes),
+    problems: list(c.plan.problems),
   },
 })
-const revision = (r: Revision): Revision => ({ ...r, components: map(r.components), descriptors: map(r.descriptors), dependencies: map(r.dependencies) })
+const revision = (r: Revision): Revision => ({ ...r, components: map(r.components), dependencies: map(r.dependencies) })
 const capacity = (c: CapacityView): CapacityView => ({
   ...c,
   hosts: list(c.hosts).map((h) => ({ ...h, environments: list(h.environments) })),
   queue: list(c.queue).map(summary),
   components: map(c.components),
   shared: map(c.shared),
+  moves: list(c.moves),
 })
 const dependency = (d: Dependency): Dependency => ({ ...d, modes: list(d.modes), ports: list(d.ports) })
 const catalog = (c: CatalogView): CatalogView => ({
   ...c,
-  components: Object.fromEntries(Object.entries(map(c.components)).map(([n, d]) => [n, { ...d, needs: d.needs ?? {} }])),
+  components: map(c.components),
   dependencies: Object.fromEntries(Object.entries(map(c.dependencies)).map(([n, d]) => [n, dependency(d)])),
   limits: map(c.limits),
 })
@@ -554,7 +635,7 @@ const post = (env: string, action: string, body?: object) =>
 export const api = {
   me: () => get<Me>('/me'),
 
-  environments: () => get<Summary[] | null>('/environments').then((l) => list(l).map(summary)),
+  environments: () => get<Summary[]>('/environments').then((l) => l.map(summary)),
   environment: (env: string) => get<Status>(envPath(env)).then(status),
   create: (req: CreateRequest) => call<ChangeResult>('POST', '/environments', req).then(change),
   update: (env: string, req: UpdateRequest) => call<ChangeResult>('PATCH', envPath(env), req).then(change),
@@ -565,18 +646,26 @@ export const api = {
   rollback: (env: string, revision: number, req: { confirm?: boolean; dry_run?: boolean }) => post(env, 'rollback', { revision, ...req }),
   stop: (env: string) => post(env, 'stop'),
   start: (env: string) => post(env, 'start'),
-  resetData: (env: string, req: { confirm?: boolean; dry_run?: boolean }) => post(env, 'reset-data', req),
+  resetData: (env: string, req: ResetRequest) => post(env, 'reset-data', req),
+  /** Without a host, Bento picks one. */
+  move: (env: string, host: string, dry_run = false) => post(env, 'move', { host: host || undefined, dry_run }),
+  saveData: (env: string, name: string, dry_run = false) => post(env, 'save-data', { name, dry_run }),
+  savedData: () => get<SavedData[]>('/saved-data').then((l) => l.map((d) => ({ ...d, dependencies: list(d.dependencies), left_out: list(d.left_out), environments: list(d.environments) }))),
+  deleteSavedData: (name: string) => call<void>('DELETE', `/saved-data/${enc(name)}`),
   extend: (env: string, by: Duration) => post(env, 'extend', { by }),
-  setOwners: (env: string, owners: Identity[]) => post(env, 'owners', { owners }),
   join: (env: string, repo: string, number: number) => post(env, 'join', { repo, number }),
+  comment: (env: string, req: PreviewComment) => call<PreviewCommentResult>('POST', envPath(env) + '/comments', req),
+  leave: (env: string, { repo, number }: PullKey, dry_run = false) => post(env, 'leave', { repo, number, dry_run }),
+  pullRequests: () => get<PullRequestsView>('/pull-requests').then((v): PullRequestsView => ({
+    ...v, unread: list(v.unread), pull_requests: list(v.pull_requests).map((p) => ({ ...p, components: list(p.components) })),
+  })),
 
-  revisions: (env: string) => get<Revision[] | null>(envPath(env, '/revisions')).then((l) => list(l).map(revision)),
-  audit: (f: AuditFilter) => get<BentoEvent[] | null>('/audit' + query(f)).then(list),
-  logs: (env: string, q: LogsQuery) =>
-    get<LogPage>(envPath(env, '/logs') + query(q)).then((p) => ({ ...p, lines: list(p.lines) })),
+  revisions: (env: string) => get<Revision[]>(envPath(env, '/revisions')).then((l) => l.map(revision)),
+  audit: (f: AuditFilter) => get<BentoEvent[]>('/audit' + query(f)),
+  logs: (env: string, q: LogsQuery) => get<LogPage>(envPath(env, '/logs') + query(q)),
   logInstances: (env: string, component: string) =>
-    get<LogInstance[] | null>(envPath(env, '/logs/instances') + query({ component })).then(list),
-  jobs: (env: string) => get<JobRun[] | null>(envPath(env, '/jobs')).then(list),
+    get<LogInstance[]>(envPath(env, '/logs/instances') + query({ component })),
+  jobs: (env: string) => get<JobRun[]>(envPath(env, '/jobs')),
   runJob: (env: string, req: RunJobRequest) => call<JobRun>('POST', envPath(env, '/jobs'), req),
   reportUrl: (env: string, id: string) => base + envPath(env, `/jobs/${enc(id)}/report`),
   report: (env: string, id: string) => send('GET', envPath(env, `/jobs/${enc(id)}/report`)).then((r) => r.text()),
@@ -587,7 +676,7 @@ export const api = {
   drainHost: (host: string, drain: boolean) => call<void>('POST', `/hosts/${enc(host)}/drain`, { drain }),
   removeHost: (host: string) => call<void>('DELETE', `/hosts/${enc(host)}`),
 
-  secrets: () => get<SecretInfo[] | null>('/secrets').then((l) => list(l).map((s) => ({ ...s, grants: list(s.grants), used_by: list(s.used_by), environments: list(s.environments) }))),
+  secrets: () => get<SecretInfo[]>('/secrets').then((l) => l.map((s) => ({ ...s, grants: list(s.grants), used_by: list(s.used_by), environments: list(s.environments) }))),
   /** An empty value keeps the one that is set. */
   setSecret: (name: string, value: string, grants: string[]) => call<void>('PUT', `/secrets/${enc(name)}`, { value, grants }),
   deleteSecret: (name: string) => call<void>('DELETE', `/secrets/${enc(name)}`),
@@ -602,10 +691,10 @@ export const api = {
   system: () => get<SystemView>('/system').then((v) => ({ ...v, hosts: list(v.hosts), alerts: list(v.alerts), notices: list(v.notices) })),
   updateHost: (host: string) => call<void>('POST', `/hosts/${enc(host)}/update`, {}),
   snapshot: () => call<void>('POST', '/snapshot', {}),
-  tokens: () => get<Token[] | null>('/tokens').then(list),
+  tokens: () => get<Token[]>('/tokens'),
   createToken: (req: TokenRequest) => call<{ token: string; info: Token }>('POST', '/tokens', req),
   deleteToken: (id: string) => call<void>('DELETE', `/tokens/${enc(id)}`),
-  refusedCalls: () => get<RefusedCall[] | null>('/egress').then(list),
+  refusedCalls: () => get<RefusedCall[]>('/egress'),
   allowEgress: (req: EgressRequest) => call<void>('POST', '/egress', req),
   confirmSweep: () => call<SweepReport>('POST', '/sweep/confirm', {}).then((r) => ({ ...r, orphans: list(r.orphans), removed: list(r.removed) })),
   verifyBaseline: () => call<void>('POST', '/baseline/verify', {}),

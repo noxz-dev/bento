@@ -63,7 +63,7 @@ type Deps struct {
 	Central  func() core.Catalog
 	// Probe asks a shared service whether it answers. nil: over HTTP.
 	Probe func(ctx context.Context, d core.Descriptor, address string) error
-	Log   *slog.Logger // nil: the default logger
+	Log   *slog.Logger
 }
 
 type Platform struct {
@@ -81,9 +81,6 @@ type Platform struct {
 }
 
 func New(d Deps) *Platform {
-	if d.Log == nil {
-		d.Log = slog.Default()
-	}
 	if d.Probe == nil {
 		d.Probe = probeHTTP
 	}
@@ -108,14 +105,11 @@ func (p *Platform) Run(ctx context.Context) error {
 				p.Log.Info("the platform project is complete")
 			}
 		}
-		t := time.NewTimer(next)
 		select {
 		case <-ctx.Done():
-			t.Stop()
 			return ctx.Err()
-		case <-t.C:
+		case <-time.After(next):
 		case <-p.wake:
-			t.Stop()
 		}
 	}
 }
@@ -147,12 +141,11 @@ func (p *Platform) LastPass() time.Time {
 // apply it waits until the servers answer. Whatever could not be applied, the
 // checks still run.
 func (p *Platform) Once(ctx context.Context) error {
-	select {
-	case p.pass <- struct{}{}:
-		defer func() { <-p.pass }()
-	case <-ctx.Done():
-		return ctx.Err()
+	release, err := core.Hold(ctx, p.pass)
+	if err != nil {
+		return err
 	}
+	defer release()
 	changed, applyErr := p.apply(ctx)
 	checkErr := p.check(ctx, changed)
 	p.failing = checkErr != nil
@@ -165,11 +158,8 @@ func (p *Platform) Once(ctx context.Context) error {
 	return errors.Join(applyErr, checkErr)
 }
 
-// ---- the project --------------------------------------------------------------
-
 // service is one version of a shared service.
 type service struct {
-	Commit     core.Commit     `json:"commit"`
 	Digest     core.Digest     `json:"digest"`
 	Descriptor core.Descriptor `json:"descriptor"`
 }
@@ -184,7 +174,7 @@ func (p *Platform) apply(ctx context.Context) (changed bool, err error) {
 	services, partly := p.services(ctx, before)
 	project, values, services, err := p.render(ctx, services, before)
 	partly = errors.Join(partly, err)
-	if project.Name == "" || len(project.Services) == 0 {
+	if len(project.Services) == 0 {
 		return false, partly
 	}
 	id, runner, err := p.host(ctx)
@@ -204,34 +194,24 @@ func (p *Platform) apply(ctx context.Context) (changed bool, err error) {
 	if err != nil {
 		return false, errors.Join(partly, err)
 	}
-	p.applied, p.runs = print, map[string]bool{}
+	p.runs = map[string]bool{}
 	for _, s := range project.Services {
 		p.runs[s.Service] = true
 	}
-	if known && whole && len(res.Recreated) == 0 {
+	if whole && len(res.Recreated) == 0 {
 		return false, partly // the runner found nothing to repair, so there is nothing to wait for
 	}
 	p.Log.Info("applied the platform project", "host", id, "recreated", res.Recreated)
-	raw, err := json.Marshal(services)
-	if err == nil {
-		err = p.Store.SetKV(ctx, Key, raw)
+	p.applied = "" // the next pass repeats all of this unless the versions are stored
+	if err = core.SaveKV(ctx, p.Store, Key, services); err == nil {
+		p.applied = print
 	}
 	return true, errors.Join(partly, err)
 }
 
 func (p *Platform) running(ctx context.Context) (map[string]service, error) {
-	raw, ok, err := p.Store.KV(ctx, Key)
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]service{}
-	if !ok || len(raw) == 0 {
-		return out, nil
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, core.Wrap(core.ReasonInternal, err, "read the versions of the shared services")
-	}
-	return out, nil
+	services, _, err := core.LoadKV[map[string]service](ctx, p.Store, Key)
+	return services, err
 }
 
 // services finds the version of every shared service that bento runs. One that
@@ -287,7 +267,7 @@ func (p *Platform) commits(ctx context.Context, shared map[string]core.Descripto
 }
 
 func (p *Platform) resolve(ctx context.Context, name string, central core.Descriptor, at core.Commit) (service, error) {
-	s := service{Commit: at, Descriptor: central}
+	s := service{Descriptor: central}
 	fail := func(err error) (service, error) {
 		if e, ok := errors.AsType[*core.Error](err); ok && e.Component == "" {
 			c := *e
@@ -304,6 +284,11 @@ func (p *Platform) resolve(ctx context.Context, name string, central core.Descri
 		return fail(err)
 	}
 	if d, ok := loaded[name]; ok && managedService(d) {
+		// Everyone else looks for the service at the port of the central catalog.
+		if d.Shared.Port != central.Shared.Port {
+			return fail(core.Errorf(core.ReasonCatalogInvalid, "%s: shared.port is %d in the .bento folder of commit %s and %d in the central catalog; use one port",
+				name, d.Shared.Port, at.Short(), central.Shared.Port))
+		}
 		s.Descriptor = d
 	}
 	digests, _, err := p.Resolver.Images(ctx, core.Revision{
