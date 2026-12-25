@@ -41,6 +41,7 @@ func (c *call) up() error {
 	modes := repoFlag{}
 	c.flags.Var(modes, "mode", "run a dependency on its own server, as `dependency=dedicated`; may be repeated")
 	lifetime := c.flags.Duration("lifetime", 0, "how long to keep a new environment")
+	data := c.flags.String("data", "", "start a new environment with this saved `data`")
 	f := c.changeFlags()
 	args, err := c.parse(0, 1)
 	if err != nil {
@@ -67,7 +68,7 @@ func (c *call) up() error {
 		return advise("Add a .bento folder with bento init, or a catalog entry.", core.Errorf(core.ReasonInvalidRequest, "the repository %q builds no component of the platform", k.repo))
 	}
 
-	req := core.CreateRequest{Overrides: map[string]core.Override{}, Repositories: map[core.RepoName]string{repo: k.branch}, Lifetime: core.Duration(*lifetime)}
+	req := core.CreateRequest{Overrides: map[string]core.Override{}, Repositories: map[core.RepoName]string{repo: k.branch}, Lifetime: core.Duration(*lifetime), Data: *data}
 	if len(args) == 1 {
 		req.Name, req.Join = args[0], true
 	}

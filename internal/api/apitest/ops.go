@@ -153,20 +153,38 @@ func (o *Ops) Stop(_ ctx, a ident, env string, dry bool) (change, error) {
 func (o *Ops) Start(_ ctx, a ident, env string, dry bool) (change, error) {
 	return call[change](o, "Start", a, env, dry)
 }
-func (o *Ops) ResetData(_ ctx, a ident, env string, r core.ConfirmRequest) (change, error) {
+func (o *Ops) ResetData(_ ctx, a ident, env string, r core.ResetRequest) (change, error) {
 	return call[change](o, "ResetData", a, env, r)
+}
+func (o *Ops) SaveData(_ ctx, a ident, env string, r core.SaveDataRequest) (change, error) {
+	return call[change](o, "SaveData", a, env, r)
+}
+func (o *Ops) Move(_ ctx, a ident, env string, r core.MoveRequest) (change, error) {
+	return call[change](o, "Move", a, env, r)
+}
+func (o *Ops) SavedData(_ ctx, a ident) ([]core.SavedDataView, error) {
+	return call[[]core.SavedDataView](o, "SavedData", a)
+}
+func (o *Ops) DeleteSavedData(_ ctx, a ident, name string) error {
+	return only(call[struct{}](o, "DeleteSavedData", a, name))
 }
 func (o *Ops) Extend(_ ctx, a ident, env string, by core.Duration, dry bool) (change, error) {
 	return call[change](o, "Extend", a, env, by, dry)
-}
-func (o *Ops) SetOwners(_ ctx, a ident, env string, owners []ident, dry bool) (change, error) {
-	return call[change](o, "SetOwners", a, env, owners, dry)
 }
 func (o *Ops) Destroy(_ ctx, a ident, env string, r core.ConfirmRequest) (change, error) {
 	return call[change](o, "Destroy", a, env, r)
 }
 func (o *Ops) JoinPullRequest(_ ctx, a ident, env string, key core.PRKey, dry bool) (change, error) {
 	return call[change](o, "JoinPullRequest", a, env, key, dry)
+}
+func (o *Ops) LeavePullRequest(_ ctx, a ident, env string, key core.PRKey, dry bool) (change, error) {
+	return call[change](o, "LeavePullRequest", a, env, key, dry)
+}
+func (o *Ops) PullRequests(_ ctx, a ident) (core.PullRequestsView, error) {
+	return call[core.PullRequestsView](o, "PullRequests", a)
+}
+func (o *Ops) CommentOnPreview(_ ctx, a ident, env string, c core.PreviewComment) (core.PreviewCommentResult, error) {
+	return call[core.PreviewCommentResult](o, "CommentOnPreview", a, env, c)
 }
 func (o *Ops) Catalog(_ ctx, a ident) (core.CatalogView, error) {
 	return call[core.CatalogView](o, "Catalog", a)

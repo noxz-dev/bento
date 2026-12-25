@@ -420,9 +420,10 @@ var Sabotages = map[string]Sabotage{
 		}
 		return false
 	}},
-	"Capacity":       {Name: "a host that reports more memory than it has", bigHost: true},
-	"No lost intent": {Name: "a Git host that never shows a change", staleGit: true},
-	"Report agrees":  {Name: "a Git host that forgets what bento reports", deafGit: true},
+	"Saved data is there": {Name: "a server that loses what was saved on it", before: skipOp("copy")},
+	"Capacity":            {Name: "a host that reports more memory than it has", bigHost: true},
+	"No lost intent":      {Name: "a Git host that never shows a change", staleGit: true},
+	"Report agrees":       {Name: "a Git host that forgets what bento reports", deafGit: true},
 }
 
 // ---- reading a result ---------------------------------------------------------------
@@ -528,12 +529,8 @@ func (s *Sim) picture() string {
 			members = append(members, key+":"+string(m.State))
 		}
 		slices.Sort(members)
-		owner := ""
-		if len(e.Owners) > 0 {
-			owner = e.Owners[0].ID
-		}
-		fmt.Fprintf(&b, "  %s: %s, goal %s, revision %d (applied %d), host %q, owner %s, reason %q, conflict %q, queued %v, expires %v, orphaned %v, members %v\n",
-			e.Name, e.State, e.Goal, e.Revision, e.Applied.Revision, e.Host, owner, reason, e.Conflict, e.QueuedAt != nil, e.ExpiresAt != nil, e.OrphanedAt != nil, members)
+		fmt.Fprintf(&b, "  %s: %s, goal %s, revision %d (applied %d), host %q, created by %s, reason %q, conflict %q, queued %v, expires %v, orphaned %v, members %v\n",
+			e.Name, e.State, e.Goal, e.Revision, e.Applied.Revision, e.Host, e.Creator.ID, reason, e.Conflict, e.QueuedAt != nil, e.ExpiresAt != nil, e.OrphanedAt != nil, members)
 	}
 	if Detail {
 		s.detail(&b)

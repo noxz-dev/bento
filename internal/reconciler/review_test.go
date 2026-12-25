@@ -65,8 +65,8 @@ func TestAutomaticResetNeedsTheRevisionItWasPlannedFor(t *testing.T) {
 
 func TestOutagesOfAnHourEndByThemselves(t *testing.T) {
 	accounts := func(w *reconcilertest.World) {
-		w.Cat.Components["accounts"] = core.Descriptor{Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared,
-			Shared: &core.SharedSpec{URL: "https://accounts.test", EnvHook: "/hook"}}
+		w.SetComponent("accounts", core.Descriptor{Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared,
+			Shared: &core.SharedSpec{URL: "https://accounts.test", EnvHook: "/hook"}})
 	}
 	for name, set := range map[string]func(w *reconcilertest.World, down bool){
 		"shared server": func(w *reconcilertest.World, down bool) { w.Servers.Server("postgres").SetDown(down) },

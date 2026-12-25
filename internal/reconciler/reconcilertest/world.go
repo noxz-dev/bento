@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
@@ -93,9 +94,11 @@ type World struct {
 	OnStep func(reconciler.StepResult) // called inside the run, set before Start; may be nil
 	Hooks                              // set before Start
 
-	T        testing.TB
-	Config   *config.Config
+	T      testing.TB
+	Config *config.Config
+	// Cat is read by a running control process: change it with SetComponent and SetDependency.
 	Cat      core.Catalog
+	catalog  sync.Mutex
 	Git      *Git
 	Provider core.Provider // what the control process reads; Git unless Options say otherwise
 	Registry *Registry
@@ -111,17 +114,18 @@ type World struct {
 	life sync.WaitGroup // hosts and their jobs
 	end  chan struct{}
 
-	mu      sync.Mutex
-	manager *reconciler.Manager
-	cancel  context.CancelFunc
-	stopped chan struct{}
-	broken  map[string]bool
-	took    map[string]time.Duration
-	log     []string
-	steps   []string
-	calls   int
-	crashAt int
-	Notices []reconciler.HookNotice
+	mu           sync.Mutex
+	manager      *reconciler.Manager
+	cancel       context.CancelFunc
+	stopped      chan struct{}
+	broken       map[string]bool
+	took         map[string]time.Duration
+	log          []string
+	steps        []string
+	calls        int
+	crashAt      int
+	breakVolumes int
+	Notices      []reconciler.HookNotice
 	// down holds the shared services that fail their check.
 	down map[string]bool
 
@@ -196,7 +200,28 @@ func (r *random) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-func (w *World) Central() core.Catalog { return w.Cat }
+func (w *World) Central() core.Catalog {
+	w.catalog.Lock()
+	defer w.catalog.Unlock()
+	return w.Cat
+}
+
+// SetComponent changes the central catalog as an edit of its file does: whoever
+// holds the previous one keeps it unchanged.
+func (w *World) SetComponent(name string, d core.Descriptor) {
+	w.catalog.Lock()
+	defer w.catalog.Unlock()
+	w.Cat.Components = maps.Clone(w.Cat.Components)
+	w.Cat.Components[name] = d
+}
+
+// SetDependency is SetComponent for a dependency.
+func (w *World) SetDependency(name string, d core.Dependency) {
+	w.catalog.Lock()
+	defer w.catalog.Unlock()
+	w.Cat.Dependencies = maps.Clone(w.Cat.Dependencies)
+	w.Cat.Dependencies[name] = d
+}
 
 // SetDown makes a shared service fail its check.
 func (w *World) SetDown(service string, down bool) {
@@ -355,7 +380,7 @@ func (w *World) Start() *reconciler.Manager {
 	w.mu.Unlock()
 	for _, h := range hosts {
 		if !h.remote && h.available(ctx) == nil {
-			m.HostConnected(h.Info)
+			m.HostConnected(h.info())
 			m.StateReported(h.report())
 		}
 	}
@@ -480,6 +505,9 @@ func (d countedDriver) Reset(ctx context.Context, t core.Tenant) error {
 func (d countedDriver) Rotate(ctx context.Context, t core.Tenant) error {
 	return d.count(ctx, "rotate", t.Env, func() error { return d.Driver.Rotate(ctx, t) })
 }
+func (d countedDriver) Copy(ctx context.Context, from core.EnvID, to core.Tenant) error {
+	return d.count(ctx, "copy", to.Env, func() error { return d.Driver.(core.Copier).Copy(ctx, from, to) })
+}
 func (d countedDriver) Remove(ctx context.Context, env core.EnvID) error {
 	return d.count(ctx, "drop", env, func() error { return d.Driver.Remove(ctx, env) })
 }
@@ -524,21 +552,30 @@ func serverName(dep core.Dependency, target core.ServerTarget) string {
 	}
 	defer conn.Close()
 	if direct, ok := conn.(stream); ok {
-		return string(direct.env) + "/" + dep.Name
+		return dedicatedServer(direct.env, dep.Name, direct.host)
 	}
 	conn.SetReadDeadline(time.Now().Add(time.Minute))
-	env, err := io.ReadAll(conn)
-	if err != nil || len(env) == 0 {
+	at, err := io.ReadAll(conn)
+	env, host, ok := strings.Cut(string(at), " ")
+	if err != nil || !ok {
 		return "unreachable"
 	}
-	return string(env) + "/" + dep.Name
+	return dedicatedServer(core.EnvID(env), dep.Name, core.HostID(host))
+}
+
+// dedicatedServer names the server, and so the volume, that an environment has
+// on one host. A copy on another host is another server.
+func dedicatedServer(env core.EnvID, dep string, host core.HostID) string {
+	return string(env) + "/" + dep + "@" + string(host)
+}
+
+// Dedicated is the server of an environment on a host.
+func (w *World) Dedicated(env core.EnvID, dep string, host core.HostID) *fake.Server {
+	return w.Servers.Server(dedicatedServer(env, dep, host))
 }
 
 func (w *World) server(env core.EnvID, dep string, p *project) *fake.Server {
-	if p.containers[dep] != nil {
-		return w.Servers.Server(string(env) + "/" + dep)
-	}
-	return w.Servers.Server(dep)
+	return w.Servers.Server(w.serverOf(env, dep, p))
 }
 
 // ---- what happened ----------------------------------------------------------
@@ -591,7 +628,7 @@ func (w *World) Create(name string, change ...func(*core.Environment)) core.EnvI
 	}
 	now := time.Now()
 	e := core.Environment{
-		ID: id, Name: name, Owners: []core.Identity{{Kind: core.IdentityUser, ID: "anna@test"}}, Goal: core.GoalRunning, State: core.StateRequested,
+		ID: id, Name: name, Creator: core.Identity{Kind: core.IdentityUser, ID: "anna@test"}, Goal: core.GoalRunning, State: core.StateRequested,
 		CreatedAt: now, LastUsed: now,
 		Layers: core.Layers{Baseline: w.Baseline(), Policy: core.Policy{AutoUpdate: true, IdleStopAfter: core.Duration(4 * time.Hour), OnSchemaConflict: "ask", SeedSet: "none"}},
 	}

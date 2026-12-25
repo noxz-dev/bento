@@ -36,10 +36,6 @@ type (
 		By core.Duration `json:"by"`
 		dryRunRequest
 	}
-	ownersRequest struct {
-		Owners []core.Identity `json:"owners"`
-		dryRunRequest
-	}
 	joinRequest struct {
 		core.PRKey
 		dryRunRequest
@@ -52,16 +48,14 @@ type (
 
 // Me is the answer of GET /me.
 type Me struct {
-	Identity     core.Identity `json:"identity"`
-	Quota        Quota         `json:"quota"`
-	Environments int           `json:"environments"` // that count against the quota
+	Identity core.Identity `json:"identity"`
+	Quota    Quota         `json:"quota"`
 	// Password: the person signs in with one and can change it at /auth/password.
 	Password bool   `json:"password,omitempty"`
 	Version  string `json:"version,omitempty"` // of the control service
 }
 
 type Quota struct {
-	Environments     int           `json:"environments,omitempty"`
 	Lifetime         core.Duration `json:"lifetime,omitempty"`
 	MaxLifetime      core.Duration `json:"max_lifetime,omitempty"`
 	IdleStop         core.Duration `json:"idle_stop,omitempty"`
@@ -104,18 +98,9 @@ func (s *server) routes(mux *http.ServeMux) {
 	ops := s.Ops
 
 	s.handle(mux, "GET /me", caller, func(actor core.Identity, r *http.Request) (any, error) {
-		all, err := ops.List(r.Context(), actor)
-		if err != nil {
-			return nil, err
-		}
 		me := Me{Identity: actor, Password: s.Passwords && actor.Kind == core.IdentityUser, Version: s.Version}
 		if s.Quota != nil {
 			me.Quota = quota(s.Quota(actor.Kind))
-		}
-		for _, e := range all {
-			if e.Owner.Same(actor) {
-				me.Environments++
-			}
 		}
 		return me, nil
 	})
@@ -250,23 +235,29 @@ func (s *server) routes(mux *http.ServeMux) {
 	s.handle(mux, "POST /environments/{env}/start", caller, change(func(r *http.Request, actor core.Identity, env string, req dryRunRequest) (core.ChangeResult, error) {
 		return ops.Start(r.Context(), actor, env, req.DryRun)
 	}))
-	s.handle(mux, "POST /environments/{env}/reset-data", caller, change(func(r *http.Request, actor core.Identity, env string, req core.ConfirmRequest) (core.ChangeResult, error) {
+	s.handle(mux, "POST /environments/{env}/reset-data", caller, change(func(r *http.Request, actor core.Identity, env string, req core.ResetRequest) (core.ChangeResult, error) {
 		return ops.ResetData(r.Context(), actor, env, req)
 	}))
+	s.handle(mux, "POST /environments/{env}/save-data", caller, change(func(r *http.Request, actor core.Identity, env string, req core.SaveDataRequest) (core.ChangeResult, error) {
+		if req.Name == "" {
+			return core.ChangeResult{}, invalid("name is missing")
+		}
+		return ops.SaveData(r.Context(), actor, env, req)
+	}))
+	s.handle(mux, "POST /environments/{env}/move", caller, change(func(r *http.Request, actor core.Identity, env string, req core.MoveRequest) (core.ChangeResult, error) {
+		return ops.Move(r.Context(), actor, env, req)
+	}))
+	s.handle(mux, "GET /saved-data", caller, func(actor core.Identity, r *http.Request) (any, error) {
+		return list(ops.SavedData(r.Context(), actor))
+	})
+	s.handle(mux, "DELETE /saved-data/{name}", caller, func(actor core.Identity, r *http.Request) (any, error) {
+		return nil, ops.DeleteSavedData(r.Context(), actor, r.PathValue("name"))
+	})
 	s.handle(mux, "POST /environments/{env}/extend", caller, change(func(r *http.Request, actor core.Identity, env string, req extendRequest) (core.ChangeResult, error) {
 		if req.By <= 0 {
 			return core.ChangeResult{}, invalid("by must be a duration such as 24h")
 		}
 		return ops.Extend(r.Context(), actor, env, req.By, req.DryRun)
-	}))
-	s.handle(mux, "POST /environments/{env}/owners", person, change(func(r *http.Request, actor core.Identity, env string, req ownersRequest) (core.ChangeResult, error) {
-		if len(req.Owners) == 0 {
-			return core.ChangeResult{}, invalid("owners must name at least one identity")
-		}
-		for i := range req.Owners { // a role is never something a caller can hand out
-			req.Owners[i].Admin = false
-		}
-		return ops.SetOwners(r.Context(), actor, env, req.Owners, req.DryRun)
 	}))
 	s.handle(mux, "POST /environments/{env}/join", caller, change(func(r *http.Request, actor core.Identity, env string, req joinRequest) (core.ChangeResult, error) {
 		if req.Repo == "" || req.Number < 1 {
@@ -274,6 +265,32 @@ func (s *server) routes(mux *http.ServeMux) {
 		}
 		return ops.JoinPullRequest(r.Context(), actor, env, req.PRKey, req.DryRun)
 	}))
+	s.handle(mux, "POST /environments/{env}/leave", caller, change(func(r *http.Request, actor core.Identity, env string, req joinRequest) (core.ChangeResult, error) {
+		if req.Repo == "" || req.Number < 1 {
+			return core.ChangeResult{}, invalid("repo and number are required")
+		}
+		return ops.LeavePullRequest(r.Context(), actor, env, req.PRKey, req.DryRun)
+	}))
+	s.handle(mux, "POST /environments/{env}/comments", caller, func(actor core.Identity, r *http.Request) (any, error) {
+		req, err := body[core.PreviewComment](r)
+		if err != nil {
+			return nil, err
+		}
+		if req.Repo == "" || req.Number < 1 {
+			return nil, invalid("repo and number are required")
+		}
+		return result(ops.CommentOnPreview(r.Context(), actor, r.PathValue("env"), req))
+	})
+	s.handle(mux, "GET /pull-requests", caller, func(actor core.Identity, r *http.Request) (any, error) {
+		view, err := ops.PullRequests(r.Context(), actor)
+		if err != nil {
+			return nil, err
+		}
+		if view.PullRequests == nil {
+			view.PullRequests = []core.PullRequestView{}
+		}
+		return view, nil
+	})
 
 	s.handle(mux, "GET /catalog", caller, func(actor core.Identity, r *http.Request) (any, error) {
 		return result(ops.Catalog(r.Context(), actor))

@@ -303,7 +303,7 @@ func TestSweepOnlyReportsAfterARestore(t *testing.T) {
 		id := y.destroyed("shop")
 		y.h1.run(id, "exited")
 		y.sweep()
-		if err := hygiene.MarkRestored(t.Context(), y.Store); err != nil {
+		if err := hygiene.MarkRestored(t.Context(), y.Store, y.Blobs); err != nil {
 			t.Fatal(err)
 		}
 		y.start(y.Store)
@@ -333,7 +333,7 @@ func (y *yard) empty() {
 func TestSweepNeverRemovesARunningEnvironmentOfALostStore(t *testing.T) {
 	for name, lose := range map[string]func(*yard){
 		"empty":    func(y *yard) { y.empty() },
-		"outdated": func(y *yard) { y.must(hygiene.MarkRestored(y.t.Context(), y.Store)) },
+		"outdated": func(y *yard) { y.must(hygiene.MarkRestored(y.t.Context(), y.Store, y.Blobs)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			old(t, func(t *testing.T, y *yard) {
@@ -368,7 +368,7 @@ func TestSweepNeverRemovesARunningEnvironmentOfALostStore(t *testing.T) {
 func TestSweepKeepsDatabasesOlderThanTheStore(t *testing.T) {
 	for name, lose := range map[string]func(*yard){
 		"empty":    func(y *yard) { y.empty() },
-		"outdated": func(y *yard) { y.must(hygiene.MarkRestored(y.t.Context(), y.Store)) },
+		"outdated": func(y *yard) { y.must(hygiene.MarkRestored(y.t.Context(), y.Store, y.Blobs)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			old(t, func(t *testing.T, y *yard) {

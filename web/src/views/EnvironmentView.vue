@@ -2,10 +2,9 @@
 import { computed, onUnmounted, provide, ref } from 'vue'
 import { api, type BentoEvent } from '../api.ts'
 import { act } from '../actions.ts'
-import { blocked, httpUrl, isInProgress, mayOverride, type EnvAction } from '../access.ts'
+import { blocked, httpUrl, isInProgress, readOnly, type EnvAction } from '../access.ts'
 import { currentEnv } from '../env.ts'
 import { applyToStatus, listen } from '../live.ts'
-import { me } from '../session.ts'
 import { openDialog, useDebounced, useResource } from '../ui.ts'
 import AppIcon from '../components/AppIcon.vue'
 import ChangeDialog from '../components/ChangeDialog.vue'
@@ -46,16 +45,9 @@ const env = computed(() => status.data.value!)
 const catalogView = computed(() => catalog.data.value)
 provide(currentEnv, { env, catalog: catalogView, refresh: reread })
 
-const who = computed(() => me.value.identity)
-const why = (a: EnvAction) => blocked(a, env.value, who.value)
+const why = (a: EnvAction) => blocked(a, env.value)
 const run = (a: EnvAction) => act(a, env.value, { after: reread })
 
-const changeBlocked = computed(() => {
-  const reason = why('change')
-  if (reason || env.value.role === 'owner' || !catalogView.value) return reason
-  const any = Object.keys(catalogView.value.components).some((c) => mayOverride(c, env.value, who.value, catalogView.value))
-  return any ? undefined : 'Members change only their own components.'
-})
 const change = () => openDialog(ChangeDialog, { env: env.value, catalog: catalogView.value, after: reread })
 
 const menu = computed<MenuItem[]>(() => [
@@ -63,7 +55,8 @@ const menu = computed<MenuItem[]>(() => [
   { label: 'Redeploy all', icon: 'refresh', blocked: why('redeploy'), run: () => run('redeploy') },
   { label: 'Refresh baseline', icon: 'download', blocked: why('refresh'), run: () => run('refresh') },
   { label: 'Extend lifetime', icon: 'history', blocked: why('extend'), run: () => run('extend') },
-  { label: 'Change owners', icon: 'user', blocked: why('owners'), run: () => run('owners') },
+  { label: 'Move to another host', icon: 'move', blocked: why('move'), run: () => run('move') },
+  { label: 'Save data', icon: 'data', blocked: why('save-data'), run: () => run('save-data') },
   { label: 'Reset data', icon: 'alert', danger: true, blocked: why('reset-data'), run: () => run('reset-data') },
   { label: 'Destroy', icon: 'trash', danger: true, blocked: why('destroy'), run: () => run('destroy') },
 ])
@@ -103,12 +96,11 @@ const tabs = [
           <div class="flex flex-wrap items-center gap-1.5 sm:ml-auto">
             <a v-for="([expose, url], i) in open ? urls : []" :key="expose" :href="url" target="_blank" rel="noopener" :class="i === 0 ? 'main-button-small' : 'outline-button'">Open {{ expose }}<AppIcon name="external" small /><span class="sr-only">, in a new tab</span></a>
             <button v-if="env.state === 'stopped' && !why('start')" type="button" class="main-button-small" @click="run('start')"><AppIcon name="play" small />Start</button>
-            <button v-if="!changeBlocked && catalogView" type="button" class="outline-button" @click="change">Change overrides</button>
+            <button v-if="!why('change') && catalogView" type="button" class="outline-button" @click="change">Change overrides</button>
             <MenuButton v-if="env.role !== 'reader'" label="Actions" :items="menu" />
           </div>
         </div>
-        <p v-if="env.role === 'reader'" class="hint">You can read this environment. Only its owners and members can change it.</p>
-        <p v-else-if="changeBlocked && env.state !== 'destroying'" class="hint">{{ changeBlocked }}</p>
+        <p v-if="env.role === 'reader'" class="hint">{{ readOnly }}</p>
         <nav class="flex gap-0.5 border-b border-zinc-200 dark:border-zinc-700/70" aria-label="Environment">
           <RouterLink v-for="t in tabs" :key="t.name" :to="{ name: t.name, params: { env: env.name } }" class="tab" :aria-current="$route.name === t.name ? 'page' : undefined">{{ t.label }}</RouterLink>
         </nav>

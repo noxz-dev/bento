@@ -1,4 +1,4 @@
-// Package observe tells operators and owners how the control process is doing:
+// Package observe tells operators and people how the control process is doing:
 // health endpoints, metrics, built-in alerts and their delivery.
 package observe
 
@@ -40,7 +40,9 @@ type Deps struct {
 	Sweep    func(ctx context.Context) (core.SweepReport, error)
 	Notifier core.Notifier
 	Config   func() *config.Config
-	Central  func() core.Catalog
+	// CertificateEnds is the end of the certificate in use. nil, or a zero time: there is none.
+	CertificateEnds func() time.Time
+	Central         func() core.Catalog
 
 	// Loops have to make progress for the process to count as alive.
 	Loops []Loop
@@ -130,6 +132,7 @@ type Facts struct {
 	Snapshot        time.Time // zero for never
 	Git             intake.Health
 	TokenExpires    time.Time // zero when not configured
+	CertificateEnds time.Time // zero without a certificate
 	RegistryErr     error     // why the registry does not answer
 	Baseline        hygiene.BaselineCheck
 	BaselineErr     error
@@ -146,6 +149,9 @@ func (o *Observer) facts(ctx context.Context) Facts {
 	f.Sweep, f.SweepErr = o.Sweep(ctx)
 	if at, err := time.ParseInLocation(time.DateOnly, o.Config().Git.TokenExpires, time.Local); err == nil {
 		f.TokenExpires = at
+	}
+	if o.CertificateEnds != nil {
+		f.CertificateEnds = o.CertificateEnds()
 	}
 	return f
 }

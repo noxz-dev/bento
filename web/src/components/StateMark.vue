@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-/** Each state has its own shape, so it reads without colour. The label is always beside it. */
-const props = defineProps<{ state: string; label?: string }>()
+/** Each state has its own shape, so it reads without colour. The label is always beside it. A past state is a record, so it never turns. */
+const props = defineProps<{ state: string; label?: string; past?: boolean }>()
 
 const looks: Record<string, [shape: string, tone: string]> = {
   ready: ['solid', 'text-ok'], healthy: ['solid', 'text-ok'], succeeded: ['tick', 'text-ok'],
@@ -13,7 +13,10 @@ const looks: Record<string, [shape: string, tone: string]> = {
   destroying: ['turning', 'text-zinc-500'],
 }
 const names: Record<string, string> = { waiting_image: 'Waiting for image', timeout: 'Timed out' }
-const look = computed(() => looks[props.state] ?? ['turning', 'text-info'])
+const look = computed(() => {
+  const now = looks[props.state] ?? ['turning', 'text-info']
+  return props.past && now[0] === 'turning' ? ['ring', 'text-zinc-500'] : now
+})
 const text = computed(() => props.label ?? names[props.state] ?? props.state[0]?.toUpperCase() + props.state.slice(1))
 </script>
 
@@ -26,6 +29,7 @@ const text = computed(() => props.label ?? names[props.state] ?? props.state[0]?
       <path v-else-if="look[0] === 'cross'" d="M2.5 2.5l9 9M11.5 2.5l-9 9" stroke-width="2.5" />
       <path v-else-if="look[0] === 'bars'" d="M4.5 3v8M9.5 3v8" stroke-width="2.5" />
       <circle v-else-if="look[0] === 'dotted'" cx="7" cy="7" r="5" stroke-dasharray=".1 3.93" />
+      <circle v-else-if="look[0] === 'ring'" cx="7" cy="7" r="4.5" />
       <template v-else><circle cx="7" cy="7" r="5" opacity=".3" /><path d="M7 2a5 5 0 0 1 5 5" /></template>
     </svg>
     <span>{{ text }}</span>

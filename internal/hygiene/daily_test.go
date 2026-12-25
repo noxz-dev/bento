@@ -18,7 +18,7 @@ func TestMeasureData(t *testing.T) {
 			e.Layers.Dependencies = map[string]core.Mode{"postgres": core.ModeDedicated}
 		})
 		f.write(id, "postgres", 1000)
-		f.write(dedicated, string(dedicated)+"/postgres", 500)
+		f.write(dedicated, string(dedicated)+"/postgres@h1", 500)
 		size := func(id core.EnvID, dep string) int64 {
 			sizes, err := hygiene.DataBytes(t.Context(), f.Store, id)
 			if err != nil {
@@ -102,6 +102,33 @@ func TestPrune(t *testing.T) {
 		}
 		if _, err := f.Store.Environment(t.Context(), recent); err != nil {
 			t.Error(err)
+		}
+	})
+}
+
+// Without its record nobody can read a saved volume, so it only costs money.
+func TestSavedVolumesWithoutARecordAreDeleted(t *testing.T) {
+	still(t, func(t *testing.T, f *fixture) {
+		if err := f.Store.SaveSavedData(t.Context(), core.SavedData{ID: "known", Name: "orders"}); err != nil {
+			t.Fatal(err)
+		}
+		known, lost := core.VolumeKey("known", "postgres"), core.VolumeKey("known2", "postgres")
+		for _, key := range []string{known, lost, "state/1"} {
+			if err := f.Blobs.Put(t.Context(), key, strings.NewReader("x"), 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.h.Daily(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		for key, want := range map[string]bool{known: true, lost: false, "state/1": true} {
+			r, err := f.Blobs.Get(t.Context(), key)
+			if err == nil {
+				r.Close()
+			}
+			if (err == nil) != want {
+				t.Errorf("%s: %v", key, err)
+			}
 		}
 	})
 }

@@ -94,6 +94,9 @@ func New(d Deps) *Proxy {
 				return errors.New("the component switched protocols without being asked")
 			}
 			auth.StripSetCookies(res.Header)
+			if p.wantsBar(res.Request.Context().Value(targetKey{}).(target).in) {
+				addBar(res)
+			}
 			p.count(res.Request.Context().Value(targetKey{}).(target).env.Name, res.StatusCode)
 			return nil
 		},
@@ -219,6 +222,10 @@ func (p *Proxy) environment(w http.ResponseWriter, r *http.Request, expose, name
 			p.progress(w, r, s, rt)
 			return
 		}
+		if path == barScript || path == barFacts {
+			p.bar(w, r, s, expose)
+			return
+		}
 		p.Auth.Routes().ServeHTTP(w, r)
 		return
 	}
@@ -247,7 +254,7 @@ func (p *Proxy) environment(w http.ResponseWriter, r *http.Request, expose, name
 	out := http.NewResponseController(w)
 	_ = out.SetReadDeadline(time.Time{})
 	_ = out.SetWriteDeadline(time.Time{})
-	p.reverse.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, target{s, rt})))
+	p.reverse.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, target{s, rt, r})))
 }
 
 // identify answers the request itself unless it comes from a person or an agent.
@@ -304,6 +311,7 @@ type (
 	target    struct {
 		site
 		route
+		in *http.Request // as the browser sent it
 	}
 )
 
@@ -337,6 +345,9 @@ func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 	out.URL.Scheme, out.URL.Host = "http", t.address()
 	out.URL.RawQuery = pr.In.URL.RawQuery // exactly as sent; Bento bases no decision on it
 	out.Host = pr.In.Host                 // services build links and check origins with their public name
+	if p.wantsBar(pr.In) {
+		out.Header.Del("Accept-Encoding") // the bar is appended to plain text
+	}
 	auth.StripCredentials(out.Header)
 	maps.DeleteFunc(out.Header, func(k string, _ []string) bool { return strings.HasPrefix(k, "X-Bento-") || k == "X-Real-Ip" })
 	pr.SetXForwarded()

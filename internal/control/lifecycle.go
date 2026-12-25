@@ -37,7 +37,7 @@ func always(do edit) func(context.Context, core.Environment, core.Revision) (edi
 
 func (s *Service) Stop(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error) {
 	return s.on(ctx, env, change{
-		actor: actor, need: core.RoleMember, cause: core.Cause{Intent: "stop"}, say: "Stopped", dryRun: dryRun,
+		actor: actor, cause: core.Cause{Intent: "stop"}, say: "Stopped", dryRun: dryRun,
 		prepare: always(func(e *core.Environment) { e.Goal, e.Asleep = core.GoalStopped, false }),
 	})
 }
@@ -59,21 +59,44 @@ func (s *Service) End(ctx context.Context, id core.EnvID, goal core.Goal, due fu
 
 func (s *Service) Start(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error) {
 	return s.on(ctx, env, change{
-		actor: actor, need: core.RoleMember, cause: core.Cause{Intent: "start"}, say: "Started", dryRun: dryRun,
+		actor: actor, cause: core.Cause{Intent: "start"}, say: "Started", dryRun: dryRun,
 		prepare: always(func(e *core.Environment) { e.Goal, e.Asleep = core.GoalRunning, false }),
 	})
 }
 
-func (s *Service) ResetData(ctx context.Context, actor core.Identity, env string, req core.ConfirmRequest) (core.ChangeResult, error) {
+// Move asks the reconciler to bring an environment to another host. Hosts are
+// shared by everybody, so an agent does not choose among them.
+func (s *Service) Move(ctx context.Context, actor core.Identity, env string, req core.MoveRequest) (core.ChangeResult, error) {
+	if actor.Kind != core.IdentityUser {
+		return core.ChangeResult{}, core.Errorf(core.ReasonForbidden, "only people move environments")
+	}
+	e, err := s.find(ctx, actor, env)
+	if err != nil {
+		return core.ChangeResult{}, err
+	}
+	if err := need(e, actor); err != nil { // before anything is said about the hosts
+		return core.ChangeResult{}, err
+	}
+	to, err := s.Manager.Destination(ctx, e, req.Host)
+	if err != nil {
+		return core.ChangeResult{}, err
+	}
 	return s.on(ctx, env, change{
-		actor: actor, need: core.RoleOwner, cause: core.Cause{Intent: "reset-data"}, say: "Asked for a data reset", dryRun: req.DryRun, again: true,
+		actor: actor, cause: core.Cause{Intent: "move"}, say: "Asked to move to host " + string(to), dryRun: req.DryRun,
 		prepare: func(_ context.Context, e core.Environment, _ core.Revision) (edit, error) {
-			if !req.Confirm && !req.DryRun {
-				return nil, core.Errorf(core.ReasonConfirmNeeded, "a reset deletes all data of %s", e.Name)
+			switch {
+			case e.Goal != core.GoalRunning:
+				return nil, core.Errorf(core.ReasonConflict, "%s is stopped; start it first", e.Name)
+			case e.State != core.StateReady && e.State != core.StateDegraded:
+				return nil, core.Errorf(core.ReasonConflict, "%s is %s; it can move when it runs", e.Name, e.State)
+			case e.MoveTo != "" && e.MoveTo != to:
+				return nil, core.Errorf(core.ReasonConflict, "%s is on its way to host %s", e.Name, e.MoveTo)
+			case e.Saving != "":
+				return nil, core.Errorf(core.ReasonConflict, "the data of %s is being saved", e.Name)
+			case s.Manager.JobRunning(e.ID):
+				return nil, core.Errorf(core.ReasonConflict, "a job runs in %s", e.Name)
 			}
-			return func(e *core.Environment) {
-				e.ResetWanted, e.Goal = e.Applied.DataEpoch+1, core.GoalRunning
-			}, nil
+			return func(e *core.Environment) { e.MoveTo = to }, nil
 		},
 	})
 }
@@ -83,7 +106,7 @@ func (s *Service) Extend(ctx context.Context, actor core.Identity, env string, b
 		return core.ChangeResult{}, invalid("the extension must be positive")
 	}
 	return s.on(ctx, env, change{
-		actor: actor, need: core.RoleOwner, cause: core.Cause{Intent: "extend"}, say: "Extended the lifetime by " + short(by.D()), noPlan: true, dryRun: dryRun,
+		actor: actor, cause: core.Cause{Intent: "extend"}, say: "Extended the lifetime by " + short(by.D()), noPlan: true, dryRun: dryRun,
 		prepare: func(_ context.Context, e core.Environment, _ core.Revision) (edit, error) {
 			now := time.Now()
 			end := now
@@ -99,81 +122,16 @@ func (s *Service) Extend(ctx context.Context, actor core.Identity, env string, b
 	})
 }
 
-// SetOwners names the owners. Whose quota carries the environment changes only
-// to somebody who agrees to that: the caller, an agent the caller answers for, or
-// the first owner when an admin decides.
-func (s *Service) SetOwners(ctx context.Context, actor core.Identity, env string, owners []core.Identity, dryRun bool) (core.ChangeResult, error) {
-	if actor.Kind == core.IdentityAgent {
-		return core.ChangeResult{}, core.Errorf(core.ReasonForbidden, "an agent cannot name owners")
-	}
-	var next []core.Identity
-	var names []string
-	for _, o := range owners {
-		o.ID, o.Admin = strings.TrimSpace(o.ID), false
-		switch {
-		case o.ID == "":
-			return core.ChangeResult{}, invalid("an owner has no ID")
-		case o.Kind == "" || o.Kind == core.IdentityUser:
-			o.Kind, o.ID, o.Responsible = core.IdentityUser, strings.ToLower(o.ID), ""
-		case o.Kind != core.IdentityAgent:
-			return core.ChangeResult{}, invalid("a %s cannot own an environment", o.Kind)
-		}
-		if !slices.ContainsFunc(next, o.Same) {
-			next, names = append(next, o), append(names, o.ID)
-		}
-	}
-	if len(next) == 0 {
-		return core.ChangeResult{}, invalid("name at least one owner")
-	}
-	return s.on(ctx, env, change{
-		actor: actor, need: core.RoleOwner, cause: core.Cause{Intent: "owners"}, say: "The owners are " + strings.Join(names, ", "), noPlan: true, dryRun: dryRun,
-		prepare: func(ctx context.Context, e core.Environment, _ core.Revision) (edit, error) {
-			if e.Name == core.MainEnvName {
-				return nil, invalid("bento owns the environment %s", e.Name)
-			}
-			wanted := slices.Clone(next)
-			for i, o := range wanted {
-				if j := slices.IndexFunc(e.Owners, o.Same); j >= 0 {
-					wanted[i] = e.Owners[j] // keeps the name, and the person behind an agent
-				} else if o.Kind == core.IdentityAgent {
-					responsible, err := s.responsible(ctx, o.ID)
-					if err != nil {
-						return nil, err
-					}
-					wanted[i].Responsible = responsible
-				}
-			}
-			carrier := e.CarriedBy()
-			if !slices.ContainsFunc(wanted, carrier.Same) {
-				agrees := func(o core.Identity) bool {
-					return o.Same(actor) || actor.Admin || o.Kind == core.IdentityAgent && o.Responsible == actor.ID
-				}
-				if i := slices.IndexFunc(wanted, agrees); i >= 0 {
-					carrier = wanted[i]
-					if err := s.room(ctx, carrier); err != nil {
-						return nil, err
-					}
-				}
-			}
-			return func(e *core.Environment) { e.Owners, e.Carrier = slices.Clone(wanted), carrier }, nil
-		},
-	})
-}
-
 // ---- redeploy -----------------------------------------------------------------
 
 func (s *Service) Redeploy(ctx context.Context, actor core.Identity, env string, req core.RedeployRequest) (core.ChangeResult, error) {
-	role := core.RoleMember
-	if req.RefreshBaseline {
-		role = core.RoleOwner
-	}
 	var components []string
 	say := "Redeployed everything"
 	if req.Component != "" {
 		components, say = []string{req.Component}, "Redeployed "+req.Component
 	}
 	c := change{
-		actor: actor, need: role, cause: core.Cause{Intent: "redeploy"}, say: say, dryRun: req.DryRun, again: true,
+		actor: actor, cause: core.Cause{Intent: "redeploy"}, say: say, dryRun: req.DryRun, again: true,
 		prepare: func(_ context.Context, _ core.Environment, rev core.Revision) (edit, error) {
 			return redeploy(rev, components)
 		},
@@ -184,7 +142,7 @@ func (s *Service) Redeploy(ctx context.Context, actor core.Identity, env string,
 		if err != nil {
 			return core.ChangeResult{}, err
 		}
-		if err := need(e, actor, role); err != nil {
+		if err := need(e, actor); err != nil {
 			return core.ChangeResult{}, err
 		}
 		s.Manager.SkipJobWait(e.ID)
@@ -267,7 +225,7 @@ func asSkipped(err error) (skipped, bool) {
 func (s *Service) Refresh(ctx context.Context, actor core.Identity, env string, dryRun bool) (core.ChangeResult, error) {
 	system := actor.Kind == core.IdentitySystem
 	c := change{
-		actor: actor, need: core.RoleOwner, cause: core.Cause{Intent: "refresh"}, say: "Moved to a newer baseline", dryRun: dryRun, guard: s.passesSchema, recompose: true,
+		actor: actor, cause: core.Cause{Intent: "refresh"}, say: "Moved to a newer baseline", dryRun: dryRun, guard: s.passesSchema, recompose: true,
 		prepare: func(ctx context.Context, e core.Environment, rev core.Revision) (edit, error) {
 			if system && e.Name != core.MainEnvName && (!e.Layers.Policy.AutoUpdate || s.Manager.JobRunning(e.ID)) {
 				return func(*core.Environment) {}, nil
@@ -307,7 +265,7 @@ func (s *Service) passesSchema(ctx context.Context, next core.Environment, rev c
 		return skipped{next.ID, why}
 	}
 	if reason == core.ReasonDataResetRequired {
-		return nil // the owner is asked, as after any other change
+		return nil // the people are asked, as after any other change
 	}
 	return err
 }
@@ -379,7 +337,7 @@ func (s *Service) refreshed(ctx context.Context, e core.Environment, rev core.Re
 func (s *Service) Rollback(ctx context.Context, actor core.Identity, env string, number int, req core.ConfirmRequest) (core.ChangeResult, error) {
 	var old core.Revision
 	return s.on(ctx, env, change{
-		actor: actor, need: core.RoleOwner, dryRun: req.DryRun,
+		actor: actor, dryRun: req.DryRun,
 		cause: core.Cause{Intent: "rollback"}, say: fmt.Sprintf("Rolled back to revision %d", number),
 		asks: fmt.Sprintf("a rollback to revision %d", number), confirmed: req.Confirm,
 		prepare: func(ctx context.Context, e core.Environment, now core.Revision) (edit, error) {
@@ -395,7 +353,7 @@ func (s *Service) Rollback(ctx context.Context, actor core.Identity, env string,
 			if !req.Confirm && !req.DryRun {
 				for _, name := range slices.Sorted(maps.Keys(now.Dependencies)) {
 					if mode, has := old.Dependencies[name]; has && mode != now.Dependencies[name] {
-						return nil, core.Errorf(core.ReasonConfirmNeeded, "revision %d has %s in mode %s; changing the mode deletes its data in this environment", number, name, mode)
+						return nil, core.Errorf(core.ReasonConfirmNeeded, "revision %d has %s in mode %s; changing the mode deletes its data in this environment%s", number, name, mode, hits(e, actor))
 					}
 				}
 			}

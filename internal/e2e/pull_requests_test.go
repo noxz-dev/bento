@@ -32,8 +32,8 @@ func (s *stack) featureInTwoRepositories(t *testing.T) {
 	}
 	s.find(t, name)
 	st := s.ready(t, name, at)
-	if len(st.Members) != 2 || st.Owner.ID != "ada@shop.example" {
-		t.Errorf("want both pull requests as members and ada as the owner, got %+v owned by %v", st.Members, st.Owner)
+	if len(st.Members) != 2 || st.Creator.ID != "ada@shop.example" {
+		t.Errorf("want both pull requests as members and ada as the creator, got %+v created by %v", st.Members, st.Creator)
 	}
 
 	t.Run("both pull requests report it", func(t *testing.T) {

@@ -62,7 +62,10 @@ type observer struct {
 	containers []container
 	health     map[string]*probed // by container ID
 	memory     map[string]int64   // by container ID, 12 characters
-	last       []byte             // report without memory numbers, to notice a change
+	cpu        map[string]float64 // likewise, 1 is one whole CPU
+	ticks      cpuTicks           // at the last heartbeat
+	cpuUsed    float64
+	last       []byte // report without memory numbers, to notice a change
 	host       core.HostInfo
 	hostAt     time.Time
 	dockerRoot string
@@ -195,12 +198,12 @@ func (r *runner) refresh(ctx context.Context) error {
 	return nil
 }
 
-// notice signals a report when anything but memory use differs from the last one.
+// notice signals a report when anything but memory and CPU use differs from the last one.
 func (r *runner) notice() {
 	projects := r.states()
 	for _, p := range projects {
 		for i := range p.Containers {
-			p.Containers[i].MemoryBytes = 0
+			p.Containers[i].MemoryBytes, p.Containers[i].CPU = 0, 0
 		}
 	}
 	raw, _ := json.Marshal(projects)
@@ -252,7 +255,7 @@ func (r *runner) states() []core.ProjectState {
 		}
 		p.Containers = append(p.Containers, core.ContainerState{
 			Service: c.label(labelService), Instance: c.short(), State: c.State.Status, Health: o.healthOf(c),
-			ExitCode: c.State.ExitCode, Restarts: c.RestartCount, MemoryBytes: o.memory[c.short()],
+			ExitCode: c.State.ExitCode, Restarts: c.RestartCount, MemoryBytes: o.memory[c.short()], CPU: o.cpu[c.short()],
 			Commit: core.Commit(c.label(labelCommit)), StartedAt: c.State.StartedAt,
 		})
 	}
@@ -514,7 +517,7 @@ func (r *runner) Logs(_ context.Context, q core.LogQuery) (core.LogPage, error) 
 func (r *runner) usage(ctx context.Context) {
 	for {
 		o := r.observer
-		args := []string{"stats", "--no-stream", "--format", "{{.ID}}\t{{.MemUsage}}"}
+		args := []string{"stats", "--no-stream", "--format", "{{.ID}}\t{{.MemUsage}}\t{{.CPUPerc}}"}
 		o.mu.Lock()
 		for _, c := range o.containers {
 			if c.State.Running {
@@ -525,16 +528,20 @@ func (r *runner) usage(ctx context.Context) {
 		if len(args) > 4 {
 			out, err := output(ctx, r.docker, args...)
 			if err == nil {
-				memory := map[string]int64{}
+				memory, cpu := map[string]int64{}, map[string]float64{}
 				for line := range strings.Lines(out) {
 					id, use, _ := strings.Cut(strings.TrimSpace(line), "\t")
+					use, percent, _ := strings.Cut(use, "\t")
+					if n, err := strconv.ParseFloat(strings.TrimSuffix(percent, "%"), 64); err == nil {
+						cpu[shortID(id)] = n / 100
+					}
 					used, _, _ := strings.Cut(use, "/")
 					if n, err := config.ParseBytes(used); err == nil {
 						memory[shortID(id)] = int64(n)
 					}
 				}
 				o.mu.Lock()
-				o.memory = memory
+				o.memory, o.cpu = memory, cpu
 				o.mu.Unlock()
 			}
 		}
@@ -553,17 +560,22 @@ func (r *runner) info(ctx context.Context) core.HostInfo {
 	o.mu.Lock()
 	info, at, root := o.host, o.hostAt, o.dockerRoot
 	var used int64
+	var cpu float64
 	for _, n := range o.memory {
 		used += n
+	}
+	for _, n := range o.cpu {
+		cpu += n
 	}
 	o.mu.Unlock()
 	if time.Since(at) > 5*time.Minute {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		out, err := output(ctx, r.docker, "info", "--format", "{{.ServerVersion}}\t{{.MemTotal}}\t{{.DockerRootDir}}")
-		if f := strings.Split(out, "\t"); err == nil && len(f) == 3 {
+		out, err := output(ctx, r.docker, "info", "--format", "{{.ServerVersion}}\t{{.MemTotal}}\t{{.DockerRootDir}}\t{{.NCPU}}")
+		if f := strings.Split(out, "\t"); err == nil && len(f) == 4 {
 			info.DockerVersion, root = f[0], f[2]
 			info.MemoryTotal, _ = strconv.ParseInt(f[1], 10, 64)
+			info.CPUs, _ = strconv.Atoi(f[3])
 			o.mu.Lock()
 			o.host, o.hostAt, o.dockerRoot = info, time.Now(), root
 			o.mu.Unlock()
@@ -577,6 +589,11 @@ func (r *runner) info(ctx context.Context) core.HostInfo {
 	info.MemoryUsed = used
 	if n, ok := memoryInUse(); ok {
 		info.MemoryUsed = n
+	}
+	if n, ok := o.cpuInUse(); ok {
+		info.CPUUsed = n
+	} else if info.CPUs > 0 {
+		info.CPUUsed = min(cpu/float64(info.CPUs), 1)
 	}
 	var disk syscall.Statfs_t
 	if syscall.Statfs(root, &disk) != nil { // docker may run in a virtual machine
@@ -606,6 +623,52 @@ func memoryInUse() (int64, bool) {
 		}
 	}
 	return values["MemTotal"] - values["MemAvailable"], values["MemTotal"] > 0
+}
+
+// cpuTicks is the time that all CPUs together have spent since the host started.
+type cpuTicks struct{ busy, total uint64 }
+
+// cpuInUse is the whole host's use since the last heartbeat.
+func (o *observer) cpuInUse() (float64, bool) {
+	if runtime.GOOS != "linux" {
+		return 0, false
+	}
+	raw, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0, false
+	}
+	now, ok := parseTicks(string(raw))
+	if !ok {
+		return 0, false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.ticks.total > 0 && now.total > o.ticks.total && now.busy >= o.ticks.busy {
+		o.cpuUsed = float64(now.busy-o.ticks.busy) / float64(now.total-o.ticks.total)
+	}
+	o.ticks = now
+	return o.cpuUsed, true
+}
+
+// parseTicks reads the first line of /proc/stat: user, nice, system, idle,
+// iowait, irq, softirq and steal. What follows is part of user already.
+func parseTicks(stat string) (t cpuTicks, ok bool) {
+	line, _, _ := strings.Cut(stat, "\n")
+	f := strings.Fields(line)
+	if len(f) < 6 || f[0] != "cpu" {
+		return t, false
+	}
+	for i, field := range f[1:min(len(f), 9)] {
+		n, err := strconv.ParseUint(field, 10, 64)
+		if err != nil {
+			return t, false
+		}
+		t.total += n
+		if i != 3 && i != 4 {
+			t.busy += n
+		}
+	}
+	return t, true
 }
 
 // housekeeping deletes old results, logs and images.

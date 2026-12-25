@@ -82,7 +82,7 @@ func TestSystemSaysWhatNeedsAnAdmin(t *testing.T) {
 		}
 		web := p.Cat.Components["web"]
 		web.Config = map[string]string{"KEY": "{{ secret.payment-key }}"}
-		p.Cat.Components["web"] = web
+		p.SetComponent("web", web)
 		p.ops.Files = func() core.FileState {
 			return core.FileState{Path: "bento.yaml", Error: "line 3", Restart: []string{"listen"}}
 		}

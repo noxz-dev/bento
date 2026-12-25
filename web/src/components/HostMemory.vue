@@ -3,9 +3,10 @@ import { computed } from 'vue'
 import type { HostView, Summary } from '../api.ts'
 import { bytes } from '../format.ts'
 
-/** Reserved, used and limit on one scale, so the lines for capacity and total cut through all three. */
+/** Reserved, used and limit on one scale, so the lines for capacity and total cut through all three. CPU has a scale of its own. */
 const { host, environments } = defineProps<{ host: HostView; environments: Summary[] }>()
 const scale = computed(() => Math.max(host.memory_total, host.limit_bytes, host.reserved_bytes, 1))
+const cpu = computed(() => Math.min(1, host.cpu_used ?? 0))
 const pct = (n: number) => `${(100 * n) / scale.value}%`
 const parts = computed(() => {
   const known = environments.filter((e) => e.host === host.id && e.reserved_bytes).sort((a, b) => b.reserved_bytes - a.reserved_bytes)
@@ -34,6 +35,12 @@ const parts = computed(() => {
     <span class="quiet">Used now</span>
     <div class="track h-3"><i class="lane" :style="{ width: pct(host.memory_total) }" /><i class="relative h-1.5 rounded-full" :class="host.memory_used > host.memory_total * 0.9 ? 'bg-warn' : 'bg-zinc-400 dark:bg-zinc-500'" :style="{ width: pct(host.memory_used) }" /><i class="mark" :style="{ insetInlineStart: pct(host.capacity_bytes) }" /></div>
     <span class="value tabular-nums">{{ bytes(host.memory_used) }} <span class="quiet">of {{ bytes(host.memory_total) }}</span></span>
+
+    <template v-if="host.cpus">
+      <span class="quiet">CPU now</span>
+      <div class="track h-3"><i class="lane w-full" /><i class="relative h-1.5 rounded-full" :class="cpu > 0.9 ? 'bg-warn' : 'bg-zinc-400 dark:bg-zinc-500'" :style="{ width: `${100 * cpu}%` }" /></div>
+      <span class="value tabular-nums">{{ Math.round(100 * cpu) }} % <span class="quiet">of {{ host.cpus }} CPUs</span></span>
+    </template>
 
     <span class="quiet">Limits</span>
     <div class="track h-3"><i class="lane" :style="{ width: pct(host.memory_total) }" /><i v-if="host.limit_bytes" class="relative h-1.5 rounded-full border border-zinc-400 dark:border-zinc-500" :style="{ width: pct(host.limit_bytes) }" /><i class="mark" :style="{ insetInlineStart: pct(host.capacity_bytes) }" /></div>

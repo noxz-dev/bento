@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -81,9 +83,11 @@ type orphan struct {
 //   - Every living environment is applied once more, because its data may have
 //     been reset, moved or dropped since, and its passwords replaced. Data that
 //     exists is kept; see run.bring in package reconciler.
+//   - A reset that had dropped the data and not yet filled it again starts over.
+//   - Saved data that was deleted since is not offered any more.
 //   - Every report on a pull request is written once more, because the Git host
 //     may show a newer one that is wrong now.
-func MarkRestored(ctx context.Context, s core.Store) error {
+func MarkRestored(ctx context.Context, s core.Store, blobs core.BlobStore) error {
 	st, _, err := load[sweepState](ctx, s, sweepKey)
 	if err != nil {
 		return err
@@ -92,19 +96,33 @@ func MarkRestored(ctx context.Context, s core.Store) error {
 	if err := save(ctx, s, sweepKey, st); err != nil {
 		return err
 	}
+	dropped, err := markDropped(ctx, s, blobs)
+	if err != nil {
+		return err
+	}
 	envs, err := s.Environments(ctx, false)
 	if err != nil {
 		return err
 	}
 	for _, e := range envs {
+		emptied, err := interruptedReset(ctx, blobs, e)
+		if err != nil {
+			return err
+		}
 		// Also what the shared services were told is not known any more.
 		if err := s.SetKV(ctx, plan.ContainersKey(e.ID), nil); err != nil {
 			return err
 		}
-		_, err := s.UpdateEnvironment(ctx, e.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+		_, err = s.UpdateEnvironment(ctx, e.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
 			e.Applied.StartedRev, e.Applied.Provisioned = 0, plan.Stale(e.Applied.Provisioned)
 			if e.Goal == core.GoalRunning {
 				e.State, e.Problem = core.StateRequested, nil // a failed one gets a new chance as well
+			}
+			if dropped[e.Data] {
+				e.Data = ""
+			}
+			if emptied {
+				e.ResetWanted = max(e.ResetWanted, e.Applied.DataEpoch+1)
 			}
 			return nil, []core.Event{{Type: "action", Actor: actor, State: e.State, Revision: e.Revision, Message: "The control service was restored from a snapshot; the environment is checked against it"}}, nil
 		})
@@ -125,6 +143,50 @@ func MarkRestored(ctx context.Context, s core.Store) error {
 		}
 	}
 	return nil
+}
+
+// markDropped finds the saved data that was deleted after the snapshot. The
+// record stays, as after a deletion that was cut off, and can be deleted again.
+func markDropped(ctx context.Context, s core.Store, blobs core.BlobStore) (map[core.EnvID]bool, error) {
+	notes, err := blobs.List(ctx, plan.DroppedPrefix)
+	if err != nil {
+		return nil, err
+	}
+	saved, err := s.AllSavedData(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dropped := map[core.EnvID]bool{}
+	for _, d := range saved {
+		if !slices.ContainsFunc(notes, func(n core.BlobInfo) bool { return n.Key == plan.DroppedKey(d.ID) }) {
+			continue
+		}
+		dropped[d.ID] = true
+		d.Ready, d.Problem = false, "It was deleted after the snapshot that Bento was restored from"
+		if err := s.SaveSavedData(ctx, d); err != nil {
+			return nil, err
+		}
+	}
+	return dropped, nil
+}
+
+// interruptedReset reports whether the data was dropped after the snapshot and
+// has not been filled since. See plan.ResetPrefix.
+func interruptedReset(ctx context.Context, blobs core.BlobStore, e core.Environment) (bool, error) {
+	r, err := blobs.Get(ctx, plan.ResetKey(e.ID))
+	if errors.Is(err, core.ErrBlobNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer r.Close()
+	note, err := io.ReadAll(io.LimitReader(r, 32))
+	if err != nil {
+		return false, err
+	}
+	epoch, err := strconv.Atoi(string(note))
+	return err == nil && epoch > e.Applied.DataEpoch, nil
 }
 
 func (h *Hygiene) lastSweep(ctx context.Context) (time.Time, error) {
@@ -368,6 +430,13 @@ func (h *Hygiene) orphans(ctx context.Context, found []resource) ([]orphan, erro
 	alive, recorded := map[core.EnvID]bool{}, map[core.EnvID]bool{}
 	for _, e := range envs {
 		alive[e.ID], recorded[e.ID] = e.State != core.StateDestroyed, true
+	}
+	saved, err := h.Store.AllSavedData(ctx) // named like the databases of an environment
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range saved {
+		alive[d.ID] = true
 	}
 	byID := map[core.EnvID][]resource{}
 	for _, r := range found {

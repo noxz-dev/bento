@@ -162,12 +162,8 @@ func (m *images) login() (dir string, err error) {
 func (m *images) ensureGate(ctx context.Context, ref string) error {
 	m.gateMu.Lock()
 	defer m.gateMu.Unlock()
-	if m.gate.id == "" {
-		built, err := m.buildGate(ctx)
-		if err != nil {
-			return core.Wrap(core.ReasonApplyFailed, err, "build the gate image")
-		}
-		m.gate = built
+	if err := m.haveGate(ctx); err != nil {
+		return err
 	}
 	// Another runner on this daemon may have built the same one.
 	if have, err := m.gateAt(ctx, ref); err == nil && have.sum == m.gate.sum {
@@ -178,6 +174,34 @@ func (m *images) ensureGate(ctx context.Context, ref string) error {
 		return core.Wrap(core.ReasonApplyFailed, err, "tag the gate image")
 	}
 	return nil
+}
+
+// haveGate needs m.gateMu.
+func (m *images) haveGate(ctx context.Context) error {
+	if m.gate.id != "" {
+		return nil
+	}
+	built, err := m.buildGate(ctx)
+	if err != nil {
+		return core.Wrap(core.ReasonApplyFailed, err, "build the gate image")
+	}
+	m.gate = built
+	return nil
+}
+
+// neutral is an image that every host has, for containers that never start.
+func (m *images) neutral(ctx context.Context) (string, error) {
+	m.gateMu.Lock()
+	defer m.gateMu.Unlock()
+	if m.gate.id != "" {
+		if _, err := output(ctx, m.docker, "image", "inspect", "--format", "{{.Id}}", m.gate.id); missing(err) {
+			m.gate = gateImage{}
+		}
+	}
+	if err := m.haveGate(ctx); err != nil {
+		return "", err
+	}
+	return m.gate.id, nil
 }
 
 func (m *images) gateAt(ctx context.Context, ref string) (gateImage, error) {

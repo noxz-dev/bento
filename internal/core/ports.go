@@ -78,6 +78,9 @@ type Provider interface {
 	ListComments(ctx context.Context, key PRKey) ([]PRComment, error)
 	Reply(ctx context.Context, key PRKey, threadID, text string) error // threadID "" starts a thread
 	Report(ctx context.Context, key PRKey, commit Commit, r PRReport) error
+	// Attach stores a file with a pull request and returns the address that a
+	// comment shows it by. The token may lack the right to do this.
+	Attach(ctx context.Context, key PRKey, name string, content []byte) (url string, err error)
 }
 
 var ErrTokenRejected = errors.New("token rejected")
@@ -120,6 +123,17 @@ type Driver interface {
 	// inside the environment.
 	Outputs(host string, t Tenant) map[string]Value
 	Close() error
+}
+
+// ErrNoCopy means that an engine has no way to copy data.
+var ErrNoCopy = errors.New("the engine cannot copy data")
+
+// Copier is a driver whose server can copy the data of a tenant.
+type Copier interface {
+	// Copy replaces everything that to has with a copy of what from has on the same
+	// server. A database that from lacks is created empty. Nobody may write to from
+	// meanwhile; its open connections are closed. It fails when from does not exist.
+	Copy(ctx context.Context, from EnvID, to Tenant) error
 }
 
 // ServerTarget is how the control process reaches a server. Dial goes through a
@@ -176,6 +190,9 @@ type SecretSource interface {
 	Generated(ctx context.Context, env EnvID, name string) (string, error)
 	RotateGenerated(ctx context.Context, env EnvID) error // next Generated call returns new values
 	DeleteGenerated(ctx context.Context, env EnvID) error
+	// CopyGenerated replaces credentials of one environment by those of another
+	// one: all below a prefix that ends with a slash, or the one of that name.
+	CopyGenerated(ctx context.Context, from EnvID, fromPrefix string, to EnvID, toPrefix string) error
 	// Named returns a secret for a component; ReasonSecretMissing if absent or not granted.
 	Named(ctx context.Context, name, component string) (string, error)
 	// NamedVersion changes whenever the value changes; "" if absent. Never the value.
@@ -199,7 +216,7 @@ type Authenticator interface {
 	Routes() http.Handler
 }
 
-// Notifier delivers alerts and owner messages.
+// Notifier delivers alerts and messages to people.
 type Notifier interface {
 	Notify(ctx context.Context, n Notification) error
 }

@@ -42,7 +42,7 @@ func setup(t *testing.T, change ...func(*api.Deps)) *fixture {
 	d := api.Deps{
 		Ops: f.ops, Auth: f.auth, Secure: true,
 		Quota: func(core.IdentityKind) config.Quota {
-			return config.Quota{Environments: 3, Lifetime: core.Duration(time.Hour)}
+			return config.Quota{Lifetime: core.Duration(time.Hour)}
 		},
 		Webhook:   func(*http.Request) error { f.pokes++; return nil },
 		ImageHint: func(_ context.Context, h api.ImageHint) error { f.hints = append(f.hints, h); return nil },
@@ -97,7 +97,6 @@ func TestWhoMayCallWhat(t *testing.T) {
 		{"GET", "/catalog", "", everyone},
 		{"GET", "/schema", "", everyone},
 		{"GET", "/egress", "", everyone},
-		{"POST", "/environments/a/owners", `{"owners":[{"kind":"user","id":"x"}]}`, people},
 		{"GET", "/tokens", "", people},
 		{"POST", "/tokens", `{"kind":"agent","id":"x"}`, people},
 		{"DELETE", "/tokens/x", "", people},
@@ -183,8 +182,9 @@ func TestMalformedRequestsAreRefused(t *testing.T) {
 		{"bad number", "GET", "/audit?limit=-1", ""},
 		{"no revision", "POST", "/environments/a/rollback", `{}`},
 		{"no duration", "POST", "/environments/a/extend", `{}`},
-		{"no owner", "POST", "/environments/a/owners", `{"owners":[]}`},
 		{"no pull request", "POST", "/environments/a/join", `{"repo":"api"}`},
+		{"no number to leave", "POST", "/environments/a/leave", `{"repo":"api"}`},
+		{"no name for the data", "POST", "/environments/a/save-data", `{}`},
 		{"user token", "POST", "/tokens", `{"kind":"user","id":"x"}`},
 		{"bad resume", "GET", "/events?after=x", ""},
 	} {
@@ -357,14 +357,13 @@ func TestWebhooksAreLimited(t *testing.T) {
 	}
 }
 
-func TestMeCountsOwnEnvironments(t *testing.T) {
+func TestMe(t *testing.T) {
 	f := setup(t)
-	f.ops.Set("List", []core.Summary{{Owner: users["user"]}, {Owner: users["admin"]}, {Owner: users["user"]}})
 	var me api.Me
 	if err := json.Unmarshal(f.do("user", "GET", api.Base+"/me", "").Body.Bytes(), &me); err != nil {
 		t.Fatal(err)
 	}
-	if me.Environments != 2 || me.Quota.Environments != 3 || me.Identity.ID != users["user"].ID {
+	if me.Quota.Lifetime != core.Duration(time.Hour) || me.Identity.ID != users["user"].ID {
 		t.Errorf("%+v", me)
 	}
 }

@@ -140,7 +140,7 @@ func (e *engine) config(s settings, port int) *config.Config {
 		Nginx:    cmp.Or(v.Bundle.Nginx, publicNginx), Limits: v.Bundle.Limits.Config(),
 	}
 	c.ApplyDefaults(dir)
-	// There is no quota, and no queue: nobody else gives back memory that this
+	// There are no limits, and no queue: nobody else gives back memory that this
 	// environment could wait for. The command warns when Docker has too little.
 	c.Quotas, c.Capacity = config.Quotas{}, config.Capacity{SystemReserve: -1 << 50, Max: "auto", Overcommit: 100}
 	// All images are known before a change starts, so there is nothing to wait for.

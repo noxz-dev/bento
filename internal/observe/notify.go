@@ -24,7 +24,7 @@ import (
 )
 
 // Notifier sends operator alerts to every configured channel. A message for
-// the owners of an environment goes to them by e-mail, or to the chat when there
+// the people of an environment goes to them by e-mail, or to the chat when there
 // is no way to mail them. It implements core.Notifier.
 type Notifier struct {
 	Chat      core.Notifier // nil: none

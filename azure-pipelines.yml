@@ -1,0 +1,76 @@
+# The checks of docs/DESIGN.md, "Where it runs". Everything is a make target, so a
+# failure can be repeated on any machine.
+#
+# The agent needs Linux, make, git, Go 1.21 or newer, Node with pnpm, and Docker
+# with the Compose plugin. Go downloads the version that go.mod names.
+
+trigger:
+  branches:
+    include: ["*"]
+
+schedules:
+  - cron: "0 1 * * *"
+    displayName: Nightly simulation
+    branches:
+      include: [main]
+    always: true # new seeds find something new in old code
+
+parameters:
+  - name: pool
+    displayName: Agent pool
+    type: string
+    default: Default
+
+variables:
+  nightly: $[eq(variables['Build.Reason'], 'Schedule')]
+
+pool: ${{ parameters.pool }}
+
+jobs:
+  - job: test
+    displayName: Tests
+    timeoutInMinutes: 30
+    steps:
+      - script: make test
+        displayName: Unit tests, example shop, dashboard
+
+  - job: check
+    displayName: Vet, races, vulnerabilities
+    timeoutInMinutes: 30
+    steps:
+      - script: make vet
+        displayName: Vet
+      - script: make race
+        displayName: Race detector
+      - script: make vuln
+        displayName: Known vulnerabilities
+
+  - job: sim
+    displayName: Simulation
+    condition: and(succeeded(), ne(variables.nightly, true))
+    timeoutInMinutes: 30
+    steps:
+      - script: make sim SEEDS=1-300
+        displayName: 300 seeds
+
+  - job: nightly
+    displayName: Nightly simulation
+    condition: and(succeeded(), eq(variables.nightly, true))
+    timeoutInMinutes: 150
+    steps:
+      # Each build takes the next 5000 seeds. The log names one that fails.
+      - script: |
+          first=$(( $(Build.BuildId) * 5000 + 1 ))
+          make sim SEEDS=$first-$(( first + 4999 ))
+        displayName: 5000 new seeds
+
+  # The scenarios have time limits, so this job wants an agent of its own.
+  - job: e2e
+    displayName: End to end on Docker
+    timeoutInMinutes: 60
+    steps:
+      - script: make build
+        displayName: Build
+      # A test of a database driver is skipped when its image is not on the agent.
+      - script: make test-docker
+        displayName: Real binaries with two runners, and every driver

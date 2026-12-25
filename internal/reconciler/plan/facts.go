@@ -26,8 +26,41 @@ type Tenant struct {
 	// Fresh: the server held nothing for this environment in this mode, so
 	// whatever is found there is left over and has to go.
 	Fresh bool
+	// Had: something was provisioned for it before, in whatever form.
+	Had bool
 	// Ready: it was provisioned like this before.
 	Ready bool
+}
+
+// Copies reports whether the data can be saved.
+func (t Tenant) Copies() bool { return t.Mode == core.ModeDedicated || t.Dependency.Engine.Copies() }
+
+// Names is the environment whose names the tenant's databases carry.
+func (t Tenant) Names(e core.Environment) core.EnvID {
+	if from := e.Applied.Names[t.Name]; from != "" && t.Mode == core.ModeDedicated {
+		return from
+	}
+	return e.ID
+}
+
+// NamesAfterReset is Applied.Names once the data is replaced.
+func NamesAfterReset(saved *core.SavedData, tenants []Tenant) map[string]core.EnvID {
+	var out map[string]core.EnvID
+	for _, t := range tenants {
+		if t.Mode == core.ModeDedicated && saved.Holds(t.Name, t.Mode) {
+			if out == nil {
+				out = map[string]core.EnvID{}
+			}
+			out[t.Name] = saved.Volumes[t.Name].Names
+		}
+	}
+	return out
+}
+
+// Loaded is the fingerprint of a server whose volume was just loaded. It is not
+// ready yet, because its user still has the password of another environment.
+func Loaded(v core.SavedVolume) string {
+	return string(core.ModeDedicated) + "|" + strings.Join(v.Databases, ",") + "|loaded"
 }
 
 // Fingerprint is the value kept in Applied.Provisioned.
@@ -101,6 +134,7 @@ func Tenants(rev core.Revision, cat core.Catalog, provisioned map[string]string)
 		}
 		t := Tenant{Name: name, Dependency: dep, Mode: Mode(rev, name), Databases: slices.Sorted(maps.Keys(databases[name]))}
 		had := provisioned[name]
+		t.Had = had != ""
 		t.Ready = had == t.Fingerprint()
 		t.Fresh = had != "" && ModeOf(had) != t.Mode
 		out = append(out, t)
@@ -130,8 +164,33 @@ func StaleOnHost(e core.Environment) bool {
 	return false
 }
 
+// AnyStale reports whether something is marked as unknown.
+func AnyStale(e core.Environment) bool {
+	for _, fp := range e.Applied.Provisioned {
+		if strings.HasSuffix(fp, stale) {
+			return true
+		}
+	}
+	return false
+}
+
 // ResetPending reports whether the data has to be dropped before anything else runs.
 func ResetPending(e core.Environment) bool { return e.Applied.DataEpoch < e.ResetWanted }
+
+// ResetPrefix and ResetKey name the notes about resets in the bucket. One is
+// written before data is dropped and deleted when the jobs have filled it again.
+// A store that is restored from before the reset believes that the data is
+// complete. The note says the opposite, so the reset runs once more.
+const ResetPrefix = "resets/"
+
+func ResetKey(env core.EnvID) string { return ResetPrefix + string(env) }
+
+// DroppedPrefix and DroppedKey name the notes about saved data that was deleted.
+// A store that is restored from before still lists it as complete, and an
+// environment would give up its own data for a copy that does not exist.
+const DroppedPrefix = "dropped/"
+
+func DroppedKey(saved core.EnvID) string { return DroppedPrefix + string(saved) }
 
 // Exposes maps each exposed component of a revision to its expose entry.
 func Exposes(rev core.Revision) map[string]core.Expose {

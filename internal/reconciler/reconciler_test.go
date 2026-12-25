@@ -174,7 +174,7 @@ func TestGeneratedValues(t *testing.T) {
 		api := w.Cat.Components["api"]
 		api.Config = maps.Clone(api.Config)
 		api.Config["SESSION"] = "{{ generated.session }}"
-		w.Cat.Components["api"] = api
+		w.SetComponent("api", api)
 		w.Start()
 		session := func(id core.EnvID) string {
 			for _, h := range w.Hosts {
@@ -497,7 +497,7 @@ func TestDedicatedMode(t *testing.T) {
 		if _, ok := w.Servers.Server("postgres").Tenant(id); ok {
 			t.Error("the data on the shared server is still there")
 		}
-		if _, ok := w.Servers.Server(string(id) + "/postgres").Tenant(id); !ok {
+		if _, ok := w.Dedicated(id, "postgres", "h1").Tenant(id); !ok {
 			t.Error("the dedicated server has no tenant")
 		}
 		if len(e.Redeploy) != 0 {
@@ -506,7 +506,7 @@ func TestDedicatedMode(t *testing.T) {
 
 		w.Change(id, func(e *core.Environment) { e.ResetWanted = e.Applied.DataEpoch + 1 })
 		w.Await(id, 5*time.Minute, core.StateReady)
-		wantLog(t, w, "stop", "reset", "apply", "reset", "job migrator", "job bootstrap", "apply api worker", "job seed")
+		wantLog(t, w, "stop", "remove volume postgres-data", "reset", "apply postgres", "reset", "job migrator", "job bootstrap", "apply api worker", "job seed")
 
 		w.Change(id, func(e *core.Environment) { e.Layers.Dependencies = nil })
 		w.Await(id, 5*time.Minute, core.StateReady)
@@ -599,10 +599,10 @@ func TestTeardownWithoutRunnerAndServer(t *testing.T) {
 
 func TestSharedServiceDown(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
-		w.Cat.Components["accounts"] = core.Descriptor{Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Shared: &core.SharedSpec{URL: "https://accounts.test"}}
+		w.SetComponent("accounts", core.Descriptor{Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Shared: &core.SharedSpec{URL: "https://accounts.test"}})
 		api := w.Cat.Components["api"]
 		api.Needs.Shared = []string{"accounts"}
-		w.Cat.Components["api"] = api
+		w.SetComponent("api", api)
 		w.Start()
 		id := ready(t, w, "shop")
 		w.SetDown("accounts", true)
@@ -687,10 +687,10 @@ func TestASharedServerThatIsBackCountsSoon(t *testing.T) {
 // What may work the next time is tried five times.
 func TestAStepThatKeepsFailingStopsAfterFiveAttempts(t *testing.T) {
 	bubble(t, func(t *testing.T, w *reconcilertest.World) {
-		w.Cat.Components["accounts"] = core.Descriptor{Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Shared: &core.SharedSpec{URL: "https://accounts.test", EnvHook: "/hook"}}
+		w.SetComponent("accounts", core.Descriptor{Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Shared: &core.SharedSpec{URL: "https://accounts.test", EnvHook: "/hook"}})
 		api := w.Cat.Components["api"]
 		api.Needs.Shared = []string{"accounts"}
-		w.Cat.Components["api"] = api
+		w.SetComponent("api", api)
 		w.Break("accounts", "", true)
 		w.Start()
 		id := w.Create("shop")

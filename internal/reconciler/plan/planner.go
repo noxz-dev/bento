@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -37,6 +38,7 @@ type Outputs interface {
 // Settings is the part of the store that holds small records.
 type Settings interface {
 	KV(ctx context.Context, key string) ([]byte, bool, error)
+	SavedData(ctx context.Context, id core.EnvID) (core.SavedData, error)
 }
 
 // EgressKey holds the calls an admin allowed through the API, as a JSON list of
@@ -123,6 +125,20 @@ func (p *Planner) gather(ctx context.Context, f *facts, cat core.Catalog) error 
 	// First, so that the plan tells what is lost also when it meets an obstacle.
 	f.Tenants = Tenants(rev, cat, f.env.Applied.Provisioned)
 
+	if f.env.Data != "" {
+		saved, err := p.Settings.SavedData(ctx, f.env.Data)
+		if core.IsReason(err, core.ReasonNotFound) && !f.ResetData {
+			err = nil // it was deleted, and nobody needs it now
+		} else if err == nil && saved.Ready {
+			f.Saved = &saved
+		} else if err == nil && f.ResetData {
+			err = core.Errorf(core.ReasonConflict, "the saved data %s is not complete or is being deleted; reset the data and choose something else", saved.Name)
+		}
+		if err != nil {
+			return blocked(core.StepResolve, err)
+		}
+	}
+
 	digests, waiting, err := p.Resolver.Images(ctx, rev)
 	if err != nil {
 		return blocked(core.StepResolve, err)
@@ -145,15 +161,21 @@ func (p *Planner) gather(ctx context.Context, f *facts, cat core.Catalog) error 
 	hostnames := Hostnames(rev, f.env.Name, p.Config().BaseDomain)
 	f.Hooks = len(Hooks(rev, cat)) > 0 && (!f.env.Applied.HookNotified || !maps.Equal(record.Hostnames, hostnames))
 
+	if f.ResetData {
+		f.env.Applied.Names = NamesAfterReset(f.Saved, f.Tenants)
+	}
 	rendered, err := p.compose(ctx, f.env, rev, f.Digests, f.Tenants, sketch{p.Secrets})
 	if err != nil {
 		return blocked(core.StepRender, err)
 	}
 	f.Reserve, f.Limit, f.Notes = rendered.Reserve, rendered.Limit, rendered.Notes
+	if f.ResetData {
+		f.Notes = append(f.Notes, unlike(f.Saved, f.Tenants)...)
+	}
 	if f.Fingerprints, err = fingerprints(rendered, rev); err != nil {
 		return blocked(core.StepRender, err)
 	}
-	if f.env.Applied.StartedRev != 0 && !f.ResetData {
+	if f.env.Applied.StartedRev != 0 && !f.ResetData && f.env.Saving == "" {
 		f.recorded = record.Services
 		if f.recorded == nil {
 			f.recorded = map[string]string{}
@@ -171,8 +193,15 @@ func (p *Planner) checkSchema(ctx context.Context, f *facts) error {
 	check := func() (err error) {
 		if f.ResetData {
 			e.Applied.Migrations, e.Applied.MigratorPin = nil, ""
+			if f.Saved != nil {
+				// What is loaded has to fit the revision as well.
+				e.Applied.Migrations, e.Applied.MigratorPin, e.Applied.DataEpoch = f.Saved.Migrations, f.Saved.MigratorPin, e.ResetWanted
+			}
 		}
 		f.Migrations, err = p.Resolver.CheckSchema(ctx, e, f.Revision)
+		if f.ResetData && f.Saved != nil && core.IsReason(err, core.ReasonDataResetRequired) {
+			return Newer(f.Saved.Name, err)
+		}
 		return err
 	}
 	err := check()
@@ -181,6 +210,35 @@ func (p *Planner) checkSchema(ctx context.Context, f *facts) error {
 		return check()
 	}
 	return err
+}
+
+// unlike warns about saved data that does not fit how the environment runs its servers.
+func unlike(saved *core.SavedData, tenants []Tenant) (notes []string) {
+	if saved == nil {
+		return nil
+	}
+	for _, t := range tenants {
+		if !saved.Holds(t.Name, t.Mode) {
+			if slices.Contains(saved.Dependencies(), t.Name) {
+				notes = append(notes, fmt.Sprintf("%s holds %s from a server in another mode than %s, so it starts empty here", saved.Name, t.Name, t.Mode))
+			}
+			continue
+		}
+		if v := saved.Volumes[t.Name]; t.Mode == core.ModeDedicated && v.Image != t.Dependency.Image {
+			notes = append(notes, fmt.Sprintf("%s was saved from %s and is loaded into %s; the server refuses data of another major version", t.Name, v.Image, t.Dependency.Image))
+		}
+	}
+	return notes
+}
+
+// Newer explains that saved data does not fit a revision. err is what the check
+// of its migrations said.
+func Newer(saved string, err error) error {
+	out := core.Errorf(core.ReasonDataResetRequired, "the saved data %s is newer than this version: %s. Choose other data, or push a branch that contains its migrations", saved, Message(err))
+	if e, ok := errors.AsType[*core.Error](err); ok {
+		out.Component, out.Missing = e.Component, e.Missing
+	}
+	return out
 }
 
 func (p *Planner) containers(ctx context.Context, e core.Environment) (Containers, error) {
@@ -330,7 +388,7 @@ func (p *Planner) compose(ctx context.Context, e core.Environment, rev core.Revi
 		if err != nil {
 			return render.Output{}, err
 		}
-		tenant := core.Tenant{Env: e.ID, Databases: t.Databases, Password: password}
+		tenant := core.Tenant{Env: t.Names(e), Databases: t.Databases, Password: password}
 		if in.DriverOutputs[t.Name], err = p.Outputs.Outputs(ctx, t.Dependency, t.Mode, tenant); err != nil {
 			return render.Output{}, err
 		}

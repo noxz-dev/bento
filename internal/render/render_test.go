@@ -297,7 +297,7 @@ func TestEveryContainerIsHardened(t *testing.T) {
 	if got := svcs["api"]["tmpfs"]; !reflect.DeepEqual(got, []any{"/tmp:mode=1777", "/var/cache/api:mode=1777"}) {
 		t.Errorf("api: tmpfs %v", got)
 	}
-	if got := svcs["worker"]["cap_add"]; !reflect.DeepEqual(got, []any{"CHOWN", "SETUID"}) {
+	if got := svcs["worker"]["cap_add"]; !reflect.DeepEqual(got, []any{"CHOWN", "KILL", "SETUID"}) {
 		t.Errorf("worker: cap_add %v", got)
 	}
 	if got := svcs["api"]["image"]; got != "registry.internal/platform/api@"+string(digest) {
@@ -389,6 +389,10 @@ func TestDedicatedMode(t *testing.T) {
 	}
 	if v := out.Values["postgres"]["POSTGRES_PASSWORD"]; v.V != "dedicatedadmin" || !v.Sensitive {
 		t.Errorf("admin password %q, sensitive %v", v.V, v.Sensitive)
+	}
+	// Its data is copied after a stop, so it has to end by itself.
+	if s := svcs["postgres"]; s["stop_grace_period"] != "1m0s" || !slices.Contains(asList(s["cap_add"]), any("KILL")) {
+		t.Errorf("a stop would cut the server off: %v, %v", s["stop_grace_period"], s["cap_add"])
 	}
 	if svcs["postgres"]["image"] != "postgres:16" || svcs["auth"] == nil {
 		t.Errorf("services %v", svcs)

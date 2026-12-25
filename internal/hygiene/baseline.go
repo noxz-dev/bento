@@ -237,7 +237,7 @@ func (h *Hygiene) createMain(ctx context.Context, b core.Baseline, cause core.Ca
 	}
 	now := time.Now()
 	e := core.Environment{
-		ID: id, Name: core.MainEnvName, Owners: []core.Identity{core.SystemIdentity},
+		ID: id, Name: core.MainEnvName, Creator: core.SystemIdentity,
 		Goal: core.GoalRunning, State: core.StateRequested, Layers: mainLayers(b), CreatedAt: now, LastUsed: now,
 	}
 	rev, err := h.Resolver.Compose(ctx, e, cause)

@@ -17,6 +17,9 @@ type run struct {
 	w    *worker
 	m    *Manager
 	move bool
+	// to is the only host that a move may lead to; "" for any. The move is then a
+	// wish, and the environment stays where it is when it cannot be granted.
+	to core.HostID
 
 	goal     core.Goal
 	revision int // newest when the run began
@@ -33,9 +36,9 @@ type run struct {
 	jobCtx  context.Context
 }
 
-func newRun(w *worker, e core.Environment, move bool) *run {
+func newRun(w *worker, e core.Environment, l leaving) *run {
 	return &run{
-		w: w, m: w.m, move: move, goal: e.Goal, revision: e.Revision, reset: e.ResetWanted, e: e,
+		w: w, m: w.m, move: l.now, to: l.to, goal: e.Goal, revision: e.Revision, reset: e.ResetWanted, e: e,
 		nudge: make(chan struct{}, 1), changed: make(chan struct{}),
 	}
 }
@@ -49,6 +52,7 @@ type row struct {
 var rows = map[plan.Key]row{
 	plan.Resolve:   {core.StateResolving, (*run).resolve},
 	plan.Place:     {core.StateProvisioning, (*run).place},
+	plan.Save:      {core.StateProvisioning, (*run).saveData},
 	plan.Reset:     {core.StateProvisioning, (*run).resetData},
 	plan.Provision: {core.StateProvisioning, (*run).provision},
 	plan.Render:    {core.StateProvisioning, (*run).render},

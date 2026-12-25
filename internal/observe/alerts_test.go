@@ -68,6 +68,10 @@ func table() map[string]row {
 			edge:  func(f *fixture) { f.Config.Git.TokenExpires = time.Now().Add(16 * day).Format(time.DateOnly) },
 			begin: func(f *fixture) { f.Config.Git.TokenExpires = time.Now().Add(14 * day).Format(time.DateOnly) },
 			end:   func(f *fixture) { f.Config.Git.TokenExpires = time.Now().Add(300 * day).Format(time.DateOnly) }},
+		"certificate-expiring": {subject: "certificate expires", body: []string{"without a restart"},
+			edge:  func(f *fixture) { f.certEnds = time.Now().Add(15 * day) },
+			begin: func(f *fixture) { f.certEnds = time.Now().Add(14 * day) },
+			end:   func(f *fixture) { f.certEnds = time.Now().Add(90 * day) }},
 		"disk-low": {subject: "disk of host h1", body: []string{"14% is free"},
 			edge:  func(f *fixture) { f.host.DiskFree = 15 << 30 },
 			begin: func(f *fixture) { f.host.DiskFree = 14 << 30 },
@@ -111,7 +115,7 @@ func TestEveryAlert(t *testing.T) {
 				contains(t, raised.Subject, c.subject)
 				contains(t, raised.Body, c.body...)
 				wantAudience, wantTo := "operators", []string(nil)
-				if rule.Audience == observe.Owners {
+				if rule.Audience == observe.People {
 					wantAudience, wantTo = "demo", []string{"ann@test", "ben@test"}
 				}
 				if raised.Audience != wantAudience || !slices.Equal(raised.To, wantTo) {
@@ -160,6 +164,20 @@ func TestNothingKnownYetEndsNoAlert(t *testing.T) {
 		f.restart()
 		f.shared, f.git.TokenRejected, f.host.DiskTotal = nil, false, 0
 		f.quiet(4*time.Minute, "before the first checks")
+	})
+}
+
+// An alert without a channel is not called delivered.
+func TestOpenAlertsSayWhetherTheyReachedSomebody(t *testing.T) {
+	bubble(t, func(t *testing.T, f *fixture) {
+		f.host.DiskFree = 1 << 30
+		f.pass(0)
+		for hook, want := range map[string]bool{"": false, "https://chat.test": true} {
+			f.Config.Alerts.Webhook = hook
+			if open, err := f.o.Open(t.Context()); err != nil || len(open) != 1 || open[0].Delivered != want {
+				t.Errorf("with the channel %q: %+v, %v", hook, open, err)
+			}
+		}
 	})
 }
 

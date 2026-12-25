@@ -1,4 +1,4 @@
-# Bento
+# <img src="docs/logo.svg" alt="Bento" height="48">
 
 Bento runs feature environments. A pull request, a person or a coding agent asks for one; Bento starts the changed components from their branches, takes everything else from the newest verified main, and gives the result an address, databases of its own and a test login. When the pull request closes, all of it is removed.
 
@@ -6,7 +6,7 @@ It is one binary. `bento serve` is the control service with the API, the edge pr
 
 ## Build
 
-You need Go 1.27, Node with pnpm, and Docker for everything that starts containers.
+You need Go 1.27.5 or newer (an older Go 1.21+ downloads it by itself), Node with pnpm, and Docker for everything that starts containers.
 
 ```
 make build          # bin/bento with the dashboard inside, and bin/bento-linux
@@ -40,6 +40,35 @@ bento local rm
 
 The versions of all other components come from the Bento server you are logged in to. Without a server, `--catalog <file>` takes the newest main images.
 
+## Run pull requests together
+
+Bento lists the open pull requests of every repository in the catalog. Choose the ones you want to try together, on the page Pull requests of the dashboard or from a terminal:
+
+```
+bento pr ls --free                    # those without an environment; --mine shows yours
+bento pr up api#431 web#1003          # one environment that runs both; --name chooses its name
+bento pr leave gift-cards web#1003    # takes one out again
+```
+
+The environment follows every push and ends after its last pull request is closed. It works beside `[env]` in the title and `/bento` comments, and agents have the same through MCP.
+
+## Review inside the preview
+
+Every page of an environment has a small bar at the bottom. Choose Comment (or Alt+Shift+C), click an element and write. The comment appears on the pull request with the page, the element and the commit. You can add a screenshot; for that the Azure DevOps token needs the scope Code (write), and everything else works without it. `preview_bar: false` in the config removes the bar.
+
+## Reuse data
+
+Prepare data once, then start other environments with it. Newer migrations run on top.
+
+```
+bento data save checkout-v2 orders    # copies the data under the name orders
+bento up --data orders                # a new environment with that data
+bento reset-data checkout-v2          # back to the data it started with; --empty for none
+bento data ls
+```
+
+PostgreSQL is always copied. MongoDB, ClickHouse and RabbitMQ are copied where the environment has a server of its own (`dedicated`), and start empty where it uses a shared one. Copies of dedicated servers are encrypted in the bucket.
+
 ## Install
 
 ```
@@ -68,6 +97,15 @@ The host gets its settings and a registry login from the server. Set `registry.r
 
 Environments there use the databases of the server through the host's connection to Bento. No database port has to be open on the network.
 
+With more than one host, Bento moves environments away from a host that stays busy. The page Capacity shows each move and its reason. You can also move one yourself:
+
+```
+bento move checkout-v2 host2          # with its data; without a host, Bento chooses
+bento host drain host1                # moves everything away before you patch a machine
+```
+
+An environment is away for a short time while it moves. Environments with a dedicated database move only when you ask or drain. `capacity.balance: false` in `bento.yaml` turns the automatic moves off, and `capacity.max_volume` (50 GB) limits how much data a copy may have. Update the runners of all hosts first (`bento host update --all`).
+
 ## Keep it running
 
 ```
@@ -76,7 +114,21 @@ bento secret set oauth-client-secret --grant web   # asks for the value; it is t
 bento system                                       # versions, alerts, what expires or is missing
 ```
 
-The dashboard has the same under Settings. To update Bento, build it for the server and let it replace itself. It checks the config, keeps a copy, and returns to the old version when the new one does not stay up:
+The dashboard has the same under Settings. Two settings are worth making before others rely on the server. `bento doctor` warns while they are missing:
+
+```yaml
+blob:      # snapshots and logs outlive the server
+  endpoint: s3.example.internal
+  bucket: bento
+  access_key: bento
+  secret_key_file: /etc/bento/s3-secret-key
+alerts:    # otherwise alerts are only on the System page
+  webhook_file: /etc/bento/chat-webhook   # Slack, Teams or Mattermost
+```
+
+Keep a copy of `/etc/bento/secret.key` in another place: a restore needs the snapshot and the key. A renewed certificate is taken over within a minute, without a restart.
+
+To update Bento, build it for the server and let it replace itself. It checks the config, keeps a copy, and returns to the old version when the new one does not stay up:
 
 ```
 make web linux LINUX_ARCH=amd64
@@ -97,9 +149,12 @@ A component describes itself in the `.bento` folder of its repository. `bento in
 | `make test` | Unit tests, the example shop, the dashboard | Go, pnpm |
 | `make sim SEEDS=1-300` | The control service in a simulated world with faults, one scenario per seed | Go |
 | `make test-e2e` | The real binaries against the lab, with two runners | Docker |
+| `make check` | `go vet`, the race detector and the scan for known vulnerabilities | Go, internet |
 | `make test-docker` | The above, and every driver on its real engine | Docker |
 
 The Docker tests give everything they create a prefix of its own and remove only that.
+`azure-pipelines.yml` runs all of this for every change, and thousands of new seeds every night.
+
 Run them without other heavy work beside them: their scenarios have time limits, and an overloaded machine can miss one.
 
 ## Read on

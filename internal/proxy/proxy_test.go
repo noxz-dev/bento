@@ -518,7 +518,7 @@ func TestStartButton(t *testing.T) {
 	if res.Header.Get("Location") != "/" {
 		t.Errorf("redirect to %q", res.Header.Get("Location"))
 	}
-	f.startErr = core.Errorf(core.ReasonForbidden, "only owners and members may start it")
+	f.startErr = core.Errorf(core.ReasonForbidden, "an agent changes only environments it created")
 	if res := post("Cookie", "session=anna", "Origin", app); res.StatusCode != 403 {
 		t.Errorf("refused start: %d", res.StatusCode)
 	}
@@ -570,8 +570,8 @@ func TestAVisitWakesAnEnvironment(t *testing.T) {
 		t.Errorf("signed out again: %d %s", res.StatusCode, body)
 	}
 
-	f.startErr = core.Errorf(core.ReasonForbidden, "only owners and members may start it")
-	if res, body := f.do("GET", app+"/", "", "Accept", html, "Cookie", "session=anna"); res.StatusCode != 403 || !strings.Contains(body, "only owners") || strings.Contains(body, "http-equiv") {
+	f.startErr = core.Errorf(core.ReasonForbidden, "an agent changes only environments it created")
+	if res, body := f.do("GET", app+"/", "", "Accept", html, "Cookie", "session=anna"); res.StatusCode != 403 || !strings.Contains(body, "an agent changes only") || strings.Contains(body, "http-equiv") {
 		t.Errorf("not a member: %d %s", res.StatusCode, body)
 	}
 	f.startErr = nil

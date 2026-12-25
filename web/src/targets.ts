@@ -38,3 +38,8 @@ export function readTargets(rows: Target[]): { value?: Targets; errors: Record<n
   }
   return Object.keys(errors).length ? { errors } : { value, errors }
 }
+
+/** Whether saved data can have this name. */
+export const validDataName = (name: string) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(name) && name.length <= 30
+/** Whether an environment can have this name. */
+export const validName = (name: string) => validDataName(name) && name !== 'main'

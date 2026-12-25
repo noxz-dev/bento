@@ -6,7 +6,6 @@ import { blocked } from '../access.ts'
 import { useEnv } from '../env.ts'
 import { actor, ago, exact, revisionChanges } from '../format.ts'
 import { listen } from '../live.ts'
-import { me } from '../session.ts'
 import { now, useDebounced, useResource } from '../ui.ts'
 import AppPanel from '../components/AppPanel.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -19,7 +18,7 @@ const events = useResource(() => api.audit({ env: env.value.name, limit: 100 }),
 const reread = useDebounced(() => { void revisions.refresh(); void events.refresh() }, 300)
 onUnmounted(listen({ event: (ev) => { if (ev.env === env.value.id) reread() }, resync: reread }))
 
-const why = computed(() => blocked('rollback', env.value, me.value.identity))
+const why = computed(() => blocked('rollback', env.value))
 const changes = (all: Revision[], i: number) => revisionChanges(all[i]!, all[i + 1])
 </script>
 

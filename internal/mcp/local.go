@@ -44,7 +44,7 @@ func ServeLocal(ctx context.Context, ops core.Operations, start LocalStarter, ad
 	srv := sdk.NewServer(&sdk.Implementation{Name: "bento-local", Title: "Bento on this machine", Version: version},
 		&sdk.ServerOptions{Instructions: localInstructions, Capabilities: &sdk.ServerCapabilities{}})
 	s.addTools(srv)
-	srv.RemoveTools("extend_environment", "start_environment")
+	srv.RemoveTools("extend_environment", "start_environment", "list_pull_requests", "list_saved_data", "save_data")
 	add(srv, &sdk.Tool{Name: "start_environment", Annotations: hints("Start an environment", false, false, true),
 		Description: "Builds a checkout as its files are now and starts it with everything it needs, then waits up to a minute for the result. Call it again after changing files: only what changed is built and replaced, and the data stays."},
 		func(ctx context.Context, actor core.Identity, in LocalStart) (any, error) {

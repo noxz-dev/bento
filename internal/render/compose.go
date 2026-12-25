@@ -116,8 +116,14 @@ func (p *project) add(c container) error {
 		"logging":         m{"driver": "json-file", "options": m{"max-size": "10m", "max-file": "3"}},
 		"oom_score_adj":   500,
 	}
-	if len(c.capabilities) > 0 {
-		s["cap_add"] = slices.Sorted(slices.Values(c.capabilities))
+	if caps := slices.Sorted(slices.Values(c.capabilities)); len(caps) > 0 {
+		if slices.Contains(caps, "SETUID") && !slices.Contains(caps, "KILL") {
+			// The init process stays root. Without this it cannot pass a stop on to a
+			// program that switched its user, and a database would be cut off.
+			caps = append(caps, "KILL")
+			slices.Sort(caps)
+		}
+		s["cap_add"] = caps
 	}
 	if p.cfg.SandboxRuntime != "" && !c.trusted {
 		s["runtime"] = p.cfg.SandboxRuntime

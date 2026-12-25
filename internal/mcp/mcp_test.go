@@ -77,8 +77,8 @@ func TestTools(t *testing.T) {
 		got  []string
 		want string
 	}{
-		{"tools", names, "destroy_environment extend_environment get_environment list_components list_environments read_logs redeploy reset_data run_job start_environment"},
-		{"read-only", readOnly, "get_environment list_components list_environments read_logs"},
+		{"tools", names, "destroy_environment extend_environment get_environment list_components list_environments list_pull_requests list_saved_data read_logs redeploy reset_data run_job save_data start_environment"},
+		{"read-only", readOnly, "get_environment list_components list_environments list_pull_requests list_saved_data read_logs"},
 		{"destructive", destructive, "destroy_environment reset_data"},
 	} {
 		slices.Sort(c.got)
@@ -90,7 +90,7 @@ func TestTools(t *testing.T) {
 
 func TestToolsCanBeLeftOut(t *testing.T) {
 	list, err := connect(t, apitest.New(), mcp.Without("extend_environment")).ListTools(t.Context(), nil)
-	if err != nil || len(list.Tools) != 9 || slices.ContainsFunc(list.Tools, func(x *sdk.Tool) bool { return x.Name == "extend_environment" }) {
+	if err != nil || len(list.Tools) != 12 || slices.ContainsFunc(list.Tools, func(x *sdk.Tool) bool { return x.Name == "extend_environment" }) {
 		t.Errorf("%d tools, %v", len(list.Tools), err)
 	}
 }
@@ -121,11 +121,12 @@ func TestDestructiveToolsNeedConfirm(t *testing.T) {
 		}
 		use(t, s, tool, args{"name": "a", "confirm": true})
 		calls := ops.Calls(method)
-		if first := calls[0].Args[1].(core.ConfirmRequest); first.Confirm || !first.DryRun {
-			t.Errorf("%s without confirm sent %+v", tool, first)
+		var first, second any = core.ConfirmRequest{DryRun: true}, core.ConfirmRequest{Confirm: true}
+		if method == "ResetData" {
+			first, second = core.ResetRequest{DryRun: true}, core.ResetRequest{Confirm: true}
 		}
-		if second := calls[1].Args[1].(core.ConfirmRequest); !second.Confirm || second.DryRun {
-			t.Errorf("%s with confirm sent %+v", tool, second)
+		if calls[0].Args[1] != first || calls[1].Args[1] != second {
+			t.Errorf("%s sent %+v without confirm and %+v with it", tool, calls[0].Args[1], calls[1].Args[1])
 		}
 	}
 }
@@ -146,6 +147,7 @@ func TestStartEnvironment(t *testing.T) {
 		{"changes", core.Status{Summary: core.Summary{Name: "a", State: core.StateReady}}, in, "Describe Update Wait"},
 		{"starts", core.Status{Summary: core.Summary{Name: "a", State: core.StateStopped}}, args{"name": "a"}, "Describe Start Wait"},
 		{"changes and starts", core.Status{Summary: core.Summary{Name: "a", State: core.StateStopped}}, in, "Describe Update Start Wait"},
+		{"adds pull requests", core.Status{Summary: core.Summary{Name: "a", State: core.StateReady}}, args{"name": "a", "pull_requests": []string{"api#412"}}, "Describe Create Wait"},
 		{"without a name", nil, args{"branches": args{"api": "x"}}, "Create Wait"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -414,5 +416,51 @@ func TestHTTPIdentifiesEachRequestByItsToken(t *testing.T) {
 			_ = s.Close()
 			t.Errorf("%s may use the tools", name)
 		}
+	}
+}
+
+func TestPullRequestsForAnAgent(t *testing.T) {
+	ops := apitest.New()
+	ops.Set("PullRequests", core.PullRequestsView{Unread: []core.RepoName{"jobs"}, PullRequests: []core.PullRequestView{
+		{PRKey: core.PRKey{Repo: "api", Number: 412}, Title: "Checkout", Environment: &core.PullRequestPlace{Name: "shop", State: core.StateReady}},
+	}})
+	s := connect(t, ops)
+	text, failed := use(t, s, "list_pull_requests", args{})
+	for _, want := range []string{`"api#412"`, `"shop"`, `"not_read":["jobs"]`} {
+		if failed || !strings.Contains(text, want) {
+			t.Errorf("no %s in %s", want, text)
+		}
+	}
+	use(t, s, "start_environment", args{"pull_requests": []string{"api#412", "web#88"}, "plan_only": true})
+	if req := ops.Calls("Create")[0].Args[0].(core.CreateRequest); !req.DryRun || len(req.PullRequests) != 2 || req.PullRequests[0].Number != 412 {
+		t.Errorf("%+v", req)
+	}
+	if text, failed := use(t, s, "start_environment", args{"pull_requests": []string{"412"}}); !failed || !strings.Contains(text, "api#412") {
+		t.Errorf("%s", text)
+	}
+}
+
+func TestSavedDataTools(t *testing.T) {
+	ops := apitest.New()
+	ops.Set("SavedData", []core.SavedDataView{{Name: "orders", State: core.SavedReady, From: "shop", Dependencies: []string{"postgres"}, LeftOut: []string{"mongodb"}}})
+	ops.Set("SaveData", core.ChangeResult{Name: "shop", Changed: true})
+	ops.Set("Describe", core.Errorf(core.ReasonNotFound, "no such environment"))
+	ops.Set("Create", core.ChangeResult{Name: "a"})
+	ops.Set("ResetData", core.ChangeResult{Name: "a"})
+	s := connect(t, ops)
+	if text, failed := use(t, s, "list_saved_data", args{}); failed || !strings.Contains(text, `"starts_empty":["mongodb"]`) {
+		t.Error(text)
+	}
+	use(t, s, "save_data", args{"environment": "shop", "name": "orders"})
+	if c := ops.Calls("SaveData"); len(c) != 1 || c[0].Args[0] != "shop" || c[0].Args[1] != (core.SaveDataRequest{Name: "orders"}) {
+		t.Errorf("%+v", c)
+	}
+	use(t, s, "start_environment", args{"name": "a", "saved_data": "orders", "plan_only": true})
+	if req := ops.Calls("Create")[0].Args[0].(core.CreateRequest); req.Data != "orders" {
+		t.Errorf("%+v", req)
+	}
+	use(t, s, "reset_data", args{"name": "a", "saved_data": "orders"})
+	if req := ops.Calls("ResetData")[0].Args[1]; req != (core.ResetRequest{Data: "orders", DryRun: true}) {
+		t.Errorf("%+v", req)
 	}
 }

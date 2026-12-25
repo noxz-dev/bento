@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
@@ -176,6 +177,12 @@ func (a *Agent) control(ctx context.Context, s *Session) error {
 		MethodProjects: Unary(func(ctx context.Context, _ struct{}) ([]core.ProjectState, error) {
 			return a.Runner.Projects(ctx)
 		}),
+		MethodPrepare: Unary(func(ctx context.Context, p core.Project) (struct{}, error) {
+			return struct{}{}, a.Runner.Prepare(ctx, p)
+		}),
+		MethodRemoveVolume: Unary(func(ctx context.Context, v Volume) (struct{}, error) {
+			return struct{}{}, a.Runner.RemoveVolume(ctx, v.Project, v.Volume)
+		}),
 		MethodUpdate: Unary(func(ctx context.Context, u Update) (struct{}, error) {
 			if a.Update == nil {
 				return struct{}{}, core.Errorf(core.ReasonInvalidRequest, "this runner cannot update itself")
@@ -202,6 +209,12 @@ func (a *Agent) dataLink(ctx context.Context, s *Session) error {
 		MethodLogs: Unary(a.Runner.Logs),
 		MethodOpenStream: Pipe(func(ctx context.Context, o OpenStream) (net.Conn, error) {
 			return a.Runner.OpenStream(ctx, o.Env, o.Service, o.Port)
+		}),
+		MethodReadVolume: Download(func(ctx context.Context, v Volume, w io.Writer) error {
+			return a.Runner.ReadVolume(ctx, v.Project, v.Volume, w)
+		}),
+		MethodWriteVolume: Upload(func(ctx context.Context, v Volume, r io.Reader) error {
+			return a.Runner.WriteVolume(ctx, v.Project, v.Volume, r)
 		}),
 	})
 }

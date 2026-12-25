@@ -22,7 +22,8 @@ type host struct {
 	// nobody listened does not count towards losing a host.
 	seen     time.Time
 	saved    time.Time
-	gone     bool // seen as lost by watchHosts
+	hotSince time.Time // when it became short of memory or CPU; zero when it is not
+	gone     bool      // seen as lost by watchHosts
 	reported time.Time
 	projects map[core.EnvID]core.ProjectState // of the newest state report
 }
@@ -99,7 +100,7 @@ func (m *Manager) StateReported(r core.StateReport) {
 func sameContainers(a, b core.ProjectState) bool {
 	return slices.EqualFunc(a.Containers, b.Containers, func(x, y core.ContainerState) bool {
 		sameStart := x.StartedAt.Equal(y.StartedAt)
-		x.MemoryBytes, x.StartedAt = y.MemoryBytes, y.StartedAt
+		x.MemoryBytes, x.CPU, x.StartedAt = y.MemoryBytes, y.CPU, y.StartedAt
 		return sameStart && x == y
 	})
 }
@@ -119,6 +120,7 @@ func (m *Manager) hostUpdate(id core.HostID, write bool, change func(*host)) {
 		write = true
 	}
 	change(h)
+	h.feel()
 	if h.gone && !h.lost() {
 		h.gone = false
 	}
@@ -273,6 +275,18 @@ func (m *Manager) whereabouts(e core.Environment) (at core.HostID, known bool) {
 	return e.Host, !silent
 }
 
+// outOfSight reports whether a host is lost, which may run anything.
+func (m *Manager) outOfSight() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, h := range m.hosts {
+		if h.lost() {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) removedStray(id core.HostID, env core.EnvID) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -315,6 +329,9 @@ func (m *Manager) Hosts(ctx context.Context) ([]core.HostView, error) {
 	views := map[core.HostID]*core.HostView{}
 	for id, h := range m.hosts {
 		views[id] = &core.HostView{Host: h.Host, Capacity: m.capacity(h.HostInfo), Environments: []string{}}
+		if !h.hotSince.IsZero() && !h.lost() {
+			views[id].HotSince = new(h.hotSince)
+		}
 	}
 	m.mu.Unlock()
 	for _, e := range envs {

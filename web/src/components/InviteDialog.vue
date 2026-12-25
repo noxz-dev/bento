@@ -11,7 +11,7 @@ import SegmentedControl from './SegmentedControl.vue'
 /** Adds a person, or makes a new link for `person`. */
 const { person, passwords, after } = defineProps<{ person?: UserInfo; passwords: boolean; after?: () => void }>()
 const roles: { value: UserRole; label: string; text: string }[] = [
-  { value: 'member', label: 'Member', text: 'Creates environments and works on their own.' },
+  { value: 'member', label: 'Member', text: 'Creates environments and works on all of them.' },
   { value: 'admin', label: 'Admin', text: 'Controls every environment, the people, the secrets and the hosts.' },
 ]
 const email = ref('')

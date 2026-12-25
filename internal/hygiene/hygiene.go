@@ -188,19 +188,13 @@ func save(ctx context.Context, s core.Store, key string, v any) error {
 	return s.SetKV(ctx, key, raw)
 }
 
-// Recipients are the e-mail addresses of an environment's owners. For an agent
-// that is the person behind it.
+// Recipients are the e-mail addresses of the people whose work is in an
+// environment. For an agent that is the person behind it.
 func Recipients(e core.Environment) []string {
 	var out []string
-	seen := map[string]bool{}
-	for _, o := range e.Owners {
-		address := o.ID
-		if o.Kind == core.IdentityAgent {
-			address = o.Responsible
-		}
-		if strings.Contains(address, "@") && !seen[address] {
-			seen[address] = true
-			out = append(out, address)
+	for _, id := range e.People() {
+		if strings.Contains(id.ID, "@") {
+			out = append(out, id.ID)
 		}
 	}
 	return out

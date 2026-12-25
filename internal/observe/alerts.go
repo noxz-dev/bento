@@ -25,6 +25,7 @@ const (
 	minDisk      = 0.15
 	hysteresis   = 0.02 // a value has to recover by this much before an alert ends
 	tokenWarning = 14 * 24 * time.Hour
+	certWarning  = 14 * 24 * time.Hour
 )
 
 // Audience is who hears about an alert.
@@ -32,7 +33,7 @@ type Audience string
 
 const (
 	Operators Audience = "operators"
-	Owners    Audience = "owners" // of the environment
+	People    Audience = "people" // with work in the environment
 )
 
 // Rule is one row of the alert table.
@@ -56,7 +57,7 @@ type Finding struct {
 	Since time.Time
 	// Unclear: neither true nor false now. An alert that is out stays out.
 	Unclear bool
-	Env     *core.Environment // for Owners
+	Env     *core.Environment // for People
 }
 
 // Rules is the alert table. "Control process unreachable for 2 minutes" is
@@ -70,10 +71,11 @@ var Rules = []Rule{
 	{"shared-down", Operators, time.Minute, sharedDown},
 	{"capacity-low", Operators, 0, capacityLow},
 	{"queue-long", Operators, 30 * time.Minute, queueLong},
-	{"environment-failed", Owners, 0, environmentFailed},
-	{"environment-degraded", Owners, 15 * time.Minute, environmentDegraded},
+	{"environment-failed", People, 0, environmentFailed},
+	{"environment-degraded", People, 15 * time.Minute, environmentDegraded},
 	{"git-token-rejected", Operators, 0, tokenRejected},
 	{"git-token-expiring", Operators, 0, tokenExpiring},
+	{"certificate-expiring", Operators, 0, certificateExpiring},
 	{"disk-low", Operators, 0, diskLow},
 	{"baseline-failed", Operators, 0, baselineFailed},
 	{"sweep-halted", Operators, 0, sweepHalted},
@@ -225,6 +227,14 @@ func tokenExpiring(f Facts) ([]Finding, bool) {
 		Body: "It ends on " + f.TokenExpires.Format(time.DateOnly) + ". Create a new token, write it to git.token_file and set git.token_expires; bento takes both over without a restart."}}, true
 }
 
+func certificateExpiring(f Facts) ([]Finding, bool) {
+	if f.CertificateEnds.IsZero() || f.Now.Before(f.CertificateEnds.Add(-certWarning)) {
+		return nil, true
+	}
+	return []Finding{{Subject: "The certificate expires",
+		Body: "It ends on " + f.CertificateEnds.Format(time.DateOnly) + ". After that no browser opens an environment or the dashboard. Replace the files certificate.cert and certificate.key; bento takes them over without a restart. If they are new already, its log says why it does not use them."}}, true
+}
+
 func diskLow(f Facts) (found []Finding, known bool) {
 	for _, h := range f.Hosts {
 		if h.DiskTotal <= 0 { // not reported yet
@@ -330,15 +340,17 @@ func (o *Observer) Open(ctx context.Context) ([]core.Alert, error) {
 	if err := json.Unmarshal(raw, &known); err != nil {
 		return nil, core.Wrap(core.ReasonInternal, err, "read the open alerts")
 	}
+	channels := o.Config().Alerts
 	var out []core.Alert
 	for key, a := range known {
 		if a.Subject == "" { // not long enough yet
 			continue
 		}
 		rule, _, _ := strings.Cut(key, "/")
-		x := core.Alert{Rule: rule, Title: a.Subject, Text: a.Body, Since: a.Since, Delivered: a.Raised}
+		x := core.Alert{Rule: rule, Title: a.Subject, Text: a.Body, Since: a.Since, Delivered: a.Raised && channels.ReachOperators()}
 		if a.Env != "" {
 			x.Environment = a.Audience
+			x.Delivered = a.Raised && (channels.Chat() || channels.SMTP != "" && len(a.To) > 0)
 		}
 		out = append(out, x)
 	}
@@ -384,7 +396,7 @@ func (o *Observer) evaluate(ctx context.Context, r Rule, f Facts, before, after 
 			continue
 		case holds && !a.Raised:
 			a.Audience, a.Subject, a.Body = string(Operators), n.Subject, strings.TrimSpace(n.Body)
-			if r.Audience == Owners {
+			if r.Audience == People {
 				a.Audience, a.To, a.Env = n.Env.Name, hygiene.Recipients(*n.Env), n.Env.ID
 			}
 			o.Log.Warn("alert", "rule", r.Name, "subject", n.Subject)

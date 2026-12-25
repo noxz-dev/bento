@@ -278,6 +278,8 @@ func TestCheckerCanFail(t *testing.T) {
 			return away
 		case "No orphans":
 			return calm
+		case "Saved data is there":
+			return []Step{tour[0], tour[3], {Gap: 10 * time.Second, Kind: Save, Who: 0, Name: "alpha"}, tour[3]}
 		}
 		return tour
 	}
@@ -404,6 +406,12 @@ var regressions = map[string][]Step{
 	// The store goes back to a snapshot from before a data reset, a destroy and
 	// a create: one environment has new passwords the store does not know, one
 	// is in the store and gone from the hosts, one is on the hosts and unknown.
+	// The store goes back to before a reset that has only dropped the data.
+	"restore into a reset": {
+		{Gap: 51 * time.Second, Kind: Open, Who: 0, Repo: "api", Branch: "feature/pay", Name: "[env:alpha]", Build: BuildOK},
+		{Gap: 92 * time.Second, Kind: Restore, D: 79 * time.Second},
+		{Gap: 49 * time.Second, Kind: Reset, Who: 0, Name: "alpha"},
+	},
 	"restore over a reset, a destroy and a create": {
 		{Gap: time.Second, Kind: Open, Who: 0, Repo: "api", Branch: "feature/login", Name: "[env:alpha]", Build: BuildOK},
 		{Gap: time.Second, Kind: Open, Who: 0, Repo: migratorRepo, Branch: "feature/login", Name: "[env:alpha]", Build: BuildOK},

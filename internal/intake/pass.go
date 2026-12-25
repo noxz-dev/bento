@@ -171,6 +171,7 @@ func (p *pass) gather(sc scope) error {
 	_ = g.Wait()
 	p.complete = len(p.read) == len(repos)
 	p.record(failing, sc.repos == nil && p.complete)
+	p.show(found)
 
 	seen := map[core.PRKey]bool{}
 	for _, pr := range found {
@@ -252,6 +253,21 @@ func (p *pass) noteClosed(open map[core.PRKey]bool, repos map[core.RepoName]bool
 	return nil
 }
 
+// show keeps what was read for Open.
+func (p *pass) show(found []core.PullRequest) {
+	open := map[core.RepoName][]core.PullRequest{}
+	for _, pr := range found {
+		if pr.State == core.PROpen {
+			open[pr.Repo] = append(open[pr.Repo], pr)
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for repo := range p.read {
+		p.open[repo] = Reading{At: p.now, PullRequests: open[repo]}
+	}
+}
+
 // record updates what Health reports and logs a change once, not on every poll.
 func (p *pass) record(failing map[core.RepoName]error, full bool) {
 	p.mu.Lock()
@@ -293,8 +309,8 @@ func (p *pass) load(pr core.PullRequest) (*pull, error) {
 	return pl, nil
 }
 
-// identity falls back to the bare account, which owns things but matches no
-// sign-in until an admin names an owner.
+// identity falls back to the bare account, which creates things but matches no
+// sign-in.
 func (p *pass) identity(u core.GitUser) (core.Identity, bool) {
 	if id, ok := p.Identity(u); ok {
 		return id, true
@@ -393,14 +409,17 @@ func (p *pass) put(pl *pull, name string, by core.JoinedBy) {
 	pl.group, pl.by = g, by
 }
 
-// stored returns the environment that has the pull request as a member now.
-func (p *pass) stored(key core.PRKey) (*core.Environment, core.JoinedBy) {
+// stored returns the environment that has the pull request as a member now. One
+// in conflict keeps its list, also of members that have gone to another one
+// since, so it only counts when there is no other.
+func (p *pass) stored(key core.PRKey) (at *core.Environment, by core.JoinedBy) {
 	for _, e := range p.envs {
-		if m, ok := e.Layers.Members[key.String()]; ok {
-			return e, m.JoinedBy
+		m, ok := e.Layers.Members[key.String()]
+		if ok && (at == nil || at.Conflict != "") {
+			at, by = e, m.JoinedBy
 		}
 	}
-	return nil, ""
+	return at, by
 }
 
 // deriveName applies the grouping rule: the same full branch name shares an
@@ -445,7 +464,7 @@ func (p *pass) follower(pl *pull) *core.Environment {
 			if o.Ref != pl.SourceBranch || o.Pinned || p.repoOf(e, name) != pl.Repo {
 				continue
 			}
-			if found == nil || (e.RoleOf(pl.author) == core.RoleOwner && found.RoleOf(pl.author) != core.RoleOwner) {
+			if found == nil || e.Creator.Same(pl.author) && !found.Creator.Same(pl.author) {
 				found = e
 			}
 		}
@@ -543,7 +562,7 @@ func (p *pass) readComments(pl *pull) {
 }
 
 // accept completes the name of a join and checks who may command: the pull
-// request's author and the owners of the environment it is about.
+// request's author and everybody who can sign in to Bento.
 func (p *pass) accept(pl *pull, req *request) {
 	from := p.current(pl)
 	target := from
@@ -579,14 +598,9 @@ func (p *pass) accept(pl *pull, req *request) {
 	if strings.EqualFold(by.ID, pl.Author.ID) {
 		return
 	}
-	if id, ok := p.Identity(by); ok {
-		// Whoever takes it out of an environment needs a say there as well.
-		stays := from == nil || from.RoleOf(id) == core.RoleOwner
-		if id.Same(pl.author) || id.Admin || (stays && target != nil && target.RoleOf(id) == core.RoleOwner) {
-			return
-		}
+	if _, ok := p.Identity(by); !ok {
+		req.refusal = "Nothing happened. Only the author of this pull request and people who can sign in to Bento can use commands here."
 	}
-	req.refusal = "Nothing happened. Only the author of this pull request and the owners of the environment can use commands here."
 }
 
 // wanted reports whether some title asks for an environment of that name, which

@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, useTemplateRef } from 'vue'
 import type { ChangeResult } from '../api.ts'
-import { bytes, sentence } from '../format.ts'
+import { bytes, person, sentence } from '../format.ts'
 import AppIcon from './AppIcon.vue'
 
-const props = defineProps<{ result: ChangeResult; lost?: string[]; belowForm?: boolean }>()
+const props = defineProps<{ result: ChangeResult; lost?: string[]; danger?: boolean; belowForm?: boolean }>()
 const plan = computed(() => props.result.plan)
 // A form can fill the dialog, so the plan it opens comes into view.
 const el = useTemplateRef('el')
 onMounted(() => { if (props.belowForm) el.value!.scrollIntoView({ block: 'nearest' }) })
+// Whoever deletes data hears whose work goes with it.
+const hits = computed(() => (props.danger || plan.value.destructive) ? props.result.others.map((o) => person(o)) : [])
 const nothing = computed(() => !props.result.changed && !plan.value.actions.length)
 const stepNames: Record<string, string> = {
   resolve: 'Resolve', place: 'Place', provision: 'Provision', render: 'Render', migrate: 'Migrate',
@@ -25,6 +27,7 @@ const stepNames: Record<string, string> = {
         <ul v-if="lost?.length" class="list-disc pl-4"><li v-for="l in lost" :key="l">{{ l }}</li></ul>
       </div>
     </div>
+    <p v-if="hits.length" class="notice notice-warn"><AppIcon name="user" /><span class="min-w-0 wrap-anywhere">It also has work of {{ hits.join(', ') }}.</span></p>
     <div v-for="p in plan.problems" :key="p.reason + p.component" class="notice notice-warn">
       <AppIcon name="alert" />
       <div class="min-w-0 wrap-anywhere">

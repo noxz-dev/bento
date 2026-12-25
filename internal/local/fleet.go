@@ -322,7 +322,10 @@ func (f *fleet) Start(ctx context.Context, id core.Identity, env string, dryRun 
 	return on(f, env, func(o core.Operations) (changed, error) { return o.Start(ctx, id, env, dryRun) })
 }
 
-func (f *fleet) ResetData(ctx context.Context, id core.Identity, env string, req core.ConfirmRequest) (changed, error) {
+func (f *fleet) ResetData(ctx context.Context, id core.Identity, env string, req core.ResetRequest) (changed, error) {
+	if req.Data != "" {
+		return refused[changed]()
+	}
 	return on(f, env, func(o core.Operations) (changed, error) { return o.ResetData(ctx, id, env, req) })
 }
 
@@ -350,11 +353,35 @@ func (f *fleet) Rollback(context.Context, core.Identity, string, int, core.Confi
 func (f *fleet) Extend(context.Context, core.Identity, string, core.Duration, bool) (changed, error) {
 	return changed{}, core.Errorf(core.ReasonInvalidRequest, "a local environment does not expire")
 }
-func (f *fleet) SetOwners(context.Context, core.Identity, string, []core.Identity, bool) (changed, error) {
-	return refused[changed]()
-}
 func (f *fleet) JoinPullRequest(context.Context, core.Identity, string, core.PRKey, bool) (changed, error) {
 	return refused[changed]()
+}
+func (f *fleet) LeavePullRequest(context.Context, core.Identity, string, core.PRKey, bool) (changed, error) {
+	return refused[changed]()
+}
+func (f *fleet) SaveData(context.Context, core.Identity, string, core.SaveDataRequest) (changed, error) {
+	return refused[changed]()
+}
+
+func (f *fleet) Move(context.Context, core.Identity, string, core.MoveRequest) (changed, error) {
+	return refused[changed]()
+}
+
+func (f *fleet) SavedData(context.Context, core.Identity) ([]core.SavedDataView, error) {
+	return refused[[]core.SavedDataView]()
+}
+
+func (f *fleet) DeleteSavedData(context.Context, core.Identity, string) error {
+	_, err := refused[struct{}]()
+	return err
+}
+
+func (f *fleet) CommentOnPreview(context.Context, core.Identity, string, core.PreviewComment) (core.PreviewCommentResult, error) {
+	return refused[core.PreviewCommentResult]()
+}
+
+func (f *fleet) PullRequests(context.Context, core.Identity) (core.PullRequestsView, error) {
+	return refused[core.PullRequestsView]()
 }
 func (f *fleet) Catalog(context.Context, core.Identity) (core.CatalogView, error) {
 	return refused[core.CatalogView]()

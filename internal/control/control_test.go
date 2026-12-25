@@ -66,6 +66,9 @@ func (p *platform) start() {
 	p.ops = control.New(control.Deps{
 		Store: p.Store, Manager: m, Pool: p.World, Resolver: p.Resolver, Provider: p.Git, Secrets: p.Secrets, Blobs: p.Blobs,
 		Config: func() *config.Config { return p.Config }, Central: p.Central, Identity: identity, Rand: p.Rand,
+		OpenPullRequests: func() (map[core.RepoName]intake.Reading, map[core.RepoName]string) {
+			return p.in.Open(), p.in.Health().Failing
+		},
 		Refused: &logs.Refused{}, Log: slog.New(slog.NewTextHandler(p.t.Output(), nil)),
 	})
 	p.in = intake.New(intake.Deps{
@@ -151,7 +154,7 @@ func TestCreateToReady(t *testing.T) {
 		}
 		id := p.up(anna, req)
 		st := p.describe(anna, "checkout")
-		if st.Role != core.RoleOwner || st.Revision != 1 || st.Applied != 1 || st.Owner.ID != anna.ID || st.Host != "h1" {
+		if st.Role != core.RoleEditor || st.Revision != 1 || st.Applied != 1 || st.Creator.ID != anna.ID || st.Host != "h1" {
 			t.Errorf("status %+v", st.Summary)
 		}
 		if got := st.Components["api"]; got.State != "healthy" || got.Commit != c || !got.Override || got.Ref != "feature/checkout" || got.Instance == "" {
@@ -166,7 +169,7 @@ func TestCreateToReady(t *testing.T) {
 		if st.ExpiresAt == nil || time.Until(*st.ExpiresAt).Round(time.Hour) != 72*time.Hour {
 			t.Errorf("expires at %v", st.ExpiresAt)
 		}
-		if p.describe(ben, "checkout").Login != nil {
+		if p.describe(agent, "checkout").Login != nil {
 			t.Error("a reader sees the login")
 		}
 
@@ -201,8 +204,8 @@ func TestUpAddsBranchesToAnEnvironment(t *testing.T) {
 			t.Fatalf("joined %+v", res)
 		}
 		p.ready(id)
-		if p.Hosts["h1"].Running(id)["web"] != w || p.describe(ben, "shop").Role != core.RoleMember {
-			t.Error("ben's branch does not run, or he is no member")
+		if p.Hosts["h1"].Running(id)["web"] != w || p.describe(ben, "shop").Role != core.RoleEditor {
+			t.Error("ben's branch does not run, or he may not change it")
 		}
 		// The jobs repository describes three components.
 		c := p.Push("jobs", "tests", nil)
@@ -243,7 +246,7 @@ func TestTwoPullRequestsShareAnEnvironmentThatFollowsPushes(t *testing.T) {
 		id := p.named("shop").ID
 		p.ready(id)
 		st := p.describe(ben, "shop")
-		if len(st.Members) != 2 || st.Owner.ID != anna.ID || st.Role != core.RoleMember || st.ExpiresAt != nil {
+		if len(st.Members) != 2 || st.Creator.ID != anna.ID || st.Role != core.RoleEditor || st.ExpiresAt != nil {
 			t.Errorf("status %+v %+v", st.Summary, st.Members)
 		}
 		if st.Components["api"].Source != "pr:api#1" || st.Components["web"].Source != "pr:web#2" || st.Components["worker"].Source != "baseline" {
@@ -348,13 +351,13 @@ func TestSchemaConflictAsksAndAResetResolvesIt(t *testing.T) {
 			t.Error("the last good revision does not run any more")
 		}
 
-		_, err := p.ops.ResetData(t.Context(), anna, "wide", core.ConfirmRequest{})
+		_, err := p.ops.ResetData(t.Context(), anna, "wide", core.ResetRequest{})
 		refused(t, err, core.ReasonConfirmNeeded)
-		dry = ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "wide", core.ConfirmRequest{DryRun: true}))
+		dry = ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "wide", core.ResetRequest{DryRun: true}))
 		if !dry.Plan.Destructive || dry.Plan.DataEffect == "" || len(dry.Plan.Problems) != 0 {
 			t.Errorf("reset plan %+v", dry.Plan)
 		}
-		ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "wide", core.ConfirmRequest{Confirm: true}))
+		ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "wide", core.ResetRequest{Confirm: true}))
 		if e := p.ready(id); e.Applied.Revision != 2 || e.Applied.DataEpoch != 1 || e.Problem != nil {
 			t.Errorf("after the reset %+v, %+v", e.Applied, e.Problem)
 		}
@@ -370,8 +373,8 @@ func TestAgentsResetByThemselves(t *testing.T) {
 		if e := p.ready(id); e.Applied.Revision != 2 || e.Applied.DataEpoch != 1 {
 			t.Errorf("applied %+v", e.Applied)
 		}
-		// The person behind the agent manages its environments.
-		if r := p.describe(anna, "wide").Role; r != core.RoleOwner {
+		// People manage the environments of agents too.
+		if r := p.describe(anna, "wide").Role; r != core.RoleEditor {
 			t.Errorf("anna is %s", r)
 		}
 	})
@@ -427,8 +430,8 @@ func TestDryRunEqualsExecution(t *testing.T) {
 		again.DryRun = false
 		executed("redeploy", planned, ok[core.ChangeResult](t)(p.ops.Redeploy(t.Context(), anna, "shop", again)))
 
-		planned = ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "shop", core.ConfirmRequest{DryRun: true}))
-		executed("reset", planned, ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "shop", core.ConfirmRequest{Confirm: true})))
+		planned = ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "shop", core.ResetRequest{DryRun: true}))
+		executed("reset", planned, ok[core.ChangeResult](t)(p.ops.ResetData(t.Context(), anna, "shop", core.ResetRequest{Confirm: true})))
 	})
 }
 
@@ -515,7 +518,7 @@ func TestDestroyedStaysDestroyed(t *testing.T) {
 		p.ready(id)
 		_, err := p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{})
 		refused(t, err, core.ReasonConfirmNeeded)
-		_, err = p.ops.Destroy(t.Context(), ben, "shop", core.ConfirmRequest{Confirm: true})
+		_, err = p.ops.Destroy(t.Context(), agent, "shop", core.ConfirmRequest{Confirm: true})
 		refused(t, err, core.ReasonForbidden)
 		if res := ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "shop", core.ConfirmRequest{DryRun: true})); !res.Plan.Destructive || p.named("shop").Goal != core.GoalRunning {
 			t.Errorf("dry run %+v", res)
@@ -566,7 +569,7 @@ func (c *raceControl) SyncMembers(ctx context.Context, name string, members []co
 	return c.Control.SyncMembers(ctx, name, members, cause)
 }
 
-// The poll read everything, then the owner destroys the environment, then the
+// The poll read everything, then somebody destroys the environment, then the
 // poll applies what it knows.
 func TestAPollThatIsLateDoesNotRecreate(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
@@ -686,7 +689,7 @@ func TestJobsRunOnDemand(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		p.Push("api", "shop", nil)
 		p.up(anna, branch("api", "shop"))
-		_, err := p.ops.RunJob(t.Context(), ben, "shop", core.RunJobRequest{Component: "e2e"})
+		_, err := p.ops.RunJob(t.Context(), agent, "shop", core.RunJobRequest{Component: "e2e"})
 		refused(t, err, core.ReasonForbidden)
 		run := ok[core.JobRun](t)(p.ops.RunJob(t.Context(), anna, "shop", core.RunJobRequest{Component: "e2e", Params: map[string]string{"GREP": "cart"}}))
 		time.Sleep(time.Minute)

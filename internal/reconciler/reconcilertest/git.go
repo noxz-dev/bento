@@ -23,6 +23,10 @@ type Git struct {
 	files    map[core.Commit]map[string][]byte
 	prs      map[core.PRKey]core.PullRequest
 	comments map[core.PRKey][]core.PRComment
+
+	// Replies are what bento wrote. NoFiles: the token may not attach any.
+	Replies map[core.PRKey][]string
+	NoFiles bool
 }
 
 func newGit() *Git {
@@ -210,7 +214,21 @@ func (g *Git) ListComments(_ context.Context, key core.PRKey) ([]core.PRComment,
 	return slices.Clone(g.comments[key]), nil
 }
 
-func (g *Git) Reply(context.Context, core.PRKey, string, string) error { return nil }
+func (g *Git) Reply(_ context.Context, key core.PRKey, thread, text string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.Replies == nil {
+		g.Replies = map[core.PRKey][]string{}
+	}
+	g.Replies[key] = append(g.Replies[key], text)
+	return nil
+}
+func (g *Git) Attach(_ context.Context, key core.PRKey, name string, _ []byte) (string, error) {
+	if g.NoFiles {
+		return "", core.Errorf(core.ReasonGitUnavailable, "the Git host answered HTTP 403: no permission")
+	}
+	return "https://git.example.test/" + key.String() + "/" + name, nil
+}
 func (g *Git) Report(context.Context, core.PRKey, core.Commit, core.PRReport) error {
 	return nil
 }

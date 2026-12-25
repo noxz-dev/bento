@@ -5,7 +5,6 @@ import { blocked } from '../access.ts'
 import { useEnv } from '../env.ts'
 import { actor, ago, exact, jobDuration, short } from '../format.ts'
 import { listen } from '../live.ts'
-import { me } from '../session.ts'
 import { now, openDialog, useDebounced, useResource } from '../ui.ts'
 import AppIcon from '../components/AppIcon.vue'
 import AppPanel from '../components/AppPanel.vue'
@@ -24,7 +23,7 @@ const reread = useDebounced(() => void runs.refresh(), 300)
 onUnmounted(listen({ event: (ev) => { if (ev.env === env.value.id && ev.type === 'job') reread() }, resync: reread }))
 
 const jobs = computed(() => Object.entries(catalog.value?.components ?? {}).filter(([, d]) => d.kind === 'job' && d.stage === 'on-demand').map(([n]) => n).sort())
-const reason = computed(() => blocked('run-job', env.value, me.value.identity) ?? (catalog.value && !jobs.value.length ? 'The catalog has no job with stage on-demand.' : undefined))
+const reason = computed(() => blocked('run-job', env.value) ?? (catalog.value && !jobs.value.length ? 'The catalog has no job with stage on-demand.' : undefined))
 const run = () => openDialog(RunJobDialog, { env: env.value.name, jobs: jobs.value, after: reread })
 const stages = { migrate: 'Migrate step', bootstrap: 'Bootstrap step', seed: 'Seed step', 'on-demand': 'On demand' }
 </script>

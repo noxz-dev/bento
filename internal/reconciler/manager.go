@@ -110,9 +110,10 @@ type Manager struct {
 	open     bool            // the jobs are resumed, so environments may change
 	workers  map[core.EnvID]*worker
 	hosts    map[core.HostID]*host
-	granted  map[core.EnvID]grant  // reserved, not stored yet
-	queue    map[core.EnvID]demand // environments that asked for room
-	draining core.EnvID            // the one environment that leaves a draining host now
+	granted  map[core.EnvID]grant     // reserved, not stored yet
+	queue    map[core.EnvID]demand    // environments that asked for room
+	stuck    map[core.EnvID]time.Time // environments whose data could not be carried, and when
+	draining core.EnvID               // the one environment that leaves a draining host now
 	shared   map[string]core.SharedHealth
 }
 
@@ -131,6 +132,7 @@ func New(d Deps) *Manager {
 		hosts:       map[core.HostID]*host{},
 		granted:     map[core.EnvID]grant{},
 		queue:       map[core.EnvID]demand{},
+		stuck:       map[core.EnvID]time.Time{},
 		shared:      map[string]core.SharedHealth{},
 	}
 	m.planner = &plan.Planner{
@@ -202,6 +204,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 	m.wg.Go(func() { m.watchHosts(ctx) })
 	m.wg.Go(func() { m.watchShared(ctx) })
+	m.wg.Go(func() { m.watchBalance(ctx) })
 	<-ctx.Done()
 	return ctx.Err()
 }
@@ -254,6 +257,7 @@ func (m *Manager) retire(w *worker) bool {
 	}
 	delete(m.workers, w.id)
 	delete(m.queue, w.id)
+	delete(m.stuck, w.id)
 	return true
 }
 

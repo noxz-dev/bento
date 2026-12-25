@@ -19,6 +19,12 @@ Three rules follow:
 2. A surface is a border, not a shadow. Only what floats above the page has a shadow.
 3. Words carry the meaning. Colour and icons repeat it.
 
+## Logo (Bento)
+
+A lowercase b that is a box with one lime piece in it: the platform, and the part that comes from your branch. `BentoLogo` draws the word. Its b has walls as thick as the strokes of the other letters. The b alone is the icon, on a zinc-900 tile in `web/public/favicon.svg`, with thicker walls so it holds up in a browser tab. `docs/logo.svg` is for pages outside the dashboard.
+
+The box takes the text colour and the piece is always accent-500. The header shows it 16 px high; do not go smaller. The name in a sentence is "Bento", in the normal type.
+
 ## Colour
 
 ### Neutrals and accent (Docs)
@@ -182,7 +188,7 @@ With reduced motion, only the opacity of the icon swap still changes. The dashbo
 
 ## Patterns
 
-**Header bar (Docs).** 44 px, one hairline below. Mark and name, then the sections, then the live indicator and the account. The current section is tinted like a pressed icon button. Bento's bar stays at the top while the page scrolls.
+**Header bar (Docs).** 44 px, one hairline below. The logo, then the sections, then the live indicator and the account. The current section is tinted like a pressed icon button. Bento's bar stays at the top while the page scrolls.
 
 **Panel (Docs, `AppPanel`).** A 13 px title with a hint beside it and actions at the end, above a card. Nothing nests a card in a card, except in a dialog.
 
@@ -214,6 +220,12 @@ With reduced motion, only the opacity of the icon swap still changes. The dashbo
 
 **Tags.** 18 px, zinc-100, for a fact about a name: Job, Agent, Pinned.
 
+**Selection bar.** Choosing rows opens a floating bar at the bottom of the page, above the sections of a phone. It names what is chosen, holds the main button, and says in words why the choice cannot run. It is gone when nothing is chosen.
+
+**Bar in previews (`internal/proxy/bar.js`).** Floats over pages that are not ours, so it is dark in both themes, brings its own styles in a shadow root and has the one lime button. The picked element gets a 2 px accent outline with a dark line around it, which shows on any background.
+
+**Small window (`meta.bare`).** `/comment` opens beside a preview. The header keeps only the logo.
+
 **Toasts.** Say that an action has begun. They float at the bottom end, and are announced politely. Errors stay until dismissed.
 
 **Phone.** Below 768 px the sections move to a bar at the bottom, and the current one has the accent bar on top.
@@ -224,4 +236,4 @@ The docs app is a window that never scrolls as a whole and whose text cannot be 
 
 ## Checks
 
-`pnpm dev:mock` serves every view against made-up data. `/__mock?as=reader&mode=empty&to=/capacity` chooses the role (`admin`, `owner`, `member`, `reader`), the state (`normal`, `empty`, `error`, `slow`, `signed-out`) and the page. Look at a change in light and dark, at 390 and 1440 px, and with the text size "Larger".
+`pnpm dev:mock` serves every view against made-up data. `/__mock?as=bystander&mode=empty&to=/capacity` chooses the role (`admin`, `creator`, `member`, `bystander`), the state (`normal`, `empty`, `error`, `slow`, `signed-out`) and the page. Look at a change in light and dark, at 390 and 1440 px, and with the text size "Larger".

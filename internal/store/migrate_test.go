@@ -84,3 +84,39 @@ func TestUpgradeFromTheFirstSchemaKeepsTheImages(t *testing.T) {
 		}
 	}
 }
+
+func TestUpgradeKeepsWhoCreatedAnEnvironment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bento.db")
+	db, err := sql.Open("sqlite", dsn(path, url.Values{"_txlock": {"immediate"}, "_pragma": {busyPragma}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(t.Context(), db, migrations()[:3]); err != nil {
+		t.Fatal(err)
+	}
+	for id, people := range map[string]string{
+		"a": `"owners":[{"kind":"user","id":"anna@test"},{"kind":"user","id":"ben@test"}]`,
+		"b": `"owners":[{"kind":"user","id":"ben@test"}],"carrier":{"kind":"agent","id":"bot","responsible":"anna@test"}`,
+	} {
+		doc := `{"id":"` + id + `","name":"` + id + `","version":1,` + people + `,"goal":"running"}`
+		if _, err := db.Exec(`INSERT INTO environments VALUES (?, ?, 1, 1, 0, NULL, ?)`, id, id, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for id, want := range map[core.EnvID]core.Identity{
+		"a": {Kind: core.IdentityUser, ID: "anna@test"},
+		"b": {Kind: core.IdentityAgent, ID: "bot", Responsible: "anna@test"},
+	} {
+		if e, err := s.Environment(t.Context(), id); err != nil || e.Creator != want || e.Goal != core.GoalRunning {
+			t.Errorf("%s: %+v, %v", id, e, err)
+		}
+	}
+}

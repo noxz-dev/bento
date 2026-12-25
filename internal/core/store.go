@@ -59,6 +59,11 @@ type Store interface {
 	Hosts(ctx context.Context) ([]Host, error)
 	DeleteHost(ctx context.Context, id HostID) error
 
+	SaveSavedData(ctx context.Context, d SavedData) error
+	SavedData(ctx context.Context, id EnvID) (SavedData, error)
+	AllSavedData(ctx context.Context) ([]SavedData, error) // by name
+	DeleteSavedData(ctx context.Context, id EnvID) error
+
 	SaveJobRun(ctx context.Context, j JobRun) error
 	JobRun(ctx context.Context, id string) (JobRun, error)
 	JobRuns(ctx context.Context, env EnvID, limit int) ([]JobRun, error)

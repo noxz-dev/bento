@@ -17,7 +17,7 @@ const revision = computed(() => (event.revision && !event.message.startsWith(`Re
     <div class="what min-w-0">
       <p class="wrap-anywhere">{{ event.message }}</p>
       <p v-if="event.type === 'state' && event.state || revision || event.reason" class="quiet mt-0.5 flex flex-wrap items-center gap-x-3 text-xs">
-        <StateMark v-if="event.type === 'state' && event.state" :state="event.state" />
+        <StateMark v-if="event.type === 'state' && event.state" :state="event.state" past />
         <span v-if="revision">{{ revision }}</span>
         <code v-if="event.reason" class="code">{{ event.reason }}</code>
       </p>

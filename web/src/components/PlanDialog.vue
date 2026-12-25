@@ -35,7 +35,7 @@ async function apply() {
     <div v-if="change.options?.length" class="card divided">
       <ToggleSwitch v-for="o in change.options" :key="o.key" v-model="chosen[o.key]!" class="min-h-11 w-full flex-row-reverse justify-between gap-3 px-3.5 py-2"><span class="text-ui text-zinc-900 dark:text-zinc-100">{{ o.label }}</span></ToggleSwitch>
     </div>
-    <LoadState :of="plan" what="the plan" v-slot="{ data }"><PlanView :result="data.result" :lost="data.lost" /></LoadState>
+    <LoadState :of="plan" what="the plan" v-slot="{ data }"><PlanView :result="data.result" :lost="data.lost" :danger="danger" /></LoadState>
     <ErrorNotice v-if="task.error.value" :error="task.error.value" />
     <template #footer>
       <button type="button" class="outline-button-large" @click="closeDialog">{{ nothing ? 'Close' : 'Cancel' }}</button>

@@ -24,7 +24,8 @@ const (
 	snapshotRetry   = 30 * time.Second
 	shutdownTimeout = time.Minute
 	keepAll         = 24 * time.Hour
-	keepDaily       = keepAll + 30*24*time.Hour
+	// KeepDaily is how old a snapshot can get.
+	KeepDaily = keepAll + 30*24*time.Hour
 
 	snapshotPrefix = "state/"
 	snapshotSuffix = ".db.gz"
@@ -217,7 +218,7 @@ func expired(all []snapshot, now time.Time) []snapshot {
 		case age < 0:
 			out = append(out, s)
 		case age <= keepAll:
-		case age <= keepDaily && day != keptDay:
+		case age <= KeepDaily && day != keptDay:
 			keptDay = day
 		default:
 			out = append(out, s)

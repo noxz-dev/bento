@@ -15,7 +15,7 @@ import (
 var nobody core.Identity // the token says who the caller is
 
 func (c *call) ls() error {
-	mine := c.flags.Bool("mine", false, "only environments you own")
+	mine := c.flags.Bool("mine", false, "only environments you created or have work in")
 	if _, err := c.parse(0, 0); err != nil {
 		return err
 	}
@@ -28,7 +28,7 @@ func (c *call) ls() error {
 		return err
 	}
 	if *mine {
-		envs = slices.DeleteFunc(envs, func(e core.Summary) bool { return e.Role != core.RoleOwner })
+		envs = slices.DeleteFunc(envs, func(e core.Summary) bool { return !e.Mine })
 	}
 	if c.json {
 		c.printJSON(envs)
@@ -48,9 +48,9 @@ func (c *call) ls() error {
 		for _, k := range slices.Sorted(maps.Keys(e.URLs)) {
 			urls = append(urls, e.URLs[k])
 		}
-		rows = append(rows, []string{e.Name, state, e.Owner.ID, orDash(pairs(e.Branches, "=")), until(e.ExpiresAt), orDash(strings.Join(urls, " "))})
+		rows = append(rows, []string{e.Name, state, name(e.Creator), orDash(pairs(e.Branches, "=")), until(e.ExpiresAt), orDash(strings.Join(urls, " "))})
 	}
-	c.table([]string{"NAME", "STATE", "OWNER", "BRANCHES", "EXPIRES", "URL"}, rows)
+	c.table([]string{"NAME", "STATE", "CREATED BY", "BRANCHES", "EXPIRES", "URL"}, rows)
 	return nil
 }
 
@@ -72,12 +72,7 @@ func (c *call) describe() error {
 		return nil
 	}
 	c.printStatus(st)
-	var owners []string
-	for _, o := range st.Owners {
-		owners = append(owners, name(o))
-	}
-	c.say("  Owners: %s", strings.Join(owners, ", "))
-	c.say("  Created %s, expires %s", since(st.CreatedAt), until(st.ExpiresAt))
+	c.say("  Created by %s %s, expires %s", name(st.Creator), since(st.CreatedAt), until(st.ExpiresAt))
 	if len(st.OldCatalog) > 0 {
 		c.say("  Older catalog: %s (bento refresh %s takes the present one)", strings.Join(st.OldCatalog, ", "), st.Name)
 	}
@@ -303,6 +298,45 @@ func (c *call) refresh() error {
 	return c.settle(res, err, f)
 }
 
+func (c *call) move() error {
+	f := c.changeFlags()
+	args, err := c.parse(1, 2)
+	if err != nil {
+		return err
+	}
+	cl, err := c.client()
+	if err != nil {
+		return err
+	}
+	var req core.MoveRequest
+	if req.DryRun = *f.dryRun; len(args) == 2 {
+		req.Host = core.HostID(args[1])
+	}
+	before, err := cl.Describe(c.ctx, nobody, args[0])
+	if err != nil {
+		return err
+	}
+	res, err := cl.Move(c.ctx, nobody, args[0], req)
+	if err != nil || *f.dryRun || *f.noWait {
+		return c.settle(res, err, f)
+	}
+	st, done, err := c.follow(res.Name, nil, *f.timeout)
+	if err != nil {
+		return err
+	}
+	// It is ready again also when the move did not work.
+	if done && st.Host == before.Host {
+		why := "it stays on host " + string(st.Host)
+		if view, err := cl.Capacity(c.ctx, nobody); err == nil {
+			if i := slices.IndexFunc(view.Moves, func(e core.Event) bool { return e.EnvName == st.Name }); i >= 0 {
+				why = view.Moves[i].Message
+			}
+		}
+		return core.Errorf(core.ReasonApplyFailed, "%s did not move: %s", st.Name, why)
+	}
+	return c.report(st, done)
+}
+
 func (c *call) rollback() error {
 	c.confirmFlag()
 	f := c.changeFlags()
@@ -369,6 +403,8 @@ func (c *call) start() error {
 
 func (c *call) resetData() error {
 	c.confirmFlag()
+	data := c.flags.String("data", "", "load this saved `data`")
+	empty := c.flags.Bool("empty", false, "start empty, also when the environment started with saved data")
 	f := c.changeFlags()
 	args, err := c.parse(1, 1)
 	if err != nil {
@@ -378,17 +414,18 @@ func (c *call) resetData() error {
 	if err != nil {
 		return err
 	}
-	plan, err := cl.ResetData(c.ctx, nobody, args[0], core.ConfirmRequest{DryRun: true})
+	plan, err := cl.ResetData(c.ctx, nobody, args[0], core.ResetRequest{Data: *data, Empty: *empty, DryRun: true})
 	if err != nil || *f.dryRun {
 		return c.settle(plan, err, f)
 	}
 	if !c.json {
 		c.printPlan(plan.Plan)
 	}
+	c.printOthers(plan)
 	if err := c.confirm("All data of " + args[0] + " will be lost. Reset it?"); err != nil {
 		return err
 	}
-	res, err := cl.ResetData(c.ctx, nobody, args[0], core.ConfirmRequest{Confirm: true})
+	res, err := cl.ResetData(c.ctx, nobody, args[0], core.ResetRequest{Data: *data, Empty: *empty, Confirm: true})
 	return c.settle(res, err, f)
 }
 
@@ -417,6 +454,7 @@ func (c *call) rm() error {
 	if *dryRun {
 		return nil
 	}
+	c.printOthers(plan)
 	if err := c.confirm("Remove " + args[0] + " and all its data?"); err != nil {
 		return err
 	}
@@ -465,66 +503,7 @@ func (c *call) extend() error {
 	return nil
 }
 
-// owners shows or replaces the owners. The first one's quota counts the environment.
-func (c *call) owners() error {
-	dryRun := c.dryRunFlag()
-	args, err := c.parse(1, 50)
-	if err != nil {
-		return err
-	}
-	cl, err := c.client()
-	if err != nil {
-		return err
-	}
-	st, err := cl.Describe(c.ctx, nobody, args[0])
-	if err != nil {
-		return err
-	}
-	if len(args) > 1 {
-		var owners []core.Identity
-		for _, arg := range args[1:] {
-			id, ok := identity(arg)
-			if !ok {
-				return c.wrong("%q is not an owner; write ada@example.com for a person and agent:name for an agent", arg)
-			}
-			// The one who is an owner already keeps the person responsible for it.
-			if i := slices.IndexFunc(st.Owners, id.Same); i >= 0 {
-				id = st.Owners[i]
-			}
-			owners = append(owners, id)
-		}
-		res, err := cl.SetOwners(c.ctx, nobody, args[0], owners, *dryRun)
-		if err != nil {
-			return err
-		}
-		if *dryRun {
-			return c.checked(res)
-		}
-		if c.json {
-			c.printJSON(res)
-			return nil
-		}
-		st.Owners = owners
-	}
-	if c.json {
-		c.printJSON(st.Owners)
-		return nil
-	}
-	for _, o := range st.Owners {
-		c.say("%s", name(o))
-	}
-	return nil
-}
-
-func identity(s string) (core.Identity, bool) {
-	if id, ok := strings.CutPrefix(s, "agent:"); ok {
-		return core.Identity{Kind: core.IdentityAgent, ID: id}, id != ""
-	}
-	id := strings.ToLower(strings.TrimPrefix(s, "user:"))
-	return core.Identity{Kind: core.IdentityUser, ID: id}, id != "" && !strings.Contains(id, ":")
-}
-
-// name is how identity reads an owner back.
+// name writes an identity for people.
 func name(id core.Identity) string {
 	if id.Kind == core.IdentityUser {
 		return id.ID

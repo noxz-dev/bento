@@ -24,7 +24,7 @@ import (
 type Control interface {
 	// SyncMembers makes the environment's pull request layer equal to members. It
 	// creates the environment when name is unknown and members is not empty; the
-	// first member's author becomes the owner. Idempotent: equal members change
+	// first member's author becomes the creator. Idempotent: equal members change
 	// nothing.
 	//
 	// A pull request whose record says that it was dismissed, or that belongs to
@@ -75,15 +75,22 @@ type Intake struct {
 	mu     sync.Mutex
 	poked  map[core.RepoName]bool
 	health Health
+	open   map[core.RepoName]Reading
 	wake   chan struct{}
 
 	lastPass atomic.Int64 // Unix nanoseconds, 0 before the first
 }
 
+// Reading is what the last successful read of a repository found.
+type Reading struct {
+	At           time.Time
+	PullRequests []core.PullRequest // open ones
+}
+
 func New(d Deps) *Intake {
 	return &Intake{
 		Deps: d, passing: make(chan struct{}, 1), poked: map[core.RepoName]bool{}, wake: make(chan struct{}, 1),
-		health: Health{Failing: map[core.RepoName]string{}},
+		health: Health{Failing: map[core.RepoName]string{}}, open: map[core.RepoName]Reading{},
 	}
 }
 
@@ -114,6 +121,14 @@ func (in *Intake) Health() Health {
 	h := in.health
 	h.Failing = maps.Clone(h.Failing)
 	return h
+}
+
+// Open returns the open pull requests as they were read last, by repository.
+// Callers must not change the lists.
+func (in *Intake) Open() map[core.RepoName]Reading {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return maps.Clone(in.open)
 }
 
 // LastPass is when the last pass of Run ended, well or not, for the liveness

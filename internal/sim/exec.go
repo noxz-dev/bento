@@ -160,8 +160,8 @@ func (s *Sim) onGit(st Step) {
 			}
 			p.commanded(st.Name, target)
 		case isCommand && (c.Verb == intake.VerbUp || c.Verb == intake.VerbJoin || c.Verb == intake.VerbLeave):
-			// Whether somebody else may command depends on who owns what at the
-			// moment the comment is read. The model does not follow that.
+			// Whether somebody else may command depends on the environment at
+			// the moment the comment is read. The model does not follow that.
 			p.stored = true
 		}
 	}
@@ -313,7 +313,7 @@ func api[T any](s *Sim, do func(ctx context.Context, ops *control.Service) (T, e
 // hidden checks that something people can read holds no sensitive value.
 func (s *Sim) hidden(where string, v any) {
 	if st, ok := v.(core.Status); ok {
-		st.Login = nil // owners and members get the login on purpose
+		st.Login = nil // who may change it gets the login on purpose
 		v = st
 	}
 	text, _ := json.Marshal(v)
@@ -356,7 +356,7 @@ func (s *Sim) nameOf(id core.EnvID) string {
 }
 
 // change runs an operation that changes one environment and checks who may do it.
-func (s *Sim) change(st Step, what string, memberMay bool, do func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error)) (core.ChangeResult, bool) {
+func (s *Sim) change(st Step, what string, do func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error)) (core.ChangeResult, bool) {
 	who := actor(st.Who)
 	before, known := s.envNamed(st.Name)
 	if s.out != nil {
@@ -370,11 +370,16 @@ func (s *Sim) change(st Step, what string, memberMay bool, do func(ctx context.C
 	if !known || err != nil {
 		return res, true
 	}
-	a, b := before.RoleOf(who), after.RoleOf(who)
-	if a == core.RoleReader && b == core.RoleReader || !memberMay && a != core.RoleOwner && b != core.RoleOwner {
-		s.violate("Rights", "%s is %s of %s and could %s", actorName(st.Who), a, st.Name, what)
-	}
+	s.right(st, after, what)
 	return res, true
+}
+
+// right checks one who could do something. The creator of an environment never changes.
+func (s *Sim) right(st Step, e core.Environment, what string) {
+	who, mine := actor(st.Who), e.Creator.Same(actor(st.Who))
+	if who.Kind == core.IdentityAgent && !mine || e.Name == core.MainEnvName && !who.Admin {
+		s.violate("Rights", "%s did not create %s and could %s", actorName(st.Who), st.Name, what)
+	}
 }
 
 func (s *Sim) onAPI(st Step) {
@@ -399,7 +404,7 @@ func (s *Sim) onAPI(st Step) {
 			line := m.line[st.Repo]
 			req = core.UpdateRequest{Set: map[string]core.Override{component: {Commit: line[st.N%len(line)]}}}
 		}
-		if _, ok := s.change(st, "override a component", true, func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+		if _, ok := s.change(st, "override a component", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
 			return ops.Update(ctx, who, st.Name, req)
 		}); ok {
 			if m.pinned[e.ID] == nil {
@@ -417,7 +422,7 @@ func (s *Sim) onAPI(st Step) {
 			return
 		}
 		number := 1 + st.N%max(e.Revision, 1)
-		if _, ok := s.change(st, "roll it back", false, func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+		if _, ok := s.change(st, "roll it back", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
 			return ops.Rollback(ctx, who, st.Name, number, core.ConfirmRequest{Confirm: true})
 		}); ok {
 			// Somebody asked for old content, so what was merged before may be missing now.
@@ -426,31 +431,49 @@ func (s *Sim) onAPI(st Step) {
 			}
 		}
 	case Stop:
-		s.change(st, "stop it", true, func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+		s.change(st, "stop it", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
 			return ops.Stop(ctx, who, st.Name, false)
 		})
 	case Start:
-		s.change(st, "start it", true, func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+		s.change(st, "start it", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
 			return ops.Start(ctx, who, st.Name, false)
 		})
 	case Reset:
-		if _, ok := s.change(st, "reset its data", false, func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
-			return ops.ResetData(ctx, who, st.Name, core.ConfirmRequest{Confirm: !st.Flag})
+		if _, ok := s.change(st, "reset its data", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+			return ops.ResetData(ctx, who, st.Name, core.ResetRequest{Confirm: !st.Flag})
 		}); ok && st.Flag {
 			s.violate("Guardrails", "the data of %s was reset without a confirmation", st.Name)
 		}
+	case Save:
+		s.change(st, "save its data", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+			return ops.SaveData(ctx, who, st.Name, core.SaveDataRequest{Name: savedName(st.N)})
+		})
+	case Load:
+		if st.Flag {
+			api(s, func(ctx context.Context, ops *control.Service) (core.ChangeResult, error) {
+				return ops.Create(ctx, who, core.CreateRequest{Name: "from-" + savedName(st.N), Data: savedName(st.N)})
+			})
+			return
+		}
+		s.change(st, "load saved data into it", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+			return ops.ResetData(ctx, who, st.Name, core.ResetRequest{Data: savedName(st.N), Confirm: true})
+		})
+	case Discard:
+		api(s, func(ctx context.Context, ops *control.Service) (struct{}, error) {
+			return struct{}{}, ops.DeleteSavedData(ctx, who, savedName(st.N))
+		})
 	case Extend:
-		s.change(st, "extend it", false, func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+		s.change(st, "extend it", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
 			return ops.Extend(ctx, who, st.Name, core.Duration(st.D), false)
 		})
 	case Destroy:
 		s.destroy(st)
 	case Redeploy:
-		s.change(st, "redeploy it", true, func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+		s.change(st, "redeploy it", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
 			return ops.Redeploy(ctx, who, st.Name, core.RedeployRequest{})
 		})
 	case Refresh:
-		s.change(st, "refresh it", true, func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+		s.change(st, "refresh it", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
 			return ops.Refresh(ctx, who, st.Name, false)
 		})
 	case RunJob:
@@ -458,27 +481,47 @@ func (s *Sim) onAPI(st Step) {
 		_, err := api(s, func(ctx context.Context, ops *control.Service) (core.JobRun, error) {
 			return ops.RunJob(ctx, who, st.Name, core.RunJobRequest{Component: "e2e", Params: map[string]string{"GREP": "smoke"}})
 		})
-		if err == nil && known && before.RoleOf(who) == core.RoleReader {
-			if after, err := s.w.Store.Environment(outside(), before.ID); err == nil && after.RoleOf(who) == core.RoleReader {
-				s.violate("Rights", "%s is a reader of %s and could run a job", actorName(st.Who), st.Name)
-			}
+		if err == nil && known {
+			s.right(st, before, "run a job")
 		}
 	case Join:
 		p := m.pull(st.N)
 		if p == nil {
 			return
 		}
-		if _, ok := s.change(st, "add a pull request", true, func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+		if _, ok := s.change(st, "add a pull request", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
 			return ops.JoinPullRequest(ctx, who, st.Name, p.PRKey, false)
 		}); ok {
 			p.stored = true
 		}
-		p.stored = true // a call that died half way may have stored the join
-	case Owners:
-		s.ownersMoved = true
-		s.change(st, "name its owners", false, func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
-			return ops.SetOwners(ctx, who, st.Name, []core.Identity{people[st.Alt%len(people)].id}, false)
-		})
+		p.chosen() // a call that died half way may have stored the join
+	case Choose:
+		s.choose(st)
+	case Leave:
+		p := m.pull(st.N)
+		if p == nil {
+			return
+		}
+		// Taking it out dismisses it. A call that died half way may have done so, and
+		// one that was refused has not. An earlier doubt may be about another tag, so
+		// the tag is always that of the newest call.
+		if _, ok := s.change(st, "take a pull request out", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+			return ops.LeavePullRequest(ctx, who, st.Name, p.PRKey, false)
+		}); ok && p.tag == "" {
+			p.dismissed, p.dismissedTag = yes, ""
+		} else if p.dismissed != yes {
+			p.dismissed, p.dismissedTag = unsure, p.tag
+		}
+	case Move:
+		host := core.HostID("")
+		if st.N > 0 {
+			host = core.HostID(fmt.Sprintf("h%d", st.N))
+		}
+		if _, ok := s.change(st, "move it", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+			return ops.Move(ctx, who, st.Name, core.MoveRequest{Host: host})
+		}); ok && who.Kind == core.IdentityAgent {
+			s.violate("Rights", "an agent could move %s", st.Name)
+		}
 	case Drain:
 		if l := s.links[core.HostID(st.Name)]; l != nil && !l.host.Lost() {
 			api(s, func(ctx context.Context, ops *control.Service) (struct{}, error) {
@@ -500,9 +543,14 @@ func (s *Sim) onAPI(st Step) {
 	}
 }
 
+func savedName(n int) string { return fmt.Sprintf("data-%d", n) }
+
 func (s *Sim) create(st Step) {
 	m, who := s.model, actor(st.Who)
 	req := core.CreateRequest{Name: st.Name, Join: st.Flag}
+	if st.Branch == ownServer {
+		req.Dependencies = map[string]core.Mode{"postgres": core.ModeDedicated}
+	}
 	if p := m.pull(st.N); st.Alt%2 == 1 && p != nil && p.state == core.PROpen {
 		req.Repositories = map[core.RepoName]string{p.Repo: p.branch}
 		p.stored = true // a pull request attaches to the branch that bento up added
@@ -510,7 +558,6 @@ func (s *Sim) create(st Step) {
 	if s.out != nil {
 		s.out.touched[st.Name] = true
 	}
-	owned, asked := s.ownedBy(who), time.Now()
 	res, err := api(s, func(ctx context.Context, ops *control.Service) (core.ChangeResult, error) {
 		return ops.Create(ctx, who, req)
 	})
@@ -523,9 +570,8 @@ func (s *Sim) create(st Step) {
 	if core.ValidateEnvName(res.Name) != nil || res.Name == core.MainEnvName {
 		s.violate("One environment per name", "the API made an environment named %q", res.Name)
 	}
-	e, _ := s.w.Store.Environment(outside(), res.ID)
-	if created := !e.CreatedAt.Before(asked); created && owned >= s.quota(who) && !who.Admin {
-		s.violate("Quotas", "%s owns %d environments and could create %s", actorName(st.Who), owned, res.Name)
+	if e, err := s.w.Store.Environment(outside(), res.ID); err == nil && res.Changed {
+		s.right(st, e, "add to it")
 	}
 	m.byAPI[res.Name] = time.Now()
 	for _, p := range m.pulls {
@@ -543,27 +589,54 @@ func (s *Sim) create(st Step) {
 	}
 }
 
-func (s *Sim) quota(who core.Identity) int {
-	q := s.w.Config.Quotas.People
-	if who.Kind == core.IdentityAgent {
-		q = s.w.Config.Quotas.Agents
+// choose creates an environment from pull requests, or adds them to one.
+func (s *Sim) choose(st Step) {
+	m, who := s.model, actor(st.Who)
+	first := m.pull(st.N)
+	if first == nil {
+		return
 	}
-	return q.Environments
-}
-
-func (s *Sim) ownedBy(who core.Identity) int {
-	n := 0
-	for _, e := range s.alive() {
-		if carrier := e.CarriedBy(); carrier.Same(who) && e.Name != core.MainEnvName {
-			n++
-		}
+	req := core.CreateRequest{Name: st.Name, Join: st.Flag, PullRequests: []core.PRKey{first.PRKey}}
+	if st.Alt%2 == 0 {
+		req.Name = ""
 	}
-	return n
+	taken := []*pull{first}
+	if second := m.pull(st.N + st.Alt); second != first {
+		taken, req.PullRequests = append(taken, second), append(req.PullRequests, second.PRKey)
+	}
+	for _, p := range taken {
+		p.chosen() // also when the call dies half way
+	}
+	if s.out != nil {
+		s.out.touched[st.Name] = true
+	}
+	res, err := api(s, func(ctx context.Context, ops *control.Service) (core.ChangeResult, error) {
+		return ops.Create(ctx, who, req)
+	})
+	if err != nil {
+		return
+	}
+	if s.out != nil {
+		s.out.touched[res.Name] = true
+	}
+	if core.ValidateEnvName(res.Name) != nil || res.Name == core.MainEnvName {
+		s.violate("One environment per name", "the API made an environment named %q", res.Name)
+	}
+	if e, err := s.w.Store.Environment(outside(), res.ID); err == nil && res.Changed {
+		s.right(st, e, "add to it")
+	}
+	m.byAPI[res.Name] = time.Now()
+	again, err := api(s, func(ctx context.Context, ops *control.Service) (core.ChangeResult, error) {
+		return ops.Create(ctx, who, req)
+	})
+	if err == nil && (again.ID != res.ID || again.Changed) {
+		s.violate("Idempotent create", "repeating the call for %s made a change", res.Name)
+	}
 }
 
 func (s *Sim) destroy(st Step) {
 	before, known := s.envNamed(st.Name)
-	_, ok := s.change(st, "destroy it", false, func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
+	_, ok := s.change(st, "destroy it", func(ctx context.Context, ops *control.Service, who core.Identity) (core.ChangeResult, error) {
 		return ops.Destroy(ctx, who, st.Name, core.ConfirmRequest{Confirm: !st.Flag})
 	})
 	if !known {
@@ -584,7 +657,7 @@ func (s *Sim) destroy(st Step) {
 }
 
 // dismiss notes what the end of an environment does to the pull requests,
-// whether an owner destroyed it or its lifetime ended. before is the
+// whether somebody destroyed it or its lifetime ended. before is the
 // environment as the model last saw it alive.
 func (s *Sim) dismiss(before, after core.Environment) {
 	for _, p := range s.model.pulls {
@@ -734,12 +807,16 @@ func (s *Sim) fault(st Step) {
 		s.span("stale lists", st.D, s.gitUp.setStale)
 	case RegistryDown:
 		s.span("registry", st.D, w.Registry.SetDown)
+	case Heat:
+		if l != nil {
+			s.during(st.D, func() { l.heat(1) }, func() { l.heat(-1) })
+		}
 	case ServerDown:
 		server := w.Servers.Server(st.Name)
 		s.span("server "+st.Name, st.D, server.SetDown)
 	case ServerFail:
 		server := w.Servers.Server(st.Name)
-		server.FailNext([]fake.Op{fake.OpCreate, fake.OpReset, fake.OpRemove, fake.OpRotate}[st.Alt%4], st.N)
+		server.FailNext([]fake.Op{fake.OpCreate, fake.OpReset, fake.OpRemove, fake.OpRotate, fake.OpCopy}[st.Alt%5], st.N)
 		s.heals = append(s.heals, server.ClearFaults)
 	case SlowStart:
 		if l != nil {
@@ -807,7 +884,7 @@ func (s *Sim) restore(snapshot string) {
 		return os.WriteFile(path, data, 0o600)
 	})
 	if snapshot != "" {
-		if err := hygiene.MarkRestored(outside(), s.w.Store); err != nil {
+		if err := hygiene.MarkRestored(outside(), s.w.Store, s.blobs.BlobStore); err != nil {
 			s.t.Fatal(err)
 		}
 	}

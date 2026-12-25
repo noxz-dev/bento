@@ -1,61 +1,39 @@
 import { describe, expect, it } from 'vitest'
-import type { CatalogView, Identity, Role, State, Status } from '../src/api.ts'
-import { blocked, httpUrl, mayOverride, nextSteps, type EnvAction } from '../src/access.ts'
+import type { Role, State, Status } from '../src/api.ts'
+import { blocked, httpUrl, nextSteps, readOnly, type EnvAction } from '../src/access.ts'
 import { build, catalog, people } from '../mock/data.ts'
 
-const { anna, jonas, admin, bot } = people
+const { anna, jonas, admin } = people
 const at = (role: Role, state: State = 'ready') => ({ role, state })
-const all: EnvAction[] = ['start', 'stop', 'redeploy', 'run-job', 'change', 'modes', 'policy', 'refresh', 'rollback', 'reset-data', 'extend', 'owners', 'destroy']
-const allowed = (role: Role, state: State, who: Identity = anna) => all.filter((a) => !blocked(a, at(role, state), who))
+const all: EnvAction[] = ['start', 'stop', 'redeploy', 'run-job', 'change', 'modes', 'policy', 'refresh', 'rollback', 'save-data', 'move', 'reset-data', 'extend', 'destroy']
+const allowed = (role: Role, state: State) => all.filter((a) => !blocked(a, at(role, state)))
 
 describe('blocked', () => {
   it('lets readers do nothing', () => {
     expect(allowed('reader', 'ready')).toEqual([])
     expect(allowed('reader', 'stopped')).toEqual([])
   })
-  it('lets members work on it but not decide about it', () => {
-    expect(allowed('member', 'ready')).toEqual(['stop', 'redeploy', 'run-job', 'change'])
-    expect(allowed('member', 'stopped')).toEqual(['start', 'change'])
-  })
-  it('lets owners do everything the state allows', () => {
-    expect(allowed('owner', 'ready')).toEqual(all.filter((a) => a !== 'start'))
-    expect(allowed('owner', 'failed')).not.toContain('run-job')
-    expect(allowed('owner', 'failed')).toContain('reset-data')
+  it('lets people do everything the state allows', () => {
+    expect(allowed('editor', 'ready')).toEqual(all.filter((a) => a !== 'start'))
+    expect(allowed('editor', 'failed')).not.toContain('run-job')
+    expect(allowed('editor', 'failed')).toContain('reset-data')
   })
   it('allows nothing on an environment that is going away', () => {
-    expect(allowed('owner', 'destroying')).toEqual([])
-    expect(blocked('destroy', at('owner', 'destroying'), anna)).toBe('This environment is being destroyed.')
-  })
-  it('keeps agents from naming owners of their own environments', () => {
-    expect(allowed('owner', 'ready', bot)).not.toContain('owners')
-    expect(allowed('owner', 'ready', bot)).toContain('destroy')
+    expect(allowed('editor', 'destroying')).toEqual([])
+    expect(blocked('destroy', at('editor', 'destroying'))).toBe('This environment is being destroyed.')
   })
 })
 
 const env = (over: Partial<Status> = {}): Status => ({
   ...build({
-    id: 'aaaaaa', name: 'x', state: 'failed', owner: anna, age: 1, revision: 2, applied: 1,
+    id: 'aaaaaa', name: 'x', state: 'failed', creator: anna, age: 1, revision: 2, applied: 1,
     members: [
       { repo: 'web', number: 5, title: '', branch: 'b', head: 'c', author: jonas, joined_by: 'tag', state: 'open', url: 'https://git.example/web/5' },
       { repo: 'database', number: 9, title: '', branch: 'b', head: 'c', author: anna, joined_by: 'tag', state: 'open', url: 'https://git.example/db/9' },
     ],
     problem: { reason: 'job_exit_nonzero', message: 'm', component: 'migrator' },
   }),
-  role: 'owner', ...over,
-})
-
-describe('mayOverride', () => {
-  it('limits members to the repositories of their own pull requests', () => {
-    const e = env({ role: 'member' })
-    expect(mayOverride('admin', e, jonas, catalog)).toBe(true) // same repository as web
-    expect(mayOverride('api', e, jonas, catalog)).toBe(false)
-    expect(mayOverride('api', env(), jonas, catalog)).toBe(true)
-  })
-  it('lets members change an override they made themselves', () => {
-    const e = env({ role: 'member' })
-    e.components.api!.source = `user:${jonas.id}`
-    expect(mayOverride('api', e, jonas, undefined as CatalogView | undefined)).toBe(true)
-  })
+  role: 'editor', ...over,
 })
 
 describe('nextSteps', () => {
@@ -68,8 +46,8 @@ describe('nextSteps', () => {
     ])
   })
   it('explains a step the caller may not take', () => {
-    const [step] = nextSteps(env({ role: 'member', next_actions: ['reset-data'] }), jonas, catalog)
-    expect(step).toMatchObject({ kind: 'do', blocked: 'Only an owner can do this.' })
+    const [step] = nextSteps(env({ role: 'reader', next_actions: ['reset-data'] }), jonas, catalog)
+    expect(step).toMatchObject({ kind: 'do', blocked: readOnly })
   })
   it('does not send an admin to an admin, or repeat one pull request', () => {
     expect(nextSteps(env({ next_actions: ['ask-admin'] }), admin, catalog)).toEqual([])

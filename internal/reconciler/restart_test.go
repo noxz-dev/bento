@@ -369,6 +369,36 @@ func TestDrainMovesOneAfterTheOther(t *testing.T) {
 	})
 }
 
+// Two environments that could move, but for one that queued before them, once
+// woke each other without end, and simulated time stood still.
+func TestDrainWaitsBehindTheQueue(t *testing.T) {
+	bubble(t, func(t *testing.T, w *reconcilertest.World) {
+		tight(t, w, 2)
+		m := w.Start()
+		one, two := ready(t, w, "one"), ready(t, w, "two")
+		third := w.Create("third")
+		queued(t, w, third)
+		w.AddHost("h2", 16*gib)
+		if err := m.SetDraining(t.Context(), "h1", true); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Minute)
+		for _, id := range []core.EnvID{one, two} {
+			if e := w.Env(id); e.State != core.StateReady || e.Host != "h1" {
+				t.Errorf("%s did not keep running where it is: %s on %s", e.Name, e.State, e.Host)
+			}
+		}
+		// Room for the third lets everyone go on.
+		w.Change(one, func(e *core.Environment) { e.Goal = core.GoalDestroyed })
+		time.Sleep(20 * time.Minute)
+		for _, id := range []core.EnvID{two, third} {
+			if e := w.Env(id); e.State != core.StateReady || e.Host != "h2" {
+				t.Errorf("%s is %s on %s", e.Name, e.State, e.Host)
+			}
+		}
+	})
+}
+
 // ---- capacity ---------------------------------------------------------------
 
 // tight leaves room for n environments.

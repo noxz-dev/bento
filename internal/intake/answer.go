@@ -120,7 +120,7 @@ func (p *pass) carryOut(pl *pull, req open, status func(*group) *core.Status) st
 	case g != nil && g.err != nil && transient(g.err):
 		fmt.Fprintf(&b, "%s cannot be changed at the moment. Bento keeps trying.", code(g.name))
 	case g != nil && g.err != nil:
-		b.WriteString(p.explainFor(pl, g))
+		b.WriteString(explain(g.err))
 	case st != nil:
 		b.WriteString(p.describe(st))
 	case g != nil:
@@ -181,16 +181,13 @@ func (p *pass) report(pl *pull, st *core.Status) (r core.PRReport, ok bool) {
 		r.State, r.Summary = core.StatusSucceeded, "No environment"
 		b.WriteString("This pull request is in no environment.")
 		if pl.rec.Dismissed {
-			b.WriteString(" Its environment was destroyed. Comment `/bento up` or change the tag in the title to start again.")
+			b.WriteString(" It was taken out, or its environment was destroyed. Comment `/bento up` or change the tag in the title to start again.")
 		}
 	case g.gone, g.err != nil && transient(g.err) && g.env == nil:
 		return r, false
 	case g.env == nil:
-		r.State, r.Summary = core.StatusPending, "No environment yet: "+message(g.err)
-		if !core.IsReason(g.err, core.ReasonQuotaExceeded) {
-			r.State = core.StatusFailed
-		}
-		fmt.Fprintf(&b, "**No environment yet.** %s", p.explainFor(pl, g))
+		r.State, r.Summary = core.StatusFailed, "No environment yet: "+message(g.err)
+		fmt.Fprintf(&b, "**No environment yet.** %s", explain(g.err))
 	case st == nil:
 		return r, false
 	default:
@@ -205,7 +202,7 @@ func (p *pass) report(pl *pull, st *core.Status) (r core.PRReport, ok bool) {
 		b.WriteString(results)
 		if g.err != nil && !transient(g.err) && core.ReasonOf(g.err) != st.Reason {
 			r.State, r.Summary = core.StatusFailed, g.name+": "+message(g.err)
-			fmt.Fprintf(&b, "\n\n**The last change was not applied.** %s", p.explainFor(pl, g))
+			fmt.Fprintf(&b, "\n\n**The last change was not applied.** %s", explain(g.err))
 		}
 		if pl.State == core.PRCompleted {
 			b.WriteString("\n\nThis pull request is merged. The environment keeps its last commit until the registry has an image of `main` that contains the merge.")
@@ -287,7 +284,7 @@ func (p *pass) post(pl *pull, r core.PRReport) error {
 const suggestSlack = time.Hour
 
 // suggest offers a pull request without any tag or command the environments
-// its author owns. It needs the comments of this pass, because an earlier
+// its author has work in. It needs the comments of this pass, because an earlier
 // suggestion is recognised there as well.
 func (p *pass) suggest(pl *pull) error {
 	if !*p.Config.Intake.Suggest || !pl.justRead || !pl.matched ||
@@ -298,11 +295,9 @@ func (p *pass) suggest(pl *pull) error {
 		pl.change(func(r *core.PRRecord) { r.Suggested = true })
 		return p.saveRecord(p.ctx, pl)
 	}
-	person := pl.author
-	person.Admin = false // an admin may manage every environment, but owns only some
 	var names []string
 	for _, e := range p.envs {
-		if e.Goal != core.GoalRunning || e.RoleOf(person) != core.RoleOwner || pl.CreatedAt.Before(e.CreatedAt.Add(-suggestSlack)) {
+		if e.Goal != core.GoalRunning || !e.Involves(pl.author) || pl.CreatedAt.Before(e.CreatedAt.Add(-suggestSlack)) {
 			continue
 		}
 		if g := p.groups[e.Name]; g.gone || g.has(pl.Repo) {

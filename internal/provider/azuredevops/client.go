@@ -43,13 +43,17 @@ func (p *Provider) getJSON(ctx context.Context, u string, q url.Values, out any)
 }
 
 // do sends one request. out is a JSON target, a *[]byte for raw content, or nil.
+// body is sent as JSON, or as it is when it is a []byte.
 func (p *Provider) do(ctx context.Context, method, u string, q url.Values, body, out any) (http.Header, error) {
 	if q == nil {
 		q = url.Values{}
 	}
 	q.Set("api-version", p.apiVersion)
 	var rd io.Reader
-	if body != nil {
+	kind := "application/json"
+	if file, ok := body.([]byte); ok {
+		rd, kind = bytes.NewReader(file), "application/octet-stream"
+	} else if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return nil, err
@@ -72,7 +76,7 @@ func (p *Provider) do(ctx context.Context, method, u string, q url.Values, body,
 		req.Header.Set("Accept", "application/json")
 	}
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", kind)
 	}
 
 	resp, err := p.http.Do(req)

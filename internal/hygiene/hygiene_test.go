@@ -213,7 +213,7 @@ func idleAfter(d time.Duration) func(*core.Environment) {
 }
 
 func byAgent(e *core.Environment) {
-	e.Owners = []core.Identity{{Kind: core.IdentityAgent, ID: "bot", Responsible: "ben@test"}}
+	e.Creator = core.Identity{Kind: core.IdentityAgent, ID: "bot", Responsible: "ben@test"}
 }
 
 // member adds a pull request; "" removes it.

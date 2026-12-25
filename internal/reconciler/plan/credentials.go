@@ -53,6 +53,40 @@ func (c Credentials) PlatformAdmin(ctx context.Context, dependency string) (stri
 	return c.Secrets.Generated(ctx, core.PlatformProject, "admin/"+dependency)
 }
 
+// Keep stores with saved data what its rows depend on: the login that bootstrap
+// wrote into them, and the values that may protect them.
+func (c Credentials) Keep(ctx context.Context, e core.Environment, saved core.EnvID) error {
+	return c.carry(ctx, e.ID, e.Applied.DataEpoch, saved, 0)
+}
+
+// Adopt gives an environment what belongs to the saved data it loads.
+func (c Credentials) Adopt(ctx context.Context, saved, env core.EnvID, epoch int) error {
+	return c.carry(ctx, saved, 0, env, epoch)
+}
+
+func (c Credentials) carry(ctx context.Context, from core.EnvID, fromEpoch int, to core.EnvID, toEpoch int) error {
+	n, m := strconv.Itoa(fromEpoch), strconv.Itoa(toEpoch)
+	for _, p := range [][2]string{{"login/" + n, "login/" + m}, {"value/" + n + "/", "value/" + m + "/"}} {
+		if err := c.Secrets.CopyGenerated(ctx, fixedScope(from), p[0], fixedScope(to), p[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// VolumeKey encrypts a saved volume. It goes with the saved data, and what is
+// left of the volume anywhere cannot be read after that.
+func (c Credentials) VolumeKey(ctx context.Context, saved core.EnvID, dependency string) (string, error) {
+	return c.Secrets.Generated(ctx, fixedScope(saved), "volume/"+dependency)
+}
+
+// CarryAdmin copies the administrator of a dedicated server, because it is part
+// of what the volume holds.
+func (c Credentials) CarryAdmin(ctx context.Context, from, to core.EnvID, dependency string) error {
+	name := "admin/" + dependency
+	return c.Secrets.CopyGenerated(ctx, fixedScope(from), name, fixedScope(to), name)
+}
+
 // Rotate makes the next Tenant call return new passwords.
 func (c Credentials) Rotate(ctx context.Context, env core.EnvID) error {
 	return c.Secrets.RotateGenerated(ctx, env)

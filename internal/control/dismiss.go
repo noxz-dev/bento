@@ -190,11 +190,11 @@ func (s *Service) destroy(ctx context.Context, actor core.Identity, env string, 
 	if err != nil {
 		return core.ChangeResult{}, err
 	}
-	if err := need(e, actor, core.RoleOwner); err != nil {
+	if err := need(e, actor); err != nil {
 		return core.ChangeResult{}, err
 	}
 	again := !alive(e)
-	res := core.ChangeResult{Name: e.Name, ID: e.ID, Revision: e.Revision, Changed: !again, DryRun: req.DryRun}
+	res := core.ChangeResult{Name: e.Name, ID: e.ID, Revision: e.Revision, Changed: !again, DryRun: req.DryRun, Others: others(e, actor)}
 	next := clone(e)
 	next.Goal, next.State = core.GoalDestroyed, core.StateDestroying
 	rev, err := s.Store.Revision(ctx, e.ID, e.Revision)
@@ -208,7 +208,7 @@ func (s *Service) destroy(ctx context.Context, actor core.Identity, env string, 
 		return res, nil
 	}
 	if !req.Confirm && !again {
-		return core.ChangeResult{}, core.Errorf(core.ReasonConfirmNeeded, "destroying %s deletes its containers and all of its data", e.Name)
+		return core.ChangeResult{}, core.Errorf(core.ReasonConfirmNeeded, "destroying %s deletes its containers and all of its data%s", e.Name, hits(e, actor))
 	}
 	release, err := hold(ctx, s.naming)
 	if err != nil {
@@ -229,8 +229,8 @@ func (s *Service) destroy(ctx context.Context, actor core.Identity, env string, 
 		if !alive(*e) || !due(*e) {
 			return nil, nil, core.ErrNoChange
 		}
-		if e.RoleOf(actor) != core.RoleOwner {
-			return nil, nil, need(*e, actor, core.RoleOwner)
+		if err := need(*e, actor); err != nil {
+			return nil, nil, err
 		}
 		say := "Destroyed"
 		if actor.Kind == core.IdentitySystem {

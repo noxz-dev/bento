@@ -198,10 +198,11 @@ func (s *Session) open(ctx context.Context) (*Conn, error) {
 	}
 }
 
-// Handler answers one method. Build one with Unary or Pipe.
+// Handler answers one method. Build one with Unary, Pipe, Download or Upload.
 type Handler struct {
 	unary func(ctx context.Context, body json.RawMessage) (any, error)
 	pipe  func(ctx context.Context, body json.RawMessage) (net.Conn, error)
+	body  func(ctx context.Context, body json.RawMessage, c *Conn)
 }
 
 func decode[In any](body json.RawMessage) (In, error) {
@@ -304,6 +305,18 @@ func (s *Session) serveStream(ctx context.Context, c *Conn, handlers map[string]
 			return
 		}
 		gate.Splice(c, c, up)
+	case h.body != nil:
+		select {
+		case s.pipes <- struct{}{}:
+			defer func() { <-s.pipes }()
+			release()
+		default:
+			writeReply(c, nil, core.Errorf(core.ReasonConflict, "this connection carries too many streams already"))
+			return
+		}
+		if writeReply(c, nil, nil) == nil {
+			h.body(ctx, req.Body, c)
+		}
 	default:
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()

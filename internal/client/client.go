@@ -256,16 +256,28 @@ func (c *Client) Start(ctx context.Context, _ core.Identity, name string, dryRun
 	return c.change(ctx, name, "start", object{"dry_run": dryRun})
 }
 
-func (c *Client) ResetData(ctx context.Context, _ core.Identity, name string, req core.ConfirmRequest) (core.ChangeResult, error) {
+func (c *Client) ResetData(ctx context.Context, _ core.Identity, name string, req core.ResetRequest) (core.ChangeResult, error) {
 	return c.change(ctx, name, "reset-data", req)
+}
+
+func (c *Client) SaveData(ctx context.Context, _ core.Identity, name string, req core.SaveDataRequest) (core.ChangeResult, error) {
+	return c.change(ctx, name, "save-data", req)
+}
+
+func (c *Client) Move(ctx context.Context, _ core.Identity, name string, req core.MoveRequest) (core.ChangeResult, error) {
+	return c.change(ctx, name, "move", req)
+}
+
+func (c *Client) SavedData(ctx context.Context, _ core.Identity) ([]core.SavedDataView, error) {
+	return call[[]core.SavedDataView](ctx, c, "GET", "/saved-data", nil, nil)
+}
+
+func (c *Client) DeleteSavedData(ctx context.Context, _ core.Identity, name string) error {
+	return do(ctx, c, "DELETE", "/saved-data/"+url.PathEscape(name), nil)
 }
 
 func (c *Client) Extend(ctx context.Context, _ core.Identity, name string, by core.Duration, dryRun bool) (core.ChangeResult, error) {
 	return c.change(ctx, name, "extend", object{"by": by, "dry_run": dryRun})
-}
-
-func (c *Client) SetOwners(ctx context.Context, _ core.Identity, name string, owners []core.Identity, dryRun bool) (core.ChangeResult, error) {
-	return c.change(ctx, name, "owners", object{"owners": owners, "dry_run": dryRun})
 }
 
 func (c *Client) Destroy(ctx context.Context, _ core.Identity, name string, req core.ConfirmRequest) (core.ChangeResult, error) {
@@ -273,8 +285,20 @@ func (c *Client) Destroy(ctx context.Context, _ core.Identity, name string, req 
 	return call[core.ChangeResult](ctx, c, "DELETE", env(name, ""), q, nil)
 }
 
+func (c *Client) CommentOnPreview(ctx context.Context, _ core.Identity, name string, comment core.PreviewComment) (core.PreviewCommentResult, error) {
+	return call[core.PreviewCommentResult](ctx, c, "POST", env(name, "/comments"), nil, comment)
+}
+
 func (c *Client) JoinPullRequest(ctx context.Context, _ core.Identity, name string, key core.PRKey, dryRun bool) (core.ChangeResult, error) {
 	return c.change(ctx, name, "join", object{"repo": key.Repo, "number": key.Number, "dry_run": dryRun})
+}
+
+func (c *Client) LeavePullRequest(ctx context.Context, _ core.Identity, name string, key core.PRKey, dryRun bool) (core.ChangeResult, error) {
+	return c.change(ctx, name, "leave", object{"repo": key.Repo, "number": key.Number, "dry_run": dryRun})
+}
+
+func (c *Client) PullRequests(ctx context.Context, _ core.Identity) (core.PullRequestsView, error) {
+	return call[core.PullRequestsView](ctx, c, "GET", "/pull-requests", nil, nil)
 }
 
 func (c *Client) Catalog(ctx context.Context, _ core.Identity) (core.CatalogView, error) {

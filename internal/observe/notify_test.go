@@ -151,7 +151,7 @@ func notifier(t *testing.T, a config.Alerts) core.Notifier {
 
 var (
 	toOperators = core.Notification{Audience: "operators", Subject: "Snapshots fail", Body: "Check the bucket."}
-	toOwners    = core.Notification{Audience: "demo", To: []string{"ann@test", "ben@test"}, Subject: "Environment demo failed – again\r\nBcc: eve@test", Body: strings.Repeat("Größe ", 40) + "\n.\nend"}
+	toPeople    = core.Notification{Audience: "demo", To: []string{"ann@test", "ben@test"}, Subject: "Environment demo failed – again\r\nBcc: eve@test", Body: strings.Repeat("Größe ", 40) + "\n.\nend"}
 )
 
 func TestOperatorsHearOnEveryChannel(t *testing.T) {
@@ -178,15 +178,15 @@ func TestOperatorsHearOnEveryChannel(t *testing.T) {
 	contains(t, r.next(t).msg.Header.Get("Subject"), "Resolved")
 }
 
-func TestOwnersGetAMail(t *testing.T) {
+func TestPeopleGetAMail(t *testing.T) {
 	url, texts := chat(t, 200)
 	r := newRelay(t)
 	n := notifier(t, config.Alerts{Webhook: url, SMTP: r.addr, From: "Bento <noreply@envs.test>", Operators: []string{"ops@test"}})
-	if err := n.Notify(t.Context(), toOwners); err != nil {
+	if err := n.Notify(t.Context(), toPeople); err != nil {
 		t.Fatal(err)
 	}
 	d := r.next(t)
-	if !slices.Equal(d.to, toOwners.To) || !strings.Contains(d.from, "<noreply@envs.test>") {
+	if !slices.Equal(d.to, toPeople.To) || !strings.Contains(d.from, "<noreply@envs.test>") {
 		t.Errorf("mail from %s to %v", d.from, d.to)
 	}
 	subject, err := new(mime.WordDecoder).DecodeHeader(d.msg.Header.Get("Subject"))
@@ -198,17 +198,17 @@ func TestOwnersGetAMail(t *testing.T) {
 		t.Error("the subject added a header")
 	}
 	body, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, d.msg.Body))
-	if err != nil || strings.TrimSpace(string(body)) != toOwners.Body {
+	if err != nil || strings.TrimSpace(string(body)) != toPeople.Body {
 		t.Errorf("body %q, %v", body, err)
 	}
 	if len(texts) > 0 {
-		t.Error("the chat got a message for the owners")
+		t.Error("the chat got a message for the people")
 	}
 }
 
-func TestOwnersHearInTheChatWithoutMail(t *testing.T) {
+func TestPeopleHearInTheChatWithoutMail(t *testing.T) {
 	url, texts := chat(t, 200)
-	if err := notifier(t, config.Alerts{Webhook: url}).Notify(t.Context(), toOwners); err != nil {
+	if err := notifier(t, config.Alerts{Webhook: url}).Notify(t.Context(), toPeople); err != nil {
 		t.Fatal(err)
 	}
 	contains(t, <-texts, "ann@test, ben@test", "demo failed")
@@ -217,7 +217,7 @@ func TestOwnersHearInTheChatWithoutMail(t *testing.T) {
 func TestOneBadRecipientDoesNotKeepOthersFromHearing(t *testing.T) {
 	r := newRelay(t)
 	r.refuse = "ann@test"
-	m := toOwners
+	m := toPeople
 	m.To = []string{"no address\r\nRCPT TO:<eve@test>", "ann@test", "ben@test"}
 	if err := notifier(t, config.Alerts{SMTP: r.addr}).Notify(t.Context(), m); err != nil {
 		t.Fatal(err)

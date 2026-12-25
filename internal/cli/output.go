@@ -149,6 +149,18 @@ func (a *App) printPlan(p core.Plan) {
 	}
 }
 
+// printOthers says who else is hit, before a question that asks for a confirmation.
+func (c *call) printOthers(res core.ChangeResult) {
+	if c.json || len(res.Others) == 0 {
+		return
+	}
+	var names []string
+	for _, id := range res.Others {
+		names = append(names, name(id))
+	}
+	c.say("! It also has work of %s", strings.Join(names, ", "))
+}
+
 func (a *App) printStatus(st core.Status) {
 	line := fmt.Sprintf("%s is %s (revision %d)", st.Name, st.State, st.Revision)
 	if st.QueuePosition > 0 {

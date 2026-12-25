@@ -1,6 +1,7 @@
 package azuredevops_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/http"
@@ -351,5 +352,21 @@ func TestWebhookSecret(t *testing.T) {
 		if _, err := p.ParseWebhook(r); (err == nil) != c.ok {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestAttachments(t *testing.T) {
+	h, p := setup(t)
+	key := core.PRKey{Repo: "api", Number: open(t, h, "f", "x")}
+	content := []byte("\x89PNG\r\n\x1a\n{}")
+	if url := must(p.Attach(t.Context(), key, "a.png", content)); !strings.HasSuffix(url, "/attachments/a.png") || !strings.HasPrefix(url, "https://") {
+		t.Errorf("url %q", url)
+	}
+	if got := h.Attachment("api", key.Number, "a.png"); !bytes.Equal(got, content) {
+		t.Errorf("stored %q", got)
+	}
+	h.RefuseFiles(true)
+	if _, err := p.Attach(t.Context(), key, "b.png", content); err == nil {
+		t.Error("a refused file counts as attached")
 	}
 }

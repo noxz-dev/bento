@@ -147,8 +147,6 @@ type Sim struct {
 	out      *outage
 	blobs    *blobs
 	planted  map[core.HostID]string // projects on the hosts that are not bento's
-	// ownersMoved: an admin named another owner, which may put somebody over the quota.
-	ownersMoved bool
 
 	gmu   sync.Mutex // guards what the hooks read of the model
 	model *model
@@ -274,6 +272,10 @@ func (s *Sim) process(ctx context.Context, m *reconciler.Manager) []func(context
 	p.ops = control.New(control.Deps{
 		Store: w.Store, Manager: m, Pool: watched{RunnerPool: p.pool, seen: s.seen}, Resolver: w.Resolver, Provider: w.Provider, Secrets: w.Secrets, Blobs: w.Blobs,
 		Config: cfg, Central: w.Central, Identity: identity, Rand: w.Rand, Refused: &logs.Refused{}, Log: s.log,
+		OpenPullRequests: func() (map[core.RepoName]intake.Reading, map[core.RepoName]string) {
+			return p.intake.Open(), p.intake.Health().Failing
+		},
+		PokeIntake: func(repo core.RepoName) { p.intake.Poke(repo) },
 	})
 	p.hygiene = hygiene.New(hygiene.Deps{
 		Store: w.Store, Pool: watched{RunnerPool: p.pool, seen: s.seen, sweep: true}, Control: p.ops, Reconciler: m,
@@ -414,18 +416,19 @@ type link struct {
 	twice     int       // calls delivered twice
 	delay     time.Duration
 	old       *core.StateReport // reported once after the next reconnect
+	hot       int               // faults that keep its CPU busy
 }
 
 func (s *Sim) addHost(id core.HostID, memory int64) *link {
 	l := &link{s: s, id: id, host: s.w.AddRemoteHost(id, memory), ping: make(chan struct{}, 1), memory: memory}
 	info := l.host.Info
-	info.Version = protocol.DevVersion
+	info.Version, info.CPUs = protocol.DevVersion, 4
 	if s.bad.bigHost && id == "h2" {
 		info.MemoryTotal += 8 * gib
 	}
 	l.agent = &protocol.Agent{
 		Session: string(id) + "-1", Dial: l.dial, Runner: runner{l},
-		Info: func(context.Context) core.HostInfo { return info }, State: l.state, Changed: l.ping,
+		Info: func(context.Context) core.HostInfo { return l.load(info) }, State: l.state, Changed: l.ping,
 	}
 	s.mu.Lock()
 	s.links[id] = l
@@ -473,7 +476,35 @@ func (l *link) state(context.Context) (core.StateReport, error) {
 		l.wake() // the true state follows
 		return *old, nil
 	}
-	return l.host.Report(), nil
+	report := l.host.Report()
+	if l.isHot() {
+		for _, p := range report.Projects {
+			for i := range p.Containers {
+				p.Containers[i].CPU = 0.3
+			}
+		}
+	}
+	return report, nil
+}
+
+func (l *link) heat(more int) {
+	l.mu.Lock()
+	l.hot += more
+	l.mu.Unlock()
+	l.wake()
+}
+
+func (l *link) isHot() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.hot > 0
+}
+
+func (l *link) load(info core.HostInfo) core.HostInfo {
+	if l.isHot() {
+		info.CPUUsed = 0.95
+	}
+	return info
 }
 
 // wake makes the runner report now.
@@ -587,6 +618,24 @@ func (r runner) Remove(ctx context.Context, project string) error {
 	return err
 }
 
+func (r runner) Prepare(ctx context.Context, p core.Project) error {
+	_, err := deliver(r, ctx, "prepare", func() (struct{}, error) { return struct{}{}, r.l.host.Prepare(ctx, p) })
+	return err
+}
+
+func (r runner) ReadVolume(ctx context.Context, project, volume string, w io.Writer) error {
+	return r.l.host.ReadVolume(ctx, project, volume, w)
+}
+
+func (r runner) WriteVolume(ctx context.Context, project, volume string, archive io.Reader) error {
+	return r.l.host.WriteVolume(ctx, project, volume, archive)
+}
+
+func (r runner) RemoveVolume(ctx context.Context, project, volume string) error {
+	_, err := deliver(r, ctx, "remove volume", func() (struct{}, error) { return struct{}{}, r.l.host.RemoveVolume(ctx, project, volume) })
+	return err
+}
+
 func (r runner) Projects(ctx context.Context) ([]core.ProjectState, error) {
 	return r.l.host.Projects(ctx)
 }
@@ -667,7 +716,7 @@ func (g *gitLink) Report(ctx context.Context, key core.PRKey, at core.Commit, r 
 
 // ---- small fakes --------------------------------------------------------------------
 
-// mailbox keeps what bento sends to owners and operators.
+// mailbox keeps what bento sends to people and operators.
 type mailbox struct {
 	mu   sync.Mutex
 	sent []core.Notification

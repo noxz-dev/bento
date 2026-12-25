@@ -17,6 +17,7 @@ import (
 
 	"bento/internal/config"
 	"bento/internal/core"
+	"bento/internal/intake"
 	"bento/internal/logs"
 	"bento/internal/reconciler"
 	"bento/internal/resolver"
@@ -45,6 +46,11 @@ type Deps struct {
 	DataBytes    func(ctx context.Context, id core.EnvID) (map[string]int64, error)
 	SharedHealth func() map[string]core.SharedHealth // of what the platform project runs
 	LastSnapshot func() time.Time
+	// OpenPullRequests is what the intake read last, and why it could not read a
+	// repository. nil: no Git host is polled.
+	OpenPullRequests func() (map[core.RepoName]intake.Reading, map[core.RepoName]string)
+	// PokeIntake makes the intake read a repository now. nil: its next pass does.
+	PokeIntake func(repo core.RepoName)
 	// PokePlatform makes the platform project take up a change now, see
 	// platform.Platform.Poke. nil: its next pass does.
 	PokePlatform func()
@@ -69,7 +75,7 @@ type Service struct {
 	started time.Time
 
 	// naming is held while an environment comes to life or ends: from the check of
-	// its name, the owner's quota and the dismissals to the commit.
+	// its name and the dismissals to the commit.
 	naming chan struct{}
 	egress chan struct{} // held while the list of allowed calls is changed
 

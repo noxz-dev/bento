@@ -13,7 +13,7 @@ func TestGrantsChangeWithoutTheValue(t *testing.T) {
 		for _, name := range []string{"web", "api"} {
 			d := p.Cat.Components[name]
 			d.Config = map[string]string{"KEY": "{{ secret.payment-key }}"}
-			p.Cat.Components[name] = d
+			p.SetComponent(name, d)
 		}
 		set := func(value string, grants ...string) error {
 			return p.ops.SetSecret(t.Context(), root, "payment-key", core.SecretRequest{Value: value, Grants: grants})
@@ -62,7 +62,7 @@ func TestRefreshTakesThePresentCatalog(t *testing.T) {
 		}
 		web := p.Cat.Components["web"]
 		web.Config = map[string]string{"NEW": "yes"}
-		p.Cat.Components["web"] = web
+		p.SetComponent("web", web)
 		if st := p.describe(anna, "shop"); !slices.Equal(st.OldCatalog, []string{"web"}) {
 			t.Errorf("old descriptions: %v", st.OldCatalog)
 		}

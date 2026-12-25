@@ -96,9 +96,6 @@ func TestEveryOperationSurvivesTheRoundTrip(t *testing.T) {
 				in = append(in, v)
 				sent = append(sent, v.Interface())
 			}
-			if m.Name == "SetOwners" { // the API lets nobody hand out the admin role
-				sent = []any{sent[0], []core.Identity{{Kind: "agent", ID: "a/id %1", Name: "a/name %1", Responsible: "a/responsible %1"}}, sent[2]}
-			}
 
 			var want []any
 			switch m.Name {

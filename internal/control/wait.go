@@ -66,6 +66,9 @@ func settled(e core.Environment) bool {
 	case core.GoalStopped:
 		return e.State == core.StateStopped
 	}
+	if e.MoveTo != "" && e.State != core.StateFailed {
+		return false
+	}
 	return e.State == core.StateReady || e.State == core.StateDegraded || e.State == core.StateFailed
 }
 

@@ -83,9 +83,16 @@ func (c *call) hostList() error {
 		if h.Draining {
 			state += ", draining"
 		}
-		rows = append(rows, []string{string(h.ID), state, size(h.Reserved) + " of " + size(h.Capacity), size(h.MemoryUsed) + " of " + size(h.MemoryTotal), size(h.DiskFree), strconv.Itoa(len(h.Environments)), h.Version})
+		if h.HotSince != nil {
+			state += ", short of memory or CPU"
+		}
+		cpu := "-"
+		if h.CPUs > 0 {
+			cpu = fmt.Sprintf("%.0f%% of %d", h.CPUUsed*100, h.CPUs)
+		}
+		rows = append(rows, []string{string(h.ID), state, size(h.Reserved) + " of " + size(h.Capacity), size(h.MemoryUsed) + " of " + size(h.MemoryTotal), cpu, size(h.DiskFree), strconv.Itoa(len(h.Environments)), h.Version})
 	}
-	c.table([]string{"HOST", "STATE", "RESERVED", "USED", "DISK FREE", "ENVIRONMENTS", "VERSION"}, rows)
+	c.table([]string{"HOST", "STATE", "RESERVED", "USED", "CPU", "DISK FREE", "ENVIRONMENTS", "VERSION"}, rows)
 	if len(view.Queue) > 0 {
 		c.say("")
 		for i, e := range view.Queue {

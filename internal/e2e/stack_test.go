@@ -98,8 +98,6 @@ func start(t *testing.T, ctx context.Context) *stack {
 	s.metrics = fmt.Sprint("127.0.0.1:", ports[0])
 	s.lab, err = lab.New(ctx, lab.Options{Dir: filepath.Join(dir, "lab"), Edit: func(c *config.Config) {
 		c.Lifetime.Grace = core.Duration(grace)
-		c.Quotas.Agents.Environments = 1
-		c.Quotas.People.Environments = 20
 		// Its environment would appear at 02:00 in the middle of a run.
 		c.Baseline.Verify = new(bool)
 		c.Limits.Components = map[string]config.LimitEntry{hog: s.docker.hogLimit()}

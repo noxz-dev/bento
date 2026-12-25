@@ -190,7 +190,7 @@ func (h *Host) Report() core.StateReport { return h.report() }
 func (h *Host) Lose() {
 	h.mu.Lock()
 	for _, p := range h.projects {
-		h.w.forgetServer(string(p.env) + "/postgres")
+		h.w.forgetServers(p)
 	}
 	h.projects, h.connected, h.lost = map[string]*project{}, false, true
 	h.mu.Unlock()

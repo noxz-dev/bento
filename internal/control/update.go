@@ -10,7 +10,7 @@ import (
 	"bento/internal/core"
 )
 
-// update is what Update and joining have in common.
+// update is what Update and a create that joins have in common.
 type update struct {
 	actor core.Identity
 	wishes
@@ -18,7 +18,6 @@ type update struct {
 	dependencies map[string]core.Mode
 	policy       *core.PolicyPatch
 	confirm      bool
-	joining      bool // anybody may add a branch, except over what others chose
 	start        bool // wake a stopped environment
 	dryRun       bool
 }
@@ -41,7 +40,7 @@ func (s *Service) Update(ctx context.Context, actor core.Identity, env string, r
 		return core.ChangeResult{}, invalid("the request changes nothing")
 	}
 	_, res, err := s.change(ctx, e.ID, change{
-		actor: actor, cause: core.Cause{Actor: actor.String(), Intent: "update"}, say: u.describe(), need: core.RoleMember, dryRun: req.DryRun,
+		actor: actor, cause: core.Cause{Actor: actor.String(), Intent: "update"}, say: u.describe(), dryRun: req.DryRun,
 		prepare: func(ctx context.Context, e core.Environment, rev core.Revision) (edit, error) {
 			return s.prepareUpdate(ctx, e, rev, u)
 		},
@@ -70,39 +69,27 @@ func (s *Service) prepareUpdate(ctx context.Context, e core.Environment, rev cor
 	if e.Name == core.MainEnvName && !u.empty() {
 		return nil, invalid("the environment %s runs main only", core.MainEnvName)
 	}
-	if len(u.dependencies) > 0 || u.policy != nil {
-		if err := need(e, u.actor, core.RoleOwner); err != nil {
-			return nil, err
-		}
-	}
 	next := clone(e)
 	var err error
 	if next.Layers.Dependencies, err = modes(e.Layers.Dependencies, u.dependencies); err != nil {
 		return nil, err
 	}
 	if !maps.Equal(next.Layers.Dependencies, layers(e).Dependencies) && !u.confirm && !u.dryRun {
-		return nil, core.Errorf(core.ReasonConfirmNeeded, "changing the mode of a dependency deletes its data in this environment")
+		return nil, core.Errorf(core.ReasonConfirmNeeded, "changing the mode of a dependency deletes its data in this environment%s", hits(e, u.actor))
 	}
-	owner := u.actor
-	if len(e.Owners) > 0 {
-		owner = e.CarriedBy()
-	}
-	if next.Layers.Policy, err = s.patched(e.Layers.Policy, u.policy, owner, u.actor); err != nil {
+	if next.Layers.Policy, err = s.patched(e.Layers.Policy, u.policy, e.Creator, u.actor); err != nil {
 		return nil, err
 	}
 	for _, name := range u.remove {
 		if _, ok := next.Layers.Overrides[name]; !ok {
 			pin, known := rev.Components[name]
 			if key, fromPR := strings.CutPrefix(pin.Source, "pr:"); fromPR {
-				return nil, invalid("%s comes from pull request %s; it leaves with the pull request's tag", name, key)
+				return nil, invalid("%s comes from pull request %s; take that out instead", name, key)
 			}
 			if !known {
 				return nil, core.Errorf(core.ReasonNotFound, "the environment has no component %s", name)
 			}
 			continue // it follows the baseline already
-		}
-		if err := mayOverride(e, rev, u.actor, name); err != nil {
-			return nil, err
 		}
 		delete(next.Layers.Overrides, name)
 	}
@@ -111,14 +98,6 @@ func (s *Service) prepareUpdate(ctx context.Context, e core.Environment, rev cor
 		return nil, err
 	}
 	for name, o := range set {
-		old, had := e.Layers.Overrides[name]
-		if had && old.Ref == o.Ref && !old.Pinned && !o.Pinned {
-			next.Layers.Overrides[name] = o // the branch everybody agreed on, at its new head
-			continue
-		}
-		if err := mayOverride(e, rev, u.actor, name); err != nil {
-			return nil, err
-		}
 		next.Layers.Overrides[name] = o
 	}
 	l := next.Layers

@@ -71,15 +71,21 @@ func (s *Service) System(ctx context.Context, actor core.Identity) (core.SystemV
 	}
 	if !cfg.InsecureTLS {
 		if end, err := certificateEnd(cfg.Certificate.Cert, cfg.Certificate.Key); err != nil {
-			note("certificate", "error", "The certificate cannot be read", "The next start of the control service fails: %s", err)
+			note("certificate", "error", "The certificate cannot be read", "Bento keeps using the one it has read before. The next start of the control service fails: %s", err)
 		} else {
 			out.CertificateEnds = &end
-			ending(note, "certificate", "The certificate", end, "Replace "+cfg.Certificate.Cert+" and restart the control service.")
+			ending(note, "certificate", "The certificate", end, "Replace "+cfg.Certificate.Cert+" and its key. Bento takes them over within a minute.")
 		}
 	}
 	if end, err := time.ParseInLocation(time.DateOnly, cfg.Git.TokenExpires, time.Local); err == nil {
 		out.GitTokenEnds = &end
 		ending(note, "git-token", "The token of the Git host", end, "Make a new one, put it into "+cfg.Git.TokenFile+", and set git.token_expires.")
+	}
+	if !cfg.Alerts.ReachOperators() {
+		note("alerts", "warning", "Alerts reach nobody", "They are only on this page and in the log. Set alerts.webhook, or alerts.smtp with alerts.operators, in the config.")
+	}
+	if cfg.Blob.LostWith(cfg.DataDir) {
+		note("snapshots", "warning", "Snapshots stay on this server", "They are in %s and are lost together with it. Set blob.bucket in the config, and keep a copy of %s elsewhere: a restore needs both.", cfg.Blob.Dir, cfg.KeyFile)
 	}
 	secrets, err := s.Secrets(ctx, actor)
 	if err != nil {

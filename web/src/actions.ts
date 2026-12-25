@@ -1,11 +1,12 @@
-import { api, type ChangeResult, type Status, type Summary } from './api.ts'
+import { api, type ChangeResult, type PullKey, type Status, type Summary } from './api.ts'
 import { bytes } from './format.ts'
-import { me } from './session.ts'
 import { notify, notifyError, openDialog } from './ui.ts'
-import { blocked, canOwn, httpUrl, type EnvAction } from './access.ts'
+import { blocked, httpUrl, type EnvAction } from './access.ts'
 import ExtendDialog from './components/ExtendDialog.vue'
-import OwnersDialog from './components/OwnersDialog.vue'
+import MoveDialog from './components/MoveDialog.vue'
 import PlanDialog from './components/PlanDialog.vue'
+import ResetDialog from './components/ResetDialog.vue'
+import SaveDataDialog from './components/SaveDataDialog.vue'
 
 /** A change that is shown before it is made. */
 export interface Change {
@@ -45,6 +46,19 @@ export async function lostWith(name: string): Promise<string[]> {
   return Object.entries(env.data_bytes).map(([d, n]) => `${d} data, ${bytes(n)}`)
 }
 
+/** Takes a pull request out of its environment. */
+export function takeOut(env: string, pull: PullKey, after?: () => void) {
+  const name = `${pull.repo} #${pull.number}`
+  propose({
+    title: `Take ${name} out of ${env}?`,
+    intro: 'Its components go back to main. The data stays. A tag in its title no longer counts until somebody changes it, or adds the pull request again.',
+    verb: `Take out ${name}`,
+    preview: () => api.leave(env, pull, true),
+    apply: () => api.leave(env, pull),
+    done: `Took ${name} out of ${env}.`, after,
+  })
+}
+
 /** Starts an action. Plans are shown first wherever the API offers one. */
 export function act(
   action: EnvAction, env: Summary, opts: { component?: string; revision?: number; after?: () => void } = {},
@@ -66,7 +80,7 @@ export function act(
           : 'Every container is recreated on the current revision. The environment is briefly unavailable. The data stays.',
         verb: component ? `Redeploy ${component}` : 'Redeploy all',
         options: [
-          ...(blocked('refresh', env, me.value.identity) ? [] : [{ key: 'refresh_baseline', label: 'Refresh the baseline as well' }]),
+          ...(blocked('refresh', env) ? [] : [{ key: 'refresh_baseline', label: 'Refresh the baseline as well' }]),
           { key: 'skip_job_wait', label: 'Go ahead while a job is still running' },
         ],
         preview: (on) => api.redeploy(name, { component, ...on, dry_run: true }),
@@ -97,16 +111,12 @@ export function act(
         done: `Rolling ${name} back to revision ${revision}.`, after,
       })
     }
+    case 'save-data':
+      return openDialog(SaveDataDialog, { env, after })
+    case 'move':
+      return openDialog(MoveDialog, { env, after })
     case 'reset-data':
-      return propose({
-        title: `Reset the data of ${name}?`,
-        intro: 'Databases and the message broker’s vhost are dropped and created again. Then migrate, bootstrap and seed run.',
-        verb: 'Reset data', danger: true,
-        preview: () => api.resetData(name, { dry_run: true }),
-        apply: () => api.resetData(name, { confirm: true }),
-        lost: () => lostWith(name),
-        done: `Resetting the data of ${name}.`, after,
-      })
+      return openDialog(ResetDialog, { env, after })
     case 'destroy':
       return propose({
         title: `Destroy ${name}?`,
@@ -122,11 +132,7 @@ export function act(
       })
     case 'extend':
       return openDialog(ExtendDialog, { env, after })
-    case 'owners':
-      return openDialog(OwnersDialog, { env, after })
     default:
       throw new Error(`${action} has its own place in the environment view`)
   }
 }
-
-export const isMine = (env: Summary) => canOwn(env.owner, me.value.identity)

@@ -16,9 +16,15 @@ const (
 	MethodRemove   = "remove"
 	MethodProjects = "projects"
 	MethodUpdate   = "update"
+	// MethodPrepare and MethodRemoveVolume are unknown to a runner of the version before.
+	MethodPrepare      = "prepare"
+	MethodRemoveVolume = "remove_volume"
 	// Control to runner, on the data connection.
 	MethodLogs       = "logs"
 	MethodOpenStream = "open_stream"
+	// Unknown to a runner of the version before as well.
+	MethodReadVolume  = "read_volume"
+	MethodWriteVolume = "write_volume"
 
 	// Runner to control: hello is the first call on both connections.
 	MethodHello     = "hello"
@@ -49,6 +55,12 @@ type Update struct {
 
 type ProjectName struct {
 	Project string `json:"project"`
+}
+
+// Volume names a volume as the Compose file of its project does.
+type Volume struct {
+	Project string `json:"project"`
+	Volume  string `json:"volume"`
 }
 
 type OpenStream struct {

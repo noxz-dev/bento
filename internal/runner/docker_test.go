@@ -203,9 +203,13 @@ func newHost(t *testing.T, change ...func(*runner.Options)) *host {
 	for _, c := range change {
 		c(&h.opts)
 	}
+	return h.launch()
+}
+
+func (h *host) launch() *host {
 	h.pool = pool.New(nil, h.archive, protocol.DevVersion, nil)
 	h.start()
-	t.Cleanup(h.cleanup)
+	h.t.Cleanup(h.cleanup)
 	return h
 }
 

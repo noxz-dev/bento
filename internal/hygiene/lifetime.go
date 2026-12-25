@@ -26,7 +26,7 @@ type fate struct {
 	at     time.Time
 	why    string // completes "will be destroyed at ..., because"
 	advice string
-	// warn is when the owners hear about it; zero for never.
+	// warn is when its people hear about it; zero for never.
 	warn time.Time
 }
 
@@ -34,7 +34,7 @@ func (f fate) over(now time.Time) bool { return !f.at.IsZero() && !now.Before(f.
 
 func (f fate) before(o fate) bool { return !f.at.IsZero() && (o.at.IsZero() || f.at.Before(o.at)) }
 
-// warned reports whether the owners were told about this end. An extension
+// warned reports whether its people were told about this end. An extension
 // moves warn past an earlier warning, so they are told again.
 func (f fate) warned(e core.Environment) bool {
 	return f.warn.IsZero() || (e.WarnedAt != nil && !e.WarnedAt.Before(f.warn))
@@ -58,7 +58,7 @@ func orphaned(e core.Environment) (start, end bool) {
 }
 
 func noticePeriod(e core.Environment) time.Duration {
-	if e.CarriedBy().Kind == core.IdentityAgent {
+	if e.Creator.Kind == core.IdentityAgent {
 		return warnAgents
 	}
 	return warnPeople
@@ -101,7 +101,7 @@ func fateOf(e core.Environment, cfg config.Lifetime, now time.Time) fate {
 }
 
 // Lifetimes looks at every environment once: it starts and ends grace periods,
-// warns owners, destroys what is over and stops what is idle.
+// warns people, destroys what is over and stops what is idle.
 func (h *Hygiene) Lifetimes(ctx context.Context) error {
 	envs, err := h.Store.Environments(ctx, false)
 	if err != nil {
@@ -216,7 +216,7 @@ func (h *Hygiene) deliver(ctx context.Context, alive map[core.EnvID]bool) error 
 			continue
 		}
 		if err := h.Notifier.Notify(ctx, n); err != nil {
-			errs = append(errs, fmt.Errorf("warn the owners of %s: %w", n.Audience, err))
+			errs = append(errs, fmt.Errorf("warn the people of %s: %w", n.Audience, err))
 			h.mu.Lock()
 			h.unsent[id] = n
 			h.mu.Unlock()

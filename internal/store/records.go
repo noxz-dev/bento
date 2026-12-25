@@ -162,6 +162,31 @@ func (s *Store) DeleteHost(ctx context.Context, id core.HostID) error {
 	return err
 }
 
+// ---- saved data --------------------------------------------------------------
+
+func (s *Store) SaveSavedData(ctx context.Context, d core.SavedData) error {
+	raw, err := encode(d)
+	if err != nil {
+		return wrap("save the record of saved data", err)
+	}
+	_, err = s.exec(ctx, "save the record of saved data",
+		`INSERT INTO saved_data (id, name, doc) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, doc = excluded.doc`, d.ID, d.Name, raw)
+	return err
+}
+
+func (s *Store) SavedData(ctx context.Context, id core.EnvID) (core.SavedData, error) {
+	return doc[core.SavedData](ctx, s.reader, "saved data "+string(id), `SELECT doc FROM saved_data WHERE id = ?`, id)
+}
+
+func (s *Store) AllSavedData(ctx context.Context) ([]core.SavedData, error) {
+	return docs[core.SavedData](ctx, s.reader, "list saved data", `SELECT doc FROM saved_data ORDER BY name`)
+}
+
+func (s *Store) DeleteSavedData(ctx context.Context, id core.EnvID) error {
+	_, err := s.exec(ctx, "delete saved data", `DELETE FROM saved_data WHERE id = ?`, id)
+	return err
+}
+
 // ---- job runs and logs ------------------------------------------------------
 
 func (s *Store) SaveJobRun(ctx context.Context, j core.JobRun) error {

@@ -156,6 +156,9 @@ func (h *Host) pullRoute(r *http.Request, p *pull, parts []string) (any, error) 
 	if len(parts) == 0 {
 		return wirePull(p), nil
 	}
+	if r.Method == http.MethodPost && parts[0] == "attachments" && len(parts) == 2 {
+		return h.attach(r, p, parts[1])
+	}
 	num := func(i int) int { n, _ := strconv.Atoi(parts[i]); return n }
 	var in struct {
 		State       string `json:"state"`
@@ -204,6 +207,27 @@ func (h *Host) pullRoute(r *http.Request, p *pull, parts []string) (any, error) 
 		return wireComment(*c), p.editComment(num(1), num(3), in.Content)
 	}
 	return nil, missing("", "no such resource")
+}
+
+func (h *Host) attach(r *http.Request, p *pull, name string) (any, error) {
+	if h.readOnly {
+		return nil, &restError{status: http.StatusForbidden, TypeKey: "GitNeedsPermissionException", Message: "TF401027: You need the Git 'PullRequestContribute' permission to perform this action."}
+	}
+	if r.Header.Get("Content-Type") != "application/octet-stream" {
+		return nil, errInvalid("a file is sent as application/octet-stream")
+	}
+	content, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	if p.files == nil {
+		p.files = map[string][]byte{}
+	}
+	if _, taken := p.files[name]; taken {
+		return nil, errInvalid("an attachment named %s exists", name)
+	}
+	p.files[name] = content
+	return object{"id": len(p.files), "displayName": name, "url": "https://" + r.Host + r.URL.Path}, nil
 }
 
 func (h *Host) refs(w http.ResponseWriter, r *repo, filter, top, token string) object {

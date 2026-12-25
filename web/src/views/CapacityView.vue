@@ -10,6 +10,7 @@ import AppIcon from '../components/AppIcon.vue'
 import AppPanel from '../components/AppPanel.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import EmptyState from '../components/EmptyState.vue'
+import EventRow from '../components/EventRow.vue'
 import HostMemory from '../components/HostMemory.vue'
 import LoadState from '../components/LoadState.vue'
 import StateMark from '../components/StateMark.vue'
@@ -19,7 +20,7 @@ const view = useResource<{ capacity: CapacityView; environments: Summary[] }>(as
   return { capacity, environments }
 }, { every: () => 10_000 })
 const reread = useDebounced(() => void view.refresh(), 500)
-onUnmounted(listen({ event: (ev) => { if (ev.type === 'state' || ev.type === 'admin') reread() }, resync: reread }))
+onUnmounted(listen({ event: (ev) => { if (ev.type === 'state' || ev.type === 'admin' || ev.type === 'move') reread() }, resync: reread }))
 
 const noAdmin = computed(() => adminOnly(me.value.identity))
 const running = (envs: Summary[]) => envs.filter((e) => e.reserved_bytes > 0).length
@@ -69,6 +70,7 @@ const marks = { warn: 'alert', info: 'info', ok: 'check', none: undefined } as c
               <span v-if="h.platform" class="tag" title="Runs Bento and the shared servers">Platform server</span>
               <StateMark v-if="!h.connected" state="failed" label="Not connected" />
               <StateMark v-else-if="h.draining" state="starting" label="Draining" />
+              <StateMark v-else-if="h.hot_since" state="degraded" :label="`Busy for ${age(now - (time(h.hot_since) ?? now))}`" />
               <StateMark v-else state="ready" label="Connected" />
               <span class="hint">Heartbeat <span :title="exact(h.last_heartbeat)">{{ ago(h.last_heartbeat, now) }}</span>, bento {{ h.version }}, Docker {{ h.docker_version }}</span>
               <span class="hint inline-flex items-center gap-1" :class="h.disk_free < h.disk_total * 0.15 && 'font-medium text-warn-ink dark:text-warn-ink'"><AppIcon v-if="h.disk_free < h.disk_total * 0.15" name="alert" small />{{ bytes(h.disk_free) }} of {{ bytes(h.disk_total) }} disk free</span>
@@ -82,15 +84,20 @@ const marks = { warn: 'alert', info: 'info', ok: 'check', none: undefined } as c
         </div>
       </AppPanel>
 
+      <AppPanel v-if="c.hosts.length > 1 || c.moves.length" title="Moves between hosts" :hint="c.balances ? 'When a host stays short of memory or CPU, Bento moves an environment away, first those that nobody uses. Those with their own database server only move when somebody asks.' : 'Bento moves nothing by itself, because balance is off in the server’s config file.'">
+        <p v-if="!c.moves.length" class="hint px-3.5 py-3">Nothing has moved lately.</p>
+        <ul v-else class="divided text-ui"><EventRow v-for="m in c.moves" :key="m.seq" :event="m" show-env /></ul>
+      </AppPanel>
+
       <AppPanel title="Queue">
         <p v-if="!c.queue.length" class="hint px-3.5 py-3">Empty. New environments start at once.</p>
         <table v-else class="table folds">
           <caption class="sr-only">Environments waiting for memory</caption>
-          <thead><tr><th>Position</th><th>Environment</th><th>Owner</th><th class="end">Waiting</th></tr></thead>
+          <thead><tr><th>Position</th><th>Environment</th><th>Created by</th><th class="end">Waiting</th></tr></thead>
           <tbody><tr v-for="(e, i) in c.queue" :key="e.id">
             <td data-label="Position" class="tabular-nums">{{ i + 1 }}</td>
             <td data-label="Environment"><RouterLink class="focus-ring rounded font-medium hover:underline" :to="`/environments/${e.name}`">{{ e.name }}</RouterLink></td>
-            <td data-label="Owner">{{ person(e.owner) }}</td>
+            <td data-label="Created by">{{ person(e.creator) }}</td>
             <td data-label="Waiting" class="end tabular-nums">{{ age(now - (time(e.problem?.since ?? e.created_at) ?? now)) }}</td>
           </tr></tbody>
         </table>

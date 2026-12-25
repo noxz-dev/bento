@@ -4,21 +4,12 @@ import type { CatalogView } from '../api.ts'
 import { newTarget, targetOptions, type Target } from '../targets.ts'
 import AppIcon from './AppIcon.vue'
 
-const { catalog, errors, allowed } = defineProps<{
+const { catalog, errors } = defineProps<{
   catalog: CatalogView
   errors: Record<number, string>
-  /** Limits the components offered; repositories need every one of theirs. */
-  allowed?: (component: string) => boolean
 }>()
 const rows = defineModel<Target[]>({ required: true })
-const options = computed(() => {
-  const all = targetOptions(catalog)
-  const ok = allowed ?? (() => true)
-  return {
-    repositories: all.repositories.filter((r) => r.components.every(ok)),
-    components: all.components.filter((c) => ok(c.name)),
-  }
-})
+const options = computed(() => targetOptions(catalog))
 function note(row: Target): string {
   const covered = options.value.repositories.find((r) => r.value === row.what)?.components ?? []
   return errors[row.id] ?? (covered.length > 1 ? `Covers ${covered.join(', ')}.` : '')

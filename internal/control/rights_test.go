@@ -2,13 +2,15 @@ package control_test
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"bento/internal/core"
 )
 
-// Who may do what, as the design's table of roles says.
+// People share every environment. An agent changes only what it created.
 func TestRoles(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		p.Push("api", "a", nil)
@@ -28,67 +30,78 @@ func TestRoles(t *testing.T) {
 		result := func(_ core.ChangeResult, err error) error { return err }
 		reset := "reset"
 		someone := core.Identity{Kind: core.IdentityAgent, ID: "other-bot", Responsible: "cara@test"}
-		const owner, member, reader = 2, 1, 0
+		for name, read := range map[string]func(core.Identity) error{
+			"describe":  func(by core.Identity) error { _, err := p.ops.Describe(t.Context(), by, "shop"); return err },
+			"revisions": func(by core.Identity) error { _, err := p.ops.Revisions(t.Context(), by, "shop"); return err },
+			"logs": func(by core.Identity) error {
+				_, err := p.ops.Logs(t.Context(), by, "shop", core.LogsRequest{Component: "api"})
+				return err
+			},
+		} {
+			for _, by := range []core.Identity{cara, someone} {
+				if err := read(by); err != nil {
+					t.Errorf("%s may not read the %s: %v", by.ID, name, err)
+				}
+			}
+		}
+		p.create(agent, core.CreateRequest{Name: "bot"})
 		for _, c := range []struct {
 			name string
-			need int
 			do   func(context.Context, core.Identity) error
 		}{
-			{"describe", reader, func(ctx context.Context, by core.Identity) error {
-				_, err := p.ops.Describe(ctx, by, "shop")
-				return err
-			}},
-			{"revisions", reader, func(ctx context.Context, by core.Identity) error {
-				_, err := p.ops.Revisions(ctx, by, "shop")
-				return err
-			}},
-			{"logs", reader, func(ctx context.Context, by core.Identity) error {
-				_, err := p.ops.Logs(ctx, by, "shop", core.LogsRequest{Component: "api"})
-				return err
-			}},
-			{"override what nobody chose", member, set("worker", "c")},
-			{"override what another's pull request brings", owner, set("api", "main")},
-			{"redeploy", member, func(ctx context.Context, by core.Identity) error {
+			{"override what nobody chose", set("worker", "c")},
+			{"override what another's pull request brings", set("api", "main")},
+			{"redeploy", func(ctx context.Context, by core.Identity) error {
 				return result(p.ops.Redeploy(ctx, by, "shop", core.RedeployRequest{Component: "web", DryRun: true}))
 			}},
-			{"redeploy on a new baseline", owner, func(ctx context.Context, by core.Identity) error {
+			{"redeploy on a new baseline", func(ctx context.Context, by core.Identity) error {
 				return result(p.ops.Redeploy(ctx, by, "shop", core.RedeployRequest{RefreshBaseline: true, DryRun: true}))
 			}},
-			{"change the policy", owner, func(ctx context.Context, by core.Identity) error {
+			{"change the policy", func(ctx context.Context, by core.Identity) error {
 				return result(p.ops.Update(ctx, by, "shop", core.UpdateRequest{Policy: &core.PolicyPatch{OnSchemaConflict: &reset}, DryRun: true}))
 			}},
-			{"change a mode", owner, func(ctx context.Context, by core.Identity) error {
+			{"change a mode", func(ctx context.Context, by core.Identity) error {
 				return result(p.ops.Update(ctx, by, "shop", core.UpdateRequest{Dependencies: map[string]core.Mode{"postgres": core.ModeDedicated}, DryRun: true}))
 			}},
-			{"refresh", owner, func(ctx context.Context, by core.Identity) error { return result(p.ops.Refresh(ctx, by, "shop", true)) }},
-			{"reset data", owner, func(ctx context.Context, by core.Identity) error {
-				return result(p.ops.ResetData(ctx, by, "shop", core.ConfirmRequest{DryRun: true}))
+			{"refresh", func(ctx context.Context, by core.Identity) error { return result(p.ops.Refresh(ctx, by, "shop", true)) }},
+			{"reset data", func(ctx context.Context, by core.Identity) error {
+				return result(p.ops.ResetData(ctx, by, "shop", core.ResetRequest{DryRun: true}))
 			}},
-			{"extend", owner, func(ctx context.Context, by core.Identity) error {
+			{"extend", func(ctx context.Context, by core.Identity) error {
 				_, err := p.ops.Extend(ctx, by, "shop", core.Duration(time.Minute), false)
 				return err
 			}},
-			{"name owners", owner, func(ctx context.Context, by core.Identity) error {
-				return result(p.ops.SetOwners(ctx, by, "shop", []core.Identity{anna}, false))
-			}},
-			{"destroy", owner, func(ctx context.Context, by core.Identity) error {
+			{"destroy", func(ctx context.Context, by core.Identity) error {
 				return result(p.ops.Destroy(ctx, by, "shop", core.ConfirmRequest{DryRun: true}))
 			}},
-			{"start", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop", false)) }},
-			{"stop", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Stop(ctx, by, "shop", false)) }},
-			{"start again", member, func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop", false)) }},
+			{"start", func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop", false)) }},
+			{"stop", func(ctx context.Context, by core.Identity) error { return result(p.ops.Stop(ctx, by, "shop", false)) }},
+			{"start again", func(ctx context.Context, by core.Identity) error { return result(p.ops.Start(ctx, by, "shop", false)) }},
 		} {
-			for _, who := range []struct {
-				id   core.Identity
-				role int
-			}{{cara, reader}, {someone, reader}, {ben, member}, {anna, owner}, {root, owner}} {
-				err := c.do(t.Context(), who.id)
-				if allowed := who.role >= c.need; allowed && err != nil {
-					t.Errorf("%s may not %s: %v", who.id.ID, c.name, err)
-				} else if !allowed && !core.IsReason(err, core.ReasonForbidden) {
-					t.Errorf("%s may %s: %v", who.id.ID, c.name, err)
+			for _, by := range []core.Identity{cara, ben, anna, root} {
+				if err := c.do(t.Context(), by); err != nil {
+					t.Errorf("%s may not %s: %v", by.ID, c.name, err)
 				}
 			}
+			// Not even the agent of the person who created it.
+			for _, by := range []core.Identity{someone, agent} {
+				if err := c.do(t.Context(), by); !core.IsReason(err, core.ReasonForbidden) {
+					t.Errorf("%s may %s: %v", by.ID, c.name, err)
+				}
+			}
+		}
+		// What an agent created is its own, and everybody's among the people.
+		for _, by := range []core.Identity{agent, anna, cara} {
+			if err := result(p.ops.ResetData(t.Context(), by, "bot", core.ResetRequest{DryRun: true})); err != nil {
+				t.Errorf("%s may not reset the agent's environment: %v", by.ID, err)
+			}
+		}
+		// The environment that bento keeps for itself is for admins.
+		p.create(core.SystemIdentity, core.CreateRequest{Name: core.MainEnvName})
+		stop := func(by core.Identity) error { return result(p.ops.Stop(t.Context(), by, core.MainEnvName, true)) }
+		refused(t, stop(anna), core.ReasonForbidden)
+		if err := stop(root); err != nil {
+			t.Errorf("an admin may not stop main: %v", err)
 		}
 		// Admin work is for admins, and never for an agent.
 		robot := core.Identity{Kind: core.IdentityAgent, ID: "x", Admin: true}
@@ -116,65 +129,63 @@ func TestRoles(t *testing.T) {
 	})
 }
 
-func TestMembersChangeTheirOwnOverridesOnly(t *testing.T) {
+// What deletes data names everybody whose work goes with it.
+func TestAConfirmationNamesTheOthers(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
-		for _, repo := range []core.RepoName{"api", "web"} {
-			p.Push(repo, "shop", nil)
-			p.Push(repo, "x", nil)
+		for repo, ref := range map[core.RepoName]string{"api": "a", "web": "b", "worker": "c"} {
+			p.Push(repo, ref, nil)
 		}
-		p.up(anna, branch("api", "shop"))
-		p.create(ben, branch("web", "shop"))
-		update := func(by core.Identity, req core.UpdateRequest) error {
-			_, err := p.ops.Update(t.Context(), by, "shop", req)
-			return err
+		p.pr("api", 1, anna, "a", "[env:shop]")
+		p.pr("web", 2, ben, "b", "[env:shop]")
+		p.poll()
+		p.ready(p.named("shop").ID)
+		req := branch("worker", "c")
+		req.Name, req.Join = "shop", true
+		p.create(cara, req)
+
+		for _, c := range []struct {
+			by   core.Identity
+			want []string
+		}{{cara, []string{"anna@test", "ben@test"}}, {anna, []string{"ben@test", "cara@test"}}} {
+			for name, do := range map[string]func(core.ConfirmRequest) (core.ChangeResult, error){
+				"destroy": func(r core.ConfirmRequest) (core.ChangeResult, error) {
+					return p.ops.Destroy(t.Context(), c.by, "shop", r)
+				},
+				"reset-data": func(r core.ConfirmRequest) (core.ChangeResult, error) {
+					return p.ops.ResetData(t.Context(), c.by, "shop", core.ResetRequest{Confirm: r.Confirm, DryRun: r.DryRun})
+				},
+			} {
+				var got []string
+				for _, id := range ok[core.ChangeResult](t)(do(core.ConfirmRequest{DryRun: true})).Others {
+					got = append(got, id.ID)
+				}
+				if !slices.Equal(got, c.want) {
+					t.Errorf("%s by %s hits %v, want %v", name, c.by.ID, got, c.want)
+				}
+				_, err := do(core.ConfirmRequest{})
+				refused(t, err, core.ReasonConfirmNeeded)
+				if err == nil || !strings.Contains(err.Error(), "It also has work of ") || strings.Contains(err.Error(), c.by.ID) {
+					t.Errorf("%s by %s asks: %v", name, c.by.ID, err)
+				}
+			}
 		}
-		refused(t, update(ben, core.UpdateRequest{Remove: []string{"api"}}), core.ReasonForbidden)
-		refused(t, update(ben, core.UpdateRequest{Set: map[string]core.Override{"api": {Ref: "x"}}}), core.ReasonForbidden)
-		if err := update(ben, core.UpdateRequest{Set: map[string]core.Override{"web": {Ref: "x"}}}); err != nil {
-			t.Error(err)
+		if st := p.describe(cara, "shop"); !st.Mine || st.Creator.ID != anna.ID {
+			t.Errorf("mine %v, created by %s", st.Mine, st.Creator.ID)
 		}
-		if err := update(ben, core.UpdateRequest{Remove: []string{"web"}}); err != nil {
-			t.Error(err)
+		if p.describe(root, "shop").Mine {
+			t.Error("an admin has work in every environment")
 		}
-		// With his last branch gone, he is no member any more.
-		refused(t, update(ben, core.UpdateRequest{Set: map[string]core.Override{"web": {Ref: "x"}}}), core.ReasonForbidden)
 	})
 }
 
-func TestQuotas(t *testing.T) {
+func TestTheNameOfMain(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
-		p.Config.Quotas.Agents.ChangesPerMinute = 100
-		named := func(name string) core.CreateRequest { return core.CreateRequest{Name: name} }
-		for _, c := range []struct {
-			by    core.Identity
-			limit int
-		}{{anna, 3}, {agent, 2}, {root, 3}} {
-			for i := range c.limit {
-				p.create(c.by, named(string(c.by.Kind)+c.by.ID[:4]+string(rune('a'+i))))
-			}
-			_, err := p.ops.Create(t.Context(), c.by, named("one-more"))
-			refused(t, err, core.ReasonQuotaExceeded)
-		}
-		// The system's own environment counts for nobody, and nobody else gets its name.
-		_, err := p.ops.Create(t.Context(), ben, named(core.MainEnvName))
+		_, err := p.ops.Create(t.Context(), ben, core.CreateRequest{Name: core.MainEnvName})
 		refused(t, err, core.ReasonInvalidName)
-		main := p.create(core.SystemIdentity, named(core.MainEnvName))
-		if e := p.Env(main.ID); e.ExpiresAt != nil || e.Owners[0].Kind != core.IdentitySystem {
+		main := p.create(core.SystemIdentity, core.CreateRequest{Name: core.MainEnvName})
+		if e := p.Env(main.ID); e.ExpiresAt != nil || e.Creator.Kind != core.IdentitySystem {
 			t.Errorf("main %+v", e)
 		}
-
-		// A tag is refused in the same way, and works as soon as there is room.
-		p.Push("api", "a", nil)
-		p.pr("api", 1, anna, "a", "[env:shop]")
-		p.poll()
-		if _, err := p.Store.EnvironmentByName(t.Context(), "shop"); !core.IsReason(err, core.ReasonNotFound) {
-			t.Errorf("created over the limit: %v", err)
-		}
-		_, err = p.ops.Intake().SyncMembers(t.Context(), "shop", []core.Member{{PRKey: core.PRKey{Repo: "api", Number: 1}, Author: anna, State: core.PROpen, Head: p.Git.Head("api", "a")}}, core.Cause{})
-		refused(t, err, core.ReasonQuotaExceeded)
-		ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), anna, "useranna"+"a", core.ConfirmRequest{Confirm: true}))
-		p.poll()
-		p.named("shop")
 	})
 }
 
@@ -214,7 +225,7 @@ func TestLifetimes(t *testing.T) {
 		if left := time.Until(*p.Env(id).ExpiresAt).Round(time.Second); left != 24*time.Hour {
 			t.Errorf("extended to %s", left)
 		}
-		// The person behind the agent has the longer limit.
+		// A person has the longer limit.
 		ok[core.ChangeResult](t)(p.ops.Extend(t.Context(), anna, "bot", h(48), false))
 	})
 }
@@ -358,7 +369,7 @@ func TestJoinByClick(t *testing.T) {
 		id := p.up(anna, branch("api", "shop"))
 		c := p.Push("web", "card", nil)
 		key := p.pr("web", 7, ben, "card", "Card form")
-		_, err := p.ops.JoinPullRequest(t.Context(), cara, "shop", key, false)
+		_, err := p.ops.JoinPullRequest(t.Context(), agent, "shop", key, false)
 		refused(t, err, core.ReasonForbidden)
 		ok[core.ChangeResult](t)(p.ops.JoinPullRequest(t.Context(), ben, "shop", key, false))
 		p.ready(id)
@@ -431,13 +442,13 @@ func TestAllowedCallsReachTheGate(t *testing.T) {
 
 func TestTheTestTokenOfASharedService(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
-		p.Cat.Components["accounts"] = core.Descriptor{
+		p.SetComponent("accounts", core.Descriptor{
 			Component: "accounts", Kind: core.KindService, Scope: core.ScopeShared, Origin: core.OriginCentral,
 			Shared: &core.SharedSpec{URL: "https://accounts.test", TestToken: "/test-token"},
-		}
+		})
 		api := p.Cat.Components["api"]
 		api.Needs.Shared = []string{"accounts"}
-		p.Cat.Components["api"] = api
+		p.SetComponent("api", api)
 		asked, down := 0, false
 		p.ops.TestLogin = func(_ context.Context, d core.Descriptor, env string) (*core.Login, error) {
 			asked++
@@ -452,7 +463,7 @@ func TestTheTestTokenOfASharedService(t *testing.T) {
 				t.Fatalf("login %+v", l)
 			}
 		}
-		if p.describe(ben, "shop").Login != nil || asked != 1 {
+		if p.describe(agent, "shop").Login != nil || asked != 1 {
 			t.Errorf("a reader sees the token, or the service was asked %d times", asked)
 		}
 		if st := ok[core.Status](t)(p.ops.Intake().Status(t.Context(), p.named("shop").ID)); st.Login != nil {
@@ -510,9 +521,6 @@ func TestDryRunsChangeNothing(t *testing.T) {
 			"extend": func() (core.ChangeResult, error) {
 				return p.ops.Extend(ctx, anna, "shop", core.Duration(time.Hour), true)
 			},
-			"owners": func() (core.ChangeResult, error) {
-				return p.ops.SetOwners(ctx, anna, "shop", []core.Identity{anna, ben}, true)
-			},
 			"join": func() (core.ChangeResult, error) {
 				return p.ops.JoinPullRequest(ctx, anna, "shop", core.PRKey{Repo: "web", Number: 2}, true)
 			},
@@ -527,7 +535,7 @@ func TestDryRunsChangeNothing(t *testing.T) {
 		if e := p.Env(id); e.Goal != core.GoalStopped {
 			t.Error("a dry run started the environment")
 		}
-		_, err := p.ops.Stop(ctx, core.Identity{Kind: core.IdentityUser, ID: "stranger@test"}, "shop", true)
+		_, err := p.ops.Stop(ctx, core.Identity{Kind: core.IdentityAgent, ID: "stranger"}, "shop", true)
 		refused(t, err, core.ReasonForbidden)
 	})
 }

@@ -380,6 +380,67 @@ func TestInitWritesAServerThatLoads(t *testing.T) {
 		t.Error("init overwrote the config")
 	}
 	f.run(2, "init", "--compose", "compose.yml", "--dir", t.TempDir())
+	if cfg.Blob.Bucket != "" {
+		t.Errorf("a bucket nobody named: %+v", cfg.Blob)
+	}
+
+	dir := t.TempDir()
+	bucket := append(slices.Clone(args), "--dir", dir, "--s3-endpoint", "s3.test", "--s3-access-key", "bento")
+	f.run(2, bucket...)
+	contains(t, f.err.String(), "--s3-bucket is required")
+	f.run(0, append(bucket, "--s3-bucket", "snapshots")...)
+	cfg, err = config.Load(filepath.Join(dir, "bento.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := cfg.Blob; b.Endpoint != "s3.test" || b.Bucket != "snapshots" || b.AccessKey != "bento" || b.SecretKeyFile != "/etc/bento/s3-secret-key" {
+		t.Errorf("%+v", b)
+	}
+}
+
+func TestInitAsksForTheBucket(t *testing.T) {
+	for answers, want := range map[string]string{"\n\n": "", "s3.test\nsnapshots\nbento\n\n\n": "snapshots"} {
+		f := setup(t)
+		f.exec = func(string) (string, error) { return "", os.ErrNotExist }
+		f.app.Interactive, f.app.In = true, strings.NewReader(answers)
+		f.run(0, "init", "--base-domain", "envs.test", "--git-url", "https://git.test/Platform", "--registry", "registry.test/platform",
+			"--cert", "/c", "--key", "/k", "--git-token-file", "/g", "--registry-token-file", "/r")
+		cfg, err := config.Load(f.app.path("/etc/bento/bento.yaml"))
+		if err != nil || cfg.Blob.Bucket != want {
+			t.Errorf("%q: %+v, %v", answers, cfg, err)
+		}
+	}
+}
+
+func TestDoctorChecksSnapshotsAndAlerts(t *testing.T) {
+	f := setup(t)
+	empty := filepath.Join(t.TempDir(), "hook")
+	write(t, empty, "\n")
+	key := filepath.Join(t.TempDir(), "s3")
+	write(t, key, "secret")
+	for name, c := range map[string]struct {
+		change            func(*config.Config)
+		snapshots, alerts string
+	}{
+		"nothing set":         {func(*config.Config) {}, checkWarn, checkWarn},
+		"directory elsewhere": {func(c *config.Config) { c.Blob.Dir = t.TempDir(); c.Alerts.Webhook = "https://chat.test" }, checkOK, checkOK},
+		"directory inside":    {func(c *config.Config) { c.Blob.Dir = c.DataDir + "/copies"; c.Alerts.SMTP = "mail.test:25" }, checkWarn, checkWarn},
+		"mail with readers": {func(c *config.Config) {
+			c.Alerts.SMTP, c.Alerts.Operators = "mail.test:25", []string{"ops@envs.test"}
+			c.Blob = config.Blob{Endpoint: "127.0.0.1:1", Bucket: "b", AccessKey: "a", SecretKeyFile: key, Insecure: true}
+		}, checkFail, checkOK},
+		"empty hook": {func(c *config.Config) { c.Alerts.WebhookFile = empty }, checkWarn, checkWarn},
+	} {
+		cfg := f.server(c.change)
+		cfg.ApplyDefaults(t.TempDir())
+		call := &call{App: f.app, ctx: t.Context()}
+		if k := call.checkSnapshots(cfg); k.Result != c.snapshots {
+			t.Errorf("%s: %+v", name, k)
+		}
+		if k := checkAlerts(cfg); k.Result != c.alerts {
+			t.Errorf("%s: %+v", name, k)
+		}
+	}
 }
 
 func TestInitWritesTheFolderOfARepository(t *testing.T) {

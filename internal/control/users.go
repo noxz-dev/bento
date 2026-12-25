@@ -76,7 +76,7 @@ func (s *Service) userInfo(u core.User, tokens []core.Token, envs []core.Environ
 	}
 	info.Agents = len(agents)
 	for _, e := range envs {
-		if alive(e) && slices.ContainsFunc(e.Owners, id.Same) {
+		if alive(e) && e.Creator.Same(id) {
 			info.Environments++
 		}
 	}
@@ -275,7 +275,7 @@ func (s *Service) ChangeUser(ctx context.Context, actor core.Identity, id string
 }
 
 // RemoveUser deletes the record, every session and the tokens of the person's
-// agents. Environments stay, and other owners or an admin decide about them.
+// agents. Environments stay, and the others decide about them.
 func (s *Service) RemoveUser(ctx context.Context, actor core.Identity, id string) error {
 	if err := s.adminWork(actor); err != nil {
 		return err

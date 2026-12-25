@@ -44,12 +44,9 @@ func (s *Service) summary(ctx context.Context, e core.Environment, actor core.Id
 		return core.Summary{}, rev, err
 	}
 	sum := core.Summary{
-		ID: e.ID, Name: e.Name, State: e.State, Role: e.RoleOf(actor), Host: e.Host, Reserved: e.Reserved, Revision: e.Revision,
+		ID: e.ID, Name: e.Name, State: e.State, Creator: e.Creator, Role: e.RoleOf(actor), Mine: e.Involves(actor), Host: e.Host, MoveTo: e.MoveTo, Reserved: e.Reserved, Revision: e.Revision,
 		Branches: map[string]string{}, URLs: map[string]string{}, Problem: e.Problem, Behind: e.Behind, OldCatalog: s.oldCatalog(rev),
 		CreatedAt: e.CreatedAt, ExpiresAt: e.ExpiresAt, LastUsed: e.LastUsed, Asleep: e.Asleep && e.Goal == core.GoalStopped,
-	}
-	if len(e.Owners) > 0 {
-		sum.Owner = e.Owners[0]
 	}
 	for name, pin := range rev.Components {
 		if pin.Override {
@@ -105,7 +102,7 @@ func (s *Service) status(ctx context.Context, e core.Environment, actor core.Ide
 	doing := s.Manager.Activity(e.ID)
 	st := core.Status{
 		Summary: sum, Step: doing.Step, Message: doing.Message, Dependencies: rev.Dependencies, Applied: e.Applied.Revision,
-		WaitingFor: doing.WaitingFor, Owners: e.Owners, Policy: e.Layers.Policy, Baseline: e.Layers.Baseline, Members: []core.Member{},
+		WaitingFor: doing.WaitingFor, Policy: e.Layers.Policy, Baseline: e.Layers.Baseline, Members: []core.Member{},
 	}
 	for _, key := range slices.Sorted(maps.Keys(e.Layers.Members)) {
 		st.Members = append(st.Members, e.Layers.Members[key])
@@ -132,6 +129,13 @@ func (s *Service) status(ctx context.Context, e core.Environment, actor core.Ide
 	st.Components = s.components(ctx, e, rev, doing, runs)
 	if err := s.logLinks(ctx, &st, e, runs); err != nil {
 		return core.Status{}, err
+	}
+	if e.Data != "" {
+		if saved, err := s.Store.SavedData(ctx, e.Data); err == nil {
+			st.Data = saved.Name
+		} else if !core.IsReason(err, core.ReasonNotFound) {
+			return core.Status{}, err
+		}
 	}
 	if s.DataBytes != nil {
 		if st.DataBytes, err = s.DataBytes(ctx, e.ID); err != nil {
@@ -295,7 +299,7 @@ func logLink(env, component, instance string) string {
 
 // ---- login --------------------------------------------------------------------
 
-// login is how the owners and members get into the environment: the generated
+// login is how those who may change it get into the environment: the generated
 // administrator, a token of the test identity, or both.
 func (s *Service) login(ctx context.Context, e core.Environment, rev core.Revision) (*core.Login, error) {
 	var out core.Login

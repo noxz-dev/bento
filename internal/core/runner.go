@@ -2,7 +2,10 @@ package core
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -106,6 +109,7 @@ type ContainerState struct {
 	ExitCode    int       `json:"exit_code"`
 	Restarts    int       `json:"restarts"`
 	MemoryBytes int64     `json:"memory_bytes"`
+	CPU         float64   `json:"cpu,omitempty"` // in use lately, 1 is one whole CPU
 	Commit      Commit    `json:"commit,omitempty"`
 	StartedAt   time.Time `json:"started_at"`
 }
@@ -119,15 +123,19 @@ type ProjectState struct {
 
 // HostInfo is sent with every heartbeat.
 type HostInfo struct {
-	ID            HostID    `json:"id"`
-	Version       string    `json:"version"`
-	DockerVersion string    `json:"docker_version"`
-	MemoryTotal   int64     `json:"memory_total"`
-	MemoryUsed    int64     `json:"memory_used"`
-	DiskTotal     int64     `json:"disk_total"`
-	DiskFree      int64     `json:"disk_free"`
-	Platform      bool      `json:"platform"` // runs on the server of the shared servers and the control process
-	StartedAt     time.Time `json:"started_at"`
+	ID            HostID `json:"id"`
+	Version       string `json:"version"`
+	DockerVersion string `json:"docker_version"`
+	MemoryTotal   int64  `json:"memory_total"`
+	MemoryUsed    int64  `json:"memory_used"`
+	// CPUs is how many the host has, and CPUUsed how much of all of them was in use
+	// lately, from 0 to 1. Older runners send neither.
+	CPUs      int       `json:"cpus,omitempty"`
+	CPUUsed   float64   `json:"cpu_used,omitempty"`
+	DiskTotal int64     `json:"disk_total"`
+	DiskFree  int64     `json:"disk_free"`
+	Platform  bool      `json:"platform"` // runs on the server of the shared servers and the control process
+	StartedAt time.Time `json:"started_at"`
 	// Build is the SHA-256 of the runner's program and Arch what it was built for,
 	// such as linux/amd64. Older runners send neither.
 	Build string `json:"build,omitempty"`
@@ -161,6 +169,25 @@ type Runner interface {
 	Projects(ctx context.Context) ([]ProjectState, error)
 	Logs(ctx context.Context, q LogQuery) (LogPage, error)
 	OpenStream(ctx context.Context, env EnvID, service string, port int) (net.Conn, error)
+
+	// Prepare stores a project and fetches its images, so that an Apply is quick.
+	// From then on the host reports the project.
+	Prepare(ctx context.Context, p Project) error
+	// ReadVolume writes a volume of a project that is stopped to w, as a tar
+	// archive that only WriteVolume has to understand. Without an error the archive is
+	// complete. ReasonNotFound: there is no such volume.
+	ReadVolume(ctx context.Context, project, volume string, w io.Writer) error
+	// WriteVolume replaces a volume by an archive. The containers that use it are
+	// removed. When r fails, no volume is left.
+	WriteVolume(ctx context.Context, project, volume string, r io.Reader) error
+	// RemoveVolume removes a volume and the containers that use it.
+	RemoveVolume(ctx context.Context, project, volume string) error
+}
+
+// Unsupported reports whether a runner is too old to know a method.
+func Unsupported(err error) bool {
+	e, ok := errors.AsType[*Error](err)
+	return ok && e.Reason == ReasonInvalidRequest && strings.HasPrefix(e.Message, "unknown method")
 }
 
 // RunnerPool hands out connected runners.

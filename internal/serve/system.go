@@ -56,9 +56,11 @@ type Parts struct {
 	Log      *slog.Logger
 
 	// The rest has the server's parts as default.
-	Render      plan.Renderer
-	GateService string              // see reconciler.Deps
-	Edge        proxy.Authenticator // who may open environments
+	Render plan.Renderer
+	// CertificateEnds is the end of the certificate in use, nil without TLS.
+	CertificateEnds func() time.Time
+	GateService     string              // see reconciler.Deps
+	Edge            proxy.Authenticator // who may open environments
 }
 
 // System is a control process without its listener.
@@ -123,7 +125,7 @@ func Assemble(p Parts) (*System, error) {
 		return nil, err
 	}
 	s.Observer = observe.New(observe.Deps{
-		Store: p.Store, Notifier: notifier, Config: p.Config, Central: p.Central, Log: p.Log,
+		Store: p.Store, Notifier: notifier, Config: p.Config, Central: p.Central, Log: p.Log, CertificateEnds: p.CertificateEnds,
 		Hosts:    func(ctx context.Context) ([]core.HostView, error) { return s.Manager.Hosts(ctx) },
 		Shared:   func() map[string]core.SharedHealth { return s.Platform.Health() },
 		Snapshot: func() time.Time { return s.snapshot.Last() },
@@ -182,6 +184,10 @@ func Assemble(p Parts) (*System, error) {
 		},
 		SharedHealth: s.Platform.Health, LastSnapshot: s.snapshot.Last, PokePlatform: s.Platform.Poke,
 		Version: p.Version, Files: p.Files, Alerts: s.Observer.Open, TakeSnapshot: s.snapshot.Now,
+		OpenPullRequests: func() (map[core.RepoName]intake.Reading, map[core.RepoName]string) {
+			return s.Intake.Open(), s.Intake.Health().Failing
+		},
+		PokeIntake: func(repo core.RepoName) { s.Intake.Poke(repo) },
 		UpdateRunner: func(ctx context.Context, host core.HostID) error {
 			return s.Pool.Update(ctx, host, protocol.Update{Version: p.Version, Build: build.ID()})
 		},

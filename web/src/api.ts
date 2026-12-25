@@ -6,7 +6,7 @@
 export type Kind = 'service' | 'job'
 export type Stage = 'migrate' | 'bootstrap' | 'seed' | 'on-demand'
 export type Mode = 'shared' | 'dedicated'
-export type Role = 'owner' | 'member' | 'reader'
+export type Role = 'editor' | 'reader'
 export type State =
   | 'requested' | 'resolving' | 'provisioning' | 'migrating' | 'starting' | 'ready'
   | 'degraded' | 'stopped' | 'failed' | 'destroying' | 'destroyed'
@@ -33,7 +33,6 @@ export interface Identity {
 }
 
 export interface Quota {
-  environments?: number
   lifetime?: Duration
   max_lifetime?: Duration
   idle_stop?: Duration
@@ -42,7 +41,6 @@ export interface Quota {
 export interface Me {
   identity: Identity
   quota: Quota
-  environments: number
   /** The person signs in with a password of Bento's own. */
   password?: boolean
   /** Of the control service. */
@@ -65,9 +63,13 @@ export interface Summary {
   id: string
   name: string
   state: State
-  owner: Identity
+  creator: Identity
   role: Role
+  /** The caller created it or has work in it. */
+  mine: boolean
   host?: string
+  /** The host it is on its way to. */
+  move_to?: string
   reserved_bytes: number
   revision: number
   branches: Record<string, string>
@@ -114,6 +116,37 @@ export interface Member {
   merge_commit?: string
 }
 
+export interface PullKey { repo: string; number: number }
+/** An open pull request, as Bento read it last. */
+export interface PullRequest extends PullKey {
+  title: string
+  branch: string
+  target: string
+  head: string
+  draft?: boolean
+  author: Identity
+  mine: boolean
+  url?: string
+  created_at: Time
+  /** Of its repository, by the central catalog. */
+  components: string[]
+  /** Missing when Bento does not know. */
+  build?: 'ready' | 'failed'
+  /** Where it is now. */
+  environment?: { name: string; state: State; role: Role; joined_by?: Member['joined_by'] }
+  /** The environment that its title asks for. */
+  asks?: string
+  /** Somebody took it out, or destroyed its environment. */
+  dismissed?: boolean
+}
+export interface PullRequestsView {
+  pull_requests: PullRequest[]
+  /** Missing before the first read. */
+  read_at?: Time
+  /** Repositories that could not be read, or not yet. */
+  unread: string[]
+}
+
 export interface Policy {
   auto_update: boolean
   idle_stop_after: Duration
@@ -136,14 +169,32 @@ export interface Status extends Summary {
   queue_position?: number
   waiting_for: string[]
   members: Member[]
-  owners: Identity[]
   policy: Policy
   baseline: Baseline
   logs?: string
   previous_logs?: string
   login?: Login
   data_bytes: Record<string, number>
+  /** Saved data that a reset loads. */
+  data?: string
 }
+
+export interface SavedData {
+  name: string
+  state: 'ready' | 'saving' | 'failed'
+  problem?: string
+  from: string
+  created_by: Identity
+  created_at: Time
+  size_bytes?: number
+  dependencies: string[]
+  /** These start empty. */
+  left_out: string[]
+  environments: string[]
+  role: Role
+}
+/** Without a choice the environment gets what it started with. */
+export interface ResetRequest { data?: string; empty?: boolean; confirm?: boolean; dry_run?: boolean }
 
 /** `source` is set by the server. */
 export interface Override { ref?: string; commit?: string; pinned?: boolean }
@@ -157,9 +208,13 @@ export interface CreateRequest {
   name?: string
   overrides: Record<string, Override>
   repositories?: Record<string, string>
+  /** At most one of each repository. The environment follows them. */
+  pull_requests?: PullKey[]
   dependencies?: Record<string, Mode>
   policy?: PolicyPatch
   lifetime?: Duration
+  /** Name of saved data that a new environment starts with. */
+  data?: string
   dry_run?: boolean
   /** Add to an environment of that name instead of requiring the same branches. */
   join?: boolean
@@ -197,6 +252,8 @@ export interface ChangeResult {
   changed: boolean
   dry_run?: boolean
   plan: Plan
+  /** The people besides the caller whose work is in the environment. */
+  others: Identity[]
 }
 
 export interface Pin { commit: string; ref: string; source: string; override: boolean; pinned?: boolean }
@@ -219,7 +276,7 @@ export interface BentoEvent {
   at: Time
   env?: string
   env_name?: string
-  type: 'state' | 'revision' | 'job' | 'action' | 'sweep' | 'admin'
+  type: 'state' | 'revision' | 'job' | 'action' | 'move' | 'sweep' | 'admin'
   actor: string
   state?: State
   step?: Step
@@ -311,6 +368,23 @@ export interface Dependency {
   writable_root?: boolean
 }
 export interface Limit { reserve_bytes: number; memory_bytes: number; cpus: number }
+/** What a reviewer says about a page of an environment, for one of its pull requests. */
+export interface PreviewComment extends PullKey {
+  text: string
+  expose: string
+  path: string
+  element?: string
+  width?: number
+  height?: number
+  /** A PNG or JPEG in base64. */
+  screenshot?: string
+}
+export interface PreviewCommentResult {
+  url?: string
+  /** Why the comment went out without its screenshot. */
+  screenshot_problem?: string
+}
+
 export interface CatalogView {
   components: Record<string, Descriptor>
   dependencies: Record<string, Dependency>
@@ -324,6 +398,10 @@ export interface HostView {
   docker_version: string
   memory_total: number
   memory_used: number
+  /** Older runners send neither. */
+  cpus?: number
+  /** From 0 to 1, of all of them. */
+  cpu_used?: number
   disk_total: number
   disk_free: number
   platform: boolean
@@ -336,6 +414,8 @@ export interface HostView {
   reserved_bytes: number
   limit_bytes: number
   environments: string[]
+  /** Since when it is short of memory or CPU. */
+  hot_since?: Time
 }
 export interface ComponentUse extends Limit { containers: number; used_max_bytes: number; used_avg_bytes: number }
 export interface SharedHealth { ok: boolean; message?: string; at: Time }
@@ -346,6 +426,10 @@ export interface CapacityView {
   shared: Record<string, SharedHealth>
   max_environments: number
   last_snapshot?: Time
+  /** Which environments changed their host and why, the newest first. */
+  moves: BentoEvent[]
+  /** Bento moves environments away from busy hosts. */
+  balances: boolean
 }
 
 export interface SecretInfo {
@@ -517,11 +601,11 @@ const status = (s: Status): Status => ({
   dependencies: map(s.dependencies),
   waiting_for: list(s.waiting_for),
   members: list(s.members),
-  owners: list(s.owners),
   data_bytes: map(s.data_bytes),
 })
 const change = (c: ChangeResult): ChangeResult => ({
   ...c,
+  others: list(c.others),
   plan: {
     ...c.plan,
     actions: list(c.plan?.actions),
@@ -539,6 +623,7 @@ const capacity = (c: CapacityView): CapacityView => ({
   queue: list(c.queue).map(summary),
   components: map(c.components),
   shared: map(c.shared),
+  moves: list(c.moves),
 })
 const dependency = (d: Dependency): Dependency => ({ ...d, modes: list(d.modes), ports: list(d.ports) })
 const catalog = (c: CatalogView): CatalogView => ({
@@ -565,10 +650,19 @@ export const api = {
   rollback: (env: string, revision: number, req: { confirm?: boolean; dry_run?: boolean }) => post(env, 'rollback', { revision, ...req }),
   stop: (env: string) => post(env, 'stop'),
   start: (env: string) => post(env, 'start'),
-  resetData: (env: string, req: { confirm?: boolean; dry_run?: boolean }) => post(env, 'reset-data', req),
+  resetData: (env: string, req: ResetRequest) => post(env, 'reset-data', req),
+  /** Without a host, Bento picks one. */
+  move: (env: string, host: string, dry_run = false) => post(env, 'move', { host: host || undefined, dry_run }),
+  saveData: (env: string, name: string, dry_run = false) => post(env, 'save-data', { name, dry_run }),
+  savedData: () => get<SavedData[] | null>('/saved-data').then((l) => list(l).map((d) => ({ ...d, dependencies: list(d.dependencies), left_out: list(d.left_out), environments: list(d.environments) }))),
+  deleteSavedData: (name: string) => call<void>('DELETE', `/saved-data/${enc(name)}`),
   extend: (env: string, by: Duration) => post(env, 'extend', { by }),
-  setOwners: (env: string, owners: Identity[]) => post(env, 'owners', { owners }),
   join: (env: string, repo: string, number: number) => post(env, 'join', { repo, number }),
+  comment: (env: string, req: PreviewComment) => call<PreviewCommentResult>('POST', envPath(env) + '/comments', req),
+  leave: (env: string, { repo, number }: PullKey, dry_run = false) => post(env, 'leave', { repo, number, dry_run }),
+  pullRequests: () => get<PullRequestsView>('/pull-requests').then((v): PullRequestsView => ({
+    ...v, unread: list(v.unread), pull_requests: list(v.pull_requests).map((p) => ({ ...p, components: list(p.components) })),
+  })),
 
   revisions: (env: string) => get<Revision[] | null>(envPath(env, '/revisions')).then((l) => list(l).map(revision)),
   audit: (f: AuditFilter) => get<BentoEvent[] | null>('/audit' + query(f)).then(list),

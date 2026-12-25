@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"bento/internal/blob"
 	"bento/internal/catalog"
 	"bento/internal/client"
 	"bento/internal/config"
@@ -100,6 +101,7 @@ func (c *call) checkServer(path string) []check {
 		checks = append(checks, checkCertificate(cfg))
 	}
 	checks = append(checks, c.checkGit(cfg), c.checkRegistry(cfg))
+	checks = append(checks, c.checkSnapshots(cfg), checkAlerts(cfg))
 	checks = append(checks, c.checkShared(cfg)...)
 	return append(checks, c.checkControl(urls.Control(cfg)))
 }
@@ -161,11 +163,66 @@ func checkCertificate(cfg *config.Config) check {
 	left := time.Until(leaf.NotAfter)
 	switch {
 	case left <= 0:
-		return failed(name, "The certificate expired on "+leaf.NotAfter.Format(time.DateOnly)+".", "Renew it and restart the control service.")
+		return failed(name, "The certificate expired on "+leaf.NotAfter.Format(time.DateOnly)+".", "Renew it. Bento takes the new files over within a minute.")
 	case left < certWarning:
-		return check{name, checkWarn, "The certificate expires on " + leaf.NotAfter.Format(time.DateOnly) + ".", "Renew it and restart the control service."}
+		return check{name, checkWarn, "The certificate expires on " + leaf.NotAfter.Format(time.DateOnly) + ".", "Renew it. Bento takes the new files over within a minute."}
 	}
 	return passed(name, "Valid for *.%s until %s.", cfg.BaseDomain, leaf.NotAfter.Format(time.DateOnly))
+}
+
+// checkSnapshots writes to the bucket, because a key that may only read shows
+// nowhere else before the first snapshot fails.
+func (c *call) checkSnapshots(cfg *config.Config) check {
+	const name = "snapshots"
+	keep := "Keep a copy of " + cfg.KeyFile + " elsewhere, too: a restore needs it."
+	if cfg.Blob.LostWith(cfg.DataDir) {
+		return check{name, checkWarn, "Snapshots stay on this server, in " + cfg.Blob.Dir + ", and are lost together with it.",
+			"Set blob.endpoint, blob.bucket, blob.access_key and blob.secret_key_file to an S3 bucket elsewhere. " + keep}
+	}
+	if cfg.Blob.Bucket == "" {
+		return passed(name, "Snapshots go to %s. That has to be a disk of another machine. %s", cfg.Blob.Dir, keep)
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, checkTimeout)
+	defer cancel()
+	store, err := blob.NewS3(cfg.Blob)
+	if err == nil {
+		err = probe(ctx, store)
+	}
+	if err != nil {
+		return failed(name, "The bucket "+cfg.Blob.Bucket+" cannot be used: "+err.Error(), "Check the settings under blob, and that the access key may list, read, write and delete there.")
+	}
+	return passed(name, "The bucket %s takes snapshots. %s", cfg.Blob.Bucket, keep)
+}
+
+func probe(ctx context.Context, store core.BlobStore) error {
+	const key = "doctor/probe"
+	if err := store.Put(ctx, key, strings.NewReader("bento"), -1); err != nil {
+		return err
+	}
+	if _, err := store.List(ctx, "doctor/"); err != nil {
+		return err
+	}
+	body, err := store.Get(ctx, key)
+	if err != nil {
+		return err
+	}
+	body.Close()
+	return store.Delete(ctx, key)
+}
+
+func checkAlerts(cfg *config.Config) check {
+	const name, fix = "alerts", "Set alerts.webhook to the address of a chat channel, or alerts.smtp and alerts.operators for mail."
+	if !cfg.Alerts.ReachOperators() {
+		return check{name, checkWarn, "Alerts reach nobody. They are only in the log and on the System page.", fix}
+	}
+	if file := cfg.Alerts.WebhookFile; file != "" {
+		if hook, err := config.Secret(file, ""); err != nil {
+			return failed(name, "The chat address cannot be read: "+err.Error(), "Write the address into "+file+".")
+		} else if hook == "" {
+			return check{name, checkWarn, file + " is empty, so no alert reaches the chat.", "Write the address into it."}
+		}
+	}
+	return passed(name, "Alerts have a channel. This check sends nothing.")
 }
 
 var doctorClient = &http.Client{Timeout: checkTimeout, Transport: urls.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

@@ -12,7 +12,7 @@ import (
 // judged completely, or that is in conflict, is left exactly as it is.
 func (p *pass) apply(g *group) {
 	if g.env != nil {
-		// The owner may have destroyed it since the pass began. Syncing now would
+		// Somebody may have destroyed it since the pass began. Syncing now would
 		// create it again under the same name.
 		e, err := p.Store.Environment(p.ctx, g.env.ID)
 		if err != nil {

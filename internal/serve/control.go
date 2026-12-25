@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -53,6 +54,14 @@ func Control(ctx context.Context, args []string) error {
 			return err
 		}
 	}
+	var cert *certificate
+	var certificateEnds func() time.Time
+	if !cfg.InsecureTLS {
+		if cert, err = loadCertificate(cfg.Certificate); err != nil {
+			return err
+		}
+		certificateEnds = cert.ends
+	}
 	st, keys, err := openState(ctx, cfg, blobs)
 	if err != nil {
 		return err
@@ -71,7 +80,7 @@ func Control(ctx context.Context, args []string) error {
 	system, err := Assemble(Parts{
 		Config: files.config, Central: files.central, Store: st, Blobs: blobs, Secrets: secret.New(st, keys[0], rand.Reader, keys[1:]...),
 		Provider: git, Registry: registry.New(cfg.Registry, func() (string, error) { return config.Secret(cfg.Registry.TokenFile, cfg.Registry.TokenEnv) }),
-		Rand: rand.Reader, Version: cli.Version, WebDir: *webDir, Files: files.now,
+		Rand: rand.Reader, Version: cli.Version, WebDir: *webDir, Files: files.now, CertificateEnds: certificateEnds,
 	})
 	if err != nil {
 		return err
@@ -89,6 +98,9 @@ func Control(ctx context.Context, args []string) error {
 		BaseContext: func(net.Listener) context.Context { return requests },
 		ErrorLog:    slog.NewLogLogger(slog.Default().Handler(), slog.LevelDebug),
 	}
+	if cert != nil {
+		server.TLSConfig = &tls.Config{GetCertificate: cert.get}
+	}
 	ctx, fail := context.WithCancelCause(ctx)
 	defer fail(nil)
 	go func() {
@@ -96,7 +108,7 @@ func Control(ctx context.Context, args []string) error {
 		if cfg.InsecureTLS {
 			err = server.Serve(listener)
 		} else {
-			err = server.ServeTLS(listener, cfg.Certificate.Cert, cfg.Certificate.Key)
+			err = server.ServeTLS(listener, "", "")
 		}
 		if !errors.Is(err, http.ErrServerClosed) {
 			fail(err)
@@ -113,6 +125,15 @@ func Control(ctx context.Context, args []string) error {
 		}()
 	}
 	go files.watch(ctx, system.Platform.Poke)
+	if cert != nil {
+		go cert.watch(ctx)
+	}
+	if !cfg.Alerts.ReachOperators() {
+		slog.Warn("alerts reach nobody: set alerts.webhook, or alerts.smtp with alerts.operators")
+	}
+	if cfg.Blob.LostWith(cfg.DataDir) {
+		slog.Warn("snapshots stay on this server and are lost with it: set blob.bucket", "dir", cfg.Blob.Dir)
+	}
 
 	manager := observe.SystemdFromEnv()
 	if err := manager.Ready(); err != nil {
@@ -146,7 +167,7 @@ func openState(ctx context.Context, cfg *config.Config, blobs core.BlobStore) (*
 		if err != nil {
 			return err
 		}
-		return errors.Join(secret.Fits(ctx, st, keys), hygiene.MarkRestored(ctx, st), st.Close())
+		return errors.Join(secret.Fits(ctx, st, keys), hygiene.MarkRestored(ctx, st, blobs), st.Close())
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("no local database, and the newest snapshot cannot be restored: %w", err)

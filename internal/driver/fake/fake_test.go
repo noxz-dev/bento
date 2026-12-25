@@ -99,6 +99,11 @@ func (f *failing) Remove(ctx context.Context, env core.EnvID) error {
 	return f.Driver.Remove(ctx, env)
 }
 
+func (f *failing) Copy(ctx context.Context, from core.EnvID, to core.Tenant) error {
+	f.inject(fake.OpCopy)
+	return f.Driver.(core.Copier).Copy(ctx, from, to)
+}
+
 func open(t *testing.T, f *fake.Factory, dep core.Dependency) core.Driver {
 	t.Helper()
 	d, err := f.Open(t.Context(), dep, core.ServerTarget{})

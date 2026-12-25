@@ -3,7 +3,6 @@ package control_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strconv"
 	"testing"
@@ -202,13 +201,15 @@ func TestWhoMayMoveAPullRequest(t *testing.T) {
 		if err := join(anna, "one"); err != nil {
 			t.Fatalf("the author moves it: %v", err)
 		}
-		refused(t, join(ben, "two"), core.ReasonForbidden)
+		p.create(agent, core.CreateRequest{Name: "bot"})
+		refused(t, join(agent, "bot"), core.ReasonForbidden) // it would leave an environment of people
 		if _, in := p.named("one").Layers.Members[key.String()]; !in {
-			t.Error("ben pulled it out")
+			t.Error("the agent pulled it out")
 		}
-		if err := join(root, "two"); err != nil {
-			t.Errorf("an admin: %v", err)
+		if err := join(ben, "bot"); err != nil {
+			t.Errorf("another person moves it: %v", err)
 		}
+		refused(t, join(agent, "two"), core.ReasonForbidden)
 
 		a := &asked{Provider: p.ops.Provider}
 		p.ops.Provider = a
@@ -219,48 +220,7 @@ func TestWhoMayMoveAPullRequest(t *testing.T) {
 	})
 }
 
-func TestTheQuotaStaysWithWhoAgreedToIt(t *testing.T) {
-	bubble(t, func(t *testing.T, p *platform) {
-		quota := func(who core.Identity) int { // how many more fit
-			t.Helper()
-			n := 0
-			for ; n < 10; n++ {
-				if _, err := p.ops.Create(t.Context(), who, core.CreateRequest{Name: who.ID[:3] + "-probe-" + string(rune('a'+n))}); err != nil {
-					refused(t, err, core.ReasonQuotaExceeded)
-					break
-				}
-			}
-			for i := range n {
-				ok[core.ChangeResult](t)(p.ops.Destroy(t.Context(), root, who.ID[:3]+"-probe-"+string(rune('a'+i)), core.ConfirmRequest{Confirm: true}))
-			}
-			return n
-		}
-		p.Config.Quotas.People.ChangesPerMinute = 1000
-		p.create(anna, core.CreateRequest{Name: "shop"})
-		own := func(by core.Identity, owners ...core.Identity) {
-			t.Helper()
-			ok[core.ChangeResult](t)(p.ops.SetOwners(t.Context(), by, "shop", owners, false))
-		}
-		for _, step := range []struct {
-			name      string
-			by        core.Identity
-			owners    []core.Identity
-			anna, ben int
-		}{
-			{"anna puts ben first", anna, []core.Identity{ben, anna}, 2, 3},
-			{"anna leaves", anna, []core.Identity{ben}, 2, 3},
-			{"ben takes it", ben, []core.Identity{ben}, 3, 2},
-			{"an admin decides", root, []core.Identity{anna}, 2, 3},
-		} {
-			own(step.by, step.owners...)
-			if a, b := quota(anna), quota(ben); a != step.anna || b != step.ben {
-				t.Errorf("%s: room for %d and %d, want %d and %d", step.name, a, b, step.anna, step.ben)
-			}
-		}
-	})
-}
-
-func TestAReaderCannotStartByJoining(t *testing.T) {
+func TestAnAgentCannotStartByJoining(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		p.Push("api", "shop", nil)
 		id := p.up(anna, branch("api", "shop"))
@@ -268,7 +228,7 @@ func TestAReaderCannotStartByJoining(t *testing.T) {
 		again := func() { // the branch that anna chose already
 			t.Helper()
 			for _, req := range []core.CreateRequest{{Name: "shop", Join: true}, branch("api", "shop")} {
-				_, err := p.ops.Create(t.Context(), ben, req)
+				_, err := p.ops.Create(t.Context(), agent, req)
 				refused(t, err, core.ReasonForbidden)
 			}
 		}
@@ -278,9 +238,8 @@ func TestAReaderCannotStartByJoining(t *testing.T) {
 		if e := p.Env(id); e.Goal != core.GoalStopped || !e.ExpiresAt.Equal(ends) {
 			t.Errorf("goal %s", e.Goal)
 		}
-		// A branch of one's own is a reason.
-		p.Push("web", "shop", nil)
-		p.create(ben, branch("web", "shop"))
+		// A person may.
+		p.create(ben, branch("api", "shop"))
 		p.ready(id)
 	})
 }
@@ -334,7 +293,7 @@ func TestAChangedSecretReachesWhatUsesIt(t *testing.T) {
 	bubble(t, func(t *testing.T, p *platform) {
 		web := p.Cat.Components["web"]
 		web.Config = map[string]string{"KEY": "key={{ secret.payment-key }}"}
-		p.Cat.Components["web"] = web
+		p.SetComponent("web", web)
 		poked := 0
 		p.ops.PokePlatform = func() { poked++ }
 		set := func(value string) {
@@ -390,7 +349,7 @@ config: { POSTGRES_DB_URL: "{{ postgres.app.url }}", RABBIT: "{{ rabbitmq.url }}
 func (p *platform) reports() {
 	d := p.Cat.Dependencies["postgres"]
 	d.Name, d.Ports = "reports", []int{5433}
-	p.Cat.Dependencies["reports"] = d
+	p.SetDependency("reports", d)
 	p.Push("api", "reports", map[string]string{".bento/api.yaml": needsReports})
 }
 
@@ -488,26 +447,6 @@ func TestTheAgentsOfAPersonShareALimit(t *testing.T) {
 	bot := func(n int, person string) core.Identity {
 		return core.Identity{Kind: core.IdentityAgent, ID: "bot-" + strconv.Itoa(n), Responsible: person}
 	}
-	t.Run("environments", func(t *testing.T) {
-		bubble(t, func(t *testing.T, p *platform) {
-			made := 0
-			for n := range 5 {
-				for i := range 3 {
-					_, err := p.ops.Create(t.Context(), bot(n, "Anna@test"), core.CreateRequest{Name: fmt.Sprintf("bot-%d-%d", n, i)})
-					if err == nil {
-						made++
-					} else {
-						refused(t, err, core.ReasonQuotaExceeded)
-					}
-				}
-			}
-			if made != 3 {
-				t.Errorf("the agents of one person got %d environments, want the 3 of a person", made)
-			}
-			p.create(anna, core.CreateRequest{Name: "own"}) // the person's own limit is apart
-			p.create(bot(9, ben.ID), core.CreateRequest{Name: "other"})
-		})
-	})
 	t.Run("changes", func(t *testing.T) {
 		bubble(t, func(t *testing.T, p *platform) {
 			p.Config.Quotas.People.ChangesPerMinute, p.Config.Quotas.Agents.ChangesPerMinute = 5, 3

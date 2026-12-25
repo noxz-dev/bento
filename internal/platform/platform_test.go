@@ -105,7 +105,7 @@ func (f *fixture) withLogin(t *testing.T) core.Commit {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.Cat.Components["login"] = extra.Components["login"]
+	f.SetComponent("login", extra.Components["login"])
 	return f.Push("login", "main", nil)
 }
 
@@ -232,7 +232,7 @@ func TestAppliesAgainAfterAChange(t *testing.T) {
 
 		pg := f.Cat.Dependencies["postgres"]
 		pg.Command = []string{"postgres", "-c", "max_connections=500"}
-		f.Cat.Dependencies["postgres"] = pg
+		f.SetDependency("postgres", pg)
 		f.once(t)
 		f.wantLog(t, "apply postgres")
 
@@ -266,7 +266,7 @@ func TestDoesNotWaitForAServiceWithoutAnImage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f.Cat.Components["login"] = extra.Components["login"]
+		f.SetComponent("login", extra.Components["login"])
 		f.setKey(t, "a-long-enough-key")
 		f.probed = map[string]error{"login": errors.New("connection refused")}
 		began := time.Now()
@@ -372,12 +372,12 @@ func TestExternalServersAreOnlyChecked(t *testing.T) {
 	bubble(t, func(t *testing.T, f *fixture) {
 		for name, dep := range f.Cat.Dependencies {
 			dep.Server = &core.SharedServer{Host: "db.test", AdminUser: "root", AdminFile: "/does/not/exist"}
-			f.Cat.Dependencies[name] = dep
+			f.SetDependency(name, dep)
 		}
 		f.withLogin(t)
 		login := f.Cat.Components["login"]
 		login.Shared = &core.SharedSpec{URL: "https://login.test"}
-		f.Cat.Components["login"] = login
+		f.SetComponent("login", login)
 		f.host.SetConnected(false)
 		_ = f.p.Once(t.Context())
 		f.wantLog(t)

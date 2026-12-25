@@ -4,7 +4,7 @@ VERSION ?= $(shell cat VERSION)+$(shell git rev-parse --short HEAD 2>/dev/null |
 LDFLAGS := -s -w -X bento/internal/cli.Version=$(VERSION)
 LINUX_ARCH ?= $(shell go env GOARCH)
 
-.PHONY: build web go linux test test-docker test-e2e sim vet
+.PHONY: build web go linux test test-docker test-e2e sim vet race vuln check
 
 build: web go linux
 
@@ -20,6 +20,14 @@ linux:
 
 vet:
 	go vet ./...
+
+race:
+	go test -race -short ./...
+
+vuln:
+	go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+check: vet race vuln
 
 test:
 	go test -short ./...

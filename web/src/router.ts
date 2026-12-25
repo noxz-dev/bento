@@ -17,6 +17,8 @@ const router = createRouter({
         { path: 'history', name: 'history', component: () => import('./views/EnvHistory.vue') },
       ],
     },
+    { path: '/saved-data', component: () => import('./views/SavedDataView.vue'), meta: { title: 'Saved data' } },
+    { path: '/pull-requests', component: () => import('./views/PullRequestsView.vue'), meta: { title: 'Pull requests' } },
     { path: '/capacity', component: () => import('./views/CapacityView.vue'), meta: { title: 'Capacity' } },
     { path: '/catalog', component: () => import('./views/CatalogView.vue'), meta: { title: 'Catalog' } },
     { path: '/audit', component: () => import('./views/AuditView.vue'), meta: { title: 'Audit' } },
@@ -33,6 +35,7 @@ const router = createRouter({
       ],
     },
     { path: '/join', component: () => import('./views/JoinView.vue'), meta: { title: 'Join an environment' } },
+    { path: '/comment', component: () => import('./views/CommentView.vue'), meta: { title: 'Comment on a preview', bare: true } },
     { path: '/:rest(.*)*', component: () => import('./views/NotFoundView.vue'), meta: { title: 'Page not found' } },
   ],
   scrollBehavior: (to, from, saved) => saved ?? (to.path === from.path ? undefined : { top: 0 }),
@@ -45,5 +48,9 @@ router.afterEach((to) => {
 export default router
 
 declare module 'vue-router' {
-  interface RouteMeta { title?: string }
+  interface RouteMeta {
+    title?: string
+    /** A small window of its own, without the sections. */
+    bare?: boolean
+  }
 }

@@ -14,7 +14,7 @@ const router = useRouter()
 const size = 50
 const types: { value: string; label: string }[] = [
   { value: '', label: 'Everything' }, { value: 'state', label: 'State changes' }, { value: 'revision', label: 'Revisions' },
-  { value: 'job', label: 'Job runs' }, { value: 'action', label: 'Actions' }, { value: 'admin', label: 'Admin work' }, { value: 'sweep', label: 'Orphan sweep' },
+  { value: 'job', label: 'Job runs' }, { value: 'action', label: 'Actions' }, { value: 'move', label: 'Moves between hosts' }, { value: 'admin', label: 'Admin work' }, { value: 'sweep', label: 'Orphan sweep' },
 ]
 const one = (k: string) => (typeof route.query[k] === 'string' ? (route.query[k] as string) : '')
 const filter = computed<AuditFilter>(() => ({ env: one('env'), actor: one('actor'), type: one('type') }))

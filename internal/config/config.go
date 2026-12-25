@@ -46,11 +46,13 @@ type Config struct {
 	Shared      SharedServers `yaml:"shared_servers,omitempty"`
 	// NetworkPool is the address range the runners take project networks from, one
 	// /26 each. Docker's own pools hold about 30 networks and need a restart to grow.
-	NetworkPool    string            `yaml:"network_pool,omitempty"` // default 10.231.0.0/16
-	Egress         []AdminEgress     `yaml:"egress,omitempty"`
-	Nginx          string            `yaml:"nginx_image,omitempty"`     // image for nginx: components, without tag check; default <registry>/nginx:stable
-	Identities     map[string]string `yaml:"identities,omitempty"`      // Git host account -> e-mail
-	SandboxRuntime string            `yaml:"sandbox_runtime,omitempty"` // e.g. runsc
+	NetworkPool string            `yaml:"network_pool,omitempty"` // default 10.231.0.0/16
+	Egress      []AdminEgress     `yaml:"egress,omitempty"`
+	Nginx       string            `yaml:"nginx_image,omitempty"` // image for nginx: components, without tag check; default <registry>/nginx:stable
+	Identities  map[string]string `yaml:"identities,omitempty"`  // Git host account -> e-mail
+	// PreviewBar puts the bar for reviewers into the pages of environments. Default true.
+	PreviewBar     *bool  `yaml:"preview_bar,omitempty"`
+	SandboxRuntime string `yaml:"sandbox_runtime,omitempty"` // e.g. runsc
 	// MetricsListen is an address for a monitoring system. Whoever reaches it reads
 	// /metrics, without a token and without encryption. Default none; admins read
 	// /metrics on the control host.
@@ -109,6 +111,16 @@ type Blob struct {
 	Insecure      bool   `yaml:"insecure,omitempty"`
 }
 
+// LostWith says whether the snapshots are on the disk they are to replace. A
+// directory outside dataDir is taken for a mount from somewhere else.
+func (b Blob) LostWith(dataDir string) bool {
+	if b.Bucket != "" {
+		return false
+	}
+	rel, err := filepath.Rel(dataDir, b.Dir)
+	return b.Dir == "" || err == nil && filepath.IsLocal(rel)
+}
+
 type Auth struct {
 	// Kind: "admin-link" (default), "oidc", or "shared" (the catalog's shared service named in Service).
 	Kind             string   `yaml:"kind,omitempty"`
@@ -138,10 +150,17 @@ type Capacity struct {
 	SharedServers Bytes   `yaml:"shared_servers,omitempty"`
 	Max           string  `yaml:"max_environments,omitempty"` // auto or a number
 	Overcommit    float64 `yaml:"overcommit,omitempty"`
+	// MaxVolume is the largest data of a dedicated server that is copied, to
+	// another host or as saved data.
+	MaxVolume Bytes `yaml:"max_volume,omitempty"`
+	// Balance: environments move away from a host that is short of memory or CPU.
+	Balance *bool `yaml:"balance,omitempty"`
 }
 
+// Balances reports whether Bento moves environments without being asked.
+func (c Capacity) Balances() bool { return c.Balance == nil || *c.Balance }
+
 type Quota struct {
-	Environments     int           `yaml:"environments,omitempty"`
 	Lifetime         core.Duration `yaml:"lifetime,omitempty"`
 	MaxLifetime      core.Duration `yaml:"max_lifetime,omitempty"`
 	IdleStop         core.Duration `yaml:"idle_stop,omitempty"`
@@ -181,6 +200,14 @@ type Alerts struct {
 	Operators   []string `yaml:"operators,omitempty"`
 	Heartbeat   string   `yaml:"heartbeat_url,omitempty"`
 }
+
+// ReachOperators says whether an alert for the operators has a way out of this
+// server. Without one it is only in the log and on the System page.
+func (a Alerts) ReachOperators() bool {
+	return a.Chat() || a.SMTP != "" && len(a.Operators) > 0
+}
+
+func (a Alerts) Chat() bool { return a.Webhook != "" || a.WebhookFile != "" }
 
 // SharedServers says how managed servers are reached.
 type SharedServers struct {
@@ -318,14 +345,16 @@ func (c *Config) ApplyDefaults(dir string) {
 	def(&c.Capacity.SharedServers, 4<<30)
 	def(&c.Capacity.Max, "auto")
 	def(&c.Capacity.Overcommit, 1.5)
+	def(&c.Capacity.MaxVolume, 50<<30)
+	if c.Capacity.Balance == nil {
+		c.Capacity.Balance = new(true)
+	}
 	h := func(n int) core.Duration { return core.Duration(time.Duration(n) * time.Hour) }
 	p, a := &c.Quotas.People, &c.Quotas.Agents
-	def(&p.Environments, 3)
 	def(&p.Lifetime, h(72))
 	def(&p.MaxLifetime, h(14*24))
 	def(&p.IdleStop, h(4))
 	def(&p.ChangesPerMinute, 30)
-	def(&a.Environments, 2)
 	def(&a.Lifetime, h(8))
 	def(&a.MaxLifetime, h(24))
 	def(&a.IdleStop, h(1))

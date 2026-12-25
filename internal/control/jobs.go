@@ -31,7 +31,7 @@ func (s *Service) RunJob(ctx context.Context, actor core.Identity, env string, r
 	if err != nil {
 		return core.JobRun{}, err
 	}
-	if err := need(e, actor, core.RoleMember); err != nil {
+	if err := need(e, actor); err != nil {
 		return core.JobRun{}, err
 	}
 	return s.Manager.RunJob(ctx, e.ID, req, actor.String())

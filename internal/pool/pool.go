@@ -448,3 +448,35 @@ func (r remote) OpenStream(ctx context.Context, env core.EnvID, service string, 
 	}
 	return l.Open(ctx, protocol.MethodOpenStream, protocol.OpenStream{Env: env, Service: service, Port: port})
 }
+
+func (r remote) Prepare(ctx context.Context, p core.Project) error {
+	l, err := r.control()
+	if err != nil {
+		return err
+	}
+	return l.Call(ctx, protocol.MethodPrepare, p, nil)
+}
+
+func (r remote) RemoveVolume(ctx context.Context, project, volume string) error {
+	l, err := r.control()
+	if err != nil {
+		return err
+	}
+	return l.Call(ctx, protocol.MethodRemoveVolume, protocol.Volume{Project: project, Volume: volume}, nil)
+}
+
+func (r remote) ReadVolume(ctx context.Context, project, volume string, w io.Writer) error {
+	l, err := r.data(ctx)
+	if err != nil {
+		return err
+	}
+	return l.Download(ctx, protocol.MethodReadVolume, protocol.Volume{Project: project, Volume: volume}, w)
+}
+
+func (r remote) WriteVolume(ctx context.Context, project, volume string, archive io.Reader) error {
+	l, err := r.data(ctx)
+	if err != nil {
+		return err
+	}
+	return l.Upload(ctx, protocol.MethodWriteVolume, protocol.Volume{Project: project, Volume: volume}, archive)
+}

@@ -171,6 +171,14 @@ func (p *pull) wants() (wish, string) {
 	return wishNone, ""
 }
 
+// chosen notes that somebody picked the pull request, which ends a dismissal.
+func (p *pull) chosen() {
+	p.stored = true // the model does not follow joins that live in the store
+	if p.dismissed != no {
+		p.dismissed = unsure
+	}
+}
+
 // retitled notes a new title. A dismissal ends when the control process sees
 // another tag than the one it dismissed, which it may or may not, so the
 // model stops being sure.

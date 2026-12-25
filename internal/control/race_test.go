@@ -1,7 +1,6 @@
 package control_test
 
 import (
-	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -50,25 +49,6 @@ func TestChangesAtTheSameTimeAllCount(t *testing.T) {
 			if running[name] != c {
 				t.Errorf("%s runs %s", name, running[name])
 			}
-		}
-	})
-}
-
-// The quota holds when several creates race for the last place.
-func TestQuotaUnderConcurrency(t *testing.T) {
-	bubble(t, func(t *testing.T, p *platform) {
-		var wg sync.WaitGroup
-		for i := range 10 {
-			wg.Go(func() {
-				_, err := p.ops.Create(t.Context(), anna, core.CreateRequest{Name: fmt.Sprint("env-", i)})
-				if err != nil && !core.IsReason(err, core.ReasonQuotaExceeded) {
-					t.Error(err)
-				}
-			})
-		}
-		wg.Wait()
-		if envs := ok[[]core.Summary](t)(p.ops.List(t.Context(), anna)); len(envs) != 3 {
-			t.Errorf("%d environments", len(envs))
 		}
 	})
 }

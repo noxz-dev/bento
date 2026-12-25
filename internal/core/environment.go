@@ -1,6 +1,12 @@
 package core
 
-import "time"
+import (
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
 
 // ---- identities -------------------------------------------------------------
 
@@ -19,7 +25,7 @@ type Identity struct {
 	ID    string       `json:"id"` // lowercased e-mail for users, agent name, repository or host
 	Name  string       `json:"name,omitempty"`
 	Admin bool         `json:"admin,omitempty"`
-	// Responsible is the person behind an agent; that person can manage its environments.
+	// Responsible is the person behind an agent. They hear about its environments.
 	Responsible string `json:"responsible,omitempty"`
 }
 
@@ -33,8 +39,7 @@ var SystemIdentity = Identity{Kind: IdentitySystem, ID: "bento", Admin: true}
 type Role string
 
 const (
-	RoleOwner  Role = "owner"
-	RoleMember Role = "member"
+	RoleEditor Role = "editor" // may do everything with the environment
 	RoleReader Role = "reader"
 )
 
@@ -156,6 +161,16 @@ type Layers struct {
 
 func (k PRKey) String() string { return string(k.Repo) + "#" + itoa(k.Number) }
 
+// ParsePRKey reads what String writes, such as api#412.
+func ParsePRKey(s string) (PRKey, error) {
+	repo, number, _ := strings.Cut(strings.TrimSpace(s), "#")
+	n, err := strconv.Atoi(number)
+	if repo == "" || err != nil || n < 1 {
+		return PRKey{}, Errorf(ReasonInvalidRequest, "%q is no pull request; write the repository and the number, such as api#412", s)
+	}
+	return PRKey{Repo: RepoName(repo), Number: n}, nil
+}
+
 // Baseline pins every catalog component. A merged component moves on its own;
 // a refresh replaces the whole map.
 type Baseline struct {
@@ -212,13 +227,17 @@ type Problem struct {
 // Applied is what the reconciler knows to be true about data and containers.
 // Each field is written right after the step that made it true.
 type Applied struct {
-	Revision     int               `json:"revision"`                // last revision that reached ready
-	StartedRev   int               `json:"started_revision"`        // last revision whose containers were applied
-	Provisioned  map[string]string `json:"provisioned,omitempty"`   // dependency -> fingerprint of mode+databases
+	Revision    int               `json:"revision"`              // last revision that reached ready
+	StartedRev  int               `json:"started_revision"`      // last revision whose containers were applied
+	Provisioned map[string]string `json:"provisioned,omitempty"` // dependency -> fingerprint of mode+databases
+	// Names are the dedicated servers whose volume was saved from another
+	// environment, with the environment whose names their databases carry.
+	Names        map[string]EnvID  `json:"names,omitempty"`
 	Migrations   []FileHash        `json:"migrations,omitempty"`    // applied by the migrate job
 	MigratorPin  Commit            `json:"migrator_pin,omitempty"`  // fallback comparison without folders
 	JobDigests   map[string]Digest `json:"job_digests,omitempty"`   // component -> digest it last succeeded with since the last reset
 	DataEpoch    int               `json:"data_epoch"`              // increments on every reset
+	Resetting    bool              `json:"resetting,omitempty"`     // a note about a reset lies in the bucket, see plan.ResetKey
 	HookNotified bool              `json:"hook_notified,omitempty"` // shared services know about it
 }
 
@@ -230,22 +249,25 @@ type FileHash struct {
 // Environment is the aggregate root. Only the control service writes it,
 // always through Store.UpdateEnvironment, which is a compare-and-swap.
 type Environment struct {
-	ID        EnvID      `json:"id"`
-	Name      string     `json:"name"`
-	Version   int64      `json:"version"`          // optimistic lock, bumped by the store
-	Owners    []Identity `json:"owners"`           // the first is shown as the owner
-	Carrier   Identity   `json:"carrier,omitzero"` // whose quota it counts against, see CarriedBy
-	Goal      Goal       `json:"goal"`
-	State     State      `json:"state"`
-	Layers    Layers     `json:"layers"`
-	Revision  int        `json:"revision"` // newest
-	Applied   Applied    `json:"applied"`
-	Problem   *Problem   `json:"problem,omitempty"`
-	Conflict  string     `json:"conflict,omitempty"` // two PRs of one repository; set by intake
-	Behind    []string   `json:"behind,omitempty"`   // components behind main, and "baseline" when a refresh was skipped
-	Host      HostID     `json:"host,omitempty"`     // placement; empty when none
-	Reserved  int64      `json:"reserved_bytes"`     // held on Host
-	Limits    int64      `json:"limit_bytes"`        // sum of hard limits on Host
+	ID       EnvID    `json:"id"`
+	Name     string   `json:"name"`
+	Version  int64    `json:"version"` // optimistic lock, bumped by the store
+	Creator  Identity `json:"creator"` // for a tag, the author of the first pull request
+	Goal     Goal     `json:"goal"`
+	State    State    `json:"state"`
+	Layers   Layers   `json:"layers"`
+	Revision int      `json:"revision"` // newest
+	Applied  Applied  `json:"applied"`
+	Problem  *Problem `json:"problem,omitempty"`
+	Conflict string   `json:"conflict,omitempty"` // two PRs of one repository; set by intake
+	Behind   []string `json:"behind,omitempty"`   // components behind main, and "baseline" when a refresh was skipped
+	Host     HostID   `json:"host,omitempty"`     // placement; empty when none
+	Reserved int64    `json:"reserved_bytes"`     // held on Host
+	Limits   int64    `json:"limit_bytes"`        // sum of hard limits on Host
+	// MoveTo is the host that the environment is asked to go to. It is cleared when
+	// the environment is there, and when that turned out to be impossible.
+	MoveTo    HostID     `json:"move_to,omitempty"`
+	MovedAt   *time.Time `json:"moved_at,omitempty"` // when it last changed its host while it ran
 	QueuedAt  *time.Time `json:"queued_at,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
 	UpdatedAt time.Time  `json:"updated_at"`
@@ -263,37 +285,55 @@ type Environment struct {
 	Redeploy map[string]int `json:"redeploy,omitempty"` // component, or "*" for all
 	// ResetWanted is a data epoch to reach: a reset runs while Applied.DataEpoch < ResetWanted.
 	ResetWanted int `json:"reset_wanted,omitempty"`
+	// Data is the saved data that a reset loads; "" means empty databases.
+	Data EnvID `json:"data,omitempty"`
+	// Saving is the saved data that the databases are being copied to.
+	Saving EnvID `json:"saving,omitempty"`
 }
 
-// CarriedBy is whose quota the environment counts against. It is apart from the
-// owners, because an owner can name others but not spend their quota.
-func (e *Environment) CarriedBy() Identity {
-	if e.Carrier.ID == "" && len(e.Owners) > 0 {
-		return e.Owners[0]
-	}
-	return e.Carrier
-}
-
+// RoleOf is what somebody may do. People share all environments. An agent changes
+// only what it created. The environment that Bento keeps for itself is for admins.
 func (e *Environment) RoleOf(id Identity) Role {
-	if id.Admin {
-		return RoleOwner
-	}
-	for _, o := range e.Owners {
-		if o.Same(id) || (o.Kind == IdentityAgent && o.Responsible != "" && id.Kind == IdentityUser && o.Responsible == id.ID) {
-			return RoleOwner
+	switch {
+	case id.Kind == IdentityAgent:
+		if e.Creator.Same(id) {
+			return RoleEditor
 		}
-	}
-	for _, m := range e.Layers.Members {
-		if m.Author.Same(id) {
-			return RoleMember
-		}
-	}
-	for _, o := range e.Layers.Overrides { // joined with bento up
-		if o.Source == id.String() {
-			return RoleMember
-		}
+	case id.Admin, id.Kind == IdentityUser && e.Creator.Kind != IdentitySystem:
+		return RoleEditor
 	}
 	return RoleReader
+}
+
+// People are those whose work is in the environment: who created it, the person
+// behind an agent that did, the authors of its pull requests, and who added a
+// branch by hand.
+func (e *Environment) People() []Identity {
+	var out []Identity
+	add := func(id Identity) {
+		id.ID, id.Admin = strings.ToLower(id.ID), false
+		if id.Kind == IdentityUser && id.ID != "" && !slices.ContainsFunc(out, id.Same) {
+			out = append(out, id)
+		}
+	}
+	add(e.Creator)
+	if e.Creator.Kind == IdentityAgent {
+		add(Identity{Kind: IdentityUser, ID: e.Creator.Responsible})
+	}
+	for _, key := range slices.Sorted(maps.Keys(e.Layers.Members)) {
+		add(e.Layers.Members[key].Author)
+	}
+	for _, name := range slices.Sorted(maps.Keys(e.Layers.Overrides)) {
+		if id, ok := strings.CutPrefix(e.Layers.Overrides[name].Source, string(IdentityUser)+":"); ok {
+			add(Identity{Kind: IdentityUser, ID: id})
+		}
+	}
+	return out
+}
+
+// Involves tells an environment that is somebody's concern from all the others.
+func (e *Environment) Involves(id Identity) bool {
+	return e.Creator.Same(id) || slices.ContainsFunc(e.People(), id.Same)
 }
 
 func itoa(n int) string {
@@ -314,7 +354,7 @@ type Event struct {
 	At       time.Time `json:"at"`
 	Env      EnvID     `json:"env,omitempty"`
 	EnvName  string    `json:"env_name,omitempty"`
-	Type     string    `json:"type"` // "state", "revision", "job", "action", "sweep", "admin"
+	Type     string    `json:"type"` // "state", "revision", "job", "action", "move", "sweep", "admin"
 	Actor    string    `json:"actor"`
 	State    State     `json:"state,omitempty"`
 	Step     Step      `json:"step,omitempty"`

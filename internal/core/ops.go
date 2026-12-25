@@ -32,12 +32,33 @@ type Operations interface {
 	Rollback(ctx context.Context, actor Identity, env string, revision int, req ConfirmRequest) (ChangeResult, error)
 	Stop(ctx context.Context, actor Identity, env string, dryRun bool) (ChangeResult, error)
 	Start(ctx context.Context, actor Identity, env string, dryRun bool) (ChangeResult, error)
-	ResetData(ctx context.Context, actor Identity, env string, req ConfirmRequest) (ChangeResult, error)
+	// ResetData replaces the data by what the environment started with, by other
+	// saved data, or by nothing.
+	ResetData(ctx context.Context, actor Identity, env string, req ResetRequest) (ChangeResult, error)
+	// SaveData copies the data of an environment under a name, for others to start
+	// from. Its services stop meanwhile.
+	SaveData(ctx context.Context, actor Identity, env string, req SaveDataRequest) (ChangeResult, error)
+	SavedData(ctx context.Context, actor Identity) ([]SavedDataView, error)
+	// DeleteSavedData leaves the environments that started from it as they are;
+	// their next reset brings empty databases.
+	DeleteSavedData(ctx context.Context, actor Identity, name string) error
+	// Move brings a running environment to another host, with its data. Its
+	// services pause meanwhile.
+	Move(ctx context.Context, actor Identity, env string, req MoveRequest) (ChangeResult, error)
 	Extend(ctx context.Context, actor Identity, env string, by Duration, dryRun bool) (ChangeResult, error)
-	SetOwners(ctx context.Context, actor Identity, env string, owners []Identity, dryRun bool) (ChangeResult, error)
 	Destroy(ctx context.Context, actor Identity, env string, req ConfirmRequest) (ChangeResult, error)
+	// PullRequests lists the open pull requests of the catalog's repositories, as
+	// the intake read them last, with the environment each one is in.
+	PullRequests(ctx context.Context, actor Identity) (PullRequestsView, error)
 	// JoinPullRequest confirms a suggested join or a click in the dashboard.
 	JoinPullRequest(ctx context.Context, actor Identity, env string, key PRKey, dryRun bool) (ChangeResult, error)
+	// LeavePullRequest takes one out again. Its tag and the comments so far count
+	// no longer, as after a destroy.
+	LeavePullRequest(ctx context.Context, actor Identity, env string, key PRKey, dryRun bool) (ChangeResult, error)
+
+	// CommentOnPreview writes what a reviewer says about a page of an environment
+	// to one of its pull requests.
+	CommentOnPreview(ctx context.Context, actor Identity, env string, c PreviewComment) (PreviewCommentResult, error)
 
 	Catalog(ctx context.Context, actor Identity) (CatalogView, error)
 	Capacity(ctx context.Context, actor Identity) (CapacityView, error)
@@ -78,10 +99,15 @@ type CreateRequest struct {
 	Name         string              `json:"name,omitempty"`
 	Overrides    map[string]Override `json:"overrides"`              // key component; ref or commit
 	Repositories map[RepoName]string `json:"repositories,omitempty"` // repository -> branch, covers all its components
-	Dependencies map[string]Mode     `json:"dependencies,omitempty"`
-	Policy       *PolicyPatch        `json:"policy,omitempty"`
-	Lifetime     Duration            `json:"lifetime,omitempty"`
-	DryRun       bool                `json:"dry_run,omitempty"`
+	// PullRequests become members, at most one of each repository. The environment
+	// follows them and ends with the last one, unless a branch or a lifetime keeps it.
+	PullRequests []PRKey         `json:"pull_requests,omitempty"`
+	Dependencies map[string]Mode `json:"dependencies,omitempty"`
+	Policy       *PolicyPatch    `json:"policy,omitempty"`
+	Lifetime     Duration        `json:"lifetime,omitempty"`
+	// Data is the name of saved data that a new environment starts with.
+	Data   string `json:"data,omitempty"`
+	DryRun bool   `json:"dry_run,omitempty"`
 	// Join adds to an existing environment instead of requiring equal content (bento up <name>).
 	Join bool `json:"join,omitempty"`
 }
@@ -174,6 +200,8 @@ type ChangeResult struct {
 	Changed  bool   `json:"changed"`
 	DryRun   bool   `json:"dry_run,omitempty"`
 	Plan     Plan   `json:"plan"`
+	// Others are the people besides the caller whose work is in the environment.
+	Others []Identity `json:"others,omitempty"`
 }
 
 // ---- views ------------------------------------------------------------------
@@ -182,9 +210,11 @@ type Summary struct {
 	ID       EnvID             `json:"id"`
 	Name     string            `json:"name"`
 	State    State             `json:"state"`
-	Owner    Identity          `json:"owner"`
+	Creator  Identity          `json:"creator"`
 	Role     Role              `json:"role"` // of the caller
+	Mine     bool              `json:"mine"` // the caller created it or has work in it
 	Host     HostID            `json:"host,omitempty"`
+	MoveTo   HostID            `json:"move_to,omitempty"` // the host it is on its way to
 	Reserved int64             `json:"reserved_bytes"`
 	Revision int               `json:"revision"`
 	Branches map[string]string `json:"branches"` // overridden component -> ref
@@ -198,6 +228,43 @@ type Summary struct {
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 	LastUsed   time.Time  `json:"last_used"`
 	Asleep     bool       `json:"asleep,omitempty"` // stopped because nobody used it; a visit starts it
+}
+
+// PullRequestsView is what the intake read last. It asks the Git host nothing.
+type PullRequestsView struct {
+	PullRequests []PullRequestView `json:"pull_requests"` // newest first
+	// ReadAt is the oldest of the last reads. It is missing before the first one.
+	ReadAt time.Time `json:"read_at,omitzero"`
+	// Unread are repositories that could not be read, or not yet. What is listed of
+	// them is from an earlier read.
+	Unread []RepoName `json:"unread,omitempty"`
+}
+
+type PullRequestView struct {
+	PRKey
+	Title      string    `json:"title"`
+	Branch     string    `json:"branch"`
+	Target     string    `json:"target"`
+	Head       Commit    `json:"head"`
+	Draft      bool      `json:"draft,omitempty"`
+	Author     Identity  `json:"author"`
+	Mine       bool      `json:"mine"`
+	URL        string    `json:"url,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	Components []string  `json:"components"` // of its repository, by the central catalog
+	// Build is "ready" when every image of the head is known, and "failed" when the
+	// pipeline said so. Empty: Bento does not know, because nothing asked yet.
+	Build       string            `json:"build,omitempty"`
+	Environment *PullRequestPlace `json:"environment,omitempty"` // it is in now
+	Asks        string            `json:"asks,omitempty"`        // environment that the title asks for
+	Dismissed   bool              `json:"dismissed,omitempty"`   // taken out, or its environment was destroyed
+}
+
+type PullRequestPlace struct {
+	Name     string   `json:"name"`
+	State    State    `json:"state"`
+	Role     Role     `json:"role"` // of the caller
+	JoinedBy JoinedBy `json:"joined_by,omitempty"`
 }
 
 type ComponentStatus struct {
@@ -241,13 +308,13 @@ type Status struct {
 	QueuePosition int                        `json:"queue_position,omitempty"`
 	WaitingFor    []string                   `json:"waiting_for,omitempty"` // images not in the registry yet
 	Members       []Member                   `json:"members"`
-	Owners        []Identity                 `json:"owners"`
 	Policy        Policy                     `json:"policy"`
 	Baseline      Baseline                   `json:"baseline"`
 	Logs          string                     `json:"logs,omitempty"`
 	PreviousLogs  string                     `json:"previous_logs,omitempty"`
-	Login         *Login                     `json:"login,omitempty"` // owners and members only
+	Login         *Login                     `json:"login,omitempty"` // for those who may change it
 	DataBytes     map[string]int64           `json:"data_bytes,omitempty"`
+	Data          string                     `json:"data,omitempty"` // saved data that a reset loads
 }
 
 type CatalogView struct {
@@ -269,6 +336,15 @@ type HostView struct {
 	Reserved     int64    `json:"reserved_bytes"`
 	Limits       int64    `json:"limit_bytes"`
 	Environments []string `json:"environments"`
+	// HotSince is when it became short of memory or CPU, whatever is reserved.
+	HotSince *time.Time `json:"hot_since,omitempty"`
+}
+
+// MoveRequest names the host to go to. Without one Bento picks the host with the
+// most room.
+type MoveRequest struct {
+	Host   HostID `json:"host,omitempty"`
+	DryRun bool   `json:"dry_run,omitempty"`
 }
 
 type ComponentUse struct {
@@ -285,6 +361,8 @@ type CapacityView struct {
 	Shared       map[string]SharedHealth `json:"shared"` // servers and shared services
 	MaxEnvs      int                     `json:"max_environments"`
 	LastSnapshot *time.Time              `json:"last_snapshot,omitempty"`
+	Moves        []Event                 `json:"moves"`    // which environments changed their host and why, the newest first
+	Balances     bool                    `json:"balances"` // Bento moves environments away from hosts that are short of memory or CPU
 }
 
 type SharedHealth struct {

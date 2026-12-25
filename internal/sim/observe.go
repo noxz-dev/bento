@@ -3,6 +3,8 @@ package sim
 import (
 	"context"
 	"fmt"
+	"io"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"bento/internal/core"
+	"bento/internal/reconciler/plan"
 	"bento/internal/reconciler/reconcilertest"
 )
 
@@ -52,6 +55,7 @@ type observer struct {
 
 	mu      sync.Mutex
 	secrets map[core.EnvID]map[string]bool    // sensitive values each environment was given
+	heirs   map[core.EnvID]map[string]bool    // those that came to it with saved data
 	work    map[core.EnvID]map[int]string     // calls of a reconcile in flight, seen in the control process
 	demand  map[core.EnvID]int                // on-demand jobs in flight
 	jobs    map[string]map[string]core.HostID // "env component" -> run -> host it runs on
@@ -62,7 +66,7 @@ type observer struct {
 
 func newObserver(s *Sim) *observer {
 	return &observer{
-		s: s, secrets: map[core.EnvID]map[string]bool{}, work: map[core.EnvID]map[int]string{}, demand: map[core.EnvID]int{},
+		s: s, secrets: map[core.EnvID]map[string]bool{}, heirs: map[core.EnvID]map[string]bool{}, work: map[core.EnvID]map[int]string{}, demand: map[core.EnvID]int{},
 		jobs: map[string]map[string]core.HostID{}, planted: map[core.EnvID]string{},
 	}
 }
@@ -117,12 +121,43 @@ func (o *observer) anyLeak(text string) (core.EnvID, bool) {
 	return "", false
 }
 
+// inherited is the login of the data an environment loaded. It belongs to the
+// data, so the environment it was saved from has the same one. The catalog of
+// the simulator asks for no generated values, which would travel as well.
+func (o *observer) inherited(env core.EnvID) map[string]bool {
+	var found []string
+	if e, err := o.s.w.Store.Environment(outside(), env); err == nil && e.Data != "" {
+		if login, err := (plan.Credentials{Secrets: o.s.w.Secrets}).Login(outside(), e); err == nil {
+			found = append(found, login.Password)
+		}
+		// So is the administrator of its server, which is written in the volume.
+		if d, err := o.s.w.Store.SavedData(outside(), e.Data); err == nil && d.Volumes["postgres"].Image != "" {
+			if admin, err := (plan.Credentials{Secrets: o.s.w.Secrets}).Admin(outside(), e.Data, "postgres"); err == nil {
+				found = append(found, admin)
+			}
+		}
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.heirs[env] == nil {
+		o.heirs[env] = map[string]bool{}
+	}
+	for _, v := range found {
+		o.heirs[env][v] = true
+	}
+	return maps.Clone(o.heirs[env])
+}
+
 // given checks what one environment is handed: nothing of another one, and
 // nothing sensitive in the Compose file.
 func (o *observer) given(env core.EnvID, p core.Project, values core.Values) {
 	var mine, all []string
+	inherited := o.inherited(env)
 	for _, service := range values {
 		for _, v := range service {
+			if inherited[v.V] {
+				continue
+			}
 			all = append(all, v.V)
 			if v.Sensitive {
 				mine = append(mine, v.V)
@@ -342,6 +377,16 @@ func (r watchedRunner) Remove(ctx context.Context, project string) error {
 	}
 	defer r.p.seen.begin(env, "remove", false)()
 	return r.Runner.Remove(ctx, project)
+}
+
+func (r watchedRunner) WriteVolume(ctx context.Context, project, volume string, archive io.Reader) error {
+	defer r.p.seen.begin(r.p.seen.s.envOf(project), "write volume", r.p.sweep)()
+	return r.Runner.WriteVolume(ctx, project, volume, archive)
+}
+
+func (r watchedRunner) RemoveVolume(ctx context.Context, project, volume string) error {
+	defer r.p.seen.begin(r.p.seen.s.envOf(project), "remove volume", r.p.sweep)()
+	return r.Runner.RemoveVolume(ctx, project, volume)
 }
 
 // begin notes a call that changes an environment. Two of them at once are two

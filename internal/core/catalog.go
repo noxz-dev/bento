@@ -34,6 +34,9 @@ const (
 	EngineRabbitMQ   Engine = "rabbitmq"
 )
 
+// Copies reports whether bento can copy data on a server of the engine.
+func (e Engine) Copies() bool { return e == EnginePostgres }
+
 type Mode string
 
 const (

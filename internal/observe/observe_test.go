@@ -34,6 +34,7 @@ type fixture struct {
 	git      intake.Health
 	polled   time.Time // zero: just now
 	noPoll   bool
+	certEnds time.Time
 	baseline hygiene.BaselineCheck
 	sweep    core.SweepReport
 	loops    []observe.Loop
@@ -86,10 +87,11 @@ func (f *fixture) restart() {
 			}
 			return g
 		},
-		Baseline: func(context.Context) (hygiene.BaselineCheck, error) { return f.baseline, nil },
-		Sweep:    func(context.Context) (core.SweepReport, error) { return f.sweep, nil },
-		Config:   func() *config.Config { return f.Config },
-		Central:  f.Central,
+		Baseline:        func(context.Context) (hygiene.BaselineCheck, error) { return f.baseline, nil },
+		Sweep:           func(context.Context) (core.SweepReport, error) { return f.sweep, nil },
+		Config:          func() *config.Config { return f.Config },
+		Central:         f.Central,
+		CertificateEnds: func() time.Time { return f.certEnds },
 	})
 }
 
@@ -126,9 +128,12 @@ func (f *fixture) quiet(d time.Duration, when string) {
 func (f *fixture) env(name string, change func(*core.Environment)) core.EnvID {
 	f.t.Helper()
 	id := f.Create(name, func(e *core.Environment) {
-		e.Owners = []core.Identity{{Kind: core.IdentityUser, ID: "ann@test"}, {Kind: core.IdentityAgent, ID: "bot", Responsible: "ben@test"}}
+		e.Creator = core.Identity{Kind: core.IdentityAgent, ID: "bot", Responsible: "ann@test"}
 	})
-	f.edit(id, func(e *core.Environment) { e.State = core.StateReady })
+	f.edit(id, func(e *core.Environment) {
+		m := core.Member{PRKey: core.PRKey{Repo: "web", Number: 1}, State: core.PROpen, Author: core.Identity{Kind: core.IdentityUser, ID: "ben@test"}}
+		e.State, e.Layers.Members = core.StateReady, map[string]core.Member{m.PRKey.String(): m}
+	})
 	f.edit(id, change)
 	return id
 }

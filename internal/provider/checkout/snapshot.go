@@ -192,6 +192,9 @@ func (p *Provider) ParseWebhook(*http.Request) (core.RepoName, error) { return "
 func (p *Provider) ListComments(context.Context, core.PRKey) ([]core.PRComment, error) {
 	return nil, none()
 }
+func (p *Provider) Attach(context.Context, core.PRKey, string, []byte) (string, error) {
+	return "", none()
+}
 func (p *Provider) Reply(context.Context, core.PRKey, string, string) error { return none() }
 func (p *Provider) Report(context.Context, core.PRKey, core.Commit, core.PRReport) error {
 	return none()

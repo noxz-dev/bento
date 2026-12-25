@@ -43,7 +43,7 @@ func (p *Proxy) Probe(ctx context.Context, e core.Environment, component string,
 		return failed(err, "the address %s is not valid", public)
 	}
 	req.Host = req.URL.Host
-	req.URL.Scheme, req.URL.Host = "http", target{s, rt}.address()
+	req.URL.Scheme, req.URL.Host = "http", target{s, rt, nil}.address()
 	req.Header.Set("User-Agent", "bento-probe")
 	req.Header.Set("X-Forwarded-Host", req.Host)
 	req.Header.Set("X-Forwarded-Proto", p.sites.Scheme)

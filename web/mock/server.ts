@@ -1,12 +1,13 @@
+import { readFileSync } from 'node:fs'
 // The API of docs/ARCHITECTURE.md, answered from memory by Vite's dev server.
-// /__mock?as=owner&mode=empty&to=/audit chooses who is signed in and what goes wrong.
+// /__mock?as=creator&mode=empty&to=/audit chooses who is signed in and what goes wrong.
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Connect } from 'vite'
-import type { BentoEvent, ChangeResult, CreateRequest, Identity, JobRun, LogInstance, Plan, PlanAction, Role, Status, Summary, UpdateRequest } from '../src/api.ts'
+import type { BentoEvent, ChangeResult, CreateRequest, Identity, JobRun, LogInstance, Plan, PlanAction, PullKey, PullRequest, Role, SavedData, Status, Summary, UpdateRequest } from '../src/api.ts'
 import * as data from './data.ts'
 
 const { environments, events, people } = data
-const roles = { admin: people.admin, owner: people.anna, member: people.jonas, reader: { kind: 'user', id: 'lea.moreau@example.com', name: 'Léa Moreau' } } satisfies Record<string, Identity>
+const roles = { admin: people.admin, creator: people.anna, member: people.jonas, bystander: { kind: 'user', id: 'lea.moreau@example.com', name: 'Léa Moreau' } } satisfies Record<string, Identity>
 type Mode = 'normal' | 'empty' | 'error' | 'slow' | 'signed-out'
 
 const streams = new Set<ServerResponse>()
@@ -21,19 +22,21 @@ class Refused extends Error {
 }
 const missing = (what: string) => new Refused(404, 'not_found', `there is no ${what}`, 'Check the name with bento ls.')
 
-function roleOf(e: Status, who: Identity): Role {
-  if (who.admin || e.owners.some((o) => o.id === who.id || ('responsible' in o && o.responsible === who.id))) return 'owner'
-  return e.members.some((m) => m.author.id === who.id) ? 'member' : 'reader'
+const roleOf = (e: Status, who: Identity): Role => who.admin || e.creator.kind !== 'system' ? 'editor' : 'reader'
+const peopleIn = (e: Status): Identity[] => {
+  const all = [e.creator.kind === 'agent' && e.creator.responsible ? { kind: 'user' as const, id: e.creator.responsible } : e.creator, ...e.members.map((m) => m.author)]
+  return all.filter((a, i) => i === all.findIndex((b) => b.id === a.id))
 }
+const isMine = (e: Status, who: Identity) => peopleIn(e).some((p) => p.id === who.id)
 const seen = (e: Status, who: Identity): Status => {
   const role = roleOf(e, who)
-  return { ...e, role, login: role === 'reader' ? undefined : e.login }
+  return { ...e, role, mine: isMine(e, who), login: role === 'reader' ? undefined : e.login }
 }
 
 /** The list holds less than the detail, exactly as core.Summary does. */
 function summary(e: Status, who: Identity): Summary {
-  const { id, name, state, owner, host, reserved_bytes, revision, branches, urls, problem, behind, old_catalog, created_at, expires_at, last_used } = e
-  return { id, name, state, owner, role: roleOf(e, who), host, reserved_bytes, revision, branches, urls, problem, behind, old_catalog, created_at, expires_at, last_used }
+  const { id, name, state, creator, host, reserved_bytes, revision, branches, urls, problem, behind, old_catalog, created_at, expires_at, last_used } = e
+  return { id, name, state, creator, role: roleOf(e, who), mine: isMine(e, who), host, reserved_bytes, revision, branches, urls, problem, behind, old_catalog, created_at, expires_at, last_used }
 }
 
 /** Walks an environment through its steps, so that the live view has something to show. */
@@ -56,10 +59,43 @@ const deploy = (e: Status) => drive(e, [
   ['migrating', 'migrate', 'Running migrator'], ['starting', 'start', 'Starting services'],
 ], () => settle(e, `Revision ${e.revision} is ready`))
 
+// ---- pull requests ----
+const homeOf = (p: PullKey) => environments.find((e) => e.members.some((m) => m.state === 'open' && m.repo === p.repo && m.number === p.number))
+function pullsFor(who: Identity) {
+  return data.pullRequests.map((p): PullRequest => {
+    const e = homeOf(p)
+    const m = e?.members.find((m) => m.repo === p.repo && m.number === p.number)
+    return { ...p, mine: p.author.id === who.id, dismissed: !e && p.dismissed || undefined, environment: e && { name: e.name, state: e.state, role: roleOf(e, who), joined_by: m!.joined_by } }
+  })
+}
+function chosen(keys: PullKey[]): PullRequest[] {
+  return keys.map((k, i) => {
+    const p = data.pullRequests.find((p) => p.repo === k.repo && p.number === k.number)
+    if (!p) throw new Refused(404, 'not_found', `there is no pull request ${k.repo}#${k.number}`, 'Check the number.')
+    if (keys.some((o, j) => j < i && o.repo === k.repo)) throw new Refused(409, 'tag_conflict', `${k.repo} has two of the pull requests; an environment runs one of them`, 'Leave one out.')
+    return p
+  })
+}
+function part(e: Status, k: PullKey) {
+  e.members = e.members.filter((m) => m.repo !== k.repo || m.number !== k.number)
+  for (const [c, s] of Object.entries(e.components)) {
+    if (s.source !== `pr:${k.repo}#${k.number}`) continue
+    Object.assign(s, { override: false, source: 'baseline', ref: 'main', commit: data.sha('main' + c) })
+    delete e.branches[c]
+  }
+}
+function enter(e: Status, p: PullRequest) {
+  const from = homeOf(p)
+  if (from && from !== e) part(from, p)
+  if (from !== e) e.members.push({ repo: p.repo, number: p.number, title: p.title, branch: p.branch, head: p.head, author: p.author, url: p.url, joined_by: 'suggestion', state: 'open' })
+  for (const c of p.components) if (e.components[c]) { Object.assign(e.components[c], { override: true, source: `pr:${p.repo}#${p.number}`, ref: p.branch, commit: p.head }); e.branches[c] = p.branch }
+}
+
+let caller: Identity
 function answer(e: Status, plan: Partial<Plan>, dry: boolean): ChangeResult {
   const actions = plan.actions ?? []
   return {
-    name: e.name, id: e.id, revision: dry ? e.revision + 1 : e.revision, changed: actions.length > 0, dry_run: dry || undefined,
+    name: e.name, id: e.id, revision: dry ? e.revision + 1 : e.revision, changed: actions.length > 0, dry_run: dry || undefined, others: peopleIn(e).filter((p) => p.id !== caller.id),
     plan: { recreates: [], destructive: actions.some((a) => a.destructive), memory_bytes: e.reserved_bytes || 4.6 * 1024 ** 3, notes: [], problems: [], ...plan, actions },
   }
 }
@@ -75,9 +111,8 @@ const wipe: PlanAction[] = [
 ]
 
 function change(e: Status, action: string, body: any, who: Identity): ChangeResult {
-  const role = roleOf(e, who)
-  const memberMay = ['redeploy', 'stop', 'start', 'update'].includes(action)
-  if (role === 'reader' || (role === 'member' && !memberMay)) throw new Refused(403, 'forbidden', `only an owner of ${e.name} may do this`, 'Ask an owner of the environment or an admin.')
+  caller = who
+  if (roleOf(e, who) === 'reader') throw new Refused(403, 'forbidden', `${e.name} belongs to bento; only an admin can change it`, 'Ask somebody who may do it, such as an admin.')
   const dry = !!body.dry_run
   const note = (message: string) => emit({ env: e.id, env_name: e.name, type: 'action', actor: `user:${who.id}`, message })
   const overridden = Object.keys(e.components).filter((c) => e.components[c]!.override)
@@ -95,9 +130,42 @@ function change(e: Status, action: string, body: any, who: Identity): ChangeResu
       if (!dry) { e.revision++; note(`Rolled back to revision ${body.revision}`); deploy(e) }
       return answer(e, { actions: redo(overridden), recreates: overridden, problems: destructive ? [{ reason: 'data_reset_required', message: 'This environment has applied a migration that revision does not have. It needs a data reset.', component: 'migrator', missing: ['db/postgres/0142_backfill_cards.sql'], since: data.ago(0) }] : [] }, dry)
     }
+    case 'move': {
+      const to = body.host ?? 'host-4'
+      if (!dry) {
+        const from = e.host
+        note(`Asked to move to host ${to}`)
+        e.move_to = to
+        drive(e, [['provisioning', 'place', `Moving to host ${to}`], ['starting', 'start', 'Starting services']], () => {
+          Object.assign(e, { host: to, move_to: undefined })
+          data.record({ env: e.id, env_name: e.name, type: 'move', actor: 'system:bento', step: 'place', message: `Moved from host ${from} to ${to}` })
+          settle(e, `Revision ${e.revision} is ready`)
+        })
+      }
+      return answer(e, { actions: [{ step: 'place', description: 'Fetch the images on the next host while the environment runs' }, { step: 'place', description: `Move from host ${e.host} to ${to}; the services pause for that time` }, { step: 'start', description: 'Start the services' }] }, dry)
+    }
+    case 'save-data': {
+      if (data.savedData.some((d) => d.name === body.name)) throw new Refused(409, 'conflict', `there is saved data named ${body.name} already; choose another name, or delete it first`, 'Read the current state and repeat the request.')
+      const left_out = Object.keys(e.data_bytes).filter((d) => d !== 'postgres')
+      if (!dry) {
+        note(`Asked to save the data as ${body.name}`)
+        const d: SavedData = { name: body.name, state: 'saving', from: e.name, created_by: who, created_at: new Date().toISOString(), dependencies: [], left_out: [], environments: [], role: 'editor' }
+        data.savedData.unshift(d)
+        drive(e, [['provisioning', 'provision', `Copying the data to ${body.name}`], ['starting', 'start', 'Starting services']], () => {
+          Object.assign(d, { state: 'ready', dependencies: ['postgres'], left_out, size_bytes: e.data_bytes.postgres })
+          settle(e, `The data was saved as ${body.name}`)
+        })
+      }
+      return answer(e, { actions: [{ step: 'provision', description: 'Stop all services until their data is copied' }, { step: 'provision', description: 'Copy databases app and billing in postgres' },
+        ...left_out.map((d): PlanAction => ({ step: 'provision', description: `Leave out ${d}, which cannot be copied` })), { step: 'start', description: 'Start the services' }] }, dry)
+    }
     case 'reset-data':
-      if (!dry) { note('Reset the data'); deploy(e) }
-      return answer(e, { actions: [...wipe, ...redo(overridden)], recreates: overridden, data_effect: 'Every row, document and message in this environment is deleted' }, dry)
+      if (!dry) {
+        e.data = body.empty ? undefined : body.data ?? e.data
+        for (const d of data.savedData) d.environments = [...d.environments.filter((n) => n !== e.name), ...(d.name === e.data ? [e.name] : [])]
+        note('Reset the data'); deploy(e)
+      }
+      return answer(e, { actions: [...(body.data ? [{ ...wipe[0]!, component: undefined, description: `Load ${body.data} into databases app and billing in postgres` }, ...wipe.slice(1)] : wipe), ...redo(overridden)], recreates: overridden, data_effect: 'Every row, document and message in this environment is deleted' }, dry)
     case 'stop':
       Object.assign(e, { state: 'stopped', step: undefined, host: undefined, reserved_bytes: 0 })
       for (const c of Object.values(e.components)) if (c.kind === 'service') Object.assign(c, { state: 'stopped', memory_bytes: undefined })
@@ -108,14 +176,26 @@ function change(e: Status, action: string, body: any, who: Identity): ChangeResu
       e.expires_at = new Date((e.expires_at ? Date.parse(e.expires_at) : Date.now()) + parseFloat(body.by) * 3_600_000).toISOString()
       note(`Extended the lifetime by ${body.by}`)
       return answer(e, {}, false)
-    case 'owners': e.owners = body.owners; e.owner = body.owners[0]; note('Changed the owners'); return answer(e, {}, false)
-    case 'join':
-      e.members.push({ repo: body.repo, number: body.number, title: 'Suggested pull request', branch: 'feature/new', head: data.sha('new'), author: who, joined_by: 'suggestion', state: 'open' })
-      note(`Added ${body.repo} #${body.number}`); e.revision++; deploy(e)
-      return answer(e, { actions: redo([body.repo]) }, false)
+    case 'join': {
+      const pulls = chosen(body.pull_requests ?? [body])
+      const other = e.members.find((m) => m.state === 'open' && pulls.some((p) => p.repo === m.repo && p.number !== m.number))
+      if (other) throw new Refused(409, 'tag_conflict', `${e.name} holds pull request ${other.repo}#${other.number} of the same repository already`, 'Take that one out first.')
+      const names = pulls.flatMap((p) => p.components)
+      if (!dry) { for (const p of pulls) enter(e, p); note(`Added ${pulls.map((p) => `${p.repo} #${p.number}`).join(', ')}`); e.revision++; deploy(e) }
+      return answer(e, { actions: redo(names), recreates: names }, dry)
+    }
+    case 'leave': {
+      const names = Object.keys(e.components).filter((c) => e.components[c]!.source === `pr:${body.repo}#${body.number}`)
+      if (!dry) {
+        part(e, body); note(`Took out ${body.repo} #${body.number}`); e.revision++; deploy(e)
+        const p = data.pullRequests.find((p) => p.repo === body.repo && p.number === body.number)
+        if (p) p.dismissed = true
+      }
+      return answer(e, { actions: redo(names), recreates: names }, dry)
+    }
     case 'destroy':
       if (!dry) {
-        note('Destroyed by an owner')
+        note('Destroyed')
         drive(e, [['destroying', 'teardown', 'Removing routes, containers and databases']], () => {
           environments.splice(environments.indexOf(e), 1)
           emit({ env: e.id, env_name: e.name, type: 'state', actor: 'system:bento', state: 'destroyed', message: 'Destroyed' })
@@ -143,25 +223,31 @@ function change(e: Status, action: string, body: any, who: Identity): ChangeResu
 }
 
 function create(req: CreateRequest, who: Identity): ChangeResult {
-  const branches = { ...req.repositories, ...Object.fromEntries(Object.entries(req.overrides).map(([c, o]) => [c, o.ref ?? o.commit!])) }
+  caller = who
+  const pulls = chosen(req.pull_requests ?? [])
+  const branches = { ...Object.fromEntries(pulls.map((p) => [p.repo, p.branch])), ...req.repositories, ...Object.fromEntries(Object.entries(req.overrides).map(([c, o]) => [c, o.ref ?? o.commit!])) }
   const ref = Object.values(branches)[0]
   if (!ref) throw new Refused(422, 'invalid_request', 'overrides or repositories must name a branch', 'Correct the named field and repeat the request.')
   if (ref.includes('missing')) throw new Refused(404, 'ref_not_found', `${Object.keys(branches)[0]} has no branch ${ref}`, 'Push the branch or commit to the Git host first.')
   const own: Record<string, string> = {}
   for (const [c, d] of Object.entries(data.catalog.components)) if (req.repositories?.[d.repository] && d.scope !== 'shared') own[c] = req.repositories[d.repository]!
   for (const [c, o] of Object.entries(req.overrides)) own[c] = o.ref ?? ''
-  const name = req.name ?? ref.split('/').at(-1)!.toLowerCase().replace(/[^a-z0-9]+/g, '-')
+  const name = req.name ?? pulls.find((p) => p.asks)?.asks ?? ref.split('/').at(-1)!.toLowerCase().replace(/[^a-z0-9]+/g, '-')
   const there = environments.find((e) => e.name === name)
+  if (there && pulls.length && (req.join || !req.name)) return change(there, 'join', req, who)
   if (there && req.join) return change(there, 'update', { set: Object.fromEntries(Object.entries(own).map(([c, ref]) => [c, { ref }])), dry_run: req.dry_run }, who)
   if (there) throw new Refused(409, 'conflict', `an environment named ${name} exists with other branches`, 'Read the current state and repeat the request.')
-  const e = data.build({ id: data.sha(name).replace(/^\d/, 'a').slice(0, 6), name, state: 'requested', owner: { ...who, admin: undefined }, age: 0, revision: 1, own, expires: 72 * 60, used: 0 })
+  const e = data.build({ id: data.sha(name).replace(/^\d/, 'a').slice(0, 6), name, state: 'requested', creator: { ...who, admin: undefined }, age: 0, revision: 1, own, expires: pulls.length ? undefined : 72 * 60, used: 0 })
+  const names = [...Object.keys(own), ...pulls.flatMap((p) => p.components)]
   const result = answer(e, {
-    actions: [{ step: 'place', description: 'reserves 4.6 GB on host-2' }, { step: 'provision', description: 'creates 6 databases and a vhost' }, { step: 'migrate', component: 'migrator', description: 'runs all migrations' }, ...redo(Object.keys(own))],
+    actions: [{ step: 'place', description: 'reserves 4.6 GB on host-2' }, { step: 'provision', description: req.data ? `loads ${req.data} into postgres, and creates 4 databases and a vhost empty` : 'creates 6 databases and a vhost' }, { step: 'migrate', component: 'migrator', description: 'runs all migrations' }, ...redo(names)],
     notes: ['/webhooks/payments of api is public', 'reports has a writable root file system', 'billing may call api.stripe.com and sandbox.sepa.example:8443'],
   }, !!req.dry_run)
   if (!req.dry_run) {
+    for (const p of pulls) enter(e, p)
+    e.data = req.data; data.savedData.find((d) => d.name === req.data)?.environments.push(name)
     environments.push(e); data.jobs[e.id] = []
-    emit({ env: e.id, env_name: e.name, type: 'action', actor: `user:${who.id}`, message: `Created with ${Object.keys(own).join(', ')}` })
+    emit({ env: e.id, env_name: e.name, type: 'action', actor: `user:${who.id}`, message: `Created with ${names.join(', ')}` })
     deploy(e)
   }
   return result
@@ -198,7 +284,7 @@ function logs(e: Status, q: URLSearchParams) {
 function route(method: string, path: string, q: URLSearchParams, body: any, who: Identity, mode: Mode): unknown {
   const p = path.split('/').slice(1).map(decodeURIComponent)
   const key = `${method} /${p[0]}`
-  const admin = () => { if (!who.admin) throw new Refused(403, 'forbidden', 'only a person with the admin role may do this', 'Ask an owner of the environment or an admin.') }
+  const admin = () => { if (!who.admin) throw new Refused(403, 'forbidden', 'only a person with the admin role may do this', 'Ask somebody who may do it, such as an admin.') }
   if (p[0] === 'environments' && p[1]) {
     const e = environments.find((x) => x.name === p[1])
     if (!e) throw missing(`environment ${p[1]}`)
@@ -219,13 +305,23 @@ function route(method: string, path: string, q: URLSearchParams, body: any, who:
         return run
       }
     }
+    if (method === 'POST' && p[2] === 'comments') {
+      const m = e.members.find((m) => m.repo === body.repo && m.number === body.number)
+      emit({ env: e.id, env_name: e.name, type: 'action', actor: `user:${who.id}`, message: `Commented on ${body.repo}#${body.number} from the preview` })
+      return { url: m?.url, screenshot_problem: body.screenshot && who.admin ? 'the Git host answered HTTP 403: you need the permission to contribute' : undefined }
+    }
     if (method === 'GET' && p[2] === 'jobs' && p[4] === 'report') return data.report
     if (method === 'POST') return change(e, p[2]!, body, who)
   }
   switch (key) {
-    case 'GET /me': return { password: true, version: data.system.version, identity: who, quota: { environments: 3, lifetime: '72h0m0s', max_lifetime: '336h0m0s', idle_stop: '4h0m0s', changes_per_minute: 30 }, environments: environments.filter((e) => e.owner.id === who.id).length }
+    case 'GET /me': return { password: true, version: data.system.version, identity: who, quota: { lifetime: '72h0m0s', max_lifetime: '336h0m0s', idle_stop: '4h0m0s', changes_per_minute: 30 } }
     case 'GET /environments': return mode === 'empty' ? null : environments.map((e) => summary(e, who))
     case 'POST /environments': return create(body, who)
+    case 'GET /pull-requests': return mode === 'empty' ? { pull_requests: null, read_at: new Date().toISOString() } : { pull_requests: pullsFor(who), read_at: new Date(Date.now() - Date.now() % 60_000).toISOString(), unread: who.admin ? ['reports'] : undefined }
+    case 'GET /saved-data': return mode === 'empty' ? null : data.savedData.map((d) => ({ ...d, left_out: d.left_out.length ? d.left_out : undefined }))
+    case 'DELETE /saved-data':
+      for (const e of environments) if (e.data === p[1]) e.data = undefined
+      data.savedData.splice(data.savedData.findIndex((d) => d.name === p[1]), 1); return undefined
     case 'GET /audit': {
       const before = Number(q.get('before') ?? Infinity)
       const list = events.filter((e) => e.seq < before && (!q.get('env') || e.env_name === q.get('env')) && (!q.get('actor') || e.actor === q.get('actor')) && (!q.get('type') || e.type === q.get('type')))
@@ -278,6 +374,10 @@ async function read(req: IncomingMessage): Promise<any> {
   return raw ? JSON.parse(raw) : {}
 }
 
+const preview = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Checkout</title>
+<style>body{font:16px/1.5 system-ui;margin:0;color:#222}header{padding:16px 24px;background:#1e3a8a;color:#fff}main{max-width:640px;margin:32px auto;padding:0 24px}label{display:block;margin:16px 0 4px}input{font:inherit;padding:8px;width:100%;box-sizing:border-box}button{font:inherit;margin-top:24px;padding:10px 20px;background:#1e3a8a;color:#fff;border:0;border-radius:6px}</style>
+<header>Shop</header><main><h1>Checkout</h1><p>3 items, 84.90 €</p><label for="card">Card number</label><input id="card" value="4242"><button id="pay" onclick="document.title='clicked'"><b>Pay now</b></button> <button disabled>Save card</button></main></html>`
+
 export function mockMiddleware(): Connect.NextHandleFunction {
   setInterval(() => {
     const e = environments.find((x) => x.name === 'saved-searches')
@@ -295,6 +395,16 @@ export function mockMiddleware(): Connect.NextHandleFunction {
       const next = url.searchParams.get('next') ?? '/'
       res.writeHead(303, { Location: url.pathname === '/auth/login' ? next : '/environments', 'Set-Cookie': `mock_mode=${url.pathname === '/auth/login' ? 'normal' : 'signed-out'}; Path=/` }).end()
       return
+    }
+    // A page of an environment, with the bar as the proxy adds it.
+    if (url.pathname === '/__preview') return void res.writeHead(200, { 'Content-Type': 'text/html' }).end(preview + '<script src="/.bento/bar.js" async></script>')
+    if (url.pathname === '/.bento/bar.js') return void res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(readFileSync(new URL('../../internal/proxy/bar.js', import.meta.url)))
+    if (url.pathname === '/.bento/bar') {
+      const e = environments.find((e) => e.name === 'checkout-v2')!
+      const at = `http://${req.headers.host}`
+      return void res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        environment: e.name, dashboard: `${at}/environments/${e.name}`, comment: `${at}/comment?env=${e.name}&expose=app`, pulls: e.members.map((m) => ({ name: `${m.repo}#${m.number}`, title: m.title, url: m.url })),
+      }))
     }
     if (!url.pathname.startsWith('/api/v1')) return next()
 

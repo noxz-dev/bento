@@ -445,6 +445,21 @@ func (p *Provider) Reply(ctx context.Context, key core.PRKey, threadID, text str
 	return wrapMissing(err, key.Repo, prName(key.Number))
 }
 
+// Attach needs a token that may write code: Azure DevOps has no smaller scope
+// for the files of a pull request.
+func (p *Provider) Attach(ctx context.Context, key core.PRKey, name string, content []byte) (string, error) {
+	var out struct {
+		URL string `json:"url"`
+	}
+	if _, err := p.do(ctx, http.MethodPost, p.prURL(key, "/attachments/"+url.PathEscape(name)), nil, content, &out); err != nil {
+		return "", wrapMissing(err, key.Repo, prName(key.Number))
+	}
+	if out.URL == "" {
+		return "", core.Errorf(core.ReasonGitUnavailable, "the Git host gave the file no address")
+	}
+	return out.URL, nil
+}
+
 // signature is the last line of a report. Every version of the comment ends
 // with it, which is how the comment is found again.
 func signature(text string) string {

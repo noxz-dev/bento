@@ -31,7 +31,7 @@
 | `provider/azuredevops`, `registry` | `core.Provider`, `core.Registry` | E |
 | `resolver` | composition of revisions, images, schema comparison | E |
 | `intake` | polling, tags, comments, suggestions, reports | E |
-| `control` | `Service` implements `core.Operations`; quotas, roles, plans | F |
+| `control` | `Service` implements `core.Operations`; rights, limits, plans | F |
 | `reconciler` | loop, steps, placement, teardown | F |
 | `api`, `client` | HTTP handlers; `client.Client` implements `core.Operations` | G |
 | `mcp` | MCP server over any `core.Operations` | G |
@@ -111,7 +111,7 @@ func (r *Resolver) Images(ctx context.Context, rev core.Revision) (digests map[s
 func (r *Resolver) CheckSchema(ctx context.Context, e core.Environment, rev core.Revision) (migrations []core.FileHash, err error) // override_behind_baseline, data_reset_required
 func (r *Resolver) NewestMain(ctx context.Context) (core.Baseline, error)
 func (r *Resolver) Behind(ctx context.Context, rev core.Revision) (map[string]int, error)
-func intake.New(d intake.Deps) *intake.Intake           // Deps{Provider, Store, Resolver, Control intake.Control, Config, Central, Identity func(core.GitUser) (core.Identity, bool)}; Run(ctx); Poke(repo); PollOnce(ctx) error
+func intake.New(d intake.Deps) *intake.Intake           // Deps{Provider, Store, Resolver, Control intake.Control, Config, Central, Identity func(core.GitUser) (core.Identity, bool)}; Run(ctx); Poke(repo); PollOnce(ctx) error; Open() the open pull requests as last read, by repository, and which repositories fail
 
 // control, reconciler
 func control.New(d control.Deps) *control.Service
@@ -206,7 +206,8 @@ type Allow struct { Host string; Port int; Private bool }
 
 - The runner dials `wss://<control>/runner/v1/connect?kind=control` and a second connection with `kind=data`, `Authorization: Bearer <host token>` and `X-Bento-Version`. Over each WebSocket runs yamux; the control process is the yamux client on both, the runner the server, and either side opens streams.
 - Every call is one yamux stream: a 4-byte big-endian length and a JSON frame `{"method": "...", "body": {...}}`, then a reply frame `{"body": {...}}` or `{"error": {core.Error}}`. `open_stream` answers and then turns into a raw byte pipe. Large replies stay within 8 MiB.
-- Control to runner on the control connection: `apply`, `run_job`, `stop`, `remove`, `projects`. On the data connection: `logs`, `open_stream`.
+- Control to runner on the control connection: `apply`, `run_job`, `stop`, `remove`, `projects`, `prepare`, `remove_volume`. On the data connection: `logs`, `open_stream`, `read_volume`, `write_volume`.
+- A volume travels as a tar stream after the frames, in pieces with a length, so that a connection that breaks is not taken for the end. A runner that does not know a method answers so, and `core.Unsupported` tells; moves with data and dedicated copies then fail with the advice to update the runner.
 - Runner to control on the control connection: `hello`, `heartbeat` (every 10 s), `state` (on change, at most once a second, and every 30 s). On the data connection: `log_chunk`.
 - A runner without the shared servers keeps a third connection with `kind=tunnel`. On it the runner opens `dial_shared` streams with an environment, a name and a port. The control service connects only when that environment is placed on that host, its present or started revision uses that managed server or shared service, and the port is one of its ports. The address comes from the config, never from the runner. Raw streams have a limit of their own, 4096 for each connection.
 - If the control connection drops during `apply` or `run_job`, the runner finishes the work. The repeated call finds it done. Job results are kept on disk for 24 hours by run ID.
@@ -225,7 +226,7 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 
 | Method and path | Operation |
 | --- | --- |
-| `GET /me` | `{identity, quota, environments, password, version}` |
+| `GET /me` | `{identity, quota, password, version}` |
 | `GET, POST /environments` | List, Create |
 | `GET, PATCH, DELETE /environments/{env}` | Describe, Update, Destroy (`?confirm=true&dry_run=true`) |
 | `POST /environments/{env}/wait` | Wait |
@@ -235,7 +236,11 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 | `GET /environments/{env}/logs` | Logs (`component, instance, revision, since, until, tail`) |
 | `GET /environments/{env}/logs/instances` | LogInstances (`component`) |
 | `GET, POST /environments/{env}/jobs`, `GET .../jobs/{id}`, `GET .../jobs/{id}/report` | JobRuns, RunJob, JobRun, JobReport |
-| `POST /environments/{env}/redeploy, refresh, rollback, stop, start, reset-data, extend, owners, join` | the operation; bodies `RedeployRequest`, `{dry_run}`, `{revision, confirm, dry_run}`, `{dry_run}`, `{dry_run}`, `ConfirmRequest`, `{by, dry_run}`, `{owners, dry_run}`, `PRKey` and `{dry_run}` |
+| `POST /environments/{env}/redeploy, refresh, rollback, stop, start, reset-data, extend, join, leave` | the operation; bodies `RedeployRequest`, `{dry_run}`, `{revision, confirm, dry_run}`, `{dry_run}`, `{dry_run}`, `ResetRequest`, `{by, dry_run}`, `PRKey` and `{dry_run}` (join and leave) |
+| `POST /environments/{env}/save-data` `{name, dry_run}`, `GET /saved-data`, `DELETE /saved-data/{name}` | SaveData, SavedData, DeleteSavedData. `POST /environments` takes `data`, a name |
+| `POST /environments/{env}/move` `{host, dry_run}` | Move. Without `host`, Bento chooses. People only |
+| `POST /environments/{env}/comments` `{repo, number, text, expose, path, element, width, height, screenshot}` | CommentOnPreview. `screenshot` is a PNG or JPEG in base64, at most 700 KB. Answers `{url, screenshot_problem}` |
+| `GET /pull-requests` | PullRequests: what the intake read last, joined with the store. `POST /environments` takes `pull_requests: [PRKey]` |
 | `GET /catalog`, `GET /capacity`, `GET /schema` | Catalog, Capacity, JSON schema of requests and descriptors |
 | `POST /hosts/{host}/drain` `{drain}`, `DELETE /hosts/{host}` | DrainHost, RemoveHost |
 | `GET /system`, `POST /hosts/{host}/update`, `POST /snapshot` | System, UpdateHost, Snapshot |
@@ -254,6 +259,7 @@ Outside the base path: `/healthz`, `/readyz`, `/metrics`, `/mcp`, `/auth/*`, `/r
 - Environments are sibling sites under one domain, so `SameSite` does not keep the page of one from sending requests to another with the visitor's cookies. A request that can change something, or that opens a WebSocket, needs an `Origin` of the same environment. Without `Origin`, `Sec-Fetch-Site` must be missing, `same-origin` or `none`. A bearer token replaces the check, because a page cannot send one to another site unasked. An environment therefore cannot accept a form or a WebSocket from a page of another site.
 - An environment that Bento stopped because nobody used it is `Asleep`. The next visit starts it: a top-level navigation, no prefetch, frame, script or program, by somebody signed in to Bento who may start it. Others are sent through the sign-in once a minute at most. One that a person stopped keeps the button.
 - While an environment starts from nothing, visitors get a page with the box of the logo, which fills with up to five pieces as the services become healthy (`internal/auth/progress.go`). It asks `/.bento/status` every second, closes into the logo when the environment is ready, and loads the address again. Names of services are for signed-in people only. Its script is allowed by its hash. Programs reach the services as soon as they answer.
+- The bar for reviewers is `internal/proxy/bar.go` and `bar.js`. `wantsBar` decides by the request, `addBar` by the answer: the script tag is appended after the last byte, so streaming stays, `Content-Length` grows, a strong `ETag` becomes weak, and `Accept-Encoding` is removed from the request of the page alone. `/.bento/bar` tells the script what it shows. The script opens `/comment` on the control hostname, whose `Cross-Origin-Opener-Policy` cuts the page off from that window. `preview_bar: false` switches it off.
 - The start button of a stopped environment accepts only a session or token of Bento itself. Every environment sees what its visitors send to the shared authentication service, and could use that on another environment.
 - Only WebSockets become tunnels. The proxy drops every other `Upgrade` header, and a service that answers 101 anyway gives a 502.
 
@@ -334,15 +340,26 @@ That holds only on the way over `needs.shared`. A descriptor in a repository may
 
 ## Reconciler
 
-One goroutine per environment. It loads the environment, plans, runs steps, and writes what each step made true to `Applied` before the next step. It holds one of four slots only while it works; it gives the slot back while it waits for an image, capacity or an owner.
+One goroutine per environment. It loads the environment, plans, runs steps, and writes what each step made true to `Applied` before the next step. It holds one of four slots only while it works; it gives the slot back while it waits for an image, capacity or an answer.
 
 Order of a run with goal `running`: resolve, place, provision, render, start gate and dedicated servers (`Apply` with `Services`), create tenants on dedicated servers, migrate, bootstrap, start, seed, expose, report. Shared servers are provisioned before the gate starts, because the drivers reach them directly. The gate must run before migrate because jobs reach the databases through it.
 
 - A reset runs when `Applied.DataEpoch < ResetWanted`: stop the project, `RotateGenerated`, `Driver.Reset`, clear `Applied.Migrations` and `JobDigests`, raise `DataEpoch`, continue with migrate.
+- Saved data is a `core.SavedData` with an `EnvID` of its own, so its databases carry names of this installation, and `List` and `Remove` of every driver work as for an environment. The sweep counts its ID as alive. `Environment.Data` names what a reset loads; a new environment starts with `ResetWanted = 1`. `Driver.Reset` is then `Copier.Copy`, and `Applied.Migrations` is what the copy holds, so that the migrator and the schema check see it.
+- Saving is `Environment.Saving`, with a record that is not `Ready` stored before it. The run stops the project, copies, stores the record as ready and clears `Saving`, in that order, so every step may run twice. A copy that fails is given up, except when the server is down.
+- `Copier` is optional for a driver; `Engine.Copies` says which engines have it. PostgreSQL copies with `CREATE DATABASE ... TEMPLATE` and then gives the new objects to the new owner.
+- `control.Service.naming` is held while saved data is chosen or deleted, so none is deleted between the check and the use. Deleting takes `Ready` away first; a deletion that fails leaves a record that can be deleted again.
 - A job stage runs when its digest differs from `Applied.JobDigests`, with these exceptions: bootstrap and seed run only when absent from `JobDigests` (once per data epoch).
 - A step that fails is retried with backoff 5 s doubling to 5 min, five attempts, then `failed` until a new revision or a redeploy. Failures that a retry cannot fix (`job_exit_nonzero`, `job_timeout`, `health_timeout`, `catalog_invalid`, `sandbox_violation`, `image_build_failed`, schema reasons) are not retried. Outages (`no_capacity`, `no_host` when no connected host takes environments, `runner_unavailable`, `shared_server_down`, `git_unavailable`, `registry_unavailable`) are retried without a limit, because they end without a change to the environment.
-- `Environment.Carrier` is the person or agent whose quota counts the environment. It is kept apart from the owners, so naming owners moves nobody's quota without consent.
+- `Environment.RoleOf` alone decides who may change an environment. `Creator` gives rights to agents only; `People` is who hears about it and whom a confirmation names.
 - Re-placement of a lost host rotates credentials on every shared server before the new placement is stored.
+- A move is `Environment.MoveTo`, set by a person or the balancer (`balance.go`). `prefetch` calls `Runner.Prepare` on the target, `carry` stops the project and copies the volumes, then the placement is stored and the old project removed. `stay` undoes a move that failed and clears `MoveTo`; after that the balancer leaves the environment alone, and a drain tries again after an hour. `MoveTo` is a wish: a new intent ends the copy, and the next run decides again.
+- The balancer looks every 30 s. `host.feel` decides whether a host is hot, at 90 %, and it stays hot until it is below 80 %. Its thresholds are constants, because nobody could say which numbers to choose.
+- A dedicated server's data is the volume `core.DataVolume(dep)`. `volume.go` streams it through gzip and `secret.Seal` to `volumes/<saved ID>/<dep>` in the bucket and back. `Applied.Names` holds whose names the databases on a loaded volume carry. `Credentials.CarryAdmin` copies the administrator's password with it.
+- A volume is copied only after the server ended by itself. Its container has `KILL` for that, because `init` runs as root and the server does not, and `stop_grace_period` is a minute.
+- `resetData` writes a note `plan.ResetKey` to the bucket before it touches data and deletes it when the environment is ready. `hygiene.MarkRestored` compares it with `Applied.DataEpoch` of the restored store and resets again where they differ. After loading a volume the note stays, because an older store has the wrong administrator for it.
+- `DropSaved` writes a note `plan.DroppedKey` first. A store restored from before the deletion would list the copy as ready; `MarkRestored` reads the notes and marks it as deleted. The daily check removes a note when no snapshot is that old any more. `loadVolume` opens the copy before it removes the present volume.
+- After a restore every environment is marked with stale fingerprints (`plan.AnyStale`). `worker.adrift` then waits until every host has reported or is lost, and `disown` removes copies on other hosts, or rotates the credentials when a host is out of sight.
 
 ## Deviations from the design
 

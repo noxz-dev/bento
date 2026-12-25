@@ -21,6 +21,9 @@ const (
 	reportSignature = "_Posted by Bento. This comment is kept up to date._"
 )
 
+// Signed marks a comment as one of bento, so that nobody takes it for a command.
+func Signed(text string) string { return signed(text) }
+
 func signed(text string) string     { return text + "\n\n" + signature }
 func reportText(text string) string { return text + "\n\n" + reportSignature }
 
@@ -112,28 +115,6 @@ func explain(err error) string {
 	return text + "\n\nNext step: " + core.ReasonOf(err).Info().Hint
 }
 
-// explainFor adds the environments to give up when the author is over the limit.
-func (p *pass) explainFor(pl *pull, g *group) string {
-	text := explain(g.err)
-	if !core.IsReason(g.err, core.ReasonQuotaExceeded) {
-		return text
-	}
-	owner := pl.author
-	if len(g.pulls) > 0 {
-		owner = g.pulls[0].author // the first pull request's author becomes the owner
-	}
-	var owned []string
-	for _, e := range p.envs {
-		if e.CarriedBy().Same(owner) {
-			owned = append(owned, fmt.Sprintf("- [%s](%s)", code(e.Name), p.envURL(e.Name)))
-		}
-	}
-	if len(owned) > 0 {
-		text += "\n\nGive up one of these environments:\n" + strings.Join(owned, "\n")
-	}
-	return text + "\n\nBento creates " + code(g.name) + " by itself once there is room."
-}
-
 // describe renders an environment for people: name, state, URLs, problem and
 // members. It leaves out everything that changes without meaning, and it never
 // contains the login.
@@ -194,7 +175,7 @@ func (p *pass) describe(st *core.Status) string {
 }
 
 var joinedBy = map[core.JoinedBy]string{
-	core.JoinedByTag: "tag", core.JoinedByComment: "comment", core.JoinedBySuggestion: "suggested join", core.JoinedByCLI: "CLI",
+	core.JoinedByTag: "tag", core.JoinedByComment: "comment", core.JoinedBySuggestion: "dashboard", core.JoinedByCLI: "CLI",
 }
 
 func (p *pass) suggestion(key core.PRKey, names []string) string {

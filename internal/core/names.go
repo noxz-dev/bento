@@ -49,6 +49,13 @@ func ValidateEnvName(name string) error {
 	return nil
 }
 
+func ValidateDataName(name string) error {
+	if len(name) > MaxNameLen || !envNameRE.MatchString(name) {
+		return Errorf(ReasonInvalidName, "the name of saved data, %q, must be 1-%d lowercase letters, digits and hyphens, and may not start or end with a hyphen", name, MaxNameLen)
+	}
+	return nil
+}
+
 func ValidComponentName(name string) bool {
 	return componentNameRE.MatchString(name) && name != GateService
 }
@@ -126,6 +133,9 @@ func (n Naming) Database(id EnvID, db string) string  { return n.p() + "_" + str
 func (n Naming) User(id EnvID) string                 { return n.p() + "_" + string(id) }
 func (n Naming) Vhost(id EnvID) string                { return n.p() + "-" + string(id) }
 func (n Naming) Platform() string                     { return n.p() + "-" + PlatformProject }
+
+// DataVolume is the volume of a dedicated server, as its Compose file names it.
+func DataVolume(dependency string) string { return dependency + "-data" }
 
 // LogPrefix is the blob directory for logs and job reports of an environment.
 func LogPrefix(name string, id EnvID) string { return name + "-" + string(id) }

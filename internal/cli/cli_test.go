@@ -157,11 +157,9 @@ func TestDryRunChangesNothing(t *testing.T) {
 			t.Error("up --dry-run created an environment")
 		}
 	}
-	for _, m := range []string{"Destroy", "ResetData"} {
-		for _, c := range f.ops.Calls(m) {
-			if r := c.Args[1].(core.ConfirmRequest); !r.DryRun || r.Confirm {
-				t.Errorf("%s got %+v", m, r)
-			}
+	for _, c := range slices.Concat(f.ops.Calls("Destroy"), f.ops.Calls("ResetData")) {
+		if r := c.Args[1]; r != (core.ConfirmRequest{DryRun: true}) && r != (core.ResetRequest{DryRun: true}) {
+			t.Errorf("a dry run sent %+v", r)
 		}
 	}
 }
@@ -419,19 +417,20 @@ func TestTokenForThePlatformHost(t *testing.T) {
 	f.run(2, "token", "create", "agent", "bot", "--platform")
 }
 
-func TestOwners(t *testing.T) {
+func TestListShowsWhatIsMine(t *testing.T) {
 	f := setup(t)
-	bot := core.Identity{Kind: core.IdentityAgent, ID: "bot", Responsible: "ada@example.com"}
-	f.ops.Set("Describe", core.Status{Owners: []core.Identity{{Kind: core.IdentityUser, ID: "ada@example.com"}, bot}})
-	if out := f.run(0, "owners", "shop"); out != "ada@example.com\nagent:bot\n" {
+	ada, bot := core.Identity{Kind: core.IdentityUser, ID: "ada@example.com"}, core.Identity{Kind: core.IdentityAgent, ID: "bot"}
+	f.ops.Set("List", []core.Summary{{Name: "shop", Creator: ada, Mine: true}, {Name: "other", Creator: bot}})
+	contains(t, f.run(0, "ls"), "CREATED BY", "shop", "ada@example.com", "other", "agent:bot")
+	if out := f.run(0, "ls", "--mine"); strings.Contains(out, "other") || !strings.Contains(out, "shop") {
 		t.Errorf("%q", out)
 	}
-	f.run(0, "owners", "shop", "agent:bot", "Ben@Example.com")
-	got := f.ops.Calls("SetOwners")[0].Args[1].([]core.Identity)
-	if want := []core.Identity{bot, {Kind: core.IdentityUser, ID: "ben@example.com"}}; !slices.Equal(got, want) {
-		t.Errorf("%+v", got)
-	}
-	f.run(2, "owners", "shop", "runner:x")
+}
+
+func TestDestroyNamesTheOthers(t *testing.T) {
+	f := setup(t)
+	f.ops.Set("Destroy", core.ChangeResult{Name: "shop", Others: []core.Identity{{Kind: core.IdentityUser, ID: "ben@example.com"}}})
+	contains(t, f.run(0, "rm", "shop", "--yes"), "It also has work of ben@example.com")
 }
 
 func TestEventsPrintThePastAndThenFollow(t *testing.T) {
@@ -508,13 +507,15 @@ func TestEveryCommandHasJSONOutput(t *testing.T) {
 	f.git(nil)
 	f.ops.Set("Wait", core.WaitResult{Done: true, Status: core.Status{Name: "a", State: core.StateReady}})
 	change := core.ChangeResult{Name: "a"}
-	for _, m := range []string{"Create", "Redeploy", "Refresh", "Rollback", "Start", "ResetData"} {
+	for _, m := range []string{"Create", "Redeploy", "Refresh", "Rollback", "Start", "ResetData", "SaveData", "Move", "LeavePullRequest"} {
 		f.ops.Set(m, change)
 	}
 	f.ops.Set("RunJob", core.JobRun{ID: "r1", Component: "e2e", State: "succeeded"})
 	for _, args := range []string{
 		"up", "up a --dry-run", "ls", "logs a api", "logs a api --instances", "rm a --yes", "rm a --dry-run", "describe a", "wait a", "redeploy a api", "redeploy a --no-wait",
-		"refresh a", "revisions a", "rollback a 1", "stop a", "start a", "reset-data a --yes", "extend a 24h", "owners a", "owners a ada@example.com",
+		"pr ls", "pr up api#1", "pr up api#1 web#2 --name a --dry-run", "pr leave a api#1",
+		"data ls", "data save a orders", "data save a orders --dry-run", "data rm orders --yes", "reset-data a --data orders --yes",
+		"refresh a", "revisions a", "rollback a 1", "stop a", "start a", "move a h2 --dry-run", "move a --no-wait", "reset-data a --yes", "extend a 24h",
 		"job run a e2e", "job ls a", "job report a r1", "catalog", "audit",
 		"host ls", "host drain h", "host rm h --yes", "token ls", "token create agent bot", "token rm t",
 		"secret ls", "secret set S", "secret rm S --yes", "egress ls", "egress allow api x.test:443", "egress revoke api x.test",

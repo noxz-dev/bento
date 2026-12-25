@@ -37,7 +37,9 @@ const (
 
 	dependencyPIDs    = 4096 // ClickHouse alone starts several hundred threads
 	dependencyTimeout = core.Duration(2 * time.Minute)
-	rabbitManagement  = 15672
+	// dependencyGrace is how long a database may write what it still holds.
+	dependencyGrace  = time.Minute
+	rabbitManagement = 15672
 )
 
 type Input struct {
@@ -472,7 +474,8 @@ func (p *project) server(dep core.Dependency, password string, networks any, pub
 	if len(published) > 0 {
 		fields["ports"] = published
 	}
-	volume := dep.Name + "-data"
+	fields["stop_grace_period"] = dependencyGrace.String()
+	volume := core.DataVolume(dep.Name)
 	p.volumes[volume] = m{}
 	fields["volumes"] = []any{m{"type": "volume", "source": volume, "target": dep.DataPath}}
 	p.entries = append(p.entries, core.ProjectEntry{

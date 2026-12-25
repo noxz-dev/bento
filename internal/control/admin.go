@@ -64,7 +64,10 @@ func (s *Service) Capacity(ctx context.Context, actor core.Identity) (core.Capac
 		return core.CapacityView{}, err
 	}
 	cfg := s.Config()
-	out := core.CapacityView{Hosts: hosts, Queue: []core.Summary{}, Components: map[string]core.ComponentUse{}, Shared: map[string]core.SharedHealth{}}
+	out := core.CapacityView{Hosts: hosts, Queue: []core.Summary{}, Components: map[string]core.ComponentUse{}, Shared: map[string]core.SharedHealth{}, Balances: cfg.Capacity.Balances()}
+	if out.Moves, err = s.Store.RecentEvents(ctx, core.EventFilter{Type: "move", Limit: 20}); err != nil {
+		return core.CapacityView{}, err
+	}
 	for _, e := range queue(envs) {
 		sum, _, err := s.summary(ctx, e, actor)
 		if err != nil {
@@ -455,7 +458,7 @@ func namedSecrets(d core.Descriptor) []string {
 }
 
 // renew replaces containers of the running environments. It is bento's doing, so
-// it counts neither as use of an environment nor against anybody's quota.
+// it counts neither as use of an environment nor against anybody's limits.
 func (s *Service) renew(ctx context.Context, cause core.Cause, say string, which func(core.Revision) []string) error {
 	envs, err := s.Store.Environments(ctx, false)
 	if err != nil {
@@ -626,7 +629,7 @@ func (s *Service) CreateToken(ctx context.Context, actor core.Identity, req core
 }
 
 // responsible finds the person behind an agent, from its tokens and from the
-// environments it owns.
+// environments it created.
 func (s *Service) responsible(ctx context.Context, agent string) (string, error) {
 	tokens, err := s.Store.Tokens(ctx)
 	if err != nil {
@@ -648,10 +651,8 @@ func (s *Service) responsible(ctx context.Context, agent string) (string, error)
 		return "", err
 	}
 	for _, e := range envs {
-		for _, o := range e.Owners {
-			if o.Same(id) && !(mcp && strings.ToLower(o.Responsible) != person) {
-				return o.Responsible, nil
-			}
+		if o := e.Creator; o.Same(id) && !(mcp && strings.ToLower(o.Responsible) != person) {
+			return o.Responsible, nil
 		}
 	}
 	return "", core.Errorf(core.ReasonNotFound, "there is no agent %s", agent)

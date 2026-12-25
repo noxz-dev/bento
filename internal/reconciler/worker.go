@@ -94,7 +94,18 @@ func (w *worker) pass(ctx context.Context) time.Duration {
 		}
 	}
 	w.placedOn(e.Host)
+	if adrift(e) {
+		if _, known := w.m.whereabouts(e); !known {
+			return backoffMin
+		}
+	}
 	strays := w.removeStrays(ctx, e)
+	if adrift(e) && (strays || w.m.outOfSight()) {
+		if e, err = w.disown(ctx, e); err != nil {
+			w.m.log(e).Error("replace the credentials of a copy that cannot be reached", "error", err)
+			return backoffMin
+		}
+	}
 	if e.State == core.StateDestroyed {
 		w.m.nextDraining(e.ID)
 		if strays {
@@ -102,7 +113,7 @@ func (w *worker) pass(ctx context.Context) time.Duration {
 		}
 		return finished
 	}
-	move := false
+	var move leaving
 	if e.Goal == core.GoalRunning && !exhausted(e) {
 		if move, err = w.m.mustLeave(ctx, e); err != nil {
 			return backoffMin
@@ -122,6 +133,29 @@ func (w *worker) pass(ctx context.Context) time.Duration {
 // to find out on which host the data of the environment is.
 func unsettled(e core.Environment) bool {
 	return e.Goal != core.GoalDestroyed && e.Applied.StartedRev == 0 && !plan.ResetPending(e) && plan.StaleOnHost(e)
+}
+
+// adrift reports whether containers of the environment may run on a host that
+// the store does not name: it was restored from before a move. They hold
+// credentials that work, so nothing starts before they are found.
+func adrift(e core.Environment) bool {
+	return e.Goal == core.GoalRunning && e.Host != "" && e.Applied.StartedRev == 0 && plan.AnyStale(e)
+}
+
+// disown makes the credentials of every present copy useless. Provisioning,
+// which has to run again for all of them, gives the servers the new ones.
+func (w *worker) disown(ctx context.Context, e core.Environment) (core.Environment, error) {
+	now, err := w.m.Store.UpdateEnvironment(ctx, e.ID, func(e *core.Environment) (*core.Revision, []core.Event, error) {
+		if !adrift(*e) {
+			return nil, nil, core.ErrNoChange
+		}
+		e.Applied.Provisioned = plan.Stale(e.Applied.Provisioned)
+		return nil, nil, nil
+	})
+	if err != nil || !adrift(now) {
+		return now, err
+	}
+	return now, w.m.credentials.Rotate(ctx, e.ID)
 }
 
 // findData moves the placement to the host that has the environment's project
@@ -144,7 +178,7 @@ func (w *worker) findData(ctx context.Context, e core.Environment) (known bool, 
 }
 
 // due reports whether there is work, as opposed to watching.
-func (w *worker) due(e core.Environment, move bool) bool {
+func (w *worker) due(e core.Environment, move leaving) bool {
 	switch e.Goal {
 	case core.GoalDestroyed:
 		return true
@@ -154,11 +188,11 @@ func (w *worker) due(e core.Environment, move bool) bool {
 	if exhausted(e) {
 		return false
 	}
-	return move || !plan.Settled(e, target(e))
+	return move.now || !plan.Settled(e, target(e))
 }
 
 // work holds one of the slots for one run.
-func (w *worker) work(ctx context.Context, e core.Environment, move bool) time.Duration {
+func (w *worker) work(ctx context.Context, e core.Environment, move leaving) time.Duration {
 	release, err := hold(ctx, w.m.slots)
 	if err != nil {
 		return checkEvery
@@ -268,7 +302,7 @@ func (w *worker) fail(ctx context.Context, r *run, f *failure) (time.Duration, e
 				e.State, next = core.StateReady, checkEvery
 			}
 		case exhausted(*e):
-			e.State, e.QueuedAt = core.StateFailed, nil
+			e.State, e.QueuedAt, e.MoveTo = core.StateFailed, nil, ""
 		default:
 			next = backoff(p.Attempts)
 			w.retryAt = time.Now().Add(next)

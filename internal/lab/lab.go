@@ -267,8 +267,8 @@ func (l *Lab) writeConfig(shared map[string]map[int]int) error {
 		},
 		Capacity: config.Capacity{SystemReserve: 512 << 20, SharedServers: 3 << 30},
 		Quotas: config.Quotas{
-			People: config.Quota{Environments: 8, ChangesPerMinute: 120},
-			Agents: config.Quota{Environments: 4, ChangesPerMinute: 120},
+			People: config.Quota{ChangesPerMinute: 120},
+			Agents: config.Quota{ChangesPerMinute: 120},
 		},
 		Intake:     config.Intake{PollEvery: seconds(2), CommentsEvery: seconds(2), ImageEvery: seconds(2), ImageTimeout: seconds(300)},
 		Baseline:   config.BaselineCheck{TestJob: "e2e"},
