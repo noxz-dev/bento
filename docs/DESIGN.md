@@ -724,6 +724,8 @@ A service whose descriptor says sleep stops when no request has reached it for t
 
 - The door. Callers reach a small container that has the name of the service: the door, started from the bento binary like the gate. It passes requests on, to one service only. The service itself runs under another name, which only the door uses, so no request goes past the door.
 
+- A few at a time. Those who waited go in eight at once, and the next as soon as the service answers one or after 100 milliseconds. A service has room for few connections that it has not accepted yet, and would otherwise cut the rest at the moment it wakes up.
+
 - Held, not refused. While the service does not run, a request waits in the door until the health check passes. The door does not read the body meanwhile, so a large upload waits at its sender and not in memory. Then the request goes to the service as it came. The door sends no request twice, adds no headers and has no limits on size or time.
 
 - In use. A request counts from its arrival until its answer is complete, however long the pauses in it are. A WebSocket or a stream keeps the service awake while it is open.

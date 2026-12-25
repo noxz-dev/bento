@@ -391,7 +391,8 @@ func TestManyRequestsAtOnceWakeTheServiceOnce(t *testing.T) {
 	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 200}}
 	defer client.CloseIdleConnections()
 	var wg sync.WaitGroup
-	for n := range 200 {
+	// macOS has room for 128 callers that the door has not accepted yet.
+	for n := range 100 {
 		wg.Go(func() {
 			if got, err := s.post(client, strconv.Itoa(n)); err != nil || got != strconv.Itoa(n) {
 				t.Errorf("request %d: %q, %v", n, got, err)
@@ -714,6 +715,7 @@ func TestARequestIsNeverSentTwice(t *testing.T) {
 	if got.Load() != 4 {
 		t.Errorf("the service got %d requests, want 4", got.Load())
 	}
+	await(t, "the service has noticed the cut", func() bool { return s.inside.Load() == 0 })
 }
 
 func TestTheControlPortEndsNoRunThatIsInUse(t *testing.T) {
@@ -732,5 +734,32 @@ func TestTheControlPortEndsNoRunThatIsInUse(t *testing.T) {
 	close(release)
 	if err := <-answer; err != nil {
 		t.Error(err)
+	}
+}
+
+// Those who waited must not run the service over: it may have room for a few
+// connections only, and it is slowest right after its start.
+func TestThoseWhoWaitedGoInAFewAtATime(t *testing.T) {
+	t.Parallel()
+	var now, most atomic.Int32
+	s := newSleeper(t, func(w http.ResponseWriter, r *http.Request) {
+		if n := now.Add(1); n > most.Load() {
+			most.Store(n)
+		}
+		time.Sleep(5 * time.Millisecond)
+		now.Add(-1)
+	})
+	s.rest()
+	var wg sync.WaitGroup
+	for range 60 {
+		wg.Go(func() {
+			if _, err := s.post(http.DefaultClient, ""); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := most.Load(); n > 2*doorTurns {
+		t.Errorf("%d went in together", n)
 	}
 }

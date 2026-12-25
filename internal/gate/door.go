@@ -59,6 +59,12 @@ const (
 	// doorWait is how long the door keeps a question of the runner that has no answer yet.
 	doorWait  = 20 * time.Second
 	doorLeave = 5 * time.Second // for what is inside when the door itself is stopped
+
+	// A service has room for few connections that it has not accepted yet, and the
+	// kernel cuts the others. So those who waited go in one after another: this many
+	// at once, and the next when the service answers one or after doorTurn.
+	doorTurns = 8
+	doorTurn  = 100 * time.Millisecond
 )
 
 // DoorConfig is what one door stands in front of.
@@ -102,6 +108,7 @@ type door struct {
 	cfg    DoorConfig
 	dialer dialer
 	inside func(netip.Addr) bool
+	turns  chan struct{} // capacity doorTurns
 
 	mu      sync.Mutex
 	phase   phase
@@ -125,7 +132,7 @@ func RunDoor(ctx context.Context) error {
 }
 
 func newDoor(cfg DoorConfig, dial dialer, inside func(netip.Addr) bool) *door {
-	return &door{cfg: cfg, dialer: dial, inside: inside, limit: time.Now().Add(runnerPatience), news: make(chan struct{})}
+	return &door{cfg: cfg, dialer: dial, inside: inside, turns: make(chan struct{}, doorTurns), limit: time.Now().Add(runnerPatience), news: make(chan struct{})}
 }
 
 func (d *door) serve(ctx context.Context, listen func(network, addr string) (net.Listener, error)) error {
@@ -206,7 +213,8 @@ func (d *door) end() {
 }
 
 // enter returns when the service is awake, and counts the request until leave.
-func (d *door) enter(ctx context.Context) error {
+// held: it had to wait.
+func (d *door) enter(ctx context.Context) (held bool, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.waiting++
@@ -215,12 +223,13 @@ func (d *door) enter(ctx context.Context) error {
 		d.wake()
 	}
 	for d.phase != awake {
+		held = true
 		left := time.Until(d.limit)
 		if left <= 0 {
 			if d.named {
-				return fmt.Errorf("%s was asleep and did not become healthy within %s", d.cfg.Service, d.cfg.Health.Timeout.D())
+				return held, fmt.Errorf("%s was asleep and did not become healthy within %s", d.cfg.Service, d.cfg.Health.Timeout.D())
 			}
-			return fmt.Errorf("%s is asleep, and its host does not start it", d.cfg.Service)
+			return held, fmt.Errorf("%s is asleep, and its host does not start it", d.cfg.Service)
 		}
 		news, late := d.news, time.NewTimer(left)
 		d.mu.Unlock()
@@ -232,11 +241,34 @@ func (d *door) enter(ctx context.Context) error {
 		late.Stop()
 		d.mu.Lock()
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return held, ctx.Err()
 		}
 	}
 	d.using++
-	return nil
+	return held, nil
+}
+
+// turn waits until one who was held may go in. done ends the turn.
+func (d *door) turn(ctx context.Context) (done func(), err error) {
+	select {
+	case d.turns <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	done = sync.OnceFunc(func() { <-d.turns })
+	time.AfterFunc(doorTurn, done)
+	return done, nil
+}
+
+// answered calls done when the service begins to answer.
+type answered struct {
+	http.RoundTripper
+	done func()
+}
+
+func (a answered) RoundTrip(r *http.Request) (*http.Response, error) {
+	defer a.done()
+	return a.RoundTripper.RoundTrip(r)
 }
 
 func (d *door) leave() {
@@ -454,11 +486,18 @@ func (d *door) pass(port int) http.Handler {
 		http.Error(w, "bento: "+d.cfg.Service+" does not answer", http.StatusBadGateway)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := d.enter(r.Context()); err != nil {
+		held, err := d.enter(r.Context())
+		if err != nil {
 			http.Error(w, "bento: "+err.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		defer d.leave()
+		done := func() {}
+		if held {
+			if done, err = d.turn(r.Context()); err != nil {
+				return // the caller has left
+			}
+		}
 		up, err := d.connect(r.Context(), port, dialPatience, r.ProtoMajor)
 		if err != nil {
 			silent(w, r, err)
@@ -469,7 +508,7 @@ func (d *door) pass(port int) http.Handler {
 		// service begins to answer, and the service would miss it. HTTP/2 has no such rule.
 		_ = http.NewResponseController(w).EnableFullDuplex()
 		(&httputil.ReverseProxy{
-			Transport:     up,
+			Transport:     answered{up, done},
 			Rewrite:       func(p *httputil.ProxyRequest) { d.unchanged(p, port) },
 			FlushInterval: -1,
 			BufferPool:    pool,
