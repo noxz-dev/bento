@@ -260,6 +260,17 @@ var away = []Step{
 	{Gap: time.Minute, Kind: Settle},
 }
 
+// pushes come while the tests of the push before run.
+var pushes = []Step{
+	{Gap: time.Second, Kind: Open, Who: 0, Repo: "api", Branch: "feature/login", Name: "[env:alpha]", Build: BuildOK},
+	{Gap: 2 * time.Minute, Kind: Push, N: 0, Build: BuildOK},
+	{Gap: 100 * time.Second, Kind: Push, N: 0, Build: BuildOK},
+	{Gap: 80 * time.Second, Kind: Redeploy, Who: 0, Name: "alpha"},
+	{Gap: 80 * time.Second, Kind: Stop, Who: 0, Name: "alpha"},
+	{Gap: time.Minute, Kind: Start, Who: 0, Name: "alpha"},
+	{Gap: 3 * time.Minute, Kind: Settle},
+}
+
 // TestCheckerCanFail proves that the checks are not blind: the tour passes in
 // a sound world, and in each broken world the invariant that is about the
 // broken thing fails.
@@ -281,10 +292,12 @@ func TestCheckerCanFail(t *testing.T) {
 			return calm
 		case "Saved data is there":
 			return []Step{tour[0], tour[3], {Gap: 10 * time.Second, Kind: Save, Who: 0, Name: "alpha"}, tour[3]}
+		case "Tests give way":
+			return pushes
 		}
 		return tour
 	}
-	for name, steps := range map[string][]Step{"sound-tour": tour, "sound-away": away} {
+	for name, steps := range map[string][]Step{"sound-tour": tour, "sound-away": away, "sound-pushes": pushes} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			if res := Run(t, 1, steps, Sabotage{}); res.Failed() {

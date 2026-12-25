@@ -325,6 +325,8 @@ A set of main images becomes the baseline only after it has run together. Reposi
 
 - How. Bento keeps one environment of its own, named main, without overrides. Every night, and on request, it moves to the newest images first. When it is ready, and an optional test job has passed, that set becomes the verified baseline.
 
+- What passes on main. Every job that checks pull requests also runs in main then, a second time when a case failed. Bento keeps which cases pass and fail together with the baseline, and compares every other environment with them, see The verdict on a revision. Only the test job of the config can refuse a baseline. The failures of other jobs are recorded as broken on main.
+
 - Who uses it. New environments start from it, and a baseline refresh moves to it.
 
 - If it fails. The previous verified baseline stays in use and operators are alerted.
@@ -439,6 +441,7 @@ Command | Effect |
 /bento join <name> | Adds this pull request to that environment. In a reply to a suggested join the name can be left out | 
 /bento leave | Removes this pull request from its environment | 
 /bento redeploy | Redeploys this pull request’s component, without on-demand jobs | 
+/bento test | Forgets the verdict on the newest revision and runs its tests again | 
 /bento status | Replies with the environment’s state, members and URLs | 
 
 - Strict grammar. Only a comment whose first line starts with /bento and matches a command counts. All other text is ignored, and bento never reacts to its own comments.
@@ -463,7 +466,7 @@ The intake reads the same titles and comments again on every poll, so it records
 
 - Destroyed stays destroyed. When somebody destroys an environment, or it expires, its open pull requests are marked as dismissed. Their existing tags and comments no longer count. A new comment command, a changed tag, bento up or choosing the pull request in Bento ends the dismissal. A pull request that somebody takes out of an environment is dismissed in the same way. One that went to another environment before is left alone in both cases.
 
-- One-time commands run once. redeploy and status are recorded by comment ID and ignored when they are more than an hour old, so a restore does not repeat them.
+- One-time commands run once. redeploy, test and status are recorded by comment ID and ignored when they are more than an hour old, so a restore does not repeat them.
 
 - Edits do not count. Changing an old comment does nothing. A new comment does.
 
@@ -485,7 +488,7 @@ List open pull requests | Repository, source branch, title, head commit, draft f
 Accept a webhook | Turns a host-specific payload into "poll this repository now" | 
 Resolve a ref | Branch name to head commit, for branches without a pull request | 
 Read files at a commit | The .bento folder, files it refers to, and the list of migration files with their content hashes | 
-Report back | Posts a status and one updatable comment with the environment URL and state | 
+Report back | Posts a status by name, environment or tests, and one updatable comment with the environment URL and state | 
 Compare two commits | Whether a branch contains the baseline commit, and how many commits it is behind | 
 List pull request comments | Comment commands and their authors, and the thread to reply in | 
 Attach a file to a pull request | The screenshot of a comment from a preview. May be refused | 
@@ -624,6 +627,7 @@ health | How readiness is checked and how long to wait |
 expose | Whether the component gets a public hostname, and whether the edge proxy or the component itself authenticates requests | 
 sleep | Lets the service stop while nobody sends it a request, and how long that has to last: at least 10 seconds. Lists further HTTP ports that callers use. Off by default, see Sleeping components | 
 stage, rerun, timeout | Jobs only: the stage the job belongs to (migrate, bootstrap, seed or on-demand), when it runs again and how long it may take | 
+verify | On-demand jobs only: the job tests every revision by itself. when: ready is required, covers is an optional list of components. See The verdict on a revision | 
 egress | The outbound hosts the component may call. The gate refuses everything else | 
 scope | Per environment, which is the default, or shared. A shared component runs once and serves every environment | 
 migrations | Migrate jobs only: the folders with migration files, used to compare schemas | 
@@ -702,7 +706,9 @@ The bootstrap or seed job's commit | Takes effect at the next data reset. A runn
 
 Services are recreated in place, so an updating component is briefly unavailable. That is acceptable for feature environments and keeps the runner simple.
 
-An update waits while an on-demand job runs, so a push never replaces containers in the middle of a test. The wait ends at the job’s timeout, and a flag skips it. Every job report names the revision it ran against.
+An update waits while an on-demand job runs that somebody started, so a push never replaces containers in the middle of a test. The wait ends at the job’s timeout, and a flag skips it. Every job report names the revision it ran against.
+
+A test that bento started by itself keeps nothing away. An update, stop, move or teardown cancels it, also on its host, and goes on at once without waiting for that. A cancelled run is no result, and the new revision is tested in turn.
 
 ### Health after ready
 
@@ -712,7 +718,7 @@ The runner keeps reporting container health. A ready environment with an unhealt
 
 Stopping an idle environment stops its containers and releases its memory reservation. Databases, vhost and routes stay. Starting it runs the normal loop from the place step, which may put it on a different host.
 
-- What counts as idle. No request through the edge proxy, no deployment, no job and no change through the API within the idle time. An open browser tab that only holds a connection, and reading the status, do not count as use.
+- What counts as idle. No request through the edge proxy, no deployment, no job that somebody started and no change through the API within the idle time. The tests that bento runs by itself do not count. An open browser tab that only holds a connection, and reading the status, do not count as use.
 
 - What starts it again. Opening its address, the start operation, or a push to a member branch. The visitor sees which services are up until it opens. An environment that a person stopped shows a button instead. The nightly refresh does not.
 
@@ -1330,6 +1336,7 @@ Wait | Blocks until the environment is ready or failed at the commits the caller
 Events | Streams state changes for one environment or all | No | 
 Logs | Returns log lines for one component by time window or line count, from the current container instance or any earlier one | No | 
 Run job | Runs a catalog job inside the environment, optionally with an image override | No | 
+Test again | Forgets the verdict on the newest revision and runs its tests again. Whoever may run a job may do this | No | 
 Redeploy | Recreates one component or all on the current revision | No | 
 Refresh baseline | Moves the baseline to the latest verified baseline | No | 
 Stop, start | Stops or starts the containers, keeps the data | No | 
@@ -1360,7 +1367,7 @@ Catalog and schema | Lists components, their kinds and what can be overridden | 
 
 ### The MCP server
 
-MCP, the Model Context Protocol, is the common way for coding agents to use outside tools. Bento’s MCP server is part of the control service, so there is nothing extra to install. It offers thirteen tools, one per task an agent has, instead of one per API operation.
+MCP, the Model Context Protocol, is the common way for coding agents to use outside tools. Bento’s MCP server is part of the control service, so there is nothing extra to install. It offers fourteen tools, one per task an agent has, instead of one per API operation.
 
 Tool | What it does | Destructive | 
 --- | --- | --- | 
@@ -1368,9 +1375,10 @@ list_components | Lists the catalog and what can be overridden | No |
 list_environments | Lists environments with state, creator and branches | No | 
 list_pull_requests | Lists the open pull requests with branch, author, components and environment | No | 
 start_environment | Creates an environment from a list of branches or pull requests, changes an existing one or starts a stopped one, then waits for the result. With plan_only it returns the plan and changes nothing | Only when a dependency mode changes | 
-get_environment | Returns state, failing step, next actions, URLs and the test login. Can wait for named commits | No | 
+get_environment | Returns state, failing step, next actions, URLs, the test login and the verdict of the tests with the failed cases. Can wait for named commits and for the verdict | No | 
 read_logs | Returns a limited piece of one component’s log | No | 
 run_job | Runs a catalog job, such as the end-to-end tests, and returns its result | No | 
+run_tests | Runs the tests of the newest revision again | No | 
 redeploy | Recreates one component or all, on request with a refreshed baseline | No | 
 extend_environment | Moves the expiry, up to the agent limit | No | 
 list_saved_data | Lists the saved copies that an environment can start with | No | 
@@ -1423,7 +1431,7 @@ Rules for both:
 
 - Diagnose. On failure the agent reads the step, reason and log excerpt, pushes a fix, and the automatic redeploy picks it up.
 
-- Verify. The agent runs the end-to-end test job inside the environment, or calls the environment's URLs directly with the bootstrap credentials from describe.
+- Verify. Jobs with verify run by themselves, and the agent waits for their verdict. It can run any other job inside the environment, or call the environment's URLs directly with the bootstrap credentials from describe.
 
 - Inspect. For a failing test it fetches the logs of the involved components for the test's time window.
 
@@ -1436,6 +1444,45 @@ Every environment accepts all development users through the shared authenticatio
 ### Job results
 
 A job run returns its exit code, duration, a log reference and an optional machine-readable report that the job writes to a known path. In place of a report that is too large or cannot be read there is a text that says so. Reports and logs are stored in the S3 bucket, so they stay available after the environment is destroyed. The end-to-end suite is registered once as a catalog job with stage: on-demand.
+
+### The verdict on a revision
+
+A job with verify runs by itself in every environment except main, once for each revision, as soon as that revision is ready. Bento reads its JUnit report, compares each test case with main by class and name, and reports the result as a second status on the pull requests. It is called tests, next to environment.
+
+```
+component: e2e
+kind: job
+stage: on-demand
+verify:
+  when: ready            # the only value for now
+  covers: [api, worker]  # optional
+```
+
+- Which jobs run. Without covers, always. With it, when one of the components it names, or the job itself, comes from a branch in this environment. It does not ask what changed since the last revision: a push to something else must not turn a red result green. A name that the catalog does not know is a warning.
+
+- At most two runs. A failure that could block makes the job run once more. Jobs of one environment run one after another, and at most two environments are tested at once on each host.
+
+Case here | Case on main | Verdict | Blocks | 
+--- | --- | --- | --- | 
+Failed in both runs | Passed | Broken | Yes | 
+Failed in both runs | Not known | Broken, marked as new | Yes | 
+Failed in one run | Passed or not known | Flaky | No | 
+Failed | Failed | Already broken on main | No | 
+Not in the report | Passed or failed | Counted as missing | No | 
+
+- The whole job. A report that is missing or is not JUnit stands for one case, which the exit code decides. A timeout, or an exit code other than 0 without a failed case, adds such a case.
+
+- Could not run. A run without an exit code, because the host was lost or the image is missing, says nothing about the code. Bento tries again after one minute and after five. After the third time the verdict is that the job could not run, which blocks and says why.
+
+- Without main. Until main has been tested, every case counts as new, and the summary says that there is nothing to compare with yet.
+
+- Pending comes first. A push turns the status to pending until there is a verdict on that commit. It is also pending while the environment is queued, failed or degraded. An environment without such a job gets no status. One that a pull request had before becomes “not applicable” when the pull request leaves the environment, or is closed before its tests ended. A verdict that was reached stays.
+
+- In the comment. The kept comment lists broken cases first, with the first line of their message, then flaky ones and those already broken on main. The list is short, and names and messages appear only as code, because a branch controls them.
+
+- Again. /bento test, bento test, the API and the tool run_tests forget the verdict and test the same revision again.
+
+- It survives a restart. The verdict and the runs it stands on are in the store. A control service that starts again goes on from there, and repeats at most the run that it lost.
 
 ## Identity, rights and guardrails
 
@@ -2004,6 +2051,10 @@ Control process | The real code with a real SQLite store | Killed at any step an
 - Saved data is there. What counts as saved can be read and is complete.
 
 - The sweep is harmless. Starting with an empty or outdated store never removes a running environment.
+
+- Every revision is tested. A settled environment that is ready has a verdict on its newest revision.
+
+- Tests give way. No update waits for a test that nobody asked for, and none changes containers while such a test goes on.
 
 ### Rules the code follows to be simulable
 

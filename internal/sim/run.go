@@ -361,6 +361,10 @@ type Sabotage struct {
 	staleGit bool
 	// deafGit: the Git host accepts every report and keeps none.
 	deafGit bool
+	// untested: nothing runs the tests of a revision.
+	untested bool
+	// insists: the tests start like a job that a person asked for.
+	insists bool
 }
 
 func skipOp(op string) func(*Sim, *reconcilertest.Call) bool {
@@ -421,10 +425,12 @@ var Sabotages = map[string]Sabotage{
 		}
 		return false
 	}},
-	"Saved data is there": {Name: "a server that loses what was saved on it", before: skipOp("copy")},
-	"Capacity":            {Name: "a host that reports more memory than it has", bigHost: true},
-	"No lost intent":      {Name: "a Git host that never shows a change", staleGit: true},
-	"Report agrees":       {Name: "a Git host that forgets what bento reports", deafGit: true},
+	"Saved data is there":      {Name: "a server that loses what was saved on it", before: skipOp("copy")},
+	"Capacity":                 {Name: "a host that reports more memory than it has", bigHost: true},
+	"No lost intent":           {Name: "a Git host that never shows a change", staleGit: true},
+	"Report agrees":            {Name: "a Git host that forgets what bento reports", deafGit: true},
+	"Every revision is tested": {Name: "a control service that tests nothing", untested: true},
+	"Tests give way":           {Name: "a control service that keeps updates away from its tests", insists: true},
 }
 
 // Report describes a failed run for a person: what broke, the steps, and how

@@ -510,6 +510,7 @@ func (h *Host) runJob(j *job, p *project, req core.JobRequest) {
 	case <-time.After(min(d, req.Timeout.D())):
 	case <-j.ctx.Done():
 		j.res.Cancelled = true
+		h.w.after(Call{Op: "job", Env: req.Project.Env, Host: h.Info.ID, Name: req.Project.Name, Job: &req, Result: j.res})
 		return
 	case <-h.w.end:
 		return
