@@ -73,7 +73,7 @@ bento test checkout-v2        # runs the same tests again; /bento test on the pu
 
 A job writes its report to `/bento/report`. An automatic run never holds up a push, and does not keep an unused environment awake.
 
-The page of the environment shows each failed case with its message, screenshots, other files and log. `bento job report checkout-v2 <run> --file <name> --output <path>` downloads one of them.
+The page of the environment shows each failed case with its message, screenshots, other files and log. **Report** beside a run opens all its cases, to search, filter and sort, with what `main` and the second run say about each one. Every case has a link that you can send to others. `bento job report checkout-v2 <run> --file <name> --output <path>` downloads one of them.
 
 ### Write tests that work here
 

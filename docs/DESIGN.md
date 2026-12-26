@@ -1336,6 +1336,7 @@ Wait | Blocks until the environment is ready or failed at the commits the caller
 Events | Streams state changes for one environment or all | No | 
 Logs | Returns log lines for one component by time window or line count, from the current container instance or any earlier one | No | 
 Run job | Runs a catalog job inside the environment, optionally with an image override | No | 
+Test report | Returns the test cases of one job run, each compared with main and with the other run of the same verdict | No | 
 Report file | Returns one file of a job’s report, such as a screenshot | No | 
 Test again | Forgets the verdict on the newest revision and runs its tests again. Whoever may run a job may do this | No | 
 Redeploy | Recreates one component or all on the current revision | No | 
@@ -1495,7 +1496,21 @@ A job may leave more files in its report directory than the JUnit file: screensh
 
 - Never as a page. A branch controls these files, and the dashboard’s hostname holds the sessions of people. Only a PNG, JPEG, GIF or WebP, recognised by its content, is sent as a picture. Everything else, also HTML and SVG, is a download that no browser may run. The dashboard shows a text as plain text.
 
-- On the page of the environment. The section Tests shows the state, the jobs with broken cases first, each with its message, pictures, files and log, then what is flaky or already broken on main. The list of environments has a short mark for running, passed and failed.
+- On the page of the environment. The section Tests shows the state, the jobs with broken cases first, each with its message, pictures, files and log, then what is flaky or already broken on main. A case opens in the report of its run. The list of environments has a short mark for running, passed and failed.
+
+### The report of a run
+
+Every job run that has ended, automatic or not, has a page that shows its JUnit report case by case. It has an address of its own, and so has each case in it, with the filter and the search, so people can send each other a link. The report itself stays available as a download.
+
+- Facts, not verdicts. The page says what the case did here, what it did in the latest good check of main, and what it did in the other run when the run belongs to a verdict. The words broken and flaky need all runs of a verdict, so only the section Tests uses broken, and the page calls a case flaky only when the two runs disagree.
+
+- Times. A case is slower when it passed here and on main, and took at least one second longer and at least one and a half times as long. Times change no verdict. A time that is missing, negative or absurd is unknown. The check of main keeps the time of each case; results from before that have none, and then nothing is compared.
+
+- Without a report. The page says whether the job wrote none, whether it was not JUnit, or whether it is no longer stored, and shows the exit code and the problem of the run. An exit code other than 0 without a failed case is said as well.
+
+- Bounds. A report shows at most 10,000 cases and an answer of limited size. Failed cases get their share first. When something is left out, the page says so and points to the download.
+
+- Untrusted. A branch writes the report, so every text of it is shown as text. A HTML report inside it is a download like any other file.
 
 ## Identity, rights and guardrails
 
@@ -1868,7 +1883,8 @@ Pull requests | Every open pull request with components, author, build and the e
 Environment detail | Per-component state and commit, the verdict of the tests with its evidence, revision history, plan preview, URLs | Run the tests again, change overrides, redeploy, refresh baseline, save data, reset data, move to another host, extend lifetime | 
 Saved data | Every copy with its databases, size, origin and the environments that use it | Start an environment with it, delete it | 
 Comment on a preview | The page, element and window size that the bar passed on | Write a comment with a screenshot, choose its pull request | 
-Logs and jobs | Live and archived logs per component, job runs and their reports | Run a job | 
+Logs and jobs | Live and archived logs per component, job runs | Run a job | 
+Test report | Every case of one job run, with search and filters, its message, pictures and files, and what main and the other run say about it | Copy a link, download the report | 
 Capacity | Hosts, reserved and used memory, configured and learned reservations, CPU, the queue, hosts that are too busy, the last moves with their reasons | Drain a host (admin) | 
 Settings, People | Who may use Bento, their role and state | Add, new link, change role, block, sign out, remove (admin) | 
 Settings, Tokens | Tokens of agents, pipelines and hosts | Create, revoke | 
