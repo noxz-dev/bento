@@ -90,6 +90,7 @@ The page of the environment shows each failed case with its message, screenshots
   ```
 
   Playwright's JUnit reporter prints these marks by itself. Set `outputDir` to a folder below `/bento/report` and `screenshot` to `only-on-failure`. PNG, JPEG, GIF and WebP are shown as pictures, everything else is a text or a download. A file that no case names is listed below the job.
+- Several browsers in one Playwright suite are fine. A test that runs in more than one project counts once for each, with the project before its file: `[firefox] cart.spec.ts`. Give each project a name.
 - Stay below 4 MB for all files of a run together. Above that nothing is kept, not even the JUnit file, so leave out videos and keep traces for failures only.
 - Everybody who can read the environment can read these files. Leave tokens and passwords out of them.
 - Use `covers` when a suite is slow and only about some components. It then runs only in environments where one of them, or the suite itself, comes from a branch. Leave it out for a suite that goes through the whole platform.
