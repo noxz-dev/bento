@@ -1,25 +1,14 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { ref } from 'vue'
 import { httpUrl } from '../access.ts'
+import { useCopy } from '../ui.ts'
 import AppIcon from './AppIcon.vue'
 
 /** A value to copy, hidden until asked for when it is a secret. */
 const { value, what, secret, address } = defineProps<{ value: string; what: string; secret?: boolean; address?: boolean }>()
 const shown = ref(!secret)
-const said = ref('')
-const copied = computed(() => said.value === 'Copied')
-let timer: ReturnType<typeof setTimeout>
-async function copy() {
-  try {
-    await navigator.clipboard.writeText(value)
-    said.value = 'Copied'
-  } catch {
-    shown.value = true
-    said.value = 'Select the text to copy it'
-  }
-  clearTimeout(timer)
-  timer = setTimeout(() => { said.value = '' }, 2000)
-}
+const { said, copied, copy } = useCopy()
+const copyValue = async () => { if (!await copy(value)) shown.value = true }
 </script>
 
 <template>
@@ -28,7 +17,7 @@ async function copy() {
     <code v-else-if="shown" class="code min-w-0 wrap-anywhere">{{ value }}</code>
     <span v-else class="quiet tracking-widest" aria-hidden="true">••••••••</span>
     <button v-if="secret" type="button" class="icon-button ml-auto size-7" :aria-label="shown ? `Hide ${what}` : `Show ${what}`" :title="shown ? 'Hide' : 'Show'" @click="shown = !shown"><AppIcon :name="shown ? 'eye-off' : 'eye'" small /></button>
-    <button type="button" class="icon-button size-7" :class="[!secret && 'ml-auto', copied && 'text-accent-700 dark:text-accent-400']" :aria-label="`Copy ${what}`" title="Copy" @click="copy"><span class="swap" :data-on="copied || undefined"><AppIcon name="copy" small /><AppIcon name="check" small /></span></button>
+    <button type="button" class="icon-button size-7" :class="[!secret && 'ml-auto', copied && 'text-accent-700 dark:text-accent-400']" :aria-label="`Copy ${what}`" title="Copy" @click="copyValue"><span class="swap" :data-on="copied || undefined"><AppIcon name="copy" small /><AppIcon name="check" small /></span></button>
     <span role="status" :class="said && !copied ? 'hint' : 'sr-only'">{{ said }}</span>
   </span>
 </template>

@@ -27,6 +27,31 @@ func Needed(rev core.Revision, job string) bool {
 		slices.ContainsFunc(covers, func(name string) bool { return rev.Components[name].Override })
 }
 
+// MaxRuns is how many runs of a job a verdict looks at.
+const MaxRuns = 2
+
+// Counts reports whether a run is over and says something about its cases.
+func Counts(r core.JobRun) bool {
+	return r.State != core.JobRunning && r.State != core.JobCancelled && r.ExitCode != nil
+}
+
+// Pair are the runs of the verdict that a run belongs to, oldest first, with one
+// that still goes on. It is empty when the run belongs to none. all are the runs of
+// the environment, newest first.
+func Pair(run core.JobRun, all []core.JobRun) []core.JobRun {
+	var out []core.JobRun
+	for _, r := range slices.Backward(all) {
+		same := r.Automatic && r.Revision == run.Revision && r.Attempt == run.Attempt && r.Component == run.Component
+		if same && len(out) < MaxRuns && (r.State == core.JobRunning || Counts(r)) {
+			out = append(out, r)
+		}
+	}
+	if !slices.ContainsFunc(out, func(r core.JobRun) bool { return r.ID == run.ID }) {
+		return nil
+	}
+	return out
+}
+
 // View is what the tests of the newest revision say now. rec is the stored
 // verdict, which may be of an earlier revision or nil. It returns nil when no job
 // checks the environment.

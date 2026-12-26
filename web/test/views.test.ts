@@ -210,6 +210,14 @@ it('shows the broken tests first and keeps those that do not fail the verdict ap
   expect(s.runsOf(job)).toHaveLength(1) // the list of runs no longer has the other one
 })
 
+it('says once that the tests run', async () => {
+  serve({ '/jobs': [] })
+  const summary = async (over: Partial<Verdict>) => (await open(TestsPanel, { tests: verdict(over) }, around())).summary
+  expect(await summary({ state: 'running', summary: 'Running e2e a second time, because a test failed' })).toBe('e2e a second time, because a test failed')
+  expect(await summary({ state: 'running', summary: 'smoke waits for its turn' })).toBe('smoke waits for its turn')
+  expect(await summary({ state: 'failed', summary: 'Running failed' })).toBe('Running failed')
+})
+
 it('does not call tests new when there is no main to compare with', async () => {
   serve({ '/jobs': [] })
   const s = await open(TestsPanel, { tests: verdict({ compared_with_main: false, counts: counts({ passed: 2, new: 3 }) }) }, around())
@@ -239,10 +247,26 @@ it('shows a file that only calls itself a picture like any other file', async ()
 it('reads a file of a report by its whole name', async () => {
   const asked = serve({ '/report/file': new Response('PK\0') })
   const file = { run: 'r 1', name: 'a&b/c d.zip' }
-  const s = await open(FileDialog, { env: 'shop', file, alt: '' })
+  const s = await open(FileDialog, { env: 'shop', files: [{ file, alt: '' }] })
   expect(asked[0]!.path).toBe('/api/v1/environments/shop/jobs/r%201/report/file?name=a%26b%2Fc+d.zip')
   expect(api.reportFileUrl('shop', file)).toBe(asked[0]!.path)
   expect(s.isText(s.text.data.value)).toBe(false)
+})
+
+it('goes back and forth between the files, and stays at the ends', async () => {
+  const asked = serve({ '/report/file': () => new Response('text') })
+  const files = ['a.png', 'b.txt', 'c.txt'].map((name) => ({ file: { run: 'r', name }, alt: name }))
+  const s = await open(FileDialog, { env: 'shop', files, at: 1 })
+  s.go(1)
+  s.go(1)
+  await settle()
+  expect(s.file.name).toBe('c.txt')
+  s.go(-1)
+  s.go(-1)
+  s.go(-1)
+  expect(s.file.name).toBe('a.png')
+  await settle()
+  expect(asked.map((a) => a.path.split('name=')[1])).toEqual(['b.txt', 'c.txt']) // a picture is not read as a text
 })
 
 it('completes a verdict that Go wrote without lists', async () => {

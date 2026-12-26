@@ -6,3 +6,9 @@ export const isText = (content: string) => !content.includes('\0') && !content.i
 
 /** The name without its folders. */
 export const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1)
+
+/** The short name of a file, with its folder when another one is called the same: each retry of a test leaves its own trace.zip. */
+export function shortName(path: string, all: string[]): string {
+  const base = baseName(path)
+  return all.some((p) => p !== path && baseName(p) === base) ? path.split('/').slice(-2).join('/') : base
+}

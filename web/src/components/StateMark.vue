@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-/** Each kind of state has its own shape, so it reads without colour. The label is always beside it. A past state is a record, so it never turns. */
-const props = defineProps<{ state: string; label?: string; past?: boolean }>()
+/** Each kind of state has its own shape, so it reads without colour. The label is always beside it, or read out alone where the same marks stand below each other. A past state is a record, so it never turns. */
+const props = defineProps<{ state: string; label?: string; past?: boolean; bare?: boolean }>()
 
 const looks: Record<string, [shape: string, tone: string]> = {
   ready: ['solid', 'text-ok'], healthy: ['solid', 'text-ok'], succeeded: ['tick', 'text-ok'],
@@ -36,7 +36,7 @@ const text = computed(() => props.label ?? names[props.state] ?? props.state[0]?
       <circle v-else-if="look[0] === 'ring'" cx="7" cy="7" r="4.5" />
       <template v-else><circle cx="7" cy="7" r="5" opacity=".3" /><path d="M7 2a5 5 0 0 1 5 5" /></template>
     </svg>
-    <span>{{ text }}</span>
+    <span :class="bare && 'sr-only'">{{ text }}</span>
   </span>
 </template>
 

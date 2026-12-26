@@ -277,9 +277,17 @@ tested('cart-badges', 'running', 'Running e2e', [testJob('e2e', 'running'), test
 tested('review-bot-4f21c', 'waiting', 'The tests run when the environment is ready', [testJob('e2e', 'waiting')])
 
 /** A file of a report. */
-export const reportFile = (name: string) => name.endsWith('.txt')
+export const reportFile = (name: string) => name === 'report-not-kept.txt' ? 'The report was not kept: it is larger than 4194304 bytes. Several files count as the tar archive they are sent in.\n' : name.endsWith('.txt')
   ? 'GET /api/v1/customers/8812/saved-searches\nHTTP/1.1 500 Internal Server Error\nContent-Type: application/json\n\n{"error":"column \\"notify\\" does not exist"}\n'
   : name.endsWith('.log') ? 'listening on :3000\nGET / 200 12ms\n' : 'PK\0\0'
+jobs[invoice.id] = [
+  job(invoice, 1.2, { component: 'unit', stage: 'on-demand', state: 'failed', exit_code: 1, actor: `user:${jonas.id}`, finished_at: ago(45), report_ref: 'huge' }),
+  job(invoice, 2, { component: 'smoke', stage: 'on-demand', state: 'failed', exit_code: 3, actor: `user:${jonas.id}`, report_ref: 'odd' }),
+  job(invoice, 3, { component: 'e2e', stage: 'on-demand', state: 'failed', exit_code: 1, actor: `user:${jonas.id}`, report_ref: 'unreadable' }),
+  job(invoice, 4, { component: 'e2e', stage: 'on-demand', state: 'failed', exit_code: 1, actor: `user:${jonas.id}`, report_ref: 'gone' }),
+  job(invoice, 5, { component: 'e2e', stage: 'on-demand', state: 'failed', exit_code: 137, actor: `user:${jonas.id}` }),
+  ...jobs[invoice.id]!,
+]
 export const report = `<?xml version="1.0" encoding="UTF-8"?>
 <testsuites tests="42" failures="2" time="388.1">
   <testsuite name="checkout" tests="18" failures="2">

@@ -32,6 +32,13 @@ export function duration(ms: number): string {
   return joined(`${Math.floor(h / 24)} days`)
 }
 
+/** How long a test took. Most take less than a second. */
+export function took(seconds: number): string {
+  if (seconds >= 10) return duration(seconds * 1000)
+  if (seconds >= 1) return joined(`${seconds.toFixed(1)} s`)
+  return joined(seconds > 0 && seconds < 0.001 ? 'under 1 ms' : `${Math.round(seconds * 1000)} ms`)
+}
+
 /** One rounded unit, for columns read at a glance. */
 export function age(ms: number): string {
   const m = Math.floor(Math.max(0, ms) / 60_000)

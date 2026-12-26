@@ -52,6 +52,7 @@ func (s *stack) verdictOnAPullRequest(t *testing.T) {
 		t.Errorf("the broken case is %+v", c)
 	} else {
 		s.answerKept(t, name, c)
+		s.caseByCase(t, name, v.Jobs[0].Runs, c)
 	}
 	s.reported(t, n, "succeeded", "broken: `shop "+broken+"`") // the environment itself is fine
 	if out := s.cli(t, "describe", name); !strings.Contains(out, broken) {
@@ -111,6 +112,32 @@ func (s *stack) answerKept(t *testing.T, name string, c core.TestCase) {
 	}
 	if kind, how := res.Header.Get("Content-Type"), res.Header.Get("Content-Disposition"); strings.Contains(kind, "html") || !strings.HasPrefix(how, "attachment") {
 		t.Errorf("a page of a branch is sent as %q, %q", kind, how)
+	}
+}
+
+// caseByCase asks for the report of the first run as the page of the dashboard
+// does. It says about the broken case what the verdict says, and adds the facts of
+// main and of the second run.
+func (s *stack) caseByCase(t *testing.T, name string, runs []string, broken core.TestCase) {
+	t.Helper()
+	got, err := s.admin.JobTests(s.ctx, nobody, name, runs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Report != core.ReportRead || got.Counts != (core.ReportCounts{Total: 9, Passed: 8, Failed: 1}) || got.Seconds == nil || !slices.Equal(got.Runs, runs) || got.Main == nil || got.Main.At.IsZero() {
+		t.Errorf("the report of the failed run is %+v", got)
+	}
+	for _, c := range got.Cases {
+		if c.Seconds == nil || c.MainSeconds == nil || c.Main != core.CasePassed {
+			t.Errorf("%s has no time, or is not compared with main: %+v", c.Name, c)
+		}
+		failed := c.CaseID == broken.CaseID
+		if (c.Result == core.CaseFailed) != failed || (c.Other == core.CaseFailed) != failed {
+			t.Errorf("%s %s here and %s in the second run", c.Name, c.Result, c.Other)
+		}
+		if failed && (c.Message != broken.Message || !slices.Equal(c.Files, broken.Files)) {
+			t.Errorf("the broken case is %+v, and in the verdict %+v", c, broken)
+		}
 	}
 }
 

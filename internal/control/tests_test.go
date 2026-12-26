@@ -1,6 +1,7 @@
 package control_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -64,6 +65,22 @@ func TestTheStatusHasTheVerdict(t *testing.T) {
 			t.Errorf("after the request: %+v", got)
 		}
 		final(2)
+		runs := p.describe(ben, "other").Tests.Jobs[0].Runs
+		main := core.MainTests{"e2e": {At: time.Now(), Failed: []core.MainCase{{CaseID: core.CaseID{Name: "pays"}, Seconds: new(2.0)}}}}
+		if err := p.Store.SaveVerifiedBaseline(t.Context(), p.Baseline(), main); err != nil {
+			t.Fatal(err)
+		}
+		got := ok[core.JobTests](t)(p.ops.JobTests(t.Context(), ben, "other", runs[1]))
+		if got.Run.ID != runs[1] || got.Report != core.ReportRead || !slices.Equal(got.Runs, runs) || len(got.Runs) != 2 || got.Main == nil || len(got.Cases) != 1 {
+			t.Fatalf("the report: %+v", got)
+		}
+		if c := got.Cases[0]; c.Name != "pays" || c.Message != "went wrong" || c.Result != "failed" || c.Main != "failed" || *c.MainSeconds != 2 || c.Other != "failed" {
+			t.Errorf("the case: %+v", c)
+		}
+		_, err = p.ops.JobTests(t.Context(), core.Identity{}, "other", runs[0])
+		refused(t, err, core.ReasonUnauthorized)
+		_, err = p.ops.JobTests(t.Context(), ben, "shop", runs[0])
+		refused(t, err, core.ReasonNotFound)
 		p.ready(id)
 	})
 }

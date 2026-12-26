@@ -10,7 +10,6 @@ import AppIcon from '../components/AppIcon.vue'
 import AppPanel from '../components/AppPanel.vue'
 import EmptyState from '../components/EmptyState.vue'
 import LoadState from '../components/LoadState.vue'
-import ReportDialog from '../components/ReportDialog.vue'
 import RunJobDialog from '../components/RunJobDialog.vue'
 import StateMark from '../components/StateMark.vue'
 
@@ -47,7 +46,7 @@ const stages = { migrate: 'Migrate step', bootstrap: 'Bootstrap step', seed: 'Se
             <td data-label="Started" class="end whitespace-nowrap tabular-nums" :title="exact(r.started_at)">{{ ago(r.started_at, now) }}</td>
             <td data-label="Took" class="end whitespace-nowrap tabular-nums">{{ jobDuration(r, now) }}</td>
             <td class="buttons"><span class="inline-flex">
-              <button v-if="r.report_ref" type="button" class="quiet-button" @click="openDialog(ReportDialog, { env: env.name, job: r })">Report<span class="sr-only"> of {{ r.component }}, {{ ago(r.started_at, now) }}</span></button>
+              <RouterLink v-if="r.report_ref" class="quiet-button" :to="{ name: 'report', params: { env: env.name, run: r.id } }">Report<span class="sr-only"> of {{ r.component }}, {{ ago(r.started_at, now) }}</span></RouterLink>
               <RouterLink v-if="r.log_ref" class="quiet-button" :to="{ name: 'logs', params: { env: env.name }, query: { component: r.component, instance: r.log_ref } }">Log<span class="sr-only"> of {{ r.component }}, {{ ago(r.started_at, now) }}</span></RouterLink>
             </span></td>
           </tr>

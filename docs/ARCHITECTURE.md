@@ -111,6 +111,7 @@ func verdict.Read(run core.JobRun, name string, report []byte) verdict.Report   
 func verdict.Files(name string, report []byte) []string                          // the files in it, bounded
 func verdict.File(name string, report []byte, want string) ([]byte, bool)        // one of them
 func verdict.Judge(job string, main *core.MainJob, runs ...verdict.Report) core.TestJob // main is nil without results of main
+func verdict.Tests(run core.JobRun, report verdict.Report, main *core.MainJob, other *verdict.Report, pair []core.JobRun) core.JobTests // case by case, for the page of a run; bounded
 func verdict.View(e core.Environment, rev core.Revision, rec *core.Verdict) *core.Verdict // what the status shows
 func verifier.New(d verifier.Deps) *verifier.Verifier                          // Deps{Store, Blobs, Reconciler, Log}; Run(ctx); Pass(ctx); Stored(ctx, id); Retest(ctx, id, by)
 ```
@@ -229,6 +230,7 @@ Base path `/api/v1` on the control hostname. JSON with the types of `core/ops.go
 | `GET /environments/{env}/logs` | Logs (`component, instance, revision, since, until, tail`) |
 | `GET /environments/{env}/logs/instances` | LogInstances (`component`) |
 | `GET, POST /environments/{env}/jobs`, `GET .../jobs/{id}`, `GET .../jobs/{id}/report` | JobRuns, RunJob, JobRun, JobReport |
+| `GET /environments/{env}/jobs/{id}/tests` | JobTests. The JUnit report of the run case by case, compared with main and the other run of its verdict |
 | `GET /environments/{env}/jobs/{id}/report/file?name=` | ReportFile. A picture inline, everything else as a download |
 | `POST /environments/{env}/test` | Retest. Answers the new `Verdict`, which then follows in `tests` of the status |
 | `POST /environments/{env}/redeploy, refresh, rollback, stop, start, reset-data, extend, join, leave` | the operation; bodies `RedeployRequest`, `{dry_run}`, `{revision, confirm, dry_run}`, `{dry_run}`, `{dry_run}`, `ResetRequest`, `{by, dry_run}`, `PRKey` and `{dry_run}` (join and leave) |
@@ -350,6 +352,8 @@ Order of a run with goal `running`: resolve, place, provision, render, start gat
 - `Manager.RunTest` starts a job that nobody asked for. Its `JobRun` is `Automatic`, and so is its `jobHold`: `beginChange` cancels such a run and goes on without waiting for its host, `JobRunning` does not count it, and it leaves `LastUsed` alone. The proxy takes out the requests that were sent while such a run was open (`Proxy.lastUse`), because a browser test calls the public address like a visitor. The run ends as `cancelled`, which is no result. `Attempt` in the run ties it to one verdict.
 - `verifier.Pass` looks at every environment every five seconds. What runs next follows from the revision, the automatic runs with the same `Revision` and `Attempt`, and the verdict in the KV record `verdict/<environment>`. So there is nothing to repair after a crash. The store deletes the record with the environment. Times of a run come from its host, so they decide nothing.
 - `TestCase.Files` and `TestJob.Files` are names in the report of the run beside them, never paths. `internal/verdict/files.go` reads the tar, which a branch wrote: at most 1000 entries, no entry that claims more than the archive holds, and only names that stay below a directory and have no control characters. `api.sendUntrusted` answers with such a file: the type comes from the content, and `nosniff`, a policy with `sandbox` and `default-src 'none'`, and `attachment` keep the rest from running on the control hostname.
+- `control.JobTests` reads the stored report again for each call and keeps nothing. `verdict.Pair` finds the runs of the same revision, attempt and job, by the same rule as `verifier`. `JobTests.Report` says why there are no cases: `pending`, `none`, `gone` or `unreadable`. `verdict.fit` bounds the answer to 6 MiB of names and 6 MiB of texts. Failed cases get their share first. A case that does not fit loses its texts (`shortened`), or is left out (`more_cases`).
+- `MainTests` keeps the seconds of each case and which cases main skips. Records from older versions lack both, which reads as unknown. A verdict uses neither.
 - `Summary.TestState` is filled by `List` only, for the mark in the dashboard's list. A `Status` has the whole verdict.
 - `hygiene.testMain` runs the jobs with `verify` in `main` and gives `core.MainTests` to `Store.SaveVerifiedBaseline`, which stores them in one transaction with the baseline.
 - `intake` posts the verdict as the status `tests`. `PRRecord.LastTests` is the hash of the last one, and `TestsPending` says that it has to be ended when the pull request closes. The verdict counts for a pull request only when the environment has its newest commit.

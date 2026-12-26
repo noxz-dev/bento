@@ -197,7 +197,7 @@ func TestJudge(t *testing.T) {
 	timeout := verdict.Read(core.JobRun{ID: "t", State: core.JobTimeout}, "junit.xml", suite(ok("a")))
 	crash := verdict.Read(run("x", 2), "", nil)
 	main := verdict.Main(first(ok("a"), ok("b"), bad("old"), skip("s")))
-	if !slices.Equal(main.Passed, []core.CaseID{id("a"), id("b")}) || !slices.Equal(main.Failed, []core.CaseID{id("old")}) {
+	if !slices.Equal(main.Passed, []core.MainCase{{CaseID: id("a")}, {CaseID: id("b")}}) || !slices.Equal(main.Failed, []core.MainCase{{CaseID: id("old")}}) || !slices.Equal(main.Skipped, []core.MainCase{{CaseID: id("s")}}) {
 		t.Fatalf("main: %+v", main)
 	}
 	tests := []struct {

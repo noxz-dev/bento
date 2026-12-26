@@ -116,7 +116,89 @@ type TestFile struct {
 // MainTests is which cases pass and fail on main, by job.
 type MainTests map[string]MainJob
 
+// MainJob has no At, Skipped and seconds when an older version stored it.
 type MainJob struct {
-	Passed []CaseID `json:"passed"`
-	Failed []CaseID `json:"failed"`
+	At     time.Time  `json:"at,omitzero"` // when it was tested
+	Passed []MainCase `json:"passed"`
+	Failed []MainCase `json:"failed"`
+	// Skipped tells a case that never runs from one that main does not have. A
+	// verdict counts both as new.
+	Skipped []MainCase `json:"skipped,omitempty"`
+}
+
+type MainCase struct {
+	CaseID
+	Seconds *float64 `json:"seconds,omitempty"`
+}
+
+// What JobTests.Report says about the report of a run.
+const (
+	ReportPending    = "pending" // the job still runs
+	ReportRead       = "read"
+	ReportNone       = "none"       // the job left none
+	ReportGone       = "gone"       // it was deleted since
+	ReportUnreadable = "unreadable" // no file in it is a whole JUnit report
+)
+
+// Results of a ReportCase, and what main and the other run say about it.
+const (
+	CasePassed  = "passed"
+	CaseFailed  = "failed"
+	CaseSkipped = "skipped"
+	CaseAbsent  = "absent" // only of main and of the other run
+)
+
+// JobTests is the report of one run, case by case. It holds facts and no verdict:
+// a verdict was given next to the main of its time, and this names the main of now.
+type JobTests struct {
+	Run    JobRun `json:"run"`
+	Report string `json:"report"`
+	// Counts are of all cases, and Seconds is their sum, even when Cases lacks some.
+	Counts  ReportCounts `json:"counts"`
+	Seconds *float64     `json:"seconds,omitempty"`
+	Cases   []ReportCase `json:"cases"` // in the order of the report
+	// MoreCases is how many were left out, because there are too many. Those beyond
+	// the bound of the parser stand together in the last case.
+	MoreCases int `json:"more_cases,omitempty"`
+	// Shortened: some cases lack their messages and files, because the answer would
+	// be too large.
+	Shortened bool `json:"shortened,omitempty"`
+	// Files are those that no case names, and MoreFiles how many were left out.
+	Files     []string `json:"files,omitempty"`
+	MoreFiles int      `json:"more_files,omitempty"`
+	// Main is missing when there are no results of main to compare with.
+	Main *MainCheck `json:"main,omitempty"`
+	// Runs are those of the verdict that this run belongs to, itself included, the
+	// oldest first. Empty when it belongs to none.
+	Runs []string `json:"runs,omitempty"`
+}
+
+// MainCheck is the latest check of main that passed as a baseline.
+type MainCheck struct {
+	At time.Time `json:"at,omitzero"`
+}
+
+type ReportCounts struct {
+	Total   int `json:"total"`
+	Passed  int `json:"passed"`
+	Failed  int `json:"failed"`
+	Skipped int `json:"skipped"`
+}
+
+// ReportCase is a case in the report of a run. Its text comes from a branch.
+type ReportCase struct {
+	CaseID
+	Result  string   `json:"result"`
+	Seconds *float64 `json:"seconds,omitempty"`
+	Message string   `json:"message,omitempty"`
+	Details string   `json:"details,omitempty"` // such as a stack trace
+	Files   []string `json:"files,omitempty"`
+	// Entries is how many the report has under this name, when it has several. The
+	// worst of them counts.
+	Entries int `json:"entries,omitempty"`
+	// Main and Other are what the latest check of main and the other run of the
+	// verdict say, and empty when they say nothing.
+	Main        string   `json:"main,omitempty"`
+	MainSeconds *float64 `json:"main_seconds,omitempty"`
+	Other       string   `json:"other,omitempty"`
 }

@@ -244,6 +244,11 @@
   }
 }
 
+/* A picture of a page is often as white as the page around it. */
+.picture {
+  outline: 1px solid light-dark(oklch(0 0 0 / 0.1), oklch(1 0 0 / 0.1));
+}
+
 /* ---- tables ----
    The docs app has only small ones inside an answer, so these are Bento's: the list rows of its cards, with columns. */
 

@@ -5,10 +5,9 @@ import { blocked } from '../access.ts'
 import { testAgain } from '../actions.ts'
 import { useEnv } from '../env.ts'
 import { exact, sentence } from '../format.ts'
-import { openDialog, useResource } from '../ui.ts'
+import { useResource } from '../ui.ts'
 import AppIcon from './AppIcon.vue'
 import AppPanel from './AppPanel.vue'
-import ReportDialog from './ReportDialog.vue'
 import ReportFiles from './ReportFiles.vue'
 import StateMark from './StateMark.vue'
 import TestCaseRow from './TestCaseRow.vue'
@@ -26,6 +25,8 @@ const runsOf = (j: TestJob) => j.runs.flatMap((id) => runOf(id) ?? [])
 const which = (j: TestJob, i: number) => (j.runs.length < 2 ? 'Run' : i ? 'Second run' : 'First run')
 const logOf = (r: Pick<JobRun, 'component' | 'log_ref'>) => ({ name: 'logs', params: { env: env.value.name }, query: { component: r.component, instance: r.log_ref } })
 
+/** The mark beside it says "Running" already. */
+const summary = computed(() => (tests.state === 'running' ? tests.summary.replace(/^Running /, '') : tests.summary))
 const counts = computed(() => {
   const n = tests.counts
   return ([
@@ -48,7 +49,7 @@ const brokenShown = (j: TestJob) => (all.value.has(j.job) ? only(j, 'broken') : 
     <template v-if="env.role !== 'reader'" #actions><button type="button" class="outline-button" :disabled="!!reason" aria-describedby="tests-why" @click="testAgain(env.name, refresh)"><AppIcon name="refresh" small />Run again<span class="sr-only">, all tests</span></button></template>
     <div class="divided text-ui">
       <div class="space-y-1 px-3.5 py-3">
-        <p role="status" class="flex flex-wrap items-baseline gap-x-3 gap-y-1"><StateMark :state="tests.state" /><span class="min-w-0 wrap-anywhere">{{ sentence(tests.summary) }}</span></p>
+        <p role="status" class="flex flex-wrap items-baseline gap-x-3 gap-y-1"><StateMark :state="tests.state" /><span class="min-w-0 wrap-anywhere">{{ sentence(summary) }}</span></p>
         <ul v-if="judged && counts.length" class="quiet flex flex-wrap gap-x-4 text-xs"><li v-for="[count, label] in counts" :key="label"><span class="tabular-nums">{{ count }}</span> {{ label }}</li></ul>
         <p v-if="judged && !tests.compared_with_main" class="hint">Bento has no results of main yet. A test that fails there as well counts as broken here.</p>
       </div>
@@ -61,7 +62,7 @@ const brokenShown = (j: TestJob) => (all.value.has(j.job) ? only(j, 'broken') : 
             <template v-for="(r, i) in runsOf(j)" :key="r.id">
               <span class="hint ml-2" :title="exact(r.started_at)">{{ which(j, i) }}</span>
               <RouterLink v-if="r.log_ref" class="quiet-button" :to="logOf(r)">Log<span class="sr-only"> of {{ j.job }}, {{ which(j, i) }}</span></RouterLink>
-              <button v-if="r.report_ref" type="button" class="quiet-button" @click="openDialog(ReportDialog, { env: env.name, job: r })">Report<span class="sr-only"> of {{ j.job }}, {{ which(j, i) }}</span></button>
+              <RouterLink v-if="r.report_ref" class="quiet-button" :to="{ name: 'report', params: { env: env.name, run: r.id } }">Report<span class="sr-only"> of {{ j.job }}, {{ which(j, i) }}</span></RouterLink>
             </template>
           </div>
           <p v-if="j.reason && !tests.summary.includes(j.reason)" class="w-full wrap-anywhere" :class="j.state === 'could_not_run' ? 'text-bad-ink' : 'hint'">{{ sentence(j.reason) }}</p>

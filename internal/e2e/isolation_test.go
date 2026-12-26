@@ -39,11 +39,15 @@ func (s *stack) environmentsAreIsolated(t *testing.T) {
 	}
 
 	t.Run("each has its own data", func(t *testing.T) {
-		at := s.placeOrder(t, inside)
-		if body := s.get(t, inside, at); !strings.Contains(body, "teapot") {
+		// Both count their orders from 1, and the tests that Bento runs by itself place
+		// some too, so the neighbour may have an order of this number, but not this one.
+		const ours = `"quantity":7`
+		at := s.placeOrderOf(t, inside, 7)
+		if body := s.get(t, inside, at); !strings.Contains(body, ours) {
 			t.Errorf("the order is not stored: %s", body)
 		}
-		if a, err := s.request(t, http.MethodGet, neighbour.URLs["app"]+at, neighbour.Login.Token, ""); err != nil || a.status != http.StatusNotFound {
+		a, err := s.request(t, http.MethodGet, neighbour.URLs["app"]+at, neighbour.Login.Token, "")
+		if err != nil || a.status != http.StatusNotFound && a.status != http.StatusOK || strings.Contains(a.body, ours) {
 			t.Errorf("the neighbour answers for the order with status %d, %v: %s", a.status, err, a.body)
 		}
 	})

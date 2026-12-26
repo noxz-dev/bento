@@ -384,6 +384,47 @@ export interface JobRun {
   /** Why there is no exit code. */
   problem?: string
 }
+
+export type CaseResult = 'passed' | 'failed' | 'skipped'
+/** A case in the report of a run. Its text comes from a branch. */
+export interface ReportCase {
+  class?: string
+  name: string
+  result: CaseResult
+  /** Missing when the report does not say it. */
+  seconds?: number
+  message?: string
+  /** What the report says beyond the message, such as a stack trace. */
+  details?: string
+  files?: string[]
+  /** How many the report has under this name, when it has several. The worst counts. */
+  entries?: number
+  /** What the latest check of main says, and missing when it says nothing. */
+  main?: CaseResult | 'absent'
+  main_seconds?: number
+  /** What the other run of the verdict says. */
+  other?: CaseResult | 'absent'
+}
+/** The report of one run, case by case. It holds facts and judges nothing. */
+export interface JobTests {
+  run: JobRun
+  /** Gone: it was deleted since. Unreadable: no file in it is a whole JUnit report. */
+  report: 'pending' | 'read' | 'none' | 'gone' | 'unreadable'
+  /** Of all cases, even when some were left out. */
+  counts: { total: number } & Record<CaseResult, number>
+  seconds?: number
+  cases: ReportCase[]
+  more_cases?: number
+  /** Some cases lack their messages and files. */
+  shortened?: boolean
+  /** Those that no case names. */
+  files: string[]
+  more_files?: number
+  /** Missing when there is nothing to compare with. */
+  main?: { at?: Time }
+  /** The runs of the verdict that this one belongs to, the oldest first. */
+  runs: string[]
+}
 export interface RunJobRequest { component: string; commit?: string; params?: Record<string, string> }
 
 export interface Descriptor {
@@ -753,7 +794,7 @@ export const api = {
   jobs: (env: string) => get<JobRun[]>(envPath(env, '/jobs')),
   runJob: (env: string, req: RunJobRequest) => call<JobRun>('POST', envPath(env, '/jobs'), req),
   reportUrl: (env: string, id: string) => base + envPath(env, `/jobs/${enc(id)}/report`),
-  report: (env: string, id: string) => send('GET', envPath(env, `/jobs/${enc(id)}/report`)).then((r) => r.text()),
+  jobTests: (env: string, id: string) => get<JobTests>(envPath(env, `/jobs/${enc(id)}/tests`)).then((t): JobTests => ({ ...t, cases: list(t.cases), files: list(t.files), runs: list(t.runs) })),
   reportFileUrl: (env: string, f: TestFile) => base + reportFile(env, f),
   reportFile: (env: string, f: TestFile) => send('GET', reportFile(env, f)).then((r) => r.text()),
   /** Forgets the verdict and runs the tests of the revision again. */

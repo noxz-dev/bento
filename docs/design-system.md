@@ -162,6 +162,7 @@ Components:
 - `ToggleSwitch` (Docs): 24 by 14 px track, a 10 px knob, `role="switch"`. The label says what happens when it is on.
 - `SegmentedControl` (Docs): radio buttons on a zinc-100 track, the chosen one white with a small shadow. For two to five short choices. Bento may add a count to each.
 - `MenuButton` (Bento): a popover with 13 px entries. Arrow keys, Home and End move, Escape closes and returns the focus. An entry that is not allowed stays in the list with its reason under it.
+- `CopyButton` (Bento): a small button that copies a text or a link, with the same tick and live region as `SecretText`.
 - `SecretText`: a value with a copy button. The icon changes to a tick for two seconds (Docs), and a live region says it. Secrets are dots until asked for (Bento).
 
 ### Icons (Docs)
@@ -218,6 +219,8 @@ With reduced motion, only the opacity of the icon swap still changes. The dashbo
 **Lifecycle.** Ten steps, each a 4 px bar with an icon and a name. The bar takes the status colour.
 
 **Meters.** 4 to 8 px, zinc track. The fill is zinc, and amber when something is wrong. A dark upright line marks what may be reserved, or the reserve of a component. A limit is an outlined bar. Memory per environment is accent-200 with names inside, because full lime over that area would outshine the main button.
+
+**Report of a run (`EnvReport`).** The counts over a 6 px bar with one part per result, then search, filters and order in one row. Cases are list rows under the name of their suite, which stays in view while they scroll. A row opens in place, one at a time: what main and the other run say, the message, then pictures and files. On a wide screen the pictures stand beside the message. A long suite shows its first 100 cases and a button for more, so 10,000 cases stay quick without a list that recycles its rows, and the browser's own search finds what is on the page.
 
 **Notices.** A tinted box with an icon: grey to inform, amber to warn, rose for a failure. `ProblemPanel` is one with the reason, the next steps and the buttons for them.
 

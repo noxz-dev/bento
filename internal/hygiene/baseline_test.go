@@ -322,6 +322,13 @@ func (f *fixture) mainTests() core.MainTests {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	for job, results := range tests {
+		if results.At.IsZero() || results.At.After(time.Now()) {
+			f.t.Errorf("%s was tested on main at %s", job, results.At)
+		}
+		results.At = time.Time{}
+		tests[job] = results
+	}
 	return tests
 }
 
@@ -352,7 +359,7 @@ func TestBaselineKeepsTheResultsOfItsTests(t *testing.T) {
 			}
 			report, exit := `<testsuite name="s">`, 0
 			for _, name := range []string{"fine", "old", "shaky"} {
-				report += `<testcase name="` + name + `">`
+				report += `<testcase time="1.5" name="` + name + `">`
 				if fails[job+" "+name] || name == "shaky" && job == "smoke" && runs[job] == 1 {
 					report, exit = report+"<failure/>", 1
 				}
@@ -360,10 +367,10 @@ func TestBaselineKeepsTheResultsOfItsTests(t *testing.T) {
 			}
 			return report + `</testsuite>`, exit
 		}
-		id := func(names ...string) []core.CaseID {
-			out := []core.CaseID{}
+		id := func(names ...string) []core.MainCase {
+			out := []core.MainCase{}
 			for _, n := range names {
-				out = append(out, core.CaseID{Class: "s", Name: n})
+				out = append(out, core.MainCase{CaseID: core.CaseID{Class: "s", Name: n}, Seconds: new(1.5)})
 			}
 			return out
 		}
