@@ -1,5 +1,5 @@
 import {
-  nextTick, onScopeDispose, readonly, ref, shallowRef, watch, type Component, type Ref, type ShallowRef,
+  computed, nextTick, onScopeDispose, readonly, ref, shallowRef, watch, type Component, type Ref, type ShallowRef,
 } from 'vue'
 import { ApiError } from './api.ts'
 import { sentence } from './format.ts'
@@ -101,6 +101,21 @@ export function useTask() {
     }
   }
   return { busy, error, run }
+}
+
+/** Copies a text and says so for a moment. `otherwise` is what to do where the browser does not allow it. */
+export function useCopy(otherwise = 'Select the text to copy it') {
+  const said = ref('')
+  let timer: ReturnType<typeof setTimeout> | undefined
+  onScopeDispose(() => clearTimeout(timer))
+  async function copy(text: string): Promise<boolean> {
+    const done = await navigator.clipboard.writeText(text).then(() => true, () => false)
+    said.value = done ? 'Copied' : otherwise
+    clearTimeout(timer)
+    timer = setTimeout(() => { said.value = '' }, done ? 2000 : 6000)
+    return done
+  }
+  return { said: readonly(said), copied: computed(() => said.value === 'Copied'), copy }
 }
 
 const clock = ref(Date.now())
