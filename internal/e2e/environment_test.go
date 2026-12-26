@@ -229,10 +229,15 @@ func (s *stack) call(t *testing.T, st core.Status, method, path, body string) st
 // placeOrder orders a teapot and returns the order's address below the app's.
 func (s *stack) placeOrder(t *testing.T, st core.Status) string {
 	t.Helper()
+	return s.placeOrderOf(t, st, 1)
+}
+
+func (s *stack) placeOrderOf(t *testing.T, st core.Status, quantity int) string {
+	t.Helper()
 	var o struct {
 		ID any `json:"id"`
 	}
-	raw := s.call(t, st, http.MethodPost, "/api/orders", `{"product":"teapot","quantity":1}`)
+	raw := s.call(t, st, http.MethodPost, "/api/orders", fmt.Sprintf(`{"product":"teapot","quantity":%d}`, quantity))
 	if err := json.Unmarshal([]byte(raw), &o); err != nil || o.ID == nil {
 		t.Fatalf("no order: %v\n%s", err, raw)
 	}
