@@ -14,6 +14,7 @@ const router = createRouter({
         { path: '', name: 'overview', component: () => import('./views/EnvOverview.vue') },
         { path: 'logs', name: 'logs', component: () => import('./views/EnvLogs.vue') },
         { path: 'jobs', name: 'jobs', component: () => import('./views/EnvJobs.vue') },
+        { path: 'jobs/:run', name: 'report', component: () => import('./views/EnvReport.vue'), props: (to) => ({ run: to.params.run }) },
         { path: 'history', name: 'history', component: () => import('./views/EnvHistory.vue') },
       ],
     },

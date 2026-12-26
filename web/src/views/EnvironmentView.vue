@@ -61,6 +61,8 @@ const menu = computed<MenuItem[]>(() => [
   { label: 'Destroy', icon: 'trash', danger: true, blocked: why('destroy'), run: () => run('destroy') },
 ])
 const urls = computed(() => Object.entries(env.value.urls).filter(([, u]) => httpUrl(u)))
+/** The report of a run belongs to the jobs. */
+const inside = (tab: string, route: unknown) => route === tab || (tab === 'jobs' && route === 'report')
 const open = computed(() => env.value.state === 'ready' || env.value.state === 'degraded')
 const tabs = [
   { name: 'overview', label: 'Overview' }, { name: 'logs', label: 'Logs' },
@@ -102,7 +104,7 @@ const tabs = [
         </div>
         <p v-if="env.role === 'reader'" class="hint">{{ readOnly }}</p>
         <nav class="flex gap-0.5 border-b border-zinc-200 dark:border-zinc-700/70" aria-label="Environment">
-          <RouterLink v-for="t in tabs" :key="t.name" :to="{ name: t.name, params: { env: env.name } }" class="tab" :aria-current="$route.name === t.name ? 'page' : undefined">{{ t.label }}</RouterLink>
+          <RouterLink v-for="t in tabs" :key="t.name" :to="{ name: t.name, params: { env: env.name } }" class="tab" :aria-current="$route.name === t.name ? 'page' : inside(t.name, $route.name) || undefined">{{ t.label }}</RouterLink>
         </nav>
       </div>
       <RouterView />

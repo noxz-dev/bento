@@ -9,6 +9,7 @@ import type {
 } from '../src/api.ts'
 import * as data from './data.ts'
 import { picture } from './picture.ts'
+import { jobTests } from './report.ts'
 
 const { environments, events, people } = data
 const roles = { admin: people.admin, creator: people.anna, member: people.jonas, bystander: { kind: 'user', id: 'lea.moreau@example.com', name: 'Léa Moreau' } } satisfies Record<string, Identity>
@@ -338,6 +339,12 @@ function route(method: string, path: string, q: URLSearchParams, body: Body, who
       const m = e.members.find((m) => m.repo === body.repo && m.number === body.number)
       emit(e, { type: 'action', actor: `user:${who.id}`, message: `Commented on ${body.repo}#${body.number} from the preview` })
       return { url: m?.url, screenshot_problem: body.screenshot && who.admin ? 'the Git host answered HTTP 403: you need the permission to contribute' : undefined }
+    }
+    if (method === 'GET' && p[2] === 'jobs' && p[4] === 'tests') {
+      const all = data.jobs[e.id] ?? []
+      const run = all.find((j) => j.id === p[3])
+      if (!run) throw missing(`job run ${p[3]}`)
+      return jobTests(run, all, e.tests)
     }
     if (method === 'GET' && p[2] === 'jobs' && p[4] === 'report') return p[5] === 'file' ? file(q.get('name')!) : data.report
     if (method === 'POST') return change(e, p[2]!, body, who)
