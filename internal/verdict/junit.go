@@ -94,11 +94,19 @@ var errNotJUnit = errors.New("not a JUnit report")
 func (r *Report) read(name string, raw []byte) {
 	r.files, r.claimed, r.stored = Files(name, raw), map[string]bool{}, true
 	files := indexOf(r.files)
+	var all []entry
+	defer func() { r.addAll(all) }()
 	junit := func(name string, raw []byte) {
-		if r.addFile(files, name, raw) {
-			r.junit = true
-			r.files = slices.DeleteFunc(r.files, func(f string) bool { return f == name })
+		entries, err := walk(raw)
+		if err != nil {
+			return
 		}
+		for i := range entries {
+			r.claim(files, name, &entries[i].c)
+		}
+		all = append(all, entries...)
+		r.junit = true
+		r.files = slices.DeleteFunc(r.files, func(f string) bool { return f == name })
 	}
 	if !packed(name) {
 		junit(name, raw)
@@ -117,39 +125,55 @@ func (r *Report) read(name string, raw []byte) {
 	})
 }
 
-// addFile adds the cases of one file, or none when it is not a whole JUnit report.
-func (r *Report) addFile(files index, name string, raw []byte) bool {
-	type found struct {
-		id core.CaseID
-		c  testCase
-	}
-	var all []found
-	err := walk(raw, func(id core.CaseID, c testCase) { all = append(all, found{id, c}) })
-	if err != nil {
-		return false
-	}
-	for _, f := range all {
-		r.claim(files, name, &f.c)
-		r.add(f.id, f.c)
-	}
-	return true
+// entry is a testcase as a file has it.
+type entry struct {
+	class, name string
+	host        string // hostname of its suite
+	c           testCase
 }
 
-// walk calls add for every testcase. It keeps its own stack, so that a deeply
-// nested file costs memory in proportion to its size and no more.
-func walk(raw []byte, add func(core.CaseID, testCase)) error {
+// addAll adds the cases of all files. Playwright gives a test the same class and
+// name in each of its projects, which are mostly browsers, and tells them apart only
+// by the hostname of the suite. Others write the name of the machine there, which
+// differs in every container, so it counts only for a class that has the same case
+// under two of them.
+func (r *Report) addAll(all []entry) {
+	hosts := map[core.CaseID]string{}
+	several := map[string]bool{} // by class
+	for _, e := range all {
+		id := identity(e.class, e.name)
+		if host, known := hosts[id]; known && host != e.host {
+			several[id.Class] = true
+		} else if !known {
+			hosts[id] = e.host
+		}
+	}
+	for _, e := range all {
+		id := identity(e.class, e.name)
+		if several[id.Class] && e.host != "" {
+			id = identity("["+e.host+"] "+e.class, e.name)
+		}
+		r.add(id, e.c)
+	}
+}
+
+// walk returns every testcase of a file, or an error when it is not a whole JUnit
+// report. It keeps its own stack, so that a deeply nested file costs memory in
+// proportion to its size and no more.
+func walk(raw []byte) ([]entry, error) {
 	d := xml.NewDecoder(bytes.NewReader(legal(raw)))
 	// By now the text is UTF-8, whatever the file says about itself.
 	d.CharsetReader = func(_ string, in io.Reader) (io.Reader, error) { return in, nil }
-	var suites []string // names of the open suites
+	var all []entry
+	var suites, hosts []string // names and hostnames of the open suites
 	root := false
 	for {
 		token, err := d.Token()
 		if errors.Is(err, io.EOF) && root {
-			return nil
+			return all, nil
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		switch t := token.(type) {
 		case xml.StartElement:
@@ -157,22 +181,23 @@ func walk(raw []byte, add func(core.CaseID, testCase)) error {
 			case name == "testsuites" || name == "testsuite":
 				root = true
 				suites = append(suites, cmp.Or(attr(t, "name"), last(suites)))
+				hosts = append(hosts, cmp.Or(clean(attr(t, "hostname"), false), last(hosts)))
 			case !root:
-				return errNotJUnit
+				return nil, errNotJUnit
 			case name == "testcase":
 				c, err := readCase(d)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				c.seconds = seconds(attr(t, "time"))
-				add(identity(cmp.Or(attr(t, "classname"), last(suites)), attr(t, "name")), c)
+				all = append(all, entry{cmp.Or(attr(t, "classname"), last(suites)), attr(t, "name"), last(hosts), c})
 			default:
 				if err := d.Skip(); err != nil {
-					return err
+					return nil, err
 				}
 			}
 		case xml.EndElement:
-			suites = suites[:len(suites)-1] // the only elements that are left open
+			suites, hosts = suites[:len(suites)-1], hosts[:len(hosts)-1] // the only elements that are left open
 		}
 	}
 }

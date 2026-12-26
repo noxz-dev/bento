@@ -134,11 +134,61 @@ func TestTar(t *testing.T) {
 	if got.Counts.Total != 2 || !slices.Equal(lines(got), []string{"broken c b (new)"}) {
 		t.Errorf("%+v", got)
 	}
+	raw = pack(map[string]string{
+		"chromium.xml": `<testsuite name="c" hostname="chromium">` + ok("a") + `</testsuite>`,
+		"firefox.xml":  `<testsuite name="c" hostname="firefox">` + bad("a") + `</testsuite>`,
+	})
+	got = verdict.Judge("e2e", nil, verdict.Read(run("1", 1), "report.tar", raw))
+	if got.Counts.Total != 2 || !slices.Equal(lines(got), []string{"broken [firefox] c a (new)"}) {
+		t.Errorf("one report for each browser: %+v", got)
+	}
 	// Whatever is broken or claims a size it does not have ends in one case.
 	for name, raw := range map[string][]byte{"cut": raw[:700], "noise": bytes.Repeat([]byte{0xff}, 5000), "nothing": nil} {
 		if got := verdict.Judge("e2e", nil, verdict.Read(run("1", 1), "report.tar", raw)); got.State != core.TestsFailed {
 			t.Errorf("%s: %+v", name, got)
 		}
+	}
+}
+
+// TestSeveralBrowsers uses the form in which Playwright writes its projects.
+func TestSeveralBrowsers(t *testing.T) {
+	on := func(host string, cases ...string) string {
+		return fmt.Sprintf(`<testsuite name="c" hostname=%q>%s</testsuite>`, host, strings.Join(cases, ""))
+	}
+	read := func(suites ...string) verdict.Report {
+		return verdict.Read(run("1", 1), "junit.xml", []byte("<testsuites>"+strings.Join(suites, "")+"</testsuites>"))
+	}
+	other := func(name string) string { return fmt.Sprintf(`<testcase classname="d" name=%q/>`, name) }
+	tests := []struct {
+		name  string
+		main  verdict.Report
+		here  verdict.Report
+		want  []string
+		total int
+	}{
+		{"one of them fails", read(on("chromium", ok("a")), on("firefox", ok("a"))), read(on("chromium", ok("a")), on("firefox", bad("a"))),
+			[]string{"broken [firefox] c a"}, 2},
+		{"another one fails on main", read(on("chromium", bad("a")), on("firefox", ok("a"))), read(on("chromium", bad("a")), on("firefox", bad("a"))),
+			[]string{"broken [firefox] c a", "already_broken [chromium] c a"}, 2},
+		{"a test for one of them", read(on("chromium", ok("a"), ok("b")), on("firefox", ok("a"))), read(on("chromium", ok("a"), bad("b")), on("firefox", ok("a"))),
+			[]string{"broken [chromium] c b"}, 3},
+		{"a project without a name", read(on("", ok("a")), on("firefox", ok("a"))), read(on("", bad("a")), on("firefox", ok("a"))),
+			[]string{"broken c a"}, 2},
+		{"the machine in another container", read(on("3f2a", ok("a"))), read(on("9c1d", bad("a"))),
+			[]string{"broken c a"}, 1},
+		{"beside another tool", read(on("3f2a", other("x")), on("chromium", ok("a")), on("firefox", ok("a"))), read(on("9c1d", other("x")), on("chromium", ok("a")), on("firefox", bad("a"))),
+			[]string{"broken [firefox] c a"}, 3},
+		{"twice on one machine", read(on("3f2a", ok("a"), ok("a"))), read(on("9c1d", ok("a"), bad("a"))),
+			[]string{"broken c a"}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			main := verdict.Main(tt.main)
+			got := verdict.Judge("e2e", &main, tt.here, tt.here)
+			if !slices.Equal(lines(got), tt.want) || got.Counts.Total != tt.total || got.Counts.New+got.Counts.Missing != 0 {
+				t.Errorf("%q, %+v", lines(got), got.Counts)
+			}
+		})
 	}
 }
 

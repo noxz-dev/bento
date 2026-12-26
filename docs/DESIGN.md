@@ -1490,6 +1490,7 @@ Not in the report | Passed or failed | Counted as missing | No |
 
 A job may leave more files in its report directory than the JUnit file: screenshots, answers, traces. The runner packs them into one report, up to 4 MiB in all.
 
+- Tests that run in several browsers. Playwright gives a test the same class and name in each of its projects and names the project only in `hostname` of the suite. Bento puts it before the class then, as in `[firefox] cart.spec.ts`. Other tools write the machine there, which is a new one in every container, so it counts only when the same case is in the report under two of them.
 - Which file belongs to which case. The mark `[[ATTACHMENT|path]]` in the output of a case, which Playwright and others write. The path was valid in the container, so Bento looks for a file of the report with the same end. A path that could mean several files means none. Files that no case names are listed with their run. The verdict keeps names only, a limited number of them.
 
 - One file at a time. The API, the command line and the tool run_job return one file by its name, to whoever may read the report. The name is only compared with those in the report, so it cannot lead anywhere else.
