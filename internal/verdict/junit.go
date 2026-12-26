@@ -26,6 +26,8 @@ const (
 	maxCases   = 10_000
 	maxName    = 200  // characters of a class and of a name
 	maxMessage = 1000 // characters
+	maxDetails = 4000 // characters
+	maxSeconds = 7 * 24 * 60 * 60
 )
 
 type result int
@@ -40,7 +42,10 @@ const (
 type testCase struct {
 	result  result
 	message string
+	details string // what the report says beyond the message
+	seconds *float64
 	files   []string // that it names
+	entries int      // that the report has under this name
 }
 
 // Report is what one run of a job says about each case.
@@ -52,6 +57,8 @@ type Report struct {
 	// files are those beside the JUnit reports, and claimed those that a case names.
 	files   []string
 	claimed map[string]bool
+	stored  bool // there is a report, whatever it is
+	junit   bool // a file in it is one of JUnit
 }
 
 func (r *Report) add(id core.CaseID, c testCase) {
@@ -64,9 +71,12 @@ func (r *Report) add(id core.CaseID, c testCase) {
 	if !known {
 		r.order = append(r.order, id)
 	}
-	if !known || c.result > old.result {
-		r.cases[id] = c
+	entries := old.entries + 1
+	if known && c.result <= old.result {
+		c = old
 	}
+	c.entries = entries
+	r.cases[id] = c
 }
 
 func (r *Report) anyFailed() bool {
@@ -82,10 +92,11 @@ var errNotJUnit = errors.New("not a JUnit report")
 
 // read adds the cases and files of a stored report: one file, or a tar of several.
 func (r *Report) read(name string, raw []byte) {
-	r.files, r.claimed = Files(name, raw), map[string]bool{}
+	r.files, r.claimed, r.stored = Files(name, raw), map[string]bool{}, true
 	files := indexOf(r.files)
 	junit := func(name string, raw []byte) {
-		if r.junit(files, name, raw) {
+		if r.addFile(files, name, raw) {
+			r.junit = true
 			r.files = slices.DeleteFunc(r.files, func(f string) bool { return f == name })
 		}
 	}
@@ -106,8 +117,8 @@ func (r *Report) read(name string, raw []byte) {
 	})
 }
 
-// junit adds the cases of one file, or none when it is not a whole JUnit report.
-func (r *Report) junit(files index, name string, raw []byte) bool {
+// addFile adds the cases of one file, or none when it is not a whole JUnit report.
+func (r *Report) addFile(files index, name string, raw []byte) bool {
 	type found struct {
 		id core.CaseID
 		c  testCase
@@ -153,6 +164,7 @@ func walk(raw []byte, add func(core.CaseID, testCase)) error {
 				if err != nil {
 					return err
 				}
+				c.seconds = seconds(attr(t, "time"))
 				add(identity(cmp.Or(attr(t, "classname"), last(suites)), attr(t, "name")), c)
 			default:
 				if err := d.Skip(); err != nil {
@@ -192,15 +204,38 @@ func readCase(d *xml.Decoder) (testCase, error) {
 			switch t.Name.Local {
 			case "failure", "error":
 				if c.result != failed {
-					c.result, c.message = failed, clip(clean(cmp.Or(strings.TrimSpace(attr(t, "message")), text), true), maxMessage)
+					c.result, c.message, c.details = failed, message(t, text), clip(layout(text), maxDetails)
+				}
+				if clean(c.details, true) == c.message {
+					c.details = ""
 				}
 			case "skipped":
 				if c.result == passed {
-					c.result = skipped
+					c.result, c.message = skipped, message(t, text)
 				}
 			}
 		}
 	}
+}
+
+func message(t xml.StartElement, text string) string {
+	return clip(clean(cmp.Or(strings.TrimSpace(attr(t, "message")), text), true), maxMessage)
+}
+
+// thousands is how some tools write a long time: 1,234.5
+var thousands = regexp.MustCompile(`^[1-9][0-9]{0,2}(,[0-9]{3})+(\.[0-9]+)?$`)
+
+// seconds reads the time of a case. It is nil for what no run can have taken.
+func seconds(s string) *float64 {
+	s = strings.TrimSpace(s)
+	if thousands.MatchString(s) {
+		s = strings.ReplaceAll(s, ",", "")
+	}
+	n, err := strconv.ParseFloat(s, 64)
+	if err != nil || !(n >= 0 && n <= maxSeconds) { // not a number is neither
+		return nil
+	}
+	return &n
 }
 
 // readText returns the beginning of the text in an element and reads to its end.
@@ -286,16 +321,7 @@ func clip(s string, n int) string {
 func clean(s string, lines bool) string {
 	var out []string
 	for line := range strings.Lines(colours.ReplaceAllString(s, "")) {
-		line = strings.Map(func(r rune) rune {
-			switch {
-			case unicode.IsSpace(r):
-				return ' '
-			case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
-				return -1
-			}
-			return r
-		}, line)
-		if line = strings.Join(strings.Fields(line), " "); line != "" {
+		if line = strings.Join(strings.Fields(visible(line)), " "); line != "" {
 			out = append(out, line)
 		}
 	}
@@ -303,6 +329,27 @@ func clean(s string, lines bool) string {
 		return strings.Join(out, "\n")
 	}
 	return strings.Join(out, " ")
+}
+
+// layout cleans a text and leaves its lines and their indentation as they are.
+func layout(s string) string {
+	var out []string
+	for line := range strings.Lines(colours.ReplaceAllString(s, "")) {
+		out = append(out, strings.TrimRight(visible(strings.ReplaceAll(line, "\t", "    ")), " "))
+	}
+	return strings.Join(out, "\n")
+}
+
+func visible(line string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r):
+			return ' '
+		case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+			return -1
+		}
+		return r
+	}, line)
 }
 
 var (

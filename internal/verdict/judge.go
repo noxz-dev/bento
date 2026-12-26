@@ -91,11 +91,11 @@ func of(main *core.MainJob) known {
 		return nil
 	}
 	k := known{wholeJob: true}
-	for _, id := range main.Passed {
-		k[id] = true
+	for _, c := range main.Passed {
+		k[c.CaseID] = true
 	}
-	for _, id := range main.Failed {
-		k[id] = false
+	for _, c := range main.Failed {
+		k[c.CaseID] = false
 	}
 	return k
 }
@@ -114,17 +114,29 @@ func Again(first Report, main *core.MainJob) bool {
 
 // Main sums up the runs of a job on main. A case fails there when it never passed.
 func Main(runs ...Report) core.MainJob {
-	out := core.MainJob{Passed: []core.CaseID{}, Failed: []core.CaseID{}}
+	out := core.MainJob{Passed: []core.MainCase{}, Failed: []core.MainCase{}}
 	for _, id := range union(runs) {
-		switch _, ran, passes := across(runs, id); {
-		case passes:
-			out.Passed = append(out.Passed, id)
-		case ran:
-			out.Failed = append(out.Failed, id)
+		c, _ := runs[0].of(id)
+		for _, r := range runs[1:] {
+			if again, ok := r.of(id); ok && kindness[again.result] > kindness[c.result] {
+				c = again
+			}
+		}
+		one := core.MainCase{CaseID: id, Seconds: c.seconds}
+		switch c.result {
+		case passed:
+			out.Passed = append(out.Passed, one)
+		case failed:
+			out.Failed = append(out.Failed, one)
+		default:
+			out.Skipped = append(out.Skipped, one)
 		}
 	}
 	return out
 }
+
+// kindness orders the results of the runs on main, of which the best counts.
+var kindness = map[result]int{skipped: 0, failed: 1, passed: 2}
 
 func union(runs []Report) []core.CaseID {
 	var out []core.CaseID

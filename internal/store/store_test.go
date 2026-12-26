@@ -428,7 +428,7 @@ func TestRecordsKeepEveryField(t *testing.T) {
 	must(t, s.SaveJobRun(ctx, job))
 	must(t, s.SaveLogInstance(ctx, inst))
 	must(t, s.SaveToken(ctx, token))
-	tests := core.MainTests{"e2e": {Passed: []core.CaseID{{Class: "shop", Name: "orders"}}, Failed: []core.CaseID{{Name: "signs in"}}}}
+	tests := filled[core.MainTests]()
 	must(t, s.SaveVerifiedBaseline(ctx, base, tests))
 	must(t, s.Close())
 
@@ -469,6 +469,16 @@ func TestRecordsKeepEveryField(t *testing.T) {
 	check(gotTests, tests, err)
 	if !ok {
 		t.Error("verified baseline reported as absent")
+	}
+}
+
+func TestResultsOfMainFromAnOlderVersion(t *testing.T) {
+	s := open(t)
+	must(t, s.SetKV(t.Context(), "store/main-tests", []byte(`{"e2e":{"passed":[{"class":"shop","name":"orders"}],"failed":[{"name":"signs in"}]}}`)))
+	tests, err := s.MainTests(t.Context())
+	must(t, err)
+	if j := tests["e2e"]; len(j.Passed) != 1 || j.Passed[0].Name != "orders" || j.Passed[0].Seconds != nil || len(j.Failed) != 1 || !j.At.IsZero() {
+		t.Errorf("read %+v", tests)
 	}
 }
 

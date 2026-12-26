@@ -348,7 +348,9 @@ func (h *Hygiene) resultsOf(ctx context.Context, e core.Environment, name string
 			reports = append(reports, report)
 		}
 		if len(reports) > 1 || len(reports) == 1 && !verdict.Again(reports[0], nil) {
-			return verdict.Main(reports...), nil
+			results := verdict.Main(reports...)
+			results.At = time.Now()
+			return results, nil
 		}
 		run, err := h.runJob(ctx, e, name)
 		if err != nil {

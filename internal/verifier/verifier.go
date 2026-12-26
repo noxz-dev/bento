@@ -286,9 +286,9 @@ func (v *Verifier) judgeJob(ctx context.Context, c *check, j *core.TestJob, runs
 		switch {
 		case r.State == core.JobRunning:
 			running = true
-		case r.State == core.JobCancelled: // no result
-		case r.ExitCode != nil:
+		case verdict.Counts(r):
 			done = append(done, r)
+		case r.State == core.JobCancelled: // no result
 		default:
 			failed = append(failed, r)
 		}
@@ -296,7 +296,7 @@ func (v *Verifier) judgeJob(ctx context.Context, c *check, j *core.TestJob, runs
 	givenUp := len(failed) > len(retries)
 	// A single run whose ID is in the verdict was looked at, and is not enough.
 	if len(done) > 1 || len(done) == 1 && (givenUp || !slices.Contains(j.Runs, done[0].ID)) {
-		enough, judged, err := v.compare(ctx, j.Job, done[:min(len(done), 2)])
+		enough, judged, err := v.compare(ctx, j.Job, done[:min(len(done), verdict.MaxRuns)])
 		if err != nil {
 			return false, err
 		}

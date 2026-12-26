@@ -89,9 +89,9 @@ func (w *world) count() int {
 // main stores what the tests say about main.
 func (w *world) main(passed, failed []string) {
 	w.t.Helper()
-	ids := func(names []string) (out []core.CaseID) {
+	ids := func(names []string) (out []core.MainCase) {
 		for _, n := range names {
-			out = append(out, core.CaseID{Class: "shop", Name: n})
+			out = append(out, core.MainCase{CaseID: core.CaseID{Class: "shop", Name: n}})
 		}
 		return out
 	}
