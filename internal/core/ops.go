@@ -26,6 +26,9 @@ type Operations interface {
 	JobRun(ctx context.Context, actor Identity, env, id string) (JobRun, error)
 	JobRuns(ctx context.Context, actor Identity, env string) ([]JobRun, error)
 	JobReport(ctx context.Context, actor Identity, env, id string) (name string, content []byte, err error)
+	// JobTests returns the report of a run case by case, next to main and to the
+	// other run of its verdict.
+	JobTests(ctx context.Context, actor Identity, env, id string) (JobTests, error)
 	// ReportFile returns one file of a report that holds several, by its name in the
 	// Verdict. A program of a branch wrote it.
 	ReportFile(ctx context.Context, actor Identity, env, id, file string) ([]byte, error)

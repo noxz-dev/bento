@@ -138,6 +138,9 @@ func (o *Ops) JobReport(_ ctx, a ident, env, id string) (string, []byte, error) 
 	r, err := call[Report](o, "JobReport", a, env, id)
 	return r.Name, r.Content, err
 }
+func (o *Ops) JobTests(_ ctx, a ident, env, id string) (core.JobTests, error) {
+	return call[core.JobTests](o, "JobTests", a, env, id)
+}
 func (o *Ops) ReportFile(_ ctx, a ident, env, id, file string) ([]byte, error) {
 	return call[[]byte](o, "ReportFile", a, env, id, file)
 }

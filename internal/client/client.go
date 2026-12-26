@@ -219,6 +219,10 @@ func (c *Client) JobReport(ctx context.Context, _ core.Identity, name, id string
 	return c.download(ctx, env(name, "/jobs/"+url.PathEscape(id)+"/report"), nil)
 }
 
+func (c *Client) JobTests(ctx context.Context, _ core.Identity, name, id string) (core.JobTests, error) {
+	return call[core.JobTests](ctx, c, "GET", env(name, "/jobs/"+url.PathEscape(id)+"/tests"), nil, nil)
+}
+
 func (c *Client) ReportFile(ctx context.Context, _ core.Identity, name, id, file string) ([]byte, error) {
 	_, content, err := c.download(ctx, env(name, "/jobs/"+url.PathEscape(id)+"/report/file"), url.Values{"name": {file}})
 	return content, err

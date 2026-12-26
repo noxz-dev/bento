@@ -131,6 +131,46 @@ func (s *Service) ReportFile(ctx context.Context, actor core.Identity, env, id, 
 	return content, nil
 }
 
+// JobTests may be asked by whoever may read the report.
+func (s *Service) JobTests(ctx context.Context, actor core.Identity, env, id string) (core.JobTests, error) {
+	run, err := s.JobRun(ctx, actor, env, id)
+	if err != nil {
+		return core.JobTests{}, err
+	}
+	all, err := s.Store.JobRuns(ctx, run.Env, 0)
+	if err != nil {
+		return core.JobTests{}, err
+	}
+	pair := verdict.Pair(run, all)
+	if run.State == core.JobRunning {
+		return verdict.Pending(run, pair), nil
+	}
+	onMain, err := s.Store.MainTests(ctx)
+	if err != nil {
+		return core.JobTests{}, err
+	}
+	report, err := verdict.Fetch(ctx, s.Blobs, run)
+	if err != nil {
+		return core.JobTests{}, core.Wrap(core.ReasonInternal, err, "the report cannot be read")
+	}
+	var other *verdict.Report
+	for _, r := range pair {
+		if r.ID == run.ID || !verdict.Counts(r) {
+			continue
+		}
+		o, err := verdict.Fetch(ctx, s.Blobs, r)
+		if err != nil {
+			return core.JobTests{}, core.Wrap(core.ReasonInternal, err, "the report of the other run cannot be read")
+		}
+		other = &o
+	}
+	var main *core.MainJob
+	if m, ok := onMain[run.Component]; ok {
+		main = &m
+	}
+	return verdict.Tests(run, report, main, other, pair), nil
+}
+
 func (s *Service) LogInstances(ctx context.Context, actor core.Identity, env, component string) ([]core.LogInstance, error) {
 	if err := caller(actor); err != nil {
 		return nil, err
