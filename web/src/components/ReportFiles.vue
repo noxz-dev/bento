@@ -1,0 +1,37 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import { api, type TestFile } from '../api.ts'
+import { useEnv } from '../env.ts'
+import { baseName, isPicture } from '../reports.ts'
+import { openDialog } from '../ui.ts'
+import AppIcon from './AppIcon.vue'
+import FileDialog from './FileDialog.vue'
+
+/** Pictures that tests left, small, and the names of other files. `of` says what they belong to, and `runs` tells the runs apart. */
+const { files, of, runs = [] } = defineProps<{ files: TestFile[]; of: string; runs?: string[] }>()
+const { env } = useEnv()
+const key = (f: TestFile) => `${f.run} ${f.name}`
+/** Those that only call themselves a picture. */
+const refused = ref(new Set<string>())
+const shown = (f: TestFile) => isPicture(f.name) && !refused.value.has(key(f))
+const pictures = computed(() => files.filter(shown))
+const others = computed(() => files.filter((f) => !shown(f)))
+const from = (f: TestFile) => (runs.length < 2 ? '' : f.run === runs[0] ? ', first run' : ', second run')
+const alt = (f: TestFile) => `Picture ${baseName(f.name)} of ${of}${from(f)}`
+const show = (file: TestFile) => openDialog(FileDialog, { env: env.value.name, file, alt: alt(file) })
+</script>
+
+<template>
+  <ul v-if="pictures.length" class="flex flex-wrap gap-2" :aria-label="`Pictures of ${of}`">
+    <li v-for="f in pictures" :key="key(f)" class="max-w-full">
+      <button type="button" class="focus-ring block max-w-full overflow-hidden rounded-lg border border-zinc-200 bg-zinc-100 transition-colors duration-150 hover:border-zinc-400 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:border-zinc-500" :title="`Show ${f.name} larger`" @click="show(f)">
+        <img :src="api.reportFileUrl(env.name, f)" :alt="alt(f)" loading="lazy" class="h-28 min-w-20 max-w-full object-contain" @error="refused.add(key(f))">
+      </button>
+    </li>
+  </ul>
+  <ul v-if="others.length" class="flex flex-wrap gap-1.5" :aria-label="`Files of ${of}`">
+    <li v-for="f in others" :key="key(f)" class="max-w-full">
+      <button type="button" class="outline-button h-auto min-h-7 max-w-full py-0.5 text-left whitespace-normal" :title="f.name" @click="show(f)"><AppIcon name="eye" small /><span class="wrap-anywhere">{{ baseName(f.name) }}{{ from(f) }}</span></button>
+    </li>
+  </ul>
+</template>

@@ -54,8 +54,8 @@ func (s *stack) agentWorksAlone(t *testing.T) {
 		}
 	}
 
-	if tools, err := session.ListTools(s.ctx, nil); err != nil || len(tools.Tools) != 13 {
-		t.Errorf("want thirteen tools, got %+v, %v", tools, err)
+	if tools, err := session.ListTools(s.ctx, nil); err != nil || len(tools.Tools) != 14 {
+		t.Errorf("want fourteen tools, got %+v, %v", tools, err)
 	}
 	if text := must("list_components", nil); !strings.Contains(text, `"frontend"`) {
 		t.Errorf("the catalog lacks the frontend: %s", text)

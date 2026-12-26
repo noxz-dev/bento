@@ -138,7 +138,12 @@ func MarkRestored(ctx context.Context, s core.Store, blobs core.BlobStore) error
 		if r.LastReport == "" {
 			continue // bento never wrote there and stays silent
 		}
-		if err := s.UpdatePRRecord(ctx, r.PRKey, func(r *core.PRRecord) { r.LastReport = reportUnknown }); err != nil {
+		if err := s.UpdatePRRecord(ctx, r.PRKey, func(r *core.PRRecord) {
+			r.LastReport, r.LastStatus = reportUnknown, ""
+			if r.LastTests != "" {
+				r.LastTests = reportUnknown
+			}
+		}); err != nil {
 			return err
 		}
 	}

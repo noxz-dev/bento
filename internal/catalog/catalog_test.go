@@ -154,6 +154,12 @@ components:
     timeout: 1h
     migrations: [db/postgres]
     needs: { postgres: { databases: [app] }, rabbitmq: {} }
+  e2e:
+    kind: job
+    repository: e2e
+    image: registry.internal/platform/e2e
+    stage: on-demand
+    verify: { when: ready, covers: [api, elsewhere] }
   auth:
     scope: shared
     shared: { url: "https://auth.internal", sign_in: "https://auth.internal/login" }
@@ -293,6 +299,10 @@ func TestValidate(t *testing.T) {
 		{"sleep after no time", base + "health: { http: /, port: 80 }\nsleep: {}", core.ReasonCatalogInvalid, "at least 10s"},
 		{"sleep on a port that is none", base + "health: { http: /, port: 80 }\nsleep: { after: 10m, ports: [0] }", core.ReasonCatalogInvalid, "sleep.ports"},
 		{"sleep on the port of the door", base + "health: { http: /, port: 80 }\nsleep: { after: 10m, ports: [19001] }", core.ReasonCatalogInvalid, "19001"},
+		{"verify at another time", base + "kind: job\nstage: on-demand\nverify: { when: always }", core.ReasonCatalogInvalid, "use ready"},
+		{"verify without a time", base + "kind: job\nstage: on-demand\nverify: { covers: [a] }", core.ReasonCatalogInvalid, "use ready"},
+		{"verify of a seed job", base + "kind: job\nstage: seed\nverify: { when: ready }", core.ReasonCatalogInvalid, "stage: on-demand"},
+		{"verify of a service", base + "verify: { when: ready }", core.ReasonCatalogInvalid, "are for jobs"},
 		{"sleep of a job", base + "kind: job\nstage: seed\nsleep: { after: 10m }", core.ReasonCatalogInvalid, "cannot sleep"},
 		{"sleep of an nginx config", "nginx: a.conf\nexpose: { name: x }\nsleep: { after: 10m }", core.ReasonCatalogInvalid, "cannot sleep"},
 		{"shared outside the central catalog", base + "scope: shared\nshared: { port: 80 }", core.ReasonCatalogInvalid, "central catalog"},

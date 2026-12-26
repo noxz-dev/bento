@@ -23,6 +23,8 @@ const (
 	// survive a connection that comes back.
 	jobGrace = 10 * time.Minute
 	runsKept = 100 // looked through to find unfinished runs
+	// cancelTimeout is for one try to end a run on its host.
+	cancelTimeout = time.Minute
 )
 
 // render produces the project with its values. The project carries the newest
@@ -71,7 +73,12 @@ func (m *Manager) closeRuns(ctx context.Context, id core.EnvID, why string) erro
 		return err
 	}
 	for _, j := range runs {
-		if err := m.closeRun(ctx, j, core.JobFailed, j.Component+" did not finish: "+why); err != nil {
+		state := core.JobFailed
+		if j.Automatic {
+			state = core.JobCancelled
+		}
+		j.Problem = why
+		if err := m.closeRun(ctx, j, state, j.Component+" did not finish: "+why); err != nil {
 			return err
 		}
 	}
@@ -92,8 +99,9 @@ func (m *Manager) closeRun(ctx context.Context, j core.JobRun, state, message st
 }
 
 // openRun stores a run before it starts, so that a restart finds it and
-// attaches to it instead of starting a second one.
-func (m *Manager) openRun(ctx context.Context, e core.Environment, rev core.Revision, component string, digest core.Digest, by string) (core.JobRun, error) {
+// attaches to it instead of starting a second one. attempt is 0 unless the run is
+// an automatic one.
+func (m *Manager) openRun(ctx context.Context, e core.Environment, rev core.Revision, component string, digest core.Digest, by string, attempt int) (core.JobRun, error) {
 	id, err := m.newID()
 	if err != nil {
 		return core.JobRun{}, err
@@ -101,6 +109,7 @@ func (m *Manager) openRun(ctx context.Context, e core.Environment, rev core.Revi
 	j := core.JobRun{
 		ID: id, Env: e.ID, Component: component, Stage: rev.Descriptors[component].Stage, Revision: rev.Number,
 		Commit: rev.Components[component].Commit, Digest: digest, Actor: by, State: core.JobRunning, StartedAt: time.Now(),
+		Automatic: attempt > 0, Attempt: attempt,
 	}
 	if err := m.Store.SaveJobRun(ctx, j); err != nil {
 		return j, err
@@ -123,7 +132,14 @@ func (m *Manager) attach(ctx context.Context, e core.Environment, out render.Out
 		if ctx.Err() != nil || core.IsReason(err, core.ReasonRunnerUnavailable) {
 			return err
 		}
+		j.Problem = plan.Message(err)
 		return errors.Join(err, m.closeRun(ctx, j, core.JobFailed, j.Component+" could not run"))
+	}
+	if ctx.Err() != nil {
+		return ctx.Err() // whoever ended the run closes it
+	}
+	if res.Cancelled {
+		return m.closeRun(ctx, j, core.JobCancelled, j.Component+" was cancelled")
 	}
 	j.ExitCode, j.StartedAt, j.LogRef = &res.ExitCode, res.StartedAt, res.Instance
 	if len(res.Report) > 0 {
@@ -172,7 +188,7 @@ func (r *run) migrate(ctx context.Context, item plan.Item) error {
 
 func (r *run) stageJob(ctx context.Context, name string, also func(*core.Environment)) error {
 	digest := r.plan.Digests[name]
-	j, err := r.m.openRun(ctx, r.e, r.rev, name, digest, actor)
+	j, err := r.m.openRun(ctx, r.e, r.rev, name, digest, actor, 0)
 	if err != nil {
 		return err
 	}
@@ -317,11 +333,11 @@ func (m *Manager) RunJob(ctx context.Context, id core.EnvID, req core.RunJobRequ
 	if len(missing) > 0 {
 		return core.JobRun{}, core.Errorf(core.ReasonConflict, "the image %s is not in the registry", missing[0])
 	}
-	run, begin := w.holdForJob()
+	run, begin := w.holdForJob(false)
 	if !begin {
 		return core.JobRun{}, core.Errorf(core.ReasonConflict, "the environment is being updated; wait until it is ready and repeat the request")
 	}
-	j, err := m.openRun(ctx, e, rev, req.Component, digests[req.Component], by)
+	j, err := m.openRun(ctx, e, rev, req.Component, digests[req.Component], by, 0)
 	if err == nil {
 		err = core.SaveKV(ctx, m.Store, requestKey(j.ID), req)
 	}
@@ -332,6 +348,64 @@ func (m *Manager) RunJob(ctx context.Context, id core.EnvID, req core.RunJobRequ
 	w.jobStarted(j.ID, run)
 	m.follow(run.ctx, w, j, req)
 	return j, nil
+}
+
+// RunTest starts a job of a revision by itself: nobody asked for it, so it gives
+// way to every change, keeps nothing awake and does not count as use.
+// ReasonConflict: not now. A job that cannot run leaves a failed run that says why.
+func (m *Manager) RunTest(ctx context.Context, id core.EnvID, revision, attempt int, component string) (core.JobRun, error) {
+	w := m.worker(id)
+	if w == nil {
+		return core.JobRun{}, core.Errorf(core.ReasonConflict, "the control service is starting or stopping")
+	}
+	run, begin := w.holdForJob(true)
+	if !begin {
+		return core.JobRun{}, core.Errorf(core.ReasonConflict, "the environment changes or runs another job")
+	}
+	j, err := m.openTest(ctx, id, revision, attempt, component)
+	if err != nil || j.State != core.JobRunning {
+		w.jobEnded(run.key)
+		return j, err
+	}
+	w.jobStarted(j.ID, run)
+	m.follow(run.ctx, w, j, core.RunJobRequest{Component: component})
+	return j, nil
+}
+
+func (m *Manager) openTest(ctx context.Context, id core.EnvID, revision, attempt int, component string) (core.JobRun, error) {
+	e, err := m.Store.Environment(ctx, id)
+	if err != nil {
+		return core.JobRun{}, err
+	}
+	if e.Goal != core.GoalRunning || e.State != core.StateReady || e.Revision != revision || e.Applied.Revision != revision || e.Applied.StartedRev != revision {
+		return core.JobRun{}, core.Errorf(core.ReasonConflict, "revision %d is not what the environment runs now", revision)
+	}
+	rev, err := m.jobRevision(ctx, e, core.RunJobRequest{Component: component})
+	if err != nil {
+		return core.JobRun{}, err
+	}
+	digests, missing, problem := m.Resolver.Images(ctx, rev)
+	if problem == nil && len(missing) > 0 {
+		problem = core.Errorf(core.ReasonImageTimeout, "the image %s is not in the registry", missing[0])
+	}
+	j, err := m.openRun(ctx, e, rev, component, digests[component], actor, attempt)
+	if err == nil && problem != nil {
+		j.Problem = plan.Message(problem)
+		err = m.closeRun(ctx, j, core.JobFailed, component+" could not run: "+j.Problem)
+		j.State = core.JobFailed
+	}
+	return j, err
+}
+
+// CancelTest ends an automatic run. Its record closes once its host knows.
+func (m *Manager) CancelTest(id core.EnvID, run string) {
+	if w := m.worker(id); w != nil {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if j, ok := w.jobs[run]; ok && j.automatic {
+			j.cancel(errGaveWay)
+		}
+	}
 }
 
 // jobRevision is the running revision with the job's image and parameters put in.
@@ -372,10 +446,62 @@ func (m *Manager) follow(ctx context.Context, w *worker, j core.JobRun, req core
 		if err != nil && m.stopping() {
 			return // the run stays open and is picked up again
 		}
+		if j.Automatic && ctx.Err() != nil {
+			m.endTest(j, context.Cause(ctx).Error())
+			return
+		}
 		if err != nil && ctx.Err() == nil {
 			m.Log.Warn("on-demand job", "env", j.Env, "job", j.ID, "component", j.Component, "error", err)
 		}
 	})
+}
+
+// endTest ends an automatic run on its host as well. Nobody waits for that. The
+// record stays open until then, so that a restart in between leads back here.
+func (m *Manager) endTest(j core.JobRun, why string) {
+	m.mu.Lock()
+	ctx := m.ctx
+	m.mu.Unlock()
+	if ctx == nil {
+		return
+	}
+	for deadline := time.Now().Add(jobGrace); ; {
+		run, err := m.Store.JobRun(ctx, j.ID)
+		if err == nil && run.State != core.JobRunning {
+			return // it was over, or its containers are gone with those of the environment
+		}
+		if err == nil {
+			err = m.cancelOnHost(ctx, j)
+		}
+		if err == nil || time.Now().After(deadline) {
+			j.Problem = why
+			err = m.closeRun(ctx, j, core.JobCancelled, j.Component+" was cancelled: "+why)
+		}
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		m.Log.Warn("cancel an automatic job", "env", j.Env, "job", j.ID, "component", j.Component, "error", err)
+		if rest(ctx, hostsEvery, nil, nil) != nil {
+			return
+		}
+	}
+}
+
+func (m *Manager) cancelOnHost(ctx context.Context, j core.JobRun) error {
+	e, err := m.Store.Environment(ctx, j.Env)
+	if err != nil {
+		return err
+	}
+	runner, err := m.runner(e.Host)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, cancelTimeout)
+	defer cancel()
+	if err = runner.CancelJob(ctx, m.project(e), j.ID); core.Unsupported(err) {
+		return nil // it runs to its end there, and nobody reads what it says
+	}
+	return err
 }
 
 func (m *Manager) stopping() bool {
@@ -398,6 +524,7 @@ func (m *Manager) finishOnDemand(ctx context.Context, j core.JobRun, req core.Ru
 		}
 	}
 	if err != nil {
+		j.Problem = plan.Message(err)
 		return errors.Join(err, m.closeRun(ctx, j, core.JobFailed, j.Component+" could not run"))
 	}
 	timeout := rev.Descriptors[j.Component].Timeout
@@ -420,11 +547,15 @@ func (m *Manager) finishOnDemand(ctx context.Context, j core.JobRun, req core.Ru
 			m.log(e).Error("store the result of a job", "job", j.ID, "error", err)
 		}
 		if time.Now().After(deadline) {
+			j.Problem = why
 			return m.closeRun(ctx, j, core.JobFailed, j.Component+" did not finish: "+why)
 		}
 		if err := rest(ctx, hostsEvery, nil, nil); err != nil {
 			return err
 		}
+	}
+	if j.Automatic {
+		return nil
 	}
 	if err := m.Store.SetKV(ctx, requestKey(j.ID), nil); err != nil {
 		return err
@@ -460,7 +591,7 @@ func (m *Manager) resumeJobs(ctx context.Context, e core.Environment) {
 		if w == nil {
 			return
 		}
-		run, ok := w.holdForJob()
+		run, ok := w.holdForJob(j.Automatic)
 		if !ok {
 			return // the process stops again
 		}
@@ -469,27 +600,32 @@ func (m *Manager) resumeJobs(ctx context.Context, e core.Environment) {
 	}
 }
 
-// jobHold keeps updates away for a job whose run is not stored yet.
+// jobHold is an on-demand job of an environment. One that somebody started keeps
+// updates away, also before its run is stored.
 type jobHold struct {
-	key    string // in worker.jobs, until the run has an ID
-	ctx    context.Context
-	cancel context.CancelCauseFunc
+	key       string // in worker.jobs, until the run has an ID
+	automatic bool
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
 }
 
-// holdForJob keeps updates away, unless one is in progress.
-func (w *worker) holdForJob() (jobHold, bool) {
+var errGaveWay = errors.New("the environment changes")
+
+// holdForJob keeps updates away, unless one is in progress. An automatic job
+// keeps nothing away, and does not begin beside another job.
+func (w *worker) holdForJob(automatic bool) (jobHold, bool) {
 	w.m.mu.Lock()
 	ctx := w.m.ctx
 	w.m.mu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if ctx == nil || w.changing {
+	if ctx == nil || w.changing || automatic && len(w.jobs) > 0 {
 		return jobHold{}, false
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	w.holds++
-	h := jobHold{fmt.Sprint("starting ", w.holds), ctx, cancel}
-	w.jobs[h.key] = cancel
+	h := jobHold{fmt.Sprint("starting ", w.holds), automatic, ctx, cancel}
+	w.jobs[h.key] = h
 	return h, true
 }
 
@@ -497,14 +633,14 @@ func (w *worker) jobStarted(id string, h jobHold) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.jobs, h.key)
-	w.jobs[id] = h.cancel
+	w.jobs[id] = h
 }
 
 func (w *worker) jobEnded(id string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if cancel := w.jobs[id]; cancel != nil {
-		cancel(nil)
+	if j, ok := w.jobs[id]; ok {
+		j.cancel(nil)
 	}
 	delete(w.jobs, id)
 }
@@ -512,18 +648,33 @@ func (w *worker) jobEnded(id string) {
 func (w *worker) cancelJobs(why string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, cancel := range w.jobs {
-		cancel(errors.New(why))
+	for _, j := range w.jobs {
+		j.cancel(errors.New(why))
 	}
 }
 
+// asked reports whether somebody started one of the jobs. The caller holds w.mu.
+func (w *worker) asked() bool {
+	for _, j := range w.jobs {
+		if !j.automatic {
+			return true
+		}
+	}
+	return false
+}
+
 // beginChange waits for on-demand jobs before containers are touched. A job on
-// a lost host does not count.
+// a lost host does not count, and an automatic one is cancelled.
 func (w *worker) beginChange(hostGone bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.jobs) > 0 && !w.skipJobWait && !hostGone {
+	if w.asked() && !w.skipJobWait && !hostGone {
 		return &waiting{message: "waiting for a running job to finish", every: checkEvery}
+	}
+	for _, j := range w.jobs {
+		if j.automatic {
+			j.cancel(errGaveWay)
+		}
 	}
 	w.changing, w.skipJobWait = true, false
 	return nil

@@ -4,6 +4,8 @@ build: Dockerfile
 stage: on-demand
 rerun: always
 timeout: 3m
+verify:
+  when: ready   # after each deployment, by itself
 needs:
   services: [gateway]
   shared: [auth]

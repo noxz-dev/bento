@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"bento/internal/core"
 )
@@ -201,14 +203,23 @@ func (c *call) verifyBaseline() error {
 }
 
 func (c *call) jobReport() error {
+	part := c.flags.String("file", "", "only the `file` of this name in the report")
 	file := c.flags.String("output", "", "write it to this `file` instead of standard output")
 	args, cl, err := c.begin(2, 2)
 	if err != nil {
 		return err
 	}
-	name, content, err := cl.JobReport(c.ctx, nobody, args[0], args[1])
+	name, content := *part, []byte(nil)
+	if *part != "" {
+		content, err = cl.ReportFile(c.ctx, nobody, args[0], args[1], *part)
+	} else {
+		name, content, err = cl.JobReport(c.ctx, nobody, args[0], args[1])
+	}
 	if err != nil {
 		return err
+	}
+	if *file == "" && c.Terminal && !c.json && !isText(content) {
+		return c.wrong("%s is not text; write it to a file with --output", clean(name))
 	}
 	if *file != "" {
 		if err := writeReport(c.local(*file), content); err != nil {
@@ -227,3 +238,5 @@ func (c *call) jobReport() error {
 	fmt.Fprint(c.Out, text)
 	return nil
 }
+
+func isText(content []byte) bool { return utf8.Valid(content) && !bytes.ContainsRune(content, 0) }

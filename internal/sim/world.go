@@ -51,6 +51,7 @@ import (
 	"bento/internal/provider/fakehost"
 	"bento/internal/reconciler"
 	"bento/internal/reconciler/reconcilertest"
+	"bento/internal/verifier"
 )
 
 const (
@@ -94,6 +95,7 @@ type process struct {
 	ops     *control.Service
 	intake  *intake.Intake
 	hygiene *hygiene.Hygiene
+	tests   *verifier.Verifier
 	serving sync.WaitGroup // connections of runners
 }
 
@@ -182,10 +184,13 @@ func minutes(n int) core.Duration { return core.Duration(time.Duration(n) * time
 
 // newSim builds the world and starts the control process. It has to be called
 // inside a synctest bubble.
-func newSim(t *testing.T, seed uint64, bad Sabotage) *Sim {
+func newSim(t *testing.T, seed uint64, bad Sabotage, set ...func(*Sim)) *Sim {
 	s := &Sim{
 		t: t, seed: seed, bad: bad, links: map[core.HostID]*link{}, drained: map[core.HostID]bool{}, mail: &mailbox{}, logs: &logBuffer{}, began: time.Now(),
 		down: 20 * time.Second, turn: make(chan struct{}, 1), starting: make(chan struct{}, 1), step: -1, on: map[string]int{},
+	}
+	for _, set := range set { // before the control process starts and reads it
+		set(s)
 	}
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	s.log = slog.New(slog.NewTextHandler(s.logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -209,6 +214,11 @@ func newSim(t *testing.T, seed uint64, bad Sabotage) *Sim {
 	api := s.w.Cat.Components["api"]
 	api.Sleep = &core.Sleep{After: minutes(10)}
 	s.w.SetComponent("api", api)
+	e2e := s.w.Cat.Components["e2e"]
+	e2e.Verify = &core.Verify{When: core.VerifyReady}
+	s.w.SetComponent("e2e", e2e)
+	s.w.JobTakes("e2e", testTakes)
+	s.w.Tests = report
 	s.blobs = &blobs{BlobStore: s.w.Blobs}
 	s.w.Blobs = s.blobs
 	t.Cleanup(s.end) // runs before the cleanup of the world, which it has to precede
@@ -294,6 +304,12 @@ func (s *Sim) process(ctx context.Context, m *reconciler.Manager) []func(context
 		Blobs: w.Blobs, Notifier: s.mail, Config: cfg, Central: w.Central, Rand: w.Rand, Log: s.log,
 	})
 	p.ops.UseHygiene(p.hygiene)
+	p.tests = verifier.New(verifier.Deps{Store: w.Store, Blobs: w.Blobs, Reconciler: s.tester(m), Log: s.log})
+	p.ops.UseTests(p.tests)
+	testing := p.tests.Run
+	if s.bad.untested {
+		testing = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+	}
 	p.intake = intake.New(intake.Deps{
 		Provider: w.Provider, Store: w.Store, Resolver: w.Resolver, Control: p.ops.Intake(), Config: w.Config,
 		Central: w.Central, Identity: identity,
@@ -302,7 +318,7 @@ func (s *Sim) process(ctx context.Context, m *reconciler.Manager) []func(context
 	s.proc = p
 	s.mu.Unlock()
 	s.bg.Go(func() { s.supervise(p) })
-	return []func(context.Context) error{p.intake.Run, p.hygiene.Run, func(ctx context.Context) error {
+	return []func(context.Context) error{p.intake.Run, p.hygiene.Run, testing, func(ctx context.Context) error {
 		<-ctx.Done()
 		p.serving.Wait()
 		return ctx.Err()
@@ -644,6 +660,11 @@ func (r runner) Apply(ctx context.Context, req core.ApplyRequest) (core.ApplyRes
 
 func (r runner) RunJob(ctx context.Context, req core.JobRequest) (core.JobResult, error) {
 	return deliver(r, ctx, "job", func() (core.JobResult, error) { return r.l.host.RunJob(ctx, req) })
+}
+
+func (r runner) CancelJob(ctx context.Context, project, run string) error {
+	_, err := deliver(r, ctx, "cancel job", func() (struct{}, error) { return struct{}{}, r.l.host.CancelJob(ctx, project, run) })
+	return err
 }
 
 func (r runner) Stop(ctx context.Context, project string) error {

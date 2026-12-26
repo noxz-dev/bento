@@ -73,10 +73,17 @@ type Hygiene interface {
 	ConfirmSweep(ctx context.Context, by core.Identity) (core.SweepReport, error)
 }
 
+// Tests is the part of verifier.Verifier used here.
+type Tests interface {
+	Stored(ctx context.Context, id core.EnvID) (*core.Verdict, error)
+	Retest(ctx context.Context, id core.EnvID, by string) (core.Verdict, error)
+}
+
 // Service implements core.Operations.
 type Service struct {
 	Deps
 	hygiene Hygiene
+	tests   Tests // nil in local mode, where nothing is tested by itself
 	started time.Time
 
 	// naming is held while an environment comes to life or ends: from the check of
@@ -103,6 +110,9 @@ func New(d Deps) *Service {
 // UseHygiene sets what ConfirmSweep and VerifyBaseline call. It is set after
 // New, because hygiene needs the service too. Call it before serving.
 func (s *Service) UseHygiene(h Hygiene) { s.hygiene = h }
+
+// UseTests makes verdicts a part of every status. Call it before serving.
+func (s *Service) UseTests(t Tests) { s.tests = t }
 
 // find looks an environment up by name, then by ID. The holder of a name comes
 // before one that is being destroyed. For the system the ID comes first, because

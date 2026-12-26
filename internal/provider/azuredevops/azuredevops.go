@@ -27,7 +27,6 @@ const (
 	pageSize      = 100
 	headsPrefix   = "refs/heads/"
 	statusGenre   = "bento"
-	statusName    = "environment"
 	downloadLimit = 4
 	// WebhookSecretHeader carries the webhook secret when the service hook does not use basic authentication.
 	WebhookSecretHeader = "X-Bento-Webhook-Secret"
@@ -453,20 +452,27 @@ func signature(text string) string {
 	return strings.TrimSpace(text[strings.LastIndex(text, "\n")+1:])
 }
 
-// Report posts a status, and writes the one updatable comment. The comment is
-// recognised by its signature line, not by its author: the token's owner may
-// write comments of their own.
-func (p *Provider) Report(ctx context.Context, key core.PRKey, r core.PRReport) error {
+func (p *Provider) status(ctx context.Context, key core.PRKey, r core.PRReport) error {
 	body := map[string]any{
 		"state":       string(r.State),
 		"description": r.Summary,
-		"context":     map[string]string{"genre": statusGenre, "name": statusName},
+		"context":     map[string]string{"genre": statusGenre, "name": cmp.Or(r.Name, core.StatusEnvironment)},
 	}
 	if r.URL != "" {
 		body["targetUrl"] = r.URL
 	}
-	if _, err := p.do(ctx, http.MethodPost, p.prURL(key, "/statuses"), nil, body, nil); err != nil {
-		return wrapMissing(err, key.Repo, prName(key.Number))
+	_, err := p.do(ctx, http.MethodPost, p.prURL(key, "/statuses"), nil, body, nil)
+	return wrapMissing(err, key.Repo, prName(key.Number))
+}
+
+// Report posts a status, and writes the one updatable comment. The comment is
+// recognised by its signature line, not by its author: the token's owner may
+// write comments of their own.
+func (p *Provider) Report(ctx context.Context, key core.PRKey, r core.PRReport) error {
+	if r.State != "" {
+		if err := p.status(ctx, key, r); err != nil {
+			return err
+		}
 	}
 	if r.Comment == "" {
 		return nil

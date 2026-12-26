@@ -15,7 +15,7 @@ const router = useRouter()
 const size = 50
 const types: { value: string; label: string }[] = [
   { value: '', label: 'Everything' }, { value: 'state', label: 'State changes' }, { value: 'revision', label: 'Revisions' },
-  { value: 'job', label: 'Job runs' }, { value: 'action', label: 'Actions' }, { value: 'move', label: 'Moves between hosts' }, { value: 'admin', label: 'Admin work' }, { value: 'sweep', label: 'Orphan sweep' }, { value: 'baseline', label: 'Baseline checks' },
+  { value: 'job', label: 'Job runs' }, { value: 'tests', label: 'Test results' }, { value: 'action', label: 'Actions' }, { value: 'move', label: 'Moves between hosts' }, { value: 'admin', label: 'Admin work' }, { value: 'sweep', label: 'Orphan sweep' }, { value: 'baseline', label: 'Baseline checks' },
 ]
 const filter = computed(() => ({ env: queryText(route.query.env), actor: queryText(route.query.actor), type: queryText(route.query.type) }))
 const form = ref({ env: '', actor: '', type: '' })

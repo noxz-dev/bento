@@ -41,7 +41,8 @@ type Control interface {
 	// override with the newest commit. One that follows another branch by now stays.
 	FollowBranches(ctx context.Context, id core.EnvID, heads map[string]core.Override) error
 	Redeploy(ctx context.Context, id core.EnvID, components []string, actor core.Identity) error
-	Status(ctx context.Context, id core.EnvID) (core.Status, error) // the members in a fixed order
+	Retest(ctx context.Context, id core.EnvID, actor core.Identity) error // runs the tests of the newest revision again
+	Status(ctx context.Context, id core.EnvID) (core.Status, error)       // the members in a fixed order
 }
 
 // Resolver is the part of resolver.Resolver the intake uses.

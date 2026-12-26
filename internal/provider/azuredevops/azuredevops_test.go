@@ -259,6 +259,35 @@ func TestReportUpdatesItsOneComment(t *testing.T) {
 	}
 }
 
+func TestTheTestsHaveTheirOwnStatus(t *testing.T) {
+	h, p := setup(t)
+	n := open(t, h, "f", "x")
+	for _, r := range []core.PRReport{
+		{State: core.StatusSucceeded, Summary: "ready", Comment: "ready\n\n_signature_"},
+		{Name: core.StatusTests, State: core.StatusPending, Summary: "running", URL: "https://bento.test/x"},
+		{Comment: "running\n\n_signature_"}, // no status
+		{Name: core.StatusTests, State: core.StatusFailed, Summary: "2 of 41 tests broke"},
+		{Name: core.StatusTests, State: core.StatusNotApplicable, Summary: "No environment"},
+	} {
+		if err := p.Report(t.Context(), core.PRKey{Repo: "api", Number: n}, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pr := must(h.PullRequest("api", n))
+	want := []fakehost.Status{
+		{State: "succeeded", Description: "ready", Genre: "bento", Name: "environment"},
+		{State: "pending", Description: "running", Genre: "bento", Name: "tests", TargetURL: "https://bento.test/x"},
+		{State: "failed", Description: "2 of 41 tests broke", Genre: "bento", Name: "tests"},
+		{State: "notApplicable", Description: "No environment", Genre: "bento", Name: "tests"},
+	}
+	if !slices.Equal(pr.Statuses, want) {
+		t.Errorf("statuses = %+v", pr.Statuses)
+	}
+	if len(pr.Comments) != 1 || pr.Comments[0].Text != "running\n\n_signature_" {
+		t.Errorf("comments = %+v", pr.Comments)
+	}
+}
+
 func TestReportWhenTheCommentCannotBeChanged(t *testing.T) {
 	h := fakehost.New("secret")
 	h.CreateRepository("api")

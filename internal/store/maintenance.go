@@ -64,6 +64,7 @@ func (s *Store) PruneHistory(ctx context.Context, before time.Time) error {
 			orphans(core.KVPullRequest, `SELECT repo || '#' || number FROM pr_records`),
 			orphans(core.KVJobRun, `SELECT id FROM job_runs`),
 			orphans(core.KVContainers, living),
+			orphans(core.KVVerdict, living),
 		} {
 			args := []any{cutoff}
 			if !strings.Contains(q, "?1") {

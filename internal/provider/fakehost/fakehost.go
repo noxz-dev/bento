@@ -68,6 +68,16 @@ type PullRequest struct {
 	Comments    []Comment     `json:"comments"` // by thread, then ID
 }
 
+// Status is the newest status of that name, or an empty one.
+func (p PullRequest) Status(name string) Status {
+	for _, s := range slices.Backward(p.Statuses) {
+		if s.Name == name {
+			return s
+		}
+	}
+	return Status{}
+}
+
 type commit struct {
 	parents []core.Commit
 	files   map[string]string // path -> blob ID

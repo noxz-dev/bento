@@ -489,6 +489,10 @@ func TestLint(t *testing.T) {
 	write(t, filepath.Join(f.app.Dir, "catalog.yaml"), "dependencies: {queue: {engine: rabbitmq, image: 'rabbitmq:4'}}\n")
 	contains(t, f.run(0, "lint", "--catalog", filepath.Join(f.app.Dir, "catalog.yaml")), "1 component checked")
 	contains(t, f.err.String(), "api sleeps and needs queue", "messages do not wake it")
+
+	write(t, file, "component: api\nkind: job\nstage: on-demand\nimage: registry.test/platform/tests\nverify: {when: ready, covers: [api, gone]}\n")
+	contains(t, f.run(0, "lint", "--catalog", filepath.Join(f.app.Dir, "catalog.yaml")), "1 component checked, 0 problems.")
+	contains(t, f.err.String(), "api: verify.covers names gone, which")
 }
 
 func TestInitWritesAServerThatLoads(t *testing.T) {

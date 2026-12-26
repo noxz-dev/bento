@@ -124,7 +124,7 @@ func (f *fixture) verify(t *testing.T, component string, c core.Commit) {
 	t.Helper()
 	b := f.Baseline()
 	b.Commits[component] = c
-	if err := f.Store.SaveVerifiedBaseline(t.Context(), b); err != nil {
+	if err := f.Store.SaveVerifiedBaseline(t.Context(), b, nil); err != nil {
 		t.Fatal(err)
 	}
 }

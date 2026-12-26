@@ -13,6 +13,7 @@ import LifecycleSteps from '../components/LifecycleSteps.vue'
 import ProblemPanel from '../components/ProblemPanel.vue'
 import SecretText from '../components/SecretText.vue'
 import StateMark from '../components/StateMark.vue'
+import TestsPanel from '../components/TestsPanel.vue'
 
 const { env, refresh } = useEnv()
 
@@ -57,6 +58,8 @@ const idle = computed(() => goDuration(env.value.policy.idle_stop_after))
           </div>
         </div>
       </AppPanel>
+
+      <TestsPanel v-if="env.tests" :tests="env.tests" />
 
       <AppPanel title="Components" :hint="`${components.filter(([, c]) => c.override).length} of ${components.length} run a branch`">
         <table class="table folds">

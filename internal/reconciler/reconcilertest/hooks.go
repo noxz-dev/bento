@@ -36,6 +36,9 @@ type Hooks struct {
 	Before func(c *Call) (skip bool)
 	// After sees a call that took effect or failed. A job is seen when it ends.
 	After func(c Call)
+	// Tests is what a run of a job with verify reports, and its exit code. nil: its
+	// report is none.
+	Tests func(c Call) (report string, exit int)
 	// Placed sees an environment that got more room than it had, or room on another host.
 	Placed func(was, now core.Environment)
 	// Migrations lists the migration files in the image of a component, path to
@@ -113,6 +116,12 @@ func (w *World) FailJobs(component string, n int) {
 	defer w.mu.Unlock()
 	w.failJobs[component] = n
 }
+
+// RefuseJobs makes the next n runs of a job component end before they start, as
+// when the host has no room left on its disk.
+func (w *World) RefuseJobs(component string, n int) { w.FailJobs(refused+component, n) }
+
+const refused = "refused "
 
 func (w *World) jobFails(component string) bool {
 	w.mu.Lock()

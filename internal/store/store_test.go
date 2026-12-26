@@ -428,7 +428,8 @@ func TestRecordsKeepEveryField(t *testing.T) {
 	must(t, s.SaveJobRun(ctx, job))
 	must(t, s.SaveLogInstance(ctx, inst))
 	must(t, s.SaveToken(ctx, token))
-	must(t, s.SaveVerifiedBaseline(ctx, base))
+	tests := core.MainTests{"e2e": {Passed: []core.CaseID{{Class: "shop", Name: "orders"}}, Failed: []core.CaseID{{Name: "signs in"}}}}
+	must(t, s.SaveVerifiedBaseline(ctx, base, tests))
 	must(t, s.Close())
 
 	s = openAt(t, path)
@@ -464,6 +465,8 @@ func TestRecordsKeepEveryField(t *testing.T) {
 	check(gotTokens, []core.Token{token}, err)
 	gotBase, ok, err := s.VerifiedBaseline(ctx)
 	check(gotBase, base, err)
+	gotTests, err := s.MainTests(ctx)
+	check(gotTests, tests, err)
 	if !ok {
 		t.Error("verified baseline reported as absent")
 	}
@@ -700,6 +703,7 @@ func TestPruneHistoryRemovesTheNotesOfWhatIsGone(t *testing.T) {
 
 	kept := map[string]bool{
 		"job/young": true, "job/old": false, "job/unknown": false,
+		"verdict/living": true, "verdict/gonenv": false,
 		"containers/living": true, "containers/gonenv": false, "containers/unknown": false,
 		"main-heads:api": true,
 	}

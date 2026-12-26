@@ -53,7 +53,10 @@ type Store interface {
 	NewestMain(ctx context.Context) (map[string]Commit, error) // component -> commit with an image
 	SaveNewestMain(ctx context.Context, component string, commit Commit) error
 	VerifiedBaseline(ctx context.Context) (Baseline, bool, error)
-	SaveVerifiedBaseline(ctx context.Context, b Baseline) error
+	// SaveVerifiedBaseline stores a baseline together with what the test jobs said about it.
+	SaveVerifiedBaseline(ctx context.Context, b Baseline, tests MainTests) error
+	// MainTests belong to the verified baseline; empty when no job tested it.
+	MainTests(ctx context.Context) (MainTests, error)
 
 	// Cached reads from the Git host; immutable per commit. key e.g. "bento-dir", "hashes:db/postgres".
 	GitCache(ctx context.Context, repo RepoName, commit Commit, key string) ([]byte, bool, error)
@@ -114,6 +117,7 @@ const (
 	KVPullRequest = "intake-pr:"  // PRKey
 	KVJobRun      = "job/"        // JobRun.ID
 	KVContainers  = "containers/" // EnvID
+	KVVerdict     = "verdict/"    // EnvID
 )
 
 // LoadKV reads a JSON record. ok is false when there is none, or an empty one.
@@ -180,6 +184,9 @@ type PRRecord struct {
 	StoreJoin     EnvID    `json:"store_join,omitempty"`    // joined by click or CLI
 	Suggested     bool     `json:"suggested,omitempty"`     // the one suggestion was posted
 	LastReport    string   `json:"last_report,omitempty"`   // hash of the last report posted
+	LastStatus    string   `json:"last_status,omitempty"`   // hash of the status in it, without the comment
+	LastTests     string   `json:"last_tests,omitempty"`    // hash of the last status of the tests; "" when there was none
+	TestsPending  bool     `json:"tests_pending,omitempty"` // that status says that a verdict will follow
 	LastCommentAt string   `json:"last_comment,omitempty"`  // stamp of the newest comment already read
 	// ClosedAt is when intake first missed it among the open ones; zero while it is open.
 	ClosedAt time.Time `json:"closed_at,omitzero"`

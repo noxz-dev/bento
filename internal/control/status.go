@@ -25,9 +25,16 @@ func (s *Service) List(ctx context.Context, actor core.Identity) ([]core.Summary
 	}
 	out := make([]core.Summary, 0, len(envs))
 	for _, e := range envs {
-		sum, _, err := s.summary(ctx, e, actor)
+		sum, rev, err := s.summary(ctx, e, actor)
 		if err != nil {
 			return nil, err
+		}
+		tests, err := s.verdict(ctx, e, rev)
+		if err != nil {
+			return nil, err
+		}
+		if tests != nil {
+			sum.TestState = tests.State
 		}
 		out = append(out, sum)
 	}
@@ -123,6 +130,9 @@ func (s *Service) status(ctx context.Context, e core.Environment, actor core.Ide
 		return core.Status{}, err
 	}
 	st.Components = s.components(ctx, e, rev, doing, runs)
+	if st.Tests, err = s.verdict(ctx, e, rev); err != nil {
+		return core.Status{}, err
+	}
 	if err := s.logLinks(ctx, &st, e, runs); err != nil {
 		return core.Status{}, err
 	}
@@ -159,7 +169,7 @@ func (s *Service) components(ctx context.Context, e core.Environment, rev core.R
 	}
 	last := map[string]core.JobRun{}
 	for _, r := range runs { // newest first
-		if _, ok := last[r.Component]; !ok {
+		if _, ok := last[r.Component]; !ok && r.State != core.JobCancelled {
 			last[r.Component] = r
 		}
 	}

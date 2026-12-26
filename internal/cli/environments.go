@@ -75,6 +75,9 @@ func (c *call) describe() error {
 	for _, m := range st.Members {
 		c.say("  Pull request %s: %s", m.PRKey, m.Title)
 	}
+	if st.Tests != nil {
+		c.printTests(*st.Tests)
+	}
 	c.say("")
 	var rows [][]string
 	for _, name := range slices.Sorted(maps.Keys(st.Components)) {

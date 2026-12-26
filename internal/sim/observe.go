@@ -58,7 +58,8 @@ type observer struct {
 	secrets map[core.EnvID]map[string]bool    // sensitive values each environment was given
 	heirs   map[core.EnvID]map[string]bool    // those that came to it with saved data
 	work    map[core.EnvID]map[int]string     // calls of a reconcile in flight, seen in the control process
-	demand  map[core.EnvID]int                // on-demand jobs in flight
+	demand  map[core.EnvID]int                // on-demand jobs in flight that somebody started
+	tests   map[core.EnvID]context.Context    // tests in flight that nobody asked for
 	jobs    map[string]map[string]core.HostID // "env component" -> run -> host it runs on
 	next    int
 	confirm bool // an admin confirms the sweep right now
@@ -67,7 +68,8 @@ type observer struct {
 func newObserver(s *Sim) *observer {
 	return &observer{
 		s: s, secrets: map[core.EnvID]map[string]bool{}, heirs: map[core.EnvID]map[string]bool{}, work: map[core.EnvID]map[int]string{}, demand: map[core.EnvID]int{},
-		jobs: map[string]map[string]core.HostID{},
+		tests: map[core.EnvID]context.Context{},
+		jobs:  map[string]map[string]core.HostID{},
 	}
 }
 
@@ -328,6 +330,19 @@ func (r watchedRunner) RunJob(ctx context.Context, req core.JobRequest) (core.Jo
 		defer o.begin(req.Project.Env, "job "+req.Component)()
 		return r.Runner.RunJob(ctx, req)
 	}
+	if o.s.byItself(req) {
+		o.mu.Lock()
+		o.tests[req.Project.Env] = ctx
+		o.mu.Unlock()
+		defer func() {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			if o.tests[req.Project.Env] == ctx {
+				delete(o.tests, req.Project.Env)
+			}
+		}()
+		return r.Runner.RunJob(ctx, req)
+	}
 	o.mu.Lock()
 	o.demand[req.Project.Env]++
 	o.mu.Unlock()
@@ -382,6 +397,8 @@ func (o *observer) begin(env core.EnvID, op string) (end func()) {
 	}
 	o.work[env][id] = op
 	busy, waits := 0, o.demand[env] > 0 && op == "apply"
+	test := o.tests[env]
+	disturbed := test != nil && test.Err() == nil && op != "stop" && op != "remove"
 	for _, calls := range o.work {
 		// Stopping again what should not run, and removing a left-over copy, is
 		// what watching a settled environment does. It is not a reconcile.
@@ -401,6 +418,9 @@ func (o *observer) begin(env core.EnvID, op string) (end func()) {
 	}
 	if waits {
 		o.s.violate("Update waits for a job", "%s is changed while its on-demand job runs", o.s.nameOf(env))
+	}
+	if disturbed {
+		o.s.violate("Tests give way", "%s has %s while a test of it goes on that nobody asked for", o.s.nameOf(env), op)
 	}
 	return func() {
 		o.mu.Lock()

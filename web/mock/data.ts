@@ -1,6 +1,6 @@
 import type {
   BentoEvent, CapacityView, CatalogView, ComponentState, ComponentStatus, Descriptor, Identity, JobRun, LogLine,
-  Member, NextAction, Pin, Problem, PullRequest, RefusedCall, Revision, SavedData, SecretInfo, State, Status, Step, SystemView, Token, UserInfo, UsersView,
+  Member, NextAction, Pin, Problem, PullRequest, RefusedCall, Revision, SavedData, SecretInfo, State, Status, Step, SystemView, TestCounts, TestJob, Token, UserInfo, UsersView, Verdict,
 } from '../src/api.ts'
 
 const MB = 1024 * 1024
@@ -146,6 +146,7 @@ export const environments: Status[] = [
   build({ id: 'n8x3wc', name: 'warehouse-sync', state: 'requested', creator: jonas, age: 3, revision: 1, step: 'place', queue: 1, own: { worker: 'jonas/warehouse-sync' }, problem: { step: 'place', reason: 'no_capacity', message: 'No host has 4 GB free', since: 3 }, expires: 60 * 71 }),
   build({ id: 'q5j1fs', name: 'faster-reports', state: 'resolving', creator: priya, age: 1, revision: 1, step: 'resolve', own: { reports: 'priya/faster-reports' }, waiting: ['reports'], states: { reports: 'waiting_image' }, expires: 60 * 72 }),
   build({ id: 'z6g4hu', name: 'main-like-prod-with-long-nam', state: 'ready', creator: people.admin, age: 60 * 24 * 12, revision: 3, host: 'host-2', own: { api: 'release/2026-12' }, pinned: ['api'], behind: ['baseline'], expires: 60 * 40, used: 180 }),
+  build({ id: 'g5s2pw', name: 'cart-badges', state: 'ready', creator: jonas, age: 60 * 4, revision: 2, host: 'host-2', members: [pull('web', 997, 'Badges in the cart', 'jonas/cart-badges', jonas, 'tag')], used: 9 }),
   build({ id: 'c0y2oe', name: 'old-promo', state: 'destroying', creator: tomas, age: 60 * 24 * 15, revision: 8, step: 'teardown', host: 'host-1', members: [pull('web', 902, 'Promo banner', 'tomas/promo', tomas, 'tag', { state: 'abandoned' })], states: Object.fromEntries(services.map(([c]) => [c, 'stopped'])) }),
   build({ id: 'm0a1in', name: 'main', state: 'stopped', creator: { kind: 'system', id: 'bento' }, age: 60 * 24 * 90, revision: 88, used: 60 * 9 }),
 ]
@@ -237,6 +238,48 @@ jobs[searches.id] = [
   job(searches, 6, { component: 'e2e', stage: 'on-demand', state: 'succeeded', actor: `user:${priya.id}`, finished_at: ago(233), report_ref: 'x' }),
   job(searches, 9, { component: 'migrator', stage: 'migrate', state: 'succeeded' }),
 ]
+
+// What the test jobs say, by environment.
+const none: TestCounts = { total: 0, passed: 0, broken: 0, flaky: 0, already_broken: 0, skipped: 0, new: 0, missing: 0 }
+const testJob = (job: string, state: TestJob['state'], more: Partial<TestJob> = {}): TestJob => ({ job, state, runs: [], counts: none, cases: [], files: [], compared_with_main: true, ...more })
+function tested(name: string, state: Verdict['state'], summary: string, jobs: TestJob[]) {
+  const e = environments.find((x) => x.name === name)!
+  const counts = Object.fromEntries(Object.keys(none).map((k) => [k, jobs.reduce((n, j) => n + j.counts[k as keyof TestCounts], 0)])) as unknown as TestCounts
+  e.tests = { revision: e.revision, attempt: 1, state, summary, counts, jobs, compared_with_main: jobs.some((j) => j.counts.total > 0), started_at: ago(20) }
+}
+const auto = (e: Status, n: number, state: JobRun['state'], j: Partial<JobRun> = {}) => {
+  const run = job(e, n, { component: 'e2e', stage: 'on-demand', state, automatic: true, attempt: 1, exit_code: state === 'succeeded' ? 0 : state === 'failed' ? 1 : undefined, report_ref: 'x', finished_at: state === 'running' ? undefined : ago(n * 40 - 2.6), ...j })
+  jobs[e.id] = [run, ...jobs[e.id]!]
+  return run.id
+}
+const named = (name: string) => environments.find((e) => e.name === name)!
+const firstRun = auto(searches, 0.6, 'failed')
+const secondRun = auto(searches, 0.5, 'failed')
+tested('saved-searches', 'failed', '2 of 46 tests broke, 1 flaky, 1 already broken on main', [
+  testJob('e2e', 'failed', {
+    runs: [firstRun, secondRun], counts: { ...none, total: 46, passed: 39, broken: 2, flaky: 1, already_broken: 1, skipped: 3, new: 4, missing: 1 },
+    cases: [
+      { class: 'searches.spec.ts › Saved searches › as a customer who has bought something before', name: 'keeps a search after signing in again', result: 'broken', run: firstRun, new: true, message: "Error: expect(locator).toHaveText(expected)\nExpected: \"Winter jackets\"\nReceived: \"Something went wrong\"\n    at searches.spec.ts:41:31", files: ['test-results/searches-keeps-a-search/test-failed-1.png', 'test-results/searches-keeps-a-search-phone/test-failed-1.png', 'test-results/searches-keeps-a-search/answer.txt', 'test-results/searches-keeps-a-search/trace.zip'] },
+      { class: 'searches.spec.ts › Saved searches', name: 'GET /api/v1/customers/8812/saved-searches?with=notifications&sort=created_at:desc answers with every search of the customer', result: 'broken', run: firstRun, message: 'expected status 200, got 500', files: ['answers/saved-searches.txt'] },
+      { class: 'cart.spec.ts › Cart', name: 'counts the items', result: 'flaky', run: firstRun, message: 'Timeout 5000ms exceeded', files: [] },
+      { class: 'login.spec.ts › Sign in', name: 'remembers the language', result: 'already_broken', run: firstRun, message: "expected 'de', got 'en'", files: [] },
+    ],
+    files: [{ run: firstRun, name: 'server.log' }, { run: secondRun, name: 'server.log' }],
+  }),
+  testJob('smoke', 'skipped', { reason: 'nothing that it covers comes from a branch' }),
+])
+tested('main-like-prod-with-long-nam', 'passed', '43 tests passed', [testJob('e2e', 'passed', { runs: [auto(named('main-like-prod-with-long-nam'), 0.7, 'succeeded')], counts: { ...none, total: 46, passed: 43, skipped: 3, new: 1 } })])
+auto(sepa, 0.4, 'failed', { report_ref: undefined, log_ref: undefined, problem: 'the image reg.example.internal/platform/e2e:4f21c is not in the registry' })
+tested('sepa-refunds', 'failed', 'e2e could not run: the image reg.example.internal/platform/e2e:4f21c is not in the registry', [testJob('e2e', 'could_not_run', { reason: 'the image reg.example.internal/platform/e2e:4f21c is not in the registry' })])
+auto(named('cart-badges'), 0.3, 'cancelled', { problem: 'the environment changes', report_ref: undefined })
+auto(named('cart-badges'), 0.05, 'running', { report_ref: undefined })
+tested('cart-badges', 'running', 'Running e2e', [testJob('e2e', 'running'), testJob('smoke', 'waiting')])
+tested('review-bot-4f21c', 'waiting', 'The tests run when the environment is ready', [testJob('e2e', 'waiting')])
+
+/** A file of a report. */
+export const reportFile = (name: string) => name.endsWith('.txt')
+  ? 'GET /api/v1/customers/8812/saved-searches\nHTTP/1.1 500 Internal Server Error\nContent-Type: application/json\n\n{"error":"column \\"notify\\" does not exist"}\n'
+  : name.endsWith('.log') ? 'listening on :3000\nGET / 200 12ms\n' : 'PK\0\0'
 export const report = `<?xml version="1.0" encoding="UTF-8"?>
 <testsuites tests="42" failures="2" time="388.1">
   <testsuite name="checkout" tests="18" failures="2">

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -95,6 +96,7 @@ func TestWhoMayCallWhat(t *testing.T) {
 		{"POST", "/environments/a/stop", "", everyone},
 		{"POST", "/environments/a/start", "{}", everyone},
 		{"POST", "/environments/a/wait", "{}", everyone},
+		{"POST", "/environments/a/test", "", everyone},
 		{"GET", "/environments/a/logs?component=api", "", everyone},
 		{"GET", "/audit", "", everyone},
 		{"GET", "/catalog", "", everyone},
@@ -351,6 +353,47 @@ func TestJobReportIsADownload(t *testing.T) {
 	h := rec.Header()
 	if h.Get("Content-Type") != "application/octet-stream" || !strings.HasPrefix(h.Get("Content-Disposition"), "attachment") || h.Get("X-Content-Type-Options") != "nosniff" {
 		t.Errorf("headers %v", h)
+	}
+}
+
+// A branch controls the files of a report, and they come from the hostname of the
+// dashboard with its session.
+func TestFilesOfAReport(t *testing.T) {
+	f := setup(t)
+	const png = "\x89PNG\r\n\x1a\n"
+	for _, c := range []struct{ name, content, kind, disposition string }{
+		{"shots/login.png", png, "image/png", `inline; filename=login.png`},
+		{"a.jpg", "\xff\xd8\xff\xe0", "image/jpeg", `inline; filename=a.jpg`},
+		{"a.gif", "GIF89a", "image/gif", `inline; filename=a.gif`},
+		{"a.webp", "RIFF\x00\x00\x00\x00WEBPVP8 ", "image/webp", `inline; filename=a.webp`},
+		{"a picture.txt", png, "image/png", `inline; filename="a picture.txt"`},
+		{"login.png", "<script>alert(1)</script>", "application/octet-stream", `attachment; filename=login.png`},
+		{"a.svg", `<svg xmlns="http://www.w3.org/2000/svg"><script/></svg>`, "application/octet-stream", `attachment; filename=a.svg`},
+		{"page.html", "<!doctype html>", "application/octet-stream", `attachment; filename=page.html`},
+		{"answer.pdf", "%PDF-1.7", "application/octet-stream", `attachment; filename=answer.pdf`},
+		{`a"; filename=evil.exe`, "x", "application/octet-stream", `attachment; filename="a\"; filename=evil.exe"`},
+		{"prüfung.txt", "x", "application/octet-stream", `attachment; filename*=utf-8''pr%C3%BCfung.txt`},
+		{"empty", "", "application/octet-stream", `attachment; filename=empty`},
+	} {
+		f.ops.Set("ReportFile", []byte(c.content))
+		rec := f.do("user", "GET", api.Base+"/environments/a/jobs/1/report/file?name="+url.QueryEscape(c.name), "")
+		h := rec.Header()
+		if rec.Code != 200 || rec.Body.String() != c.content || h.Get("Content-Type") != c.kind || h.Get("Content-Disposition") != c.disposition {
+			t.Errorf("%s: %d %v", c.name, rec.Code, h)
+		}
+		if csp := h.Get("Content-Security-Policy"); h.Get("X-Content-Type-Options") != "nosniff" || !strings.HasPrefix(csp, "default-src 'none'") || !strings.HasSuffix(csp, "sandbox") {
+			t.Errorf("%s: %v", c.name, h)
+		}
+		calls := f.ops.Calls("ReportFile")
+		if got := calls[len(calls)-1].Args; got[2] != c.name {
+			t.Errorf("asked for %q", got)
+		}
+	}
+	if rec := f.do("user", "GET", api.Base+"/environments/a/jobs/1/report/file", ""); rec.Code != 422 {
+		t.Errorf("without a name: %d", rec.Code)
+	}
+	if rec := f.do("", "GET", api.Base+"/environments/a/jobs/1/report/file?name=a", ""); rec.Code != 401 {
+		t.Errorf("without a caller: %d", rec.Code)
 	}
 }
 

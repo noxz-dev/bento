@@ -59,6 +59,11 @@ export function takeOut(env: string, pull: PullKey, after?: () => void) {
   })
 }
 
+/** Runs the tests of the newest revision again. */
+export function testAgain(env: string, after?: () => void) {
+  void direct(api.retest(env), `The tests of ${env} run again.`, after)
+}
+
 /** Starts an action. Plans are shown first wherever the API offers one. */
 export function act(
   action: EnvAction, env: Summary, opts: { component?: string; revision?: number; after?: () => void } = {},

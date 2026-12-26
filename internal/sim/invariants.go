@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"bento/internal/core"
-	"bento/internal/provider/fakehost"
 	"bento/internal/reconciler/plan"
 	"bento/internal/reconciler/reconcilertest"
 )
@@ -62,6 +61,10 @@ var Invariants = []Invariant{
 		"Never more than four environments have an apply or a job of a plan in flight. Stopping again what should not run and removing a left-over copy belong to watching, not to a reconcile, and do not count."},
 	{"Update waits for a job", "Reconciler / Updates", "always",
 		"No container of an environment is applied while one of its on-demand jobs runs."},
+	{"Tests give way", "Simulation testing / Invariants; Reconciler / Updates", "always",
+		"No container of an environment is applied while the control process still follows a test that nobody asked for. An environment that says it waits for a job waits for one that somebody started, now or within the last minute."},
+	{"Every revision is tested", "Simulation testing / Invariants; API and agent interface / The verdict on a revision", "settled",
+		"A ready environment at its newest revision has a final verdict on that revision, and the verdict is what the commit of its api calls for whenever there are no results of main to compare with. Which commits break a test follows from their hash. An environment that is kept at its last good revision has none."},
 	{"One job of a name", "Reconciler / Triggers and concurrency; Host runners and placement / Runner contract", "always",
 		"A job starts on a host only when no run of the same job of that environment is under way on a host the control process can reach. On one host the runner makes a new run wait for the one before, and the simulated host does the same, so this is about two hosts."},
 	{"Recovery", "Simulation testing / Invariants", "settled",
@@ -89,7 +92,7 @@ var Invariants = []Invariant{
 	{"Idempotent create", "API and agent interface / Properties that make it usable by agents; Intake / Automatic names", "always",
 		"Repeating a create call returns the same environment and changes nothing."},
 	{"Report agrees", "Intake / Comment commands; Intake / Provider adapter", "settled",
-		"The status on each member pull request names the environment and its state, and exactly one kept comment says the same. An open pull request that is in no environment and asks for none does not show the state of one."},
+		"The status on each member pull request names the environment and its state, and exactly one kept comment says the same. The status of the tests is the verdict on the newest revision, or pending while there is none. No closed pull request that has left its environment waits for a verdict; after a restore the store may not know that one waits, so this is not checked then. An open pull request that is in no environment and asks for none does not show the state of one."},
 }
 
 func known(name string) bool {
@@ -128,6 +131,7 @@ func (s *Sim) safe() {
 	s.missingData()
 	s.ended(envs)
 	s.dismissedStay(envs)
+	s.giveWay(envs)
 	s.foreign()
 	s.readable()
 }
@@ -503,6 +507,7 @@ func (s *Sim) unsettled(report reporter) {
 	s.lifetimes(envs, report)
 	s.mergedStay(envs, report, true)
 	s.oneCopy(envs, report, true)
+	s.tested(envs, report)
 	s.reports(envs, report)
 	s.silent(envs, report)
 	s.nothingLeft(envs, report)
@@ -763,11 +768,14 @@ func (s *Sim) reports(envs []core.Environment, report reporter) {
 			if state == "" {
 				state = "pending"
 			}
-			switch last := lastStatus(pr); {
+			switch last := pr.Status(core.StatusEnvironment); {
 			case last.Description == want && last.State == state:
 			case strings.HasPrefix(last.Description, e.Name+": ") && last.State == "failed": // a change that was refused
 			default:
 				report("Report agrees", "the status of %s says %q (%s), and %s is %s", p.PRKey, last.Description, last.State, e.Name, e.State)
+			}
+			if got, want := pr.Status(core.StatusTests).State, s.verdictOf(e); got != want {
+				report("Report agrees", "the tests of %s are %q on the pull request, and the verdict on %s is %q", p.PRKey, got, e.Name, want)
 			}
 			var kept []string
 			for _, c := range pr.Comments {
@@ -795,27 +803,23 @@ func (s *Sim) silent(envs []core.Environment, report reporter) {
 		}
 	}
 	for _, p := range s.model.pulls {
-		if wish, _ := p.wants(); wish != wishNone || member[p.PRKey] {
-			continue
-		}
 		pr, err := s.git.PullRequest(p.Repo, p.Number)
 		if err != nil {
 			s.t.Fatal(err)
 		}
-		if last := lastStatus(pr); stateOfOne.MatchString(last.Description) {
+		if p.state != core.PROpen && !member[p.PRKey] && s.model.restoredAt.IsZero() && pr.Status(core.StatusTests).State == string(core.StatusPending) {
+			report("Report agrees", "%s is %s, and its tests stay pending", p.PRKey, p.state)
+		}
+		if wish, _ := p.wants(); wish != wishNone || member[p.PRKey] {
+			continue
+		}
+		if last := pr.Status(core.StatusEnvironment); stateOfOne.MatchString(last.Description) {
 			report("Report agrees", "the status of %s says %q (%s), and it is in no environment", p.PRKey, last.Description, last.State)
 		}
 	}
 }
 
 var stateOfOne = regexp.MustCompile(`^\S+ is \S+$`)
-
-func lastStatus(pr fakehost.PullRequest) fakehost.Status {
-	if len(pr.Statuses) == 0 {
-		return fakehost.Status{}
-	}
-	return pr.Statuses[len(pr.Statuses)-1]
-}
 
 func (s *Sim) nothingLeft(envs []core.Environment, report reporter) {
 	for _, e := range envs {

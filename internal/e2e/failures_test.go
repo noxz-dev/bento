@@ -111,6 +111,7 @@ func (s *stack) serviceSleeps(t *testing.T) {
 		return n
 	}
 
+	s.tested(t, name, st.Revision) // the tests wake it and place an order
 	asleep()
 	if table := s.cli(t, "describe", name); !strings.Contains(table, "asleep, wakes with the next request") {
 		t.Errorf("the status says\n%s", table)

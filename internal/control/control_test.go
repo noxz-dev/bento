@@ -324,7 +324,7 @@ func TestMergedPullRequestMovesTheBaseline(t *testing.T) {
 		older["api"] = first(p, "api")
 		worker := p.Push("worker", "main", nil)
 		older["worker"] = worker
-		if err := p.Store.SaveVerifiedBaseline(t.Context(), core.Baseline{Ref: "main", PinnedAt: time.Now(), Commits: older}); err != nil {
+		if err := p.Store.SaveVerifiedBaseline(t.Context(), core.Baseline{Ref: "main", PinnedAt: time.Now(), Commits: older}, nil); err != nil {
 			t.Fatal(err)
 		}
 		if res := ok[core.ChangeResult](t)(p.ops.Refresh(t.Context(), core.SystemIdentity, string(id), false)); !res.Changed {
@@ -800,6 +800,14 @@ func TestJobsRunOnDemand(t *testing.T) {
 		if err != nil || name != "junit.xml" || string(content) != "param=cart" {
 			t.Errorf("report %s %q %v", name, content, err)
 		}
+		file, err := p.ops.ReportFile(t.Context(), ben, "shop", run.ID, "junit.xml")
+		if err != nil || string(file) != "param=cart" {
+			t.Errorf("file %q %v", file, err)
+		}
+		_, err = p.ops.ReportFile(t.Context(), ben, "shop", run.ID, "../junit.xml")
+		refused(t, err, core.ReasonNotFound)
+		_, err = p.ops.ReportFile(t.Context(), core.Identity{}, "shop", run.ID, "junit.xml")
+		refused(t, err, core.ReasonUnauthorized)
 		if st := p.describe(anna, "shop"); st.Components["e2e"].State != "succeeded" {
 			t.Errorf("e2e %+v", st.Components["e2e"])
 		}

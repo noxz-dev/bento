@@ -83,6 +83,7 @@ func Control(ctx context.Context, args []string) error {
 		return err
 	}
 
+	system.Control.UseTests(system.Verifier) // before the first request; local mode has no verdicts
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err

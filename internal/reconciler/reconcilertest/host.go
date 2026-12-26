@@ -37,7 +37,7 @@ type Host struct {
 	pulls     []string
 	kept      [][]string
 	noFetch   int                  // calls of Fetch that fail
-	old       bool                 // the runner is too old to know Fetch
+	old       bool                 // the runner is too old to know Fetch and CancelJob
 	slept     map[string]time.Time // when a service was last reported asleep, by environment and service
 }
 
@@ -71,9 +71,17 @@ type container struct {
 }
 
 type job struct {
-	done chan struct{}
-	res  core.JobResult
-	of   string // project and component
+	ctx    context.Context // ends when the run is cancelled
+	cancel context.CancelFunc
+	done   chan struct{}
+	res    core.JobResult
+	of     string // project and component
+}
+
+func newJob(of string) *job {
+	j := &job{done: make(chan struct{}), of: of}
+	j.ctx, j.cancel = context.WithCancel(context.Background())
+	return j
 }
 
 const (
@@ -394,6 +402,9 @@ func (h *Host) RunJob(ctx context.Context, req core.JobRequest) (core.JobResult,
 	if err := h.available(ctx); err != nil {
 		return core.JobResult{}, err
 	}
+	if h.w.jobFails(refused + req.Component) {
+		return core.JobResult{}, core.Errorf(core.ReasonApplyFailed, "no space left on device")
+	}
 	j, fresh, err := h.jobTurn(ctx, req)
 	if err != nil {
 		return core.JobResult{}, err
@@ -444,7 +455,7 @@ func (h *Host) jobTurn(ctx context.Context, req core.JobRequest) (j *job, fresh 
 			}
 		}
 		if before == nil {
-			j := &job{done: make(chan struct{}), of: of}
+			j := newJob(of)
 			h.jobs[req.RunID] = j
 			h.mu.Unlock()
 			return j, true, nil
@@ -458,14 +469,49 @@ func (h *Host) jobTurn(ctx context.Context, req core.JobRequest) (j *job, fresh 
 	}
 }
 
+func (h *Host) CancelJob(ctx context.Context, project, run string) error {
+	done, err := h.w.call(ctx, "cancel job")
+	if err != nil {
+		return err
+	}
+	if err := h.available(ctx); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	if h.old {
+		h.mu.Unlock()
+		return core.Errorf(core.ReasonInvalidRequest, "unknown method %q", "cancel_job")
+	}
+	j := h.jobs[run]
+	if j == nil {
+		j = newJob("")
+		j.res.Cancelled = true
+		close(j.done)
+		h.jobs[run] = j
+	}
+	h.mu.Unlock()
+	j.cancel()
+	select {
+	case <-j.done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	h.w.note("cancel job", run)
+	return done()
+}
+
 func (h *Host) runJob(j *job, p *project, req core.JobRequest) {
 	defer close(j.done)
 	services, _ := composeServices(req.Project)
-	h.pull(context.Background(), services[req.Component]["image"])
+	h.pull(j.ctx, services[req.Component]["image"])
 	j.res = core.JobResult{StartedAt: time.Now(), Instance: "job-" + req.RunID}
 	d := h.w.jobDuration(req.Component)
 	select {
 	case <-time.After(min(d, req.Timeout.D())):
+	case <-j.ctx.Done():
+		j.res.Cancelled = true
+		h.w.after(Call{Op: "job", Env: req.Project.Env, Host: h.Info.ID, Name: req.Project.Name, Job: &req, Result: j.res})
+		return
 	case <-h.w.end:
 		return
 	}
@@ -474,16 +520,23 @@ func (h *Host) runJob(j *job, p *project, req core.JobRequest) {
 	h.mu.Lock()
 	reachable := !h.lost && p != nil && p.containers[core.GateService] != nil && h.loggedIn(p, req.Values[req.Component])
 	h.mu.Unlock()
+	seen := Call{Op: "job", Env: req.Project.Env, Host: h.Info.ID, Name: req.Project.Name, Job: &req}
 	switch {
 	case d > req.Timeout.D():
 		j.res.TimedOut, j.res.ExitCode = true, 137
 	case h.w.isBroken(req.Component, commit) || !reachable || h.w.jobFails(req.Component):
 		j.res.ExitCode = 1
+	case h.w.Tests != nil && h.w.Central().Components[req.Component].Verify != nil:
+		var report string
+		if report, j.res.ExitCode = h.w.Tests(seen); report != "" {
+			j.res.Report, j.res.ReportName = []byte(report), "junit.xml"
+		}
 	default:
 		j.res.Report, j.res.ReportName = []byte("param="+req.Values[req.Component]["BENTO_PARAM_GREP"].V), "junit.xml"
 		h.leaveMark(p, req, commit)
 	}
-	h.w.after(Call{Op: "job", Env: req.Project.Env, Host: h.Info.ID, Name: req.Project.Name, Job: &req, Result: j.res})
+	seen.Result = j.res
+	h.w.after(seen)
 }
 
 // leaveMark notes what a data job did to a database, so that a test can ask

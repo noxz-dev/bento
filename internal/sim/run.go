@@ -53,8 +53,7 @@ func run(t *testing.T, seed uint64, steps []Step, bad Sabotage, brief bool) Resu
 	guard := time.AfterFunc(Limit, func() { stuck(seed, steps, int(at.Load()), &ask, logs.Load()) })
 	defer guard.Stop()
 	synctest.Test(t, func(t *testing.T) {
-		s := newSim(t, seed, bad)
-		s.at, s.ask, s.brief = &at, &ask, brief
+		s := newSim(t, seed, bad, func(s *Sim) { s.at, s.ask, s.brief = &at, &ask, brief })
 		logs.Store(s.logs)
 		s.play(steps)
 		res = Result{Seed: seed, Steps: steps, Trace: s.trace, Violations: s.broken(), Virtual: time.Since(s.began)}
@@ -361,6 +360,10 @@ type Sabotage struct {
 	staleGit bool
 	// deafGit: the Git host accepts every report and keeps none.
 	deafGit bool
+	// untested: nothing runs the tests of a revision.
+	untested bool
+	// insists: the tests start like a job that a person asked for.
+	insists bool
 }
 
 func skipOp(op string) func(*Sim, *reconcilertest.Call) bool {
@@ -374,10 +377,10 @@ var Sabotages = map[string]Sabotage{
 	"Stop keeps data":        {Name: "a runner that does not stop containers", before: skipOp("stop")},
 	"Convergence":            {Name: "a server on which nothing restarts the control process", noRestart: true},
 	"One copy at work": {Name: "a second host that starts the same containers with the same passwords", before: func(s *Sim, c *reconcilertest.Call) bool {
-		if c.Op == "apply" && c.Apply.Values["api"] != nil {
+		if c.Op == "apply" && c.Apply.Values[core.Sleeper("api")] != nil {
 			for _, l := range s.allLinks() {
 				if l.id != c.Host {
-					l.host.Plant(c.Name, c.Env, c.Apply.Values["api"])
+					l.host.Plant(c.Name, c.Env, c.Apply.Values[core.Sleeper("api")])
 				}
 			}
 		}
@@ -421,10 +424,12 @@ var Sabotages = map[string]Sabotage{
 		}
 		return false
 	}},
-	"Saved data is there": {Name: "a server that loses what was saved on it", before: skipOp("copy")},
-	"Capacity":            {Name: "a host that reports more memory than it has", bigHost: true},
-	"No lost intent":      {Name: "a Git host that never shows a change", staleGit: true},
-	"Report agrees":       {Name: "a Git host that forgets what bento reports", deafGit: true},
+	"Saved data is there":      {Name: "a server that loses what was saved on it", before: skipOp("copy")},
+	"Capacity":                 {Name: "a host that reports more memory than it has", bigHost: true},
+	"No lost intent":           {Name: "a Git host that never shows a change", staleGit: true},
+	"Report agrees":            {Name: "a Git host that forgets what bento reports", deafGit: true},
+	"Every revision is tested": {Name: "a control service that tests nothing", untested: true},
+	"Tests give way":           {Name: "a control service that keeps updates away from its tests", insists: true},
 }
 
 // Report describes a failed run for a person: what broke, the steps, and how
@@ -487,7 +492,7 @@ func (s *Sim) detail(b *strings.Builder) {
 			continue
 		}
 		for _, st := range pr.Statuses {
-			fmt.Fprintf(b, "  a status of %s: %s %q\n", p.PRKey, st.State, st.Description)
+			fmt.Fprintf(b, "  a status of %s: %s %s %q\n", p.PRKey, st.Name, st.State, st.Description)
 		}
 	}
 }

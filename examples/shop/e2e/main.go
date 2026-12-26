@@ -1,6 +1,6 @@
 // Command e2e plays one customer through the gateway and checks that the order
-// reached every store. It writes a JUnit report and ends with code 1 when a
-// check failed.
+// reached every store. It writes a JUnit report, with the answer that a failed
+// check got beside it, and ends with code 1 when a check failed.
 package main
 
 import (
@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -24,6 +25,9 @@ import (
 
 //go:embed VERSION
 var version string
+
+// reportDir is where Bento collects what a job leaves.
+const reportDir = "/bento/report"
 
 func main() {
 	kit.Main("e2e", version, run)
@@ -47,6 +51,7 @@ type tester struct {
 	app, auth string
 	http      *http.Client
 	token     string
+	answer    []byte // the last one of the check that runs now
 
 	order   map[string]any // the order as the API returned it
 	options []struct {
@@ -77,6 +82,7 @@ func (t *tester) run(ctx context.Context) testSuite {
 		{"ClickHouse: the order has one event", t.event, true},
 	} {
 		began := time.Now()
+		t.answer = nil
 		var err error
 		if c.afterOrder && t.order == nil {
 			err = errors.New("there is no order to check")
@@ -86,6 +92,7 @@ func (t *tester) run(ctx context.Context) testSuite {
 		result := testCase{Name: c.name, Class: "shop", Seconds: time.Since(began).Seconds()}
 		if err != nil {
 			result.Failure = &failure{Message: err.Error()}
+			result.Output = t.keepAnswer(suite.Tests + 1)
 			suite.Failures++
 			slog.Error("failed", "check", c.name, "error", err)
 		} else {
@@ -96,6 +103,21 @@ func (t *tester) run(ctx context.Context) testSuite {
 	}
 	suite.Seconds = time.Since(start).Seconds()
 	return suite
+}
+
+// keepAnswer writes the answer beside the report and returns the mark that tells
+// Bento, and other readers of JUnit files, which test it belongs to. A suite with a
+// browser does the same with a screenshot.
+func (t *tester) keepAnswer(check int) string {
+	if len(t.answer) == 0 {
+		return ""
+	}
+	name := fmt.Sprintf("check-%d-answer.txt", check)
+	if err := os.WriteFile(filepath.Join(reportDir, name), t.answer, 0o644); err != nil {
+		slog.Error("keep the answer", "error", err)
+		return ""
+	}
+	return "[[ATTACHMENT|" + name + "]]"
 }
 
 // do sends a request, with the token once there is one, and decodes a JSON answer into out.
@@ -124,6 +146,7 @@ func (t *tester) do(ctx context.Context, method, address string, body, out any) 
 	if err != nil {
 		return nil, err
 	}
+	t.answer = raw
 	if s, ok := out.(*string); ok {
 		*s = string(raw)
 	} else if out != nil {
@@ -286,6 +309,7 @@ type testCase struct {
 	Class   string   `xml:"classname,attr"`
 	Seconds float64  `xml:"time,attr"`
 	Failure *failure `xml:"failure"`
+	Output  string   `xml:"system-out,omitempty"`
 }
 
 type failure struct {
@@ -297,5 +321,5 @@ func writeReport(s testSuite) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile("/bento/report/junit.xml", append([]byte(xml.Header), raw...), 0o644)
+	return os.WriteFile(filepath.Join(reportDir, "junit.xml"), append([]byte(xml.Header), raw...), 0o644)
 }

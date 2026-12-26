@@ -80,6 +80,7 @@ type JobRequest struct {
 type JobResult struct {
 	ExitCode   int       `json:"exit_code"`
 	TimedOut   bool      `json:"timed_out,omitempty"`
+	Cancelled  bool      `json:"cancelled,omitempty"` // by CancelJob; then the rest means nothing
 	StartedAt  time.Time `json:"started_at"`
 	FinishedAt time.Time `json:"finished_at"`
 	Instance   string    `json:"instance"` // log instance
@@ -195,6 +196,9 @@ type FetchRequest struct {
 type Runner interface {
 	Apply(ctx context.Context, req ApplyRequest) (ApplyResult, error)
 	RunJob(ctx context.Context, req JobRequest) (JobResult, error)
+	// CancelJob ends a run and returns when nothing of it is left. A run that the
+	// host does not know cannot start there any more.
+	CancelJob(ctx context.Context, project, run string) error
 	Stop(ctx context.Context, project string) error
 	Remove(ctx context.Context, project string) error // containers, networks, volumes, local files
 	Projects(ctx context.Context) ([]ProjectState, error)

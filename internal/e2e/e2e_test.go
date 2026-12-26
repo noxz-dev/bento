@@ -39,6 +39,7 @@ func TestBento(t *testing.T) {
 			{"a schema conflict", s.schemaConflict},
 			{"an agent works alone", s.agentWorksAlone},
 			{"a service sleeps", s.serviceSleeps},
+			{"a verdict on a pull request", s.verdictOnAPullRequest},
 		} {
 			t.Run(scenario.name, func(t *testing.T) {
 				t.Parallel()

@@ -58,10 +58,10 @@ type link struct {
 
 type host struct {
 	id core.HostID
-	// eventMu is held over a change of the connection and the callback that
-	// reports it, so callbacks arrive in the order of the changes. The callbacks
-	// may use the pool, which needs only mu.
-	eventMu sync.Mutex
+	// events is a lock, see core.Hold. It is held over a change of the connection
+	// and the callback that reports it, so callbacks arrive in the order of the
+	// changes. The callbacks may use the pool, which needs only mu.
+	events chan struct{}
 
 	mu       sync.Mutex
 	control  *link
@@ -79,7 +79,7 @@ func (p *Pool) host(id core.HostID) *host {
 	defer p.mu.Unlock()
 	h := p.hosts[id]
 	if h == nil {
-		h = &host{id: id, changed: make(chan struct{}), received: map[string]int64{}}
+		h = &host{id: id, events: make(chan struct{}, 1), changed: make(chan struct{}), received: map[string]int64{}}
 		p.hosts[id] = h
 	}
 	return h
@@ -186,8 +186,11 @@ func (p *Pool) controlHandlers(h *host, s *link) map[string]protocol.Handler {
 			if err := p.accept(h, s, hello); err != nil {
 				return struct{}{}, err
 			}
-			h.eventMu.Lock()
-			defer h.eventMu.Unlock()
+			release, err := core.Hold(ctx, h.events)
+			if err != nil {
+				return struct{}{}, err
+			}
+			defer release()
 			old, err := p.install(ctx, h, &h.control, s, hello.Session)
 			if err != nil {
 				return struct{}{}, err
@@ -200,14 +203,14 @@ func (p *Pool) controlHandlers(h *host, s *link) map[string]protocol.Handler {
 			p.events.HostConnected(hello.Info)
 			return struct{}{}, nil
 		}),
-		protocol.MethodHeartbeat: protocol.Unary(func(_ context.Context, info core.HostInfo) (struct{}, error) {
+		protocol.MethodHeartbeat: protocol.Unary(func(ctx context.Context, info core.HostInfo) (struct{}, error) {
 			if err := s.vouches(h, info); err != nil {
 				return struct{}{}, err
 			}
-			return struct{}{}, h.current(s, info.ID, func() { p.events.HostHeartbeat(info) })
+			return struct{}{}, h.current(ctx, s, info.ID, func() { p.events.HostHeartbeat(info) })
 		}),
-		protocol.MethodState: protocol.Unary(func(_ context.Context, r core.StateReport) (struct{}, error) {
-			return struct{}{}, h.current(s, r.Host, func() {
+		protocol.MethodState: protocol.Unary(func(ctx context.Context, r core.StateReport) (struct{}, error) {
+			return struct{}{}, h.current(ctx, s, r.Host, func() {
 				projects := make(map[core.EnvID]core.ProjectState, len(r.Projects))
 				for _, ps := range r.Projects {
 					projects[ps.Env] = ps
@@ -223,12 +226,15 @@ func (p *Pool) controlHandlers(h *host, s *link) map[string]protocol.Handler {
 
 // current runs f when s is still the host's control connection. A report over
 // a replaced one is older than what the new connection said.
-func (h *host) current(s *link, reported core.HostID, f func()) error {
+func (h *host) current(ctx context.Context, s *link, reported core.HostID, f func()) error {
 	if err := h.owns(reported); err != nil {
 		return err
 	}
-	h.eventMu.Lock()
-	defer h.eventMu.Unlock()
+	release, err := core.Hold(ctx, h.events)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if !h.holds(&h.control, s) {
 		return errNotCurrent
 	}
@@ -353,8 +359,8 @@ func (h *host) ended(slot **link, s *link) bool {
 }
 
 func (p *Pool) controlEnded(h *host, s *link) {
-	h.eventMu.Lock()
-	defer h.eventMu.Unlock()
+	release, _ := core.Hold(context.Background(), h.events) // the background never ends
+	defer release()
 	if h.ended(&h.control, s) {
 		p.events.HostDisconnected(h.id)
 	}
@@ -415,6 +421,10 @@ func (r remote) Apply(ctx context.Context, req core.ApplyRequest) (out core.Appl
 func (r remote) RunJob(ctx context.Context, req core.JobRequest) (out core.JobResult, err error) {
 	err = r.call(ctx, protocol.MethodRunJob, req, &out)
 	return out, err
+}
+
+func (r remote) CancelJob(ctx context.Context, project, run string) error {
+	return r.call(ctx, protocol.MethodCancelJob, protocol.Run{Project: project, Run: run}, nil)
 }
 
 func (r remote) Stop(ctx context.Context, project string) error {

@@ -90,7 +90,7 @@ func (s *stack) reported(t *testing.T, number int, state, contains string) {
 		if err != nil {
 			return err
 		}
-		if len(pr.Statuses) == 0 || pr.Statuses[len(pr.Statuses)-1].State != state {
+		if pr.Status(core.StatusEnvironment).State != state {
 			return fmt.Errorf("statuses %+v", pr.Statuses)
 		}
 		mine := slices.DeleteFunc(slices.Clone(pr.Comments), func(c fakehost.Comment) bool {

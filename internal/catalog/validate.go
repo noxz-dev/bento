@@ -183,8 +183,8 @@ func (v *validator) component(name string, d core.Descriptor) {
 	v.image(name, d)
 	switch d.Kind {
 	case core.KindService:
-		if d.Stage != "" || d.Rerun != "" || d.Timeout != 0 || len(d.Migrations) > 0 {
-			v.invalid(name, "stage, rerun, timeout and migrations are for jobs; set kind: job or remove them")
+		if d.Stage != "" || d.Rerun != "" || d.Timeout != 0 || len(d.Migrations) > 0 || d.Verify != nil {
+			v.invalid(name, "stage, rerun, timeout, migrations and verify are for jobs; set kind: job or remove them")
 		}
 	case core.KindJob:
 		v.job(name, d)
@@ -274,6 +274,18 @@ func Brokers(d core.Descriptor, cat core.Catalog) []string {
 	return out
 }
 
+// UnknownCovers lists what verify.covers of a job names and nobody described.
+// The job runs all the same, so this is worth a warning only.
+func UnknownCovers(d core.Descriptor, components map[string]core.Descriptor) []string {
+	if d.Verify == nil {
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(d.Verify.Covers), func(name string) bool {
+		_, known := components[name]
+		return known
+	})
+}
+
 // FromRepository tells whether a branch could have written the descriptor.
 func FromRepository(d core.Descriptor) bool {
 	return d.Origin == core.OriginBranch || d.Origin == core.OriginMain
@@ -360,6 +372,12 @@ func (v *validator) job(name string, d core.Descriptor) {
 		if !repoPath(m) {
 			v.invalid(name, "migrations: %q must be a path from the root of the repository", m)
 		}
+	}
+	if d.Verify != nil && d.Stage != core.StageOnDemand {
+		v.invalid(name, "verify belongs to a job with stage: on-demand")
+	}
+	if d.Verify != nil && d.Verify.When != core.VerifyReady {
+		v.invalid(name, "verify.when %q: use %s", d.Verify.When, core.VerifyReady)
 	}
 	if d.Expose != nil || d.Health != nil {
 		v.invalid(name, "a job has no expose or health; its exit code is the result")

@@ -158,6 +158,9 @@ func (a *Agent) control(ctx context.Context, s *Session) error {
 	err := s.Serve(ctx, map[string]Handler{
 		MethodApply:  Unary(a.Runner.Apply),
 		MethodRunJob: Unary(a.Runner.RunJob),
+		MethodCancelJob: Unary(func(ctx context.Context, run Run) (struct{}, error) {
+			return struct{}{}, a.Runner.CancelJob(ctx, run.Project, run.Run)
+		}),
 		MethodStop: Unary(func(ctx context.Context, p ProjectName) (struct{}, error) {
 			return struct{}{}, a.Runner.Stop(ctx, p.Project)
 		}),

@@ -138,6 +138,12 @@ func (o *Ops) JobReport(_ ctx, a ident, env, id string) (string, []byte, error) 
 	r, err := call[Report](o, "JobReport", a, env, id)
 	return r.Name, r.Content, err
 }
+func (o *Ops) ReportFile(_ ctx, a ident, env, id, file string) ([]byte, error) {
+	return call[[]byte](o, "ReportFile", a, env, id, file)
+}
+func (o *Ops) Retest(_ ctx, a ident, env string) (core.Verdict, error) {
+	return call[core.Verdict](o, "Retest", a, env)
+}
 func (o *Ops) Redeploy(_ ctx, a ident, env string, r core.RedeployRequest) (change, error) {
 	return call[change](o, "Redeploy", a, env, r)
 }

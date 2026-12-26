@@ -52,6 +52,50 @@ bento pr leave gift-cards web#1003    # takes one out again
 
 The environment follows every push and ends after its last pull request is closed. It works beside `[env]` in the title and `/bento` comments, and agents have the same through MCP.
 
+## Test every pull request
+
+A job that has `verify` in its descriptor runs by itself after every deployment. Bento compares each test case of its JUnit report with `main` and posts the result as a second status, `tests`, on the pull requests.
+
+```yaml
+kind: job
+stage: on-demand
+verify:
+  when: ready
+  covers: [api, worker]   # optional: only when one of these comes from a branch
+```
+
+Only a case that fails twice and is not broken on `main` turns the status red. The comment on the pull request names it. Flaky cases and those already broken on `main` are listed and block nothing. `main` is tested at night with the check of the newest images, or now with `bento baseline verify`.
+
+```
+bento describe checkout-v2    # the verdict, with the failed cases
+bento test checkout-v2        # runs the same tests again; /bento test on the pull request does so too
+```
+
+A job writes its report to `/bento/report`. An automatic run never holds up a push, and does not keep an unused environment awake.
+
+The page of the environment shows each failed case with its message, screenshots, other files and log. `bento job report checkout-v2 <run> --file <name> --output <path>` downloads one of them.
+
+### Write tests that work here
+
+- They have to pass twice in a row in the same environment. A failure makes the job run again, and nothing is reset in between. Create what a test needs under a random name, and do not expect an empty list.
+- People and agents may use the environment at the same time. Look for your own order, not for the first one or for a total. Do not change settings that everybody shares.
+- Keep the names of the cases stable. Bento finds a case on `main` by its class and name, so a date, a random ID or an address in the name makes it a new case each time, and a new case that fails blocks.
+- Attach evidence. Write the file below `/bento/report`, beside the JUnit file, and print a mark with its path in `system-out` of the case:
+
+  ```xml
+  <testcase classname="Cart" name="keeps its items">
+    <failure message="expected 2 items, got 0"/>
+    <system-out>[[ATTACHMENT|cart/keeps-its-items.png]]</system-out>
+  </testcase>
+  ```
+
+  Playwright's JUnit reporter prints these marks by itself. Set `outputDir` to a folder below `/bento/report` and `screenshot` to `only-on-failure`. PNG, JPEG, GIF and WebP are shown as pictures, everything else is a text or a download. A file that no case names is listed below the job.
+- Stay below 4 MB for all files of a run together. Above that nothing is kept, not even the JUnit file, so leave out videos and keep traces for failures only.
+- Everybody who can read the environment can read these files. Leave tokens and passwords out of them.
+- Use `covers` when a suite is slow and only about some components. It then runs only in environments where one of them, or the suite itself, comes from a branch. Leave it out for a suite that goes through the whole platform.
+
+[`examples/shop/e2e`](examples/shop/e2e/main.go) does this without a browser: it keeps the answer that a failed check got.
+
 ## Review inside the preview
 
 Every page of an environment has a small bar at the bottom. Choose Comment (or Alt+Shift+C), click an element and write. The comment appears on the pull request with the page, the element and the commit. You can add a screenshot; for that the Azure DevOps token needs the scope Code (write), and everything else works without it. `preview_bar: false` in the config removes the bar.
