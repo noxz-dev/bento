@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import type { JobTests, ReportCase } from '../src/api.ts'
+import { shortName } from '../src/reports.ts'
 import {
   arrange, chunk, fact, filterCounts, headline, isFlaky, openAtFirst, output, pick, rangeAround, rangeAtFirst, readView, slowerBy, viewQuery, type Show, type View,
 } from '../src/testReport.ts'
@@ -97,6 +98,7 @@ it('shows a message once, and what a program printed as it is', () => {
   expect(output(test('a', { message: 'no luck here', details: 'Error: no luck\n   here\n  at line 1' }))).toBe('Error: no luck\n   here\n  at line 1')
   expect(output(test('a', { message: 'a.spec.ts:3', details: 'Error: x' }))).toBe('a.spec.ts:3\n\nError: x')
   expect(output(test('a'))).toBe('')
+  expect(output(test('a', { details: `Retry #1 ${'─'.repeat(90)}` }))).toBe('Retry #1 ───')
   expect(headline(test('pays', { message: 'a.spec.ts:3 › pays', details: '\n  Error: x\n at' }))).toBe('Error: x')
   expect(headline(test('pays', { message: 'no luck\nmore' }))).toBe('no luck')
 })
@@ -107,4 +109,9 @@ it('says facts and no verdict', () => {
   expect(says('failed', 'passed')).toBe('Passed on main')
   expect(says('passed', 'absent')).toBe('Not on main')
   expect(says('failed', undefined)).toBeUndefined()
+})
+
+it('names the folder of a file only when another one has the same name', () => {
+  const all = ['files/cart-chromium/trace.zip', 'files/cart-chromium-retry1/trace.zip', 'files/cart-chromium/page.png', 'log.txt']
+  expect(all.map((f) => shortName(f, all))).toEqual(['cart-chromium/trace.zip', 'cart-chromium-retry1/trace.zip', 'page.png', 'log.txt'])
 })

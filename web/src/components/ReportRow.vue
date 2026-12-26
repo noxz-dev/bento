@@ -55,7 +55,7 @@ const printed = computed(() => (open ? output(test) : ''))
         <li v-if="test.entries">The report has this name {{ test.entries }} times. The worst result counts.</li>
       </ul>
       <div class="space-y-3" :class="printed && files.some((f) => isPicture(f.name)) && 'lg:grid lg:grid-cols-2 lg:gap-x-4'">
-        <ProgramOutput :text="printed" tall class="max-w-5xl min-w-0" />
+        <ProgramOutput :text="printed" tall class="long max-w-5xl min-w-0" />
         <div v-if="files.length" class="min-w-0 space-y-1 pt-1"><p class="text-xs text-zinc-600 dark:text-zinc-300">Files of this test</p><ReportFiles :files="files" :of="`the test “${test.name}”`" large /></div>
       </div>
       <p v-if="!printed && !files.length && test.result === 'failed'" class="hint">The report does not say why. The log may.</p>
@@ -73,5 +73,6 @@ const printed = computed(() => (open ? output(test) : ''))
 .row {
   @apply focus-ring flex w-full items-start gap-2.5 px-3.5 py-1 text-left -outline-offset-2 hover:bg-zinc-50 focus-visible:ring-inset dark:hover:bg-zinc-800/60 pointer-coarse:min-h-10 pointer-coarse:py-2.5 scroll-mt-28;
 }
+.long :deep(pre) { max-height: 36rem; }
 .failed, .open { @apply py-2; }
 </style>

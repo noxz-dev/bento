@@ -127,8 +127,9 @@ export function rangeAround(at: number, length: number): Range {
   return { from, to: Math.min(from + chunk, length) }
 }
 
-/** What a failed test printed. Many tools repeat the message at the top of the trace. */
-export function output(c: ReportCase): string {
+/** What a failed test printed. Many tools repeat the message at the top of the trace, and Playwright draws lines that are wider than the page. */
+export const output = (c: ReportCase) => printed(c).replaceAll(/─{4,}/g, '───')
+function printed(c: ReportCase): string {
   const flat = (s: string) => s.replaceAll(/\s+/g, ' ')
   const { message = '', details = '' } = c
   if (!message || flat(details).includes(flat(message.replace(/…$/, '')))) return details || message

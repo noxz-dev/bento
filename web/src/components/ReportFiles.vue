@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { api, type TestFile } from '../api.ts'
 import { useEnv } from '../env.ts'
-import { baseName, isPicture } from '../reports.ts'
+import { isPicture, shortName } from '../reports.ts'
 import { openDialog } from '../ui.ts'
 import AppIcon from './AppIcon.vue'
 import FileDialog from './FileDialog.vue'
@@ -17,7 +17,8 @@ const shown = (f: TestFile) => isPicture(f.name) && !refused.value.has(key(f))
 const pictures = computed(() => files.filter(shown))
 const others = computed(() => files.filter((f) => !shown(f)))
 const from = (f: TestFile) => (runs.length < 2 ? '' : f.run === runs[0] ? ', first run' : ', second run')
-const alt = (f: TestFile) => `Picture ${baseName(f.name)} of ${of}${from(f)}`
+const called = (f: TestFile) => shortName(f.name, files.filter((o) => o.run === f.run).map((o) => o.name))
+const alt = (f: TestFile) => `Picture ${called(f)} of ${of}${from(f)}`
 /** Opens the file among the others, in the order in which they are shown. */
 function show(file: TestFile) {
   const all = [...pictures.value, ...others.value]
@@ -35,7 +36,7 @@ function show(file: TestFile) {
   </ul>
   <ul v-if="others.length" class="flex flex-wrap gap-1.5" :aria-label="`Files of ${of}`">
     <li v-for="f in others" :key="key(f)" class="max-w-full">
-      <button type="button" class="outline-button h-auto min-h-7 max-w-full py-0.5 text-left whitespace-normal" :title="f.name" @click="show(f)"><AppIcon name="eye" small /><span class="wrap-anywhere">{{ baseName(f.name) }}{{ from(f) }}</span></button>
+      <button type="button" class="outline-button h-auto min-h-7 max-w-full py-0.5 text-left whitespace-normal" :title="f.name" @click="show(f)"><AppIcon name="eye" small /><span class="wrap-anywhere">{{ called(f) }}{{ from(f) }}</span></button>
     </li>
   </ul>
 </template>
